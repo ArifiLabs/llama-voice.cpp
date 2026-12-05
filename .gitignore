@@ -1,0 +1,32 @@
+# Build outputs
+/build*/
+/out/
+/cmake-build-*/
+compile_commands.json
+
+# Model weights, audio dumps, and local caches (NEVER commit)
+*.gguf
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.bin
+*.wav
+*.pcm
+*.mp3
+*.flac
+*.ogg
+/models/
+/data/
+/voices/
+/tmp/
+
+# Python / editor artifacts
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.vscode/
+.idea/
+*.swp
+.DS_Store

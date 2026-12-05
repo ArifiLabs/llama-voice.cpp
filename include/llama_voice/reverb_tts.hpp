@@ -1,0 +1,151 @@
+#pragma once
+
+#include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/higgs_dac.hpp"
+#include "llama_voice/studio_fx.hpp"
+#include "llama_voice/voice_profile.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace llama_voice {
+
+struct ReverbModelConfig {
+    uint32_t n_layers     = 24;
+    uint32_t n_embd       = 1024;
+    uint32_t embd_rank    = 256;
+    uint32_t n_ff         = 2048;
+    uint32_t n_head       = 12;
+    uint32_t n_head_kv    = 6;
+    uint32_t head_dim     = 128;
+    float    rms_eps      = 1e-6f;
+    float    rope_theta   = 1000000.0f;
+    uint32_t vocab_size   = 62035;
+    uint32_t n_codebooks  = 8;
+    uint32_t audio_vocab  = 1025;
+    uint32_t audio_mask   = 1024;
+};
+
+struct ReverbSamplerConfig {
+    int   steps                = 8;
+    bool  remasking            = true;
+    float remask_ratio         = 0.25f;
+    float t_shift              = 0.1f;
+    float codebook_penalty     = 5.0f;
+    float position_temperature = 5.0f;
+    float polish_bias          = 0.8f;
+    float polish_guidance      = 0.3f;
+    float speed                = 1.04f;
+    int   seed                 = 42;
+};
+
+struct ReverbLoadOptions {
+    bool use_vulkan  = true;
+    int  gpu_device  = 0;
+    int  cpu_threads = 8;
+};
+
+struct ReverbGenStats {
+    double tokenize_ms   = 0.0;
+    double prefill_ms    = 0.0;
+    double main_steps_ms = 0.0;
+    double polish_ms     = 0.0;
+    double sampler_ms    = 0.0;
+    double total_ms      = 0.0;
+    int    prefix_tokens = 0;
+    int    target_frames = 0;
+    int    steps         = 0;
+};
+
+class ReverbTtsModel {
+public:
+    ReverbTtsModel();
+    ~ReverbTtsModel();
+
+    ReverbTtsModel(const ReverbTtsModel &) = delete;
+    ReverbTtsModel & operator=(const ReverbTtsModel &) = delete;
+    ReverbTtsModel(ReverbTtsModel &&) noexcept;
+    ReverbTtsModel & operator=(ReverbTtsModel &&) noexcept;
+
+    bool load(const std::string & gguf_path, ReverbLoadOptions opts = {}, std::string * err = nullptr);
+    void unload();
+    bool is_loaded() const noexcept;
+
+    const ReverbModelConfig & config() const noexcept;
+    const BpeTokenizer & tokenizer() const noexcept;
+    const std::string & backend_name() const noexcept;
+    void * raw_backend() const noexcept; // non-owning ggml_backend_t for sharing with vocoder
+
+    // Generate [8, n_frames] codec tokens (row-major: out[c * n_frames + f]) from explicit token IDs + reference voice.
+    std::vector<int32_t> generate_codes_from_ids(
+        std::span<const int32_t> text_ids,
+        const VoiceProfile &     voice,
+        int                      target_frames,
+        const ReverbSamplerConfig & cfg,
+        ReverbGenStats *         stats = nullptr);
+
+    // Full text -> [8, n_frames] codec tokens (single chunk).
+    std::vector<int32_t> generate_codes(
+        const std::string &      text,
+        const VoiceProfile &     voice,
+        const ReverbSamplerConfig & cfg,
+        int *                    out_frames = nullptr,
+        ReverbGenStats *         stats      = nullptr);
+
+    // Parity hook: run prefix prefill + one single pass on given [8, F] tokens, returning
+    // FP32 log-probabilities [2, F, 1024] (cb01) for direct comparison against PyTorch FP32 reference.
+    std::vector<float> eval_cb01_log_probs(
+        std::span<const int32_t> text_ids,
+        const VoiceProfile &     voice,
+        std::span<const int32_t> tokens_8xF,
+        int                      n_frames);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// End-to-end synthesis result
+struct SynthesisResult {
+    std::vector<float>   audio_f32;
+    std::vector<int16_t> audio_pcm16;
+    uint32_t             sample_rate = 24000;
+    ReverbGenStats       llm_stats{};
+    HiggsDacDecodeStats  dac_stats{};
+    double               dsp_ms   = 0.0;
+    double               total_ms = 0.0;
+};
+
+struct SynthesisOptions {
+    ReverbSamplerConfig sampler{};
+    bool                trim_silence = true;
+    bool                studio_fx    = true;
+    dsp::StudioFxConfig fx_config{};
+    float               end_cut_s    = 0.2f;
+};
+
+class ReverbPipeline {
+public:
+    bool load(const std::string & reverb_gguf,
+              const std::string & dac_gguf,
+              ReverbLoadOptions   opts = {},
+              std::string *       err  = nullptr);
+    void unload();
+    bool is_loaded() const noexcept;
+
+    const ReverbTtsModel & acoustic_model() const noexcept { return reverb_; }
+    const HiggsDacDecoder & vocoder() const noexcept { return dac_; }
+
+    SynthesisResult synthesize(const std::string &      text,
+                               const VoiceProfile &     voice,
+                               const SynthesisOptions & opts = {});
+
+private:
+    ReverbTtsModel  reverb_;
+    HiggsDacDecoder dac_;
+};
+
+} // namespace llama_voice

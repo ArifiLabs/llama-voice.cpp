@@ -1,0 +1,478 @@
+#include "llama_voice/bpe_tokenizer.hpp"
+
+#include "gguf.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <limits>
+#include <string_view>
+
+namespace llama_voice {
+
+namespace {
+
+std::string encode_utf8(uint32_t cp) {
+    std::string s;
+    if (cp < 0x80) {
+        s.push_back(static_cast<char>(cp));
+    } else if (cp < 0x800) {
+        s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        s.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+        s.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+    return s;
+}
+
+// Decode one UTF-8 codepoint starting at s[pos], returning codepoint and byte length.
+std::pair<uint32_t, size_t> next_utf8(const std::string & s, size_t pos) {
+    const uint8_t b0 = static_cast<uint8_t>(s[pos]);
+    if (b0 < 0x80) return {b0, 1};
+    if ((b0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+        uint32_t cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[pos + 1]) & 0x3Fu);
+        return {cp, 2};
+    }
+    if ((b0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+        uint32_t cp = ((b0 & 0x0Fu) << 12) |
+                      ((static_cast<uint8_t>(s[pos + 1]) & 0x3Fu) << 6) |
+                      (static_cast<uint8_t>(s[pos + 2]) & 0x3Fu);
+        return {cp, 3};
+    }
+    if ((b0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+        uint32_t cp = ((b0 & 0x07u) << 18) |
+                      ((static_cast<uint8_t>(s[pos + 1]) & 0x3Fu) << 12) |
+                      ((static_cast<uint8_t>(s[pos + 2]) & 0x3Fu) << 6) |
+                      (static_cast<uint8_t>(s[pos + 3]) & 0x3Fu);
+        return {cp, 4};
+    }
+    return {b0, 1};
+}
+
+bool is_cp_space(uint32_t cp) {
+    return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v' || cp == 0x00A0;
+}
+
+bool is_cp_digit(uint32_t cp) {
+    return cp >= '0' && cp <= '9';
+}
+
+bool is_cp_letter(uint32_t cp) {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+    // Latin-1 / Latin Extended letters (for de, es, fr, it, pl, pt)
+    if (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) return true;
+    if (cp >= 0x1E00 && cp <= 0x1EFF) return true;
+    return false;
+}
+
+bool match_contraction(const std::string & s, size_t pos, size_t & out_len) {
+    if (pos + 1 >= s.size() || s[pos] != '\'') return false;
+    auto lower = [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); };
+    const char c1 = lower(s[pos + 1]);
+    if (pos + 2 < s.size()) {
+        const char c2 = lower(s[pos + 2]);
+        if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+            out_len = 3;
+            return true;
+        }
+    }
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+        out_len = 2;
+        return true;
+    }
+    return false;
+}
+
+double char_weight(uint32_t cp) {
+    if (is_cp_space(cp)) return 0.2;
+    if (is_cp_digit(cp)) return 3.5;
+    if (is_cp_letter(cp)) return 1.0;
+    // Punctuation / symbols
+    return 0.5;
+}
+
+double string_weight(const std::string & s) {
+    double w = 0.0;
+    size_t i = 0;
+    while (i < s.size()) {
+        auto [cp, len] = next_utf8(s, i);
+        w += char_weight(cp);
+        i += len;
+    }
+    return w;
+}
+
+} // namespace
+
+bool BpeTokenizer::load_from_gguf(gguf_context * gctx, std::string * err) {
+    // Initialize GPT-2 bytes_to_unicode table
+    bool direct[256] = {};
+    for (int b = 33; b <= 126; ++b) direct[b] = true;
+    for (int b = 161; b <= 172; ++b) direct[b] = true;
+    for (int b = 174; b <= 255; ++b) direct[b] = true;
+    uint32_t extra = 256;
+    for (int b = 0; b < 256; ++b) {
+        uint32_t cp = direct[b] ? static_cast<uint32_t>(b) : extra++;
+        byte_to_utf8_[b] = encode_utf8(cp);
+    }
+
+    const int64_t tok_key = gguf_find_key(gctx, "tokenizer.ggml.tokens");
+    const int64_t mrg_key = gguf_find_key(gctx, "tokenizer.ggml.merges");
+    if (tok_key < 0 || mrg_key < 0) {
+        if (err) *err = "GGUF missing tokenizer.ggml.tokens or tokenizer.ggml.merges";
+        return false;
+    }
+
+    const size_t n_tokens = gguf_get_arr_n(gctx, tok_key);
+    id_to_token_.resize(n_tokens);
+    token_to_id_.clear();
+    token_to_id_.reserve(n_tokens * 2);
+    special_tokens_.clear();
+
+    const int64_t tt_key = gguf_find_key(gctx, "tokenizer.ggml.token_type");
+    const int32_t * ttypes = (tt_key >= 0) ? static_cast<const int32_t *>(gguf_get_arr_data(gctx, tt_key)) : nullptr;
+
+    for (size_t i = 0; i < n_tokens; ++i) {
+        const char * str = gguf_get_arr_str(gctx, tok_key, i);
+        std::string tok  = str ? str : "";
+        id_to_token_[i]  = tok;
+        if (!tok.empty()) {
+            token_to_id_[tok] = static_cast<int32_t>(i);
+            if (ttypes && ttypes[i] == 3) {
+                special_tokens_.push_back({tok, static_cast<int32_t>(i)});
+            }
+        }
+    }
+    std::sort(special_tokens_.begin(), special_tokens_.end(),
+              [](const auto & a, const auto & b) { return a.first.size() > b.first.size(); });
+
+    const size_t n_merges = gguf_get_arr_n(gctx, mrg_key);
+    merge_ranks_.clear();
+    merge_ranks_.reserve(n_merges * 2);
+    for (size_t i = 0; i < n_merges; ++i) {
+        const char * m = gguf_get_arr_str(gctx, mrg_key, i);
+        if (m) {
+            merge_ranks_[m] = static_cast<int32_t>(i);
+        }
+    }
+
+    const int64_t eos_k = gguf_find_key(gctx, "tokenizer.ggml.eos_token_id");
+    if (eos_k >= 0) eos_id_ = static_cast<int32_t>(gguf_get_val_u32(gctx, eos_k));
+    const int64_t pad_k = gguf_find_key(gctx, "tokenizer.ggml.pad_token_id");
+    if (pad_k >= 0) pad_id_ = static_cast<int32_t>(gguf_get_val_u32(gctx, pad_k));
+
+    return true;
+}
+
+std::vector<std::string> BpeTokenizer::pretokenize_qwen2(const std::string & s) {
+    // Matches Qwen2 regex:
+    // (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    std::vector<std::string> out;
+    size_t i = 0;
+    const size_t n = s.size();
+
+    while (i < n) {
+        // 1. Contraction (?i:'s|'t|'re|'ve|'m|'ll|'d)
+        size_t clen = 0;
+        if (match_contraction(s, i, clen)) {
+            out.push_back(s.substr(i, clen));
+            i += clen;
+            continue;
+        }
+
+        auto [cp0, len0] = next_utf8(s, i);
+
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        if (is_cp_letter(cp0)) {
+            size_t j = i + len0;
+            while (j < n) {
+                auto [cp, l] = next_utf8(s, j);
+                if (!is_cp_letter(cp)) break;
+                j += l;
+            }
+            out.push_back(s.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (cp0 != '\r' && cp0 != '\n' && !is_cp_digit(cp0) && i + len0 < n) {
+            auto [cp1, len1] = next_utf8(s, i + len0);
+            if (is_cp_letter(cp1)) {
+                size_t j = i + len0 + len1;
+                while (j < n) {
+                    auto [cp, l] = next_utf8(s, j);
+                    if (!is_cp_letter(cp)) break;
+                    j += l;
+                }
+                out.push_back(s.substr(i, j - i));
+                i = j;
+                continue;
+            }
+        }
+
+        // 3. \p{N} (single digit)
+        if (is_cp_digit(cp0)) {
+            out.push_back(s.substr(i, len0));
+            i += len0;
+            continue;
+        }
+
+        // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+        auto starts_punct = [&](size_t pos) -> bool {
+            if (pos >= n) return false;
+            auto [cp, l] = next_utf8(s, pos);
+            (void) l;
+            return !is_cp_space(cp) && !is_cp_letter(cp) && !is_cp_digit(cp);
+        };
+        if (starts_punct(i) || (cp0 == ' ' && starts_punct(i + len0))) {
+            size_t j = (cp0 == ' ') ? (i + len0) : i;
+            while (j < n) {
+                auto [cp, l] = next_utf8(s, j);
+                if (is_cp_space(cp) || is_cp_letter(cp) || is_cp_digit(cp)) break;
+                j += l;
+            }
+            while (j < n && (s[j] == '\r' || s[j] == '\n')) ++j;
+            out.push_back(s.substr(i, j - i));
+            i = j;
+            continue;
+        }
+
+        // 5. \s*[\r\n]+ | \s+(?!\S) | \s+
+        if (is_cp_space(cp0)) {
+            size_t j = i;
+            size_t last_nl = std::string::npos;
+            while (j < n) {
+                auto [cp, l] = next_utf8(s, j);
+                if (!is_cp_space(cp)) break;
+                if (cp == '\r' || cp == '\n') last_nl = j + l;
+                j += l;
+            }
+            if (last_nl != std::string::npos) {
+                out.push_back(s.substr(i, last_nl - i));
+                i = last_nl;
+                continue;
+            }
+            // If whitespace run of length > 1 is followed by non-space, leave last space for next token
+            if (j < n) {
+                // Find start of last space codepoint
+                size_t prev = i;
+                size_t cur  = i;
+                while (cur < j) {
+                    prev = cur;
+                    cur += next_utf8(s, cur).second;
+                }
+                if (prev > i) {
+                    out.push_back(s.substr(i, prev - i));
+                    i = prev;
+                    continue;
+                }
+            }
+            out.push_back(s.substr(i, j - i));
+            i = j;
+            continue;
+        }
+
+        out.push_back(s.substr(i, len0));
+        i += len0;
+    }
+
+    return out;
+}
+
+void BpeTokenizer::bpe_encode_chunk(const std::string & chunk, std::vector<int32_t> & out) const {
+    if (chunk.empty()) return;
+
+    std::vector<std::string> word;
+    word.reserve(chunk.size());
+    for (unsigned char c : chunk) {
+        word.push_back(byte_to_utf8_[c]);
+    }
+
+    if (word.size() > 1) {
+        std::string key;
+        while (word.size() > 1) {
+            int32_t best_rank = std::numeric_limits<int32_t>::max();
+            size_t  best_idx  = std::string::npos;
+            for (size_t i = 0; i + 1 < word.size(); ++i) {
+                key.clear();
+                key.append(word[i]);
+                key.push_back(' ');
+                key.append(word[i + 1]);
+                auto it = merge_ranks_.find(key);
+                if (it != merge_ranks_.end() && it->second < best_rank) {
+                    best_rank = it->second;
+                    best_idx  = i;
+                }
+            }
+            if (best_idx == std::string::npos) break;
+
+            const std::string first  = word[best_idx];
+            const std::string second = word[best_idx + 1];
+            const std::string merged = first + second;
+
+            std::vector<std::string> next;
+            next.reserve(word.size());
+            size_t i = 0;
+            while (i < word.size()) {
+                if (i + 1 < word.size() && word[i] == first && word[i + 1] == second) {
+                    next.push_back(merged);
+                    i += 2;
+                } else {
+                    next.push_back(std::move(word[i]));
+                    ++i;
+                }
+            }
+            word = std::move(next);
+        }
+    }
+
+    for (const auto & piece : word) {
+        auto it = token_to_id_.find(piece);
+        if (it != token_to_id_.end()) {
+            out.push_back(it->second);
+        }
+    }
+}
+
+std::vector<int32_t> BpeTokenizer::encode(const std::string & text) const {
+    std::vector<int32_t> ids;
+    size_t pos = 0;
+    size_t seg_start = 0;
+
+    auto flush_segment = [&](size_t end_pos) {
+        if (end_pos <= seg_start) return;
+        const std::string seg = text.substr(seg_start, end_pos - seg_start);
+        for (const auto & chunk : pretokenize_qwen2(seg)) {
+            bpe_encode_chunk(chunk, ids);
+        }
+    };
+
+    while (pos < text.size()) {
+        bool matched = false;
+        for (const auto & [st, sid] : special_tokens_) {
+            if (pos + st.size() <= text.size() &&
+                text.compare(pos, st.size(), st) == 0) {
+                flush_segment(pos);
+                ids.push_back(sid);
+                pos += st.size();
+                seg_start = pos;
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            ++pos;
+        }
+    }
+    flush_segment(text.size());
+    return ids;
+}
+
+std::string BpeTokenizer::decode_debug(const std::vector<int32_t> & ids) const {
+    std::string out;
+    for (int32_t id : ids) {
+        if (id >= 0 && static_cast<size_t>(id) < id_to_token_.size()) {
+            out += id_to_token_[static_cast<size_t>(id)];
+        }
+    }
+    return out;
+}
+
+std::string BpeTokenizer::clean_text(const std::string & text) {
+    std::string tmp;
+    tmp.reserve(text.size());
+    bool prev_space = true;
+    for (char c : text) {
+        if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}') {
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            if (!prev_space) {
+                tmp.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            tmp.push_back(c);
+            prev_space = false;
+        }
+    }
+    if (!tmp.empty() && tmp.back() == ' ') {
+        tmp.pop_back();
+    }
+    return tmp;
+}
+
+std::string BpeTokenizer::format_reverb_prompt(
+    const std::string & text,
+    const std::string & reference_text,
+    const std::string & language) {
+    return "<|denoise|><|lang_start|>" + language + "<|lang_end|><|instruct_start|>None<|instruct_end|><|text_start|>" +
+           reference_text + " " + text + "<|text_end|>";
+}
+
+int BpeTokenizer::estimate_frames(
+    const std::string & text,
+    const std::string & reference_text,
+    int reference_frames,
+    float speed) {
+    const double ref_w = std::max(string_weight(reference_text), 1e-6);
+    const double txt_w = string_weight(text);
+    double frames = txt_w / (ref_w / static_cast<double>(std::max(reference_frames, 1)));
+    if (frames < 50.0) {
+        frames = 50.0 * std::cbrt(frames / 50.0);
+    }
+    const int raw_frames = std::max(1, static_cast<int>(frames));
+    return std::max(1, static_cast<int>(std::lround(static_cast<double>(raw_frames) / std::max(speed, 0.25f))));
+}
+
+std::vector<std::string> BpeTokenizer::split_text(
+    const std::string & text,
+    const std::string & reference_text,
+    int reference_frames,
+    int longest_frames,
+    int piece_frames) {
+    if (estimate_frames(text, reference_text, reference_frames, 1.0f) <= longest_frames) {
+        return {text};
+    }
+
+    // Split at sentence endings (?<= [.!?]) \s+
+    std::vector<std::string> sentences;
+    size_t start = 0;
+    for (size_t i = 0; i + 1 < text.size(); ++i) {
+        if ((text[i] == '.' || text[i] == '!' || text[i] == '?') &&
+            std::isspace(static_cast<unsigned char>(text[i + 1]))) {
+            sentences.push_back(clean_text(text.substr(start, i + 1 - start)));
+            size_t j = i + 1;
+            while (j < text.size() && std::isspace(static_cast<unsigned char>(text[j]))) ++j;
+            start = j;
+            i = j - 1;
+        }
+    }
+    if (start < text.size()) {
+        std::string tail = clean_text(text.substr(start));
+        if (!tail.empty()) sentences.push_back(std::move(tail));
+    }
+
+    std::vector<std::string> pieces;
+    for (const auto & s : sentences) {
+        if (s.empty()) continue;
+        if (!pieces.empty()) {
+            const std::string joined = pieces.back() + " " + s;
+            if (estimate_frames(joined, reference_text, reference_frames, 1.0f) <= piece_frames) {
+                pieces.back() = joined;
+                continue;
+            }
+        }
+        pieces.push_back(s);
+    }
+    if (pieces.empty()) pieces.push_back(text);
+    return pieces;
+}
+
+} // namespace llama_voice

@@ -1,0 +1,457 @@
+#include "llama_voice/higgs_dac.hpp"
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "gguf.h"
+#ifdef LLAMA_VOICE_USE_VULKAN
+#include "ggml-vulkan.h"
+#endif
+
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace llama_voice {
+
+namespace {
+
+struct SnakeWeights {
+    ggml_tensor * alpha     = nullptr; // [C]
+    ggml_tensor * inv_alpha = nullptr; // [C]
+};
+
+struct ResUnitWeights {
+    SnakeWeights  snake1;
+    ggml_tensor * conv1_w = nullptr; // [7, C, C]
+    ggml_tensor * conv1_b = nullptr; // [C]
+    SnakeWeights  snake2;
+    ggml_tensor * conv2_w = nullptr; // [C, C]
+    ggml_tensor * conv2_b = nullptr; // [C]
+};
+
+struct DecoderBlockWeights {
+    SnakeWeights                  snake1;
+    ggml_tensor *                 conv_t1_w_gemm = nullptr; // [IC, OC*K]
+    ggml_tensor *                 conv_t1_b      = nullptr; // [OC]
+    std::array<ResUnitWeights, 3> res;
+};
+
+ggml_tensor * require_tensor(ggml_context * ctx, const std::string & name, std::string * err) {
+    ggml_tensor * t = ggml_get_tensor(ctx, name.c_str());
+    if (!t && err) {
+        *err = "Missing GGUF tensor: " + name;
+    }
+    return t;
+}
+
+// Snake1D on [L, C] tensor: y = x + inv_alpha * sin(alpha * x)^2
+// Because s.alpha and s.inv_alpha are pre-shaped [1, C] leaf tensors (zero RESHAPE ops),
+// ggml-vulkan fuses all 5 ops into a single SNAKE MUL shader.
+ggml_tensor * apply_snake_lc(ggml_context * ctx, ggml_tensor * x, const SnakeWeights & s) {
+    ggml_tensor * ax = ggml_mul(ctx, x, s.alpha);
+    ggml_tensor * s2 = ggml_sqr(ctx, ggml_sin(ctx, ax));
+    return ggml_add(ctx, x, ggml_mul(ctx, s2, s.inv_alpha));
+}
+
+// 1D Convolution on x [L, IC] with w [K, IC, OC], bias [OC], returning [OC, L].
+ggml_tensor * conv1d_lc_to_cl(
+    ggml_context * ctx,
+    ggml_tensor *  x_lc,
+    ggml_tensor *  w,
+    ggml_tensor *  b,
+    int            pad,
+    int            dilation) {
+    const int64_t L  = x_lc->ne[0];
+    const int64_t K  = w->ne[0];
+    const int64_t IC = w->ne[1];
+    const int64_t OC = w->ne[2];
+    const ggml_type im_type = (w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    ggml_tensor * x_3d   = ggml_reshape_3d(ctx, x_lc, L, IC, 1);
+    ggml_tensor * im2col = ggml_im2col(ctx, w, x_3d, 1, 0, pad, 0, dilation, 0, false, im_type); // [K*IC, L, 1]
+    ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w, K * IC, OC);
+    ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L);
+    ggml_tensor * y_cl   = ggml_mul_mat(ctx, w_2d, im_2d); // [OC, L]
+    return ggml_add(ctx, y_cl, ggml_reshape_2d(ctx, b, OC, 1));
+}
+
+uint32_t get_u32_kv(gguf_context * gctx, const char * key, uint32_t def) {
+    const int64_t id = gguf_find_key(gctx, key);
+    if (id < 0) return def;
+    return gguf_get_val_u32(gctx, id);
+}
+
+} // namespace
+
+struct HiggsDacDecoder::Impl {
+    HiggsDacConfig cfg;
+    std::string    backend_name_str;
+
+    ggml_backend_t        backend      = nullptr;
+    bool                  owns_backend = true;
+    ggml_context *        ctx_weights  = nullptr;
+    ggml_backend_buffer_t buf_weights = nullptr;
+    ggml_gallocr_t        allocr      = nullptr;
+
+    ggml_tensor * code_table = nullptr; // [latent_dim, n_codebooks * codebook_size]
+    ggml_tensor * code_bias  = nullptr; // [latent_dim]
+    ggml_tensor * conv1_w    = nullptr; // [7, 256, 1024]
+    ggml_tensor * conv1_b    = nullptr; // [1024]
+
+    std::vector<DecoderBlockWeights> blocks;
+
+    SnakeWeights  snake_out;
+    ggml_tensor * conv2_w = nullptr; // [7, 32, 1]
+    ggml_tensor * conv2_b = nullptr; // [1]
+
+    ~Impl() { reset(); }
+
+    void reset() {
+        if (allocr) {
+            ggml_gallocr_free(allocr);
+            allocr = nullptr;
+        }
+        if (buf_weights) {
+            ggml_backend_buffer_free(buf_weights);
+            buf_weights = nullptr;
+        }
+        if (ctx_weights) {
+            ggml_free(ctx_weights);
+            ctx_weights = nullptr;
+        }
+        if (backend) {
+            if (owns_backend) {
+                ggml_backend_free(backend);
+            }
+            backend      = nullptr;
+            owns_backend = true;
+        }
+        blocks.clear();
+    }
+};
+
+HiggsDacDecoder::HiggsDacDecoder() : impl_(std::make_unique<Impl>()) {}
+HiggsDacDecoder::~HiggsDacDecoder() = default;
+HiggsDacDecoder::HiggsDacDecoder(HiggsDacDecoder &&) noexcept = default;
+HiggsDacDecoder & HiggsDacDecoder::operator=(HiggsDacDecoder &&) noexcept = default;
+
+bool HiggsDacDecoder::is_loaded() const noexcept {
+    return impl_ && impl_->backend != nullptr && impl_->buf_weights != nullptr;
+}
+
+void HiggsDacDecoder::unload() {
+    if (impl_) impl_->reset();
+}
+
+const HiggsDacConfig & HiggsDacDecoder::config() const noexcept {
+    return impl_->cfg;
+}
+
+const std::string & HiggsDacDecoder::backend_name() const noexcept {
+    return impl_->backend_name_str;
+}
+
+bool HiggsDacDecoder::load(const std::string & gguf_path, HiggsDacLoadOptions opts, std::string * err) {
+    impl_->reset();
+
+    // 1. Initialize or borrow shared backend (Vulkan0 by default, CPU fallback)
+    if (opts.shared_backend) {
+        impl_->backend      = static_cast<ggml_backend_t>(opts.shared_backend);
+        impl_->owns_backend = false;
+    } else {
+        impl_->owns_backend = true;
+#ifdef LLAMA_VOICE_USE_VULKAN
+        if (opts.use_vulkan && ggml_backend_vk_get_device_count() > opts.gpu_device) {
+            impl_->backend = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
+        }
+#endif
+        if (!impl_->backend) {
+            impl_->backend = ggml_backend_cpu_init();
+            ggml_backend_cpu_set_n_threads(impl_->backend, opts.cpu_threads);
+        }
+    }
+    if (!impl_->backend) {
+        if (err) *err = "Failed to initialize ggml backend";
+        return false;
+    }
+    impl_->backend_name_str = ggml_backend_name(impl_->backend);
+
+    // 2. Open GGUF metadata + create weight tensor descriptors (no_alloc = true)
+    ggml_context * ctx_meta = nullptr;
+    gguf_init_params gparams{
+        /*.no_alloc =*/ true,
+        /*.ctx      =*/ &ctx_meta,
+    };
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gparams);
+    if (!gctx || !ctx_meta) {
+        if (err) *err = "Failed to open GGUF file: " + gguf_path;
+        if (gctx) gguf_free(gctx);
+        impl_->reset();
+        return false;
+    }
+    impl_->ctx_weights = ctx_meta;
+
+    // Parse config metadata
+    impl_->cfg.sample_rate         = get_u32_kv(gctx, "higgs_dac.sample_rate", 24000);
+    impl_->cfg.hop_length          = get_u32_kv(gctx, "higgs_dac.hop_length", 960);
+    impl_->cfg.n_codebooks         = get_u32_kv(gctx, "higgs_dac.n_codebooks", 8);
+    impl_->cfg.codebook_size       = get_u32_kv(gctx, "higgs_dac.codebook_size", 1024);
+    impl_->cfg.latent_dim          = get_u32_kv(gctx, "higgs_dac.latent_dim", 256);
+    impl_->cfg.decoder_hidden_size = get_u32_kv(gctx, "higgs_dac.decoder_hidden_size", 1024);
+
+    const int64_t up_id = gguf_find_key(gctx, "higgs_dac.upsampling_ratios");
+    if (up_id >= 0) {
+        const size_t n = gguf_get_arr_n(gctx, up_id);
+        impl_->cfg.upsampling_ratios.clear();
+        impl_->cfg.upsampling_ratios.reserve(n);
+        const gguf_type arr_t = gguf_get_arr_type(gctx, up_id);
+        const void * ptr      = gguf_get_arr_data(gctx, up_id);
+        for (size_t i = 0; i < n; ++i) {
+            if (arr_t == GGUF_TYPE_UINT32) {
+                impl_->cfg.upsampling_ratios.push_back(static_cast<const uint32_t *>(ptr)[i]);
+            } else if (arr_t == GGUF_TYPE_INT32) {
+                impl_->cfg.upsampling_ratios.push_back(static_cast<uint32_t>(static_cast<const int32_t *>(ptr)[i]));
+            } else if (arr_t == GGUF_TYPE_INT64) {
+                impl_->cfg.upsampling_ratios.push_back(static_cast<uint32_t>(static_cast<const int64_t *>(ptr)[i]));
+            } else if (arr_t == GGUF_TYPE_UINT64) {
+                impl_->cfg.upsampling_ratios.push_back(static_cast<uint32_t>(static_cast<const uint64_t *>(ptr)[i]));
+            }
+        }
+    }
+
+    // 3. Allocate weights directly on backend and stream from GGUF file
+    impl_->buf_weights = ggml_backend_alloc_ctx_tensors(ctx_meta, impl_->backend);
+    if (!impl_->buf_weights) {
+        if (err) *err = "Failed to allocate HiggsDAC weight buffer on " + impl_->backend_name_str;
+        gguf_free(gctx);
+        impl_->reset();
+        return false;
+    }
+    ggml_backend_buffer_set_usage(impl_->buf_weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::ifstream fin(gguf_path, std::ios::binary);
+    if (!fin) {
+        if (err) *err = "Failed to open GGUF for tensor upload: " + gguf_path;
+        gguf_free(gctx);
+        impl_->reset();
+        return false;
+    }
+
+    const size_t data_offset = gguf_get_data_offset(gctx);
+    const int64_t n_tensors  = gguf_get_n_tensors(gctx);
+    std::vector<uint8_t> staging;
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gctx, i);
+        ggml_tensor * t   = ggml_get_tensor(ctx_meta, name);
+        if (!t) continue;
+        const size_t nbytes = ggml_nbytes(t);
+        const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
+        staging.resize(nbytes);
+        fin.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+        if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nbytes))) {
+            if (err) *err = std::string("Short read on tensor: ") + name;
+            gguf_free(gctx);
+            impl_->reset();
+            return false;
+        }
+        ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
+    }
+    gguf_free(gctx);
+
+    // 4. Bind tensor pointers (re-describe 1D [C] Snake params as 2D [1, C] leaves so ggml-vulkan fuses SNAKE!)
+    auto make_1xC_leaf = [](ggml_tensor * t) {
+        if (t && t->ne[1] == 1 && t->ne[0] > 1) {
+            const int64_t C = t->ne[0];
+            t->ne[0] = 1;
+            t->ne[1] = C;
+            t->nb[0] = ggml_type_size(t->type);
+            t->nb[1] = t->nb[0];
+            t->nb[2] = t->nb[1] * C;
+            t->nb[3] = t->nb[2];
+        }
+    };
+    auto bind_snake = [&](SnakeWeights & sw, const std::string & pfx) -> bool {
+        sw.alpha     = require_tensor(ctx_meta, pfx + ".alpha", err);
+        sw.inv_alpha = require_tensor(ctx_meta, pfx + ".inv_alpha", err);
+        make_1xC_leaf(sw.alpha);
+        make_1xC_leaf(sw.inv_alpha);
+        return sw.alpha && sw.inv_alpha;
+    };
+
+    impl_->code_table = require_tensor(ctx_meta, "code_table", err);
+    impl_->code_bias  = require_tensor(ctx_meta, "code_bias", err);
+    impl_->conv1_w    = require_tensor(ctx_meta, "conv1.weight", err);
+    impl_->conv1_b    = require_tensor(ctx_meta, "conv1.bias", err);
+    if (!impl_->code_table || !impl_->code_bias || !impl_->conv1_w || !impl_->conv1_b) {
+        impl_->reset();
+        return false;
+    }
+
+    const size_t n_blocks = impl_->cfg.upsampling_ratios.size();
+    impl_->blocks.resize(n_blocks);
+    for (size_t b = 0; b < n_blocks; ++b) {
+        const std::string bp = "blk." + std::to_string(b);
+        auto & blk = impl_->blocks[b];
+        if (!bind_snake(blk.snake1, bp + ".snake1")) { impl_->reset(); return false; }
+        blk.conv_t1_w_gemm = require_tensor(ctx_meta, bp + ".conv_t1.weight_gemm", err);
+        blk.conv_t1_b      = require_tensor(ctx_meta, bp + ".conv_t1.bias", err);
+        if (!blk.conv_t1_w_gemm || !blk.conv_t1_b) { impl_->reset(); return false; }
+
+        for (size_t r = 0; r < 3; ++r) {
+            const std::string rp = bp + ".res." + std::to_string(r);
+            auto & ru = blk.res[r];
+            if (!bind_snake(ru.snake1, rp + ".snake1")) { impl_->reset(); return false; }
+            ru.conv1_w = require_tensor(ctx_meta, rp + ".conv1.weight", err);
+            ru.conv1_b = require_tensor(ctx_meta, rp + ".conv1.bias", err);
+            if (!bind_snake(ru.snake2, rp + ".snake2")) { impl_->reset(); return false; }
+            ru.conv2_w = require_tensor(ctx_meta, rp + ".conv2.weight", err);
+            ru.conv2_b = require_tensor(ctx_meta, rp + ".conv2.bias", err);
+            if (!ru.conv1_w || !ru.conv1_b || !ru.conv2_w || !ru.conv2_b) { impl_->reset(); return false; }
+        }
+    }
+
+    if (!bind_snake(impl_->snake_out, "snake_out")) { impl_->reset(); return false; }
+    impl_->conv2_w = require_tensor(ctx_meta, "conv2.weight", err);
+    impl_->conv2_b = require_tensor(ctx_meta, "conv2.bias", err);
+    if (!impl_->conv2_w || !impl_->conv2_b) { impl_->reset(); return false; }
+
+    impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    return impl_->allocr != nullptr;
+}
+
+std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_t n_frames, HiggsDacDecodeStats * stats) {
+    const auto t_total0 = std::chrono::steady_clock::now();
+    if (!is_loaded()) {
+        throw std::runtime_error("HiggsDacDecoder::decode called before load()");
+    }
+    const size_t n_cb = impl_->cfg.n_codebooks;
+    if (n_frames == 0 || codes.size() < n_cb * n_frames) {
+        return {};
+    }
+
+    // Prepare flat row indices [n_cb * n_frames] into folded code_table [256, 8192]
+    std::vector<int32_t> row_idx(n_cb * n_frames);
+    const int32_t cb_size = static_cast<int32_t>(impl_->cfg.codebook_size);
+    for (size_t c = 0; c < n_cb; ++c) {
+        const int32_t off = static_cast<int32_t>(c) * cb_size;
+        for (size_t f = 0; f < n_frames; ++f) {
+            int32_t v = codes[c * n_frames + f];
+            if (v < 0) v = 0;
+            if (v >= cb_size) v = cb_size - 1;
+            row_idx[c * n_frames + f] = off + v;
+        }
+    }
+
+    const size_t max_nodes = 2048;
+    const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+    std::vector<uint8_t> ctx_buf(ctx_size);
+    ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+
+    // Input indices
+    ggml_tensor * t_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_cb * n_frames));
+    ggml_set_input(t_idx);
+
+    // 1. Folded RVQ lookup + sum over 8 codebooks + bias -> [F, 256]
+    ggml_tensor * emb_all = ggml_get_rows(ctx, impl_->code_table, t_idx); // [256, n_cb * F]
+    const int64_t D = static_cast<int64_t>(impl_->cfg.latent_dim);
+    const int64_t F = static_cast<int64_t>(n_frames);
+    ggml_tensor * emb_3d = ggml_reshape_3d(ctx, emb_all, D, F, static_cast<int64_t>(n_cb));
+    ggml_tensor * latent = ggml_view_2d(ctx, emb_3d, D, F, emb_3d->nb[1], 0);
+    for (size_t c = 1; c < n_cb; ++c) {
+        ggml_tensor * slice = ggml_view_2d(ctx, emb_3d, D, F, emb_3d->nb[1], c * emb_3d->nb[2]);
+        latent = ggml_add(ctx, latent, slice);
+    }
+    latent = ggml_add(ctx, latent, ggml_reshape_2d(ctx, impl_->code_bias, D, 1));
+    ggml_tensor * x = ggml_cont(ctx, ggml_transpose(ctx, latent)); // [F, 256]
+
+    // 2. Input Conv1d(256 -> 1024, K=7, p=3) -> [F, 1024]
+    x = conv1d_lc_to_cl(ctx, x, impl_->conv1_w, impl_->conv1_b, 3, 1); // [1024, F]
+    x = ggml_cont(ctx, ggml_transpose(ctx, x));                         // [F, 1024]
+
+    // 3. 5 Upsampling + Dilated Residual Blocks
+    int64_t cur_L = F;
+    constexpr int kDilations[3] = {1, 3, 9};
+    for (size_t b = 0; b < impl_->blocks.size(); ++b) {
+        const auto & blk    = impl_->blocks[b];
+        const int    stride = static_cast<int>(impl_->cfg.upsampling_ratios[b]);
+        const int    pad    = (stride + 1) / 2;
+        const int    op     = stride % 2;
+        const int64_t OC    = blk.conv_t1_b->ne[0];
+
+        // Snake1d + ConvTranspose1d via GEMM + COL2IM_1D
+        x = apply_snake_lc(ctx, x, blk.snake1);
+        ggml_tensor * xt  = ggml_cont(ctx, ggml_transpose(ctx, x));          // [IC, cur_L]
+        ggml_tensor * col = ggml_mul_mat(ctx, blk.conv_t1_w_gemm, xt);       // [OC*K, cur_L]
+        ggml_tensor * up  = ggml_col2im_1d(ctx, col, stride, static_cast<int>(OC), pad - op); // [cur_L*stride + op, OC]
+        cur_L *= stride;
+        if (op == 1) {
+            // PyTorch crops `pad` left and `pad - 1` right; col2im cropped `pad - 1` on both sides -> drop 1 left sample
+            up = ggml_cont(ctx, ggml_view_2d(ctx, up, cur_L, OC, up->nb[1], sizeof(float)));
+        }
+        x = ggml_add(ctx, up, ggml_reshape_2d(ctx, blk.conv_t1_b, 1, OC)); // [cur_L, OC]
+
+        // 3 Dilated Residual Units: keep [cur_L, OC] for every Snake1D so all 36 Snake ops fuse into SNAKE MUL!
+        for (size_t r = 0; r < 3; ++r) {
+            const auto & ru = blk.res[r];
+            const int d     = kDilations[r];
+            const int rpad  = 3 * d;
+
+            ggml_tensor * h = apply_snake_lc(ctx, x, ru.snake1);                  // [cur_L, OC] (fused SNAKE)
+            h = conv1d_lc_to_cl(ctx, h, ru.conv1_w, ru.conv1_b, rpad, d);         // [OC, cur_L]
+            h = ggml_cont(ctx, ggml_transpose(ctx, h));                           // [cur_L, OC]
+            h = apply_snake_lc(ctx, h, ru.snake2);                                // [cur_L, OC] (fused SNAKE)
+            h = ggml_mul_mat(ctx, ru.conv2_w, ggml_cont(ctx, ggml_transpose(ctx, h))); // [OC, cur_L] (K=1 direct GEMM)
+            h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, OC, 1));        // [OC, cur_L]
+            x = ggml_add(ctx, x, ggml_cont(ctx, ggml_transpose(ctx, h)));         // [cur_L, OC]
+        }
+    }
+
+    // 4. Final Snake1d + Conv1d(32 -> 1, K=7, p=3) in FP32, no tanh
+    x = apply_snake_lc(ctx, x, impl_->snake_out);                                 // [cur_L, 32]
+    ggml_tensor * wav = conv1d_lc_to_cl(ctx, x, impl_->conv2_w, impl_->conv2_b, 3, 1); // [1, cur_L]
+    ggml_set_output(wav);
+
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+    ggml_build_forward_expand(gf, wav);
+
+    if (!ggml_gallocr_alloc_graph(impl_->allocr, gf)) {
+        ggml_free(ctx);
+        throw std::runtime_error("HiggsDacDecoder: ggml_gallocr_alloc_graph failed");
+    }
+
+    const auto t_build1 = std::chrono::steady_clock::now();
+
+    ggml_backend_tensor_set(t_idx, row_idx.data(), 0, row_idx.size() * sizeof(int32_t));
+    const ggml_status st = ggml_backend_graph_compute(impl_->backend, gf);
+    ggml_backend_synchronize(impl_->backend);
+    if (st != GGML_STATUS_SUCCESS) {
+        ggml_free(ctx);
+        throw std::runtime_error("HiggsDacDecoder: ggml_backend_graph_compute failed");
+    }
+
+    const auto t_comp1 = std::chrono::steady_clock::now();
+
+    std::vector<float> out(static_cast<size_t>(ggml_nelements(wav)));
+    ggml_backend_tensor_get(wav, out.data(), 0, out.size() * sizeof(float));
+
+    ggml_free(ctx);
+
+    const auto t_total1 = std::chrono::steady_clock::now();
+    if (stats) {
+        stats->graph_build_ms = std::chrono::duration<double, std::milli>(t_build1 - t_total0).count();
+        stats->compute_ms     = std::chrono::duration<double, std::milli>(t_comp1 - t_build1).count();
+        stats->total_ms       = std::chrono::duration<double, std::milli>(t_total1 - t_total0).count();
+        stats->n_frames       = n_frames;
+        stats->n_samples      = out.size();
+    }
+    return out;
+}
+
+} // namespace llama_voice

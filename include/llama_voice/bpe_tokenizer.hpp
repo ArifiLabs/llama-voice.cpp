@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+struct gguf_context;
+
+namespace llama_voice {
+
+class BpeTokenizer {
+public:
+    bool load_from_gguf(gguf_context * gctx, std::string * err = nullptr);
+    bool is_loaded() const noexcept { return !id_to_token_.empty(); }
+
+    // Encode UTF-8 text (including special tokens like <|denoise|>) to token IDs.
+    std::vector<int32_t> encode(const std::string & text) const;
+
+    // Decode token IDs back to raw token strings (for debugging).
+    std::string decode_debug(const std::vector<int32_t> & ids) const;
+
+    size_t vocab_size() const noexcept { return id_to_token_.size(); }
+    int32_t eos_id() const noexcept { return eos_id_; }
+    int32_t pad_id() const noexcept { return pad_id_; }
+
+    // Reverb-TTS text helpers (matching reverb_tts/text.py and reverb_tts/tts.py).
+    static std::string clean_text(const std::string & text);
+    static std::string format_reverb_prompt(const std::string & text,
+                                            const std::string & reference_text,
+                                            const std::string & language = "en");
+    static int estimate_frames(const std::string & text,
+                               const std::string & reference_text,
+                               int reference_frames,
+                               float speed = 1.0f);
+    static std::vector<std::string> split_text(const std::string & text,
+                                               const std::string & reference_text,
+                                               int reference_frames,
+                                               int longest_frames = 750,
+                                               int piece_frames   = 375);
+
+private:
+    void bpe_encode_chunk(const std::string & chunk, std::vector<int32_t> & out) const;
+    static std::vector<std::string> pretokenize_qwen2(const std::string & text);
+
+    std::vector<std::string>                    id_to_token_;
+    std::unordered_map<std::string, int32_t>    token_to_id_;
+    std::unordered_map<std::string, int32_t>    merge_ranks_;
+    std::vector<std::pair<std::string, int32_t>> special_tokens_; // sorted longest-first
+    std::string                                 byte_to_utf8_[256];
+    int32_t                                     eos_id_ = 62004;
+    int32_t                                     pad_id_ = 62002;
+};
+
+} // namespace llama_voice

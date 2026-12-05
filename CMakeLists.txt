@@ -1,0 +1,192 @@
+cmake_minimum_required(VERSION 3.22)
+project(llama-voice LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(LLAMA_VOICE_VULKAN "Enable ggml-vulkan GPU acceleration" ON)
+option(LLAMA_VOICE_BUILD_TESTS "Build unit tests" ON)
+option(LLAMA_VOICE_BUILD_BENCH "Build latency/RTF benchmarks" ON)
+option(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE "Build ggml from source via add_subdirectory instead of linking prebuilt libraries" OFF)
+option(LLAMA_VOICE_PORTABLE_RELEASE "Use portable x86-64-v3 + $ORIGIN RPATH for redistributable release binaries" OFF)
+
+# Locate ggml source/headers and optional prebuilt ArifiLabs staged libraries
+set(_DEFAULT_GGML_DIR "")
+if(DEFINED ENV{LLAMA_VOICE_GGML_DIR} AND EXISTS "$ENV{LLAMA_VOICE_GGML_DIR}/include/ggml.h")
+    set(_DEFAULT_GGML_DIR "$ENV{LLAMA_VOICE_GGML_DIR}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/source/ggml/include/ggml.h")
+    set(_DEFAULT_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../llama.cpp/source/ggml")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml/include/ggml.h")
+    set(_DEFAULT_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
+endif()
+
+set(_DEFAULT_GGML_LIB_DIR "")
+if(DEFINED ENV{LLAMA_VOICE_GGML_LIB_DIR} AND EXISTS "$ENV{LLAMA_VOICE_GGML_LIB_DIR}/libggml.so")
+    set(_DEFAULT_GGML_LIB_DIR "$ENV{LLAMA_VOICE_GGML_LIB_DIR}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/llama.cpp/releases/arifi-v121-rc3-b98846ff51/libggml.so")
+    set(_DEFAULT_GGML_LIB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/llama.cpp/releases/arifi-v121-rc3-b98846ff51")
+endif()
+
+set(LLAMA_VOICE_GGML_DIR "${_DEFAULT_GGML_DIR}" CACHE PATH "Path to ggml source tree containing include/ggml.h")
+set(LLAMA_VOICE_GGML_LIB_DIR "${_DEFAULT_GGML_LIB_DIR}" CACHE PATH "Path to prebuilt ggml shared libraries (libggml*.so)")
+
+if(NOT LLAMA_VOICE_GGML_DIR OR NOT EXISTS "${LLAMA_VOICE_GGML_DIR}/include/ggml.h")
+    message(FATAL_ERROR "ggml headers not found. Set -DLLAMA_VOICE_GGML_DIR=/path/to/ggml")
+endif()
+
+add_library(llama_voice_ggml INTERFACE)
+
+if(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE OR NOT LLAMA_VOICE_GGML_LIB_DIR OR NOT EXISTS "${LLAMA_VOICE_GGML_LIB_DIR}/libggml.so")
+    message(STATUS "llama-voice: building ggml from source at ${LLAMA_VOICE_GGML_DIR} (VULKAN=${LLAMA_VOICE_VULKAN})")
+    set(GGML_VULKAN ${LLAMA_VOICE_VULKAN} CACHE BOOL "" FORCE)
+    if(LLAMA_VOICE_PORTABLE_RELEASE)
+        set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+        set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+        set(CMAKE_INSTALL_RPATH "$ORIGIN")
+    else()
+        set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+    endif()
+    set(GGML_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${LLAMA_VOICE_GGML_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/ggml")
+    target_link_libraries(llama_voice_ggml INTERFACE ggml)
+    if(LLAMA_VOICE_VULKAN)
+        target_compile_definitions(llama_voice_ggml INTERFACE LLAMA_VOICE_USE_VULKAN=1)
+    endif()
+else()
+    message(STATUS "llama-voice: linking prebuilt ggml from ${LLAMA_VOICE_GGML_LIB_DIR} (headers: ${LLAMA_VOICE_GGML_DIR}/include)")
+
+    find_library(GGML_LIB      NAMES ggml      PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    find_library(GGML_BASE_LIB NAMES ggml-base PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    find_library(GGML_CPU_LIB  NAMES ggml-cpu  PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+
+    target_include_directories(llama_voice_ggml INTERFACE "${LLAMA_VOICE_GGML_DIR}/include")
+    target_link_libraries(llama_voice_ggml INTERFACE
+        "${GGML_LIB}"
+        "${GGML_BASE_LIB}"
+        "${GGML_CPU_LIB}"
+    )
+
+    if(LLAMA_VOICE_VULKAN)
+        find_library(GGML_VULKAN_LIB NAMES ggml-vulkan PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+        target_link_libraries(llama_voice_ggml INTERFACE "${GGML_VULKAN_LIB}")
+        target_compile_definitions(llama_voice_ggml INTERFACE LLAMA_VOICE_USE_VULKAN=1)
+    endif()
+
+    if(LLAMA_VOICE_PORTABLE_RELEASE)
+        set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
+        set(CMAKE_INSTALL_RPATH "$ORIGIN")
+    else()
+        set(CMAKE_BUILD_RPATH "${LLAMA_VOICE_GGML_LIB_DIR}")
+        set(CMAKE_INSTALL_RPATH "${LLAMA_VOICE_GGML_LIB_DIR}")
+    endif()
+endif()
+
+# Phase 1: Native Studio DSP & Audio Core (zero external dependencies)
+add_library(llama_voice_dsp STATIC
+    src/dsp/studio_fx.cpp
+    src/dsp/vad.cpp
+)
+target_include_directories(llama_voice_dsp PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_compile_options(llama_voice_dsp PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -ffast-math>
+)
+
+# Phase 1 & 2: Neural Voice Models (ggml + ggml-vulkan)
+add_library(llama_voice_models STATIC
+    src/models/text_normalizer.cpp
+    src/models/bpe_tokenizer.cpp
+    src/models/voice_profile.cpp
+    src/models/higgs_dac.cpp
+    src/models/reverb_tts.cpp
+    src/models/moonshine_stt.cpp
+    src/models/kale_tts.cpp
+    src/models/omni_bridge.cpp
+)
+target_include_directories(llama_voice_models PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(llama_voice_models PUBLIC
+    llama_voice_ggml
+    llama_voice_dsp
+)
+if(LLAMA_VOICE_PORTABLE_RELEASE)
+    target_compile_options(llama_voice_models PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -march=x86-64-v3>
+    )
+else()
+    target_compile_options(llama_voice_models PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -march=native>
+    )
+endif()
+
+# Native C++20 CLI and Unified OpenAI + Wyoming Server
+add_executable(llama-voice-cli src/cli/main.cpp)
+target_link_libraries(llama-voice-cli PRIVATE llama_voice_models)
+target_compile_options(llama-voice-cli PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+)
+
+add_executable(llama-voice-server src/server/main.cpp)
+target_link_libraries(llama-voice-server PRIVATE llama_voice_models pthread)
+target_compile_options(llama-voice-server PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+)
+
+if(LLAMA_VOICE_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(test_studio_fx tests/test_studio_fx.cpp)
+    target_link_libraries(test_studio_fx PRIVATE llama_voice_dsp)
+    add_test(NAME test_studio_fx COMMAND test_studio_fx)
+
+    add_executable(test_text_normalizer tests/test_text_normalizer.cpp)
+    target_link_libraries(test_text_normalizer PRIVATE llama_voice_models)
+    add_test(NAME test_text_normalizer COMMAND test_text_normalizer)
+
+    add_executable(test_ggml_vulkan tests/test_ggml_vulkan.cpp)
+    target_link_libraries(test_ggml_vulkan PRIVATE llama_voice_ggml)
+    target_compile_options(test_ggml_vulkan PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    )
+    add_test(NAME test_ggml_vulkan COMMAND test_ggml_vulkan)
+
+    add_executable(test_higgs_dac tests/test_higgs_dac.cpp)
+    target_link_libraries(test_higgs_dac PRIVATE llama_voice_models)
+    target_compile_options(test_higgs_dac PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    )
+    add_test(NAME test_higgs_dac COMMAND test_higgs_dac)
+
+    add_executable(test_reverb_tts tests/test_reverb_tts.cpp)
+    target_link_libraries(test_reverb_tts PRIVATE llama_voice_models)
+    target_compile_options(test_reverb_tts PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    )
+    add_test(NAME test_reverb_tts COMMAND test_reverb_tts)
+
+    add_executable(test_moonshine_stt tests/test_moonshine_stt.cpp)
+    target_link_libraries(test_moonshine_stt PRIVATE llama_voice_models)
+    target_compile_options(test_moonshine_stt PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    )
+    add_test(NAME test_moonshine_stt COMMAND test_moonshine_stt)
+
+    add_executable(test_kale_tts tests/test_kale_tts.cpp)
+    target_link_libraries(test_kale_tts PRIVATE llama_voice_models)
+    target_compile_options(test_kale_tts PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    )
+    add_test(NAME test_kale_tts COMMAND test_kale_tts WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_omni_bridge tests/test_omni_bridge.cpp)
+    target_link_libraries(test_omni_bridge PRIVATE llama_voice_models)
+    target_compile_options(test_omni_bridge PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    )
+    add_test(NAME test_omni_bridge COMMAND test_omni_bridge WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+endif()

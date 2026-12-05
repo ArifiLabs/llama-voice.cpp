@@ -1,0 +1,173 @@
+#include "llama_voice/moonshine_stt.hpp"
+#include "llama_voice/vad.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+bool load_wav_mono(const std::string & path, std::vector<float> & samples, uint32_t & sr) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    char hdr[12];
+    f.read(hdr, 12);
+    if (!f || std::memcmp(hdr, "RIFF", 4) != 0 || std::memcmp(hdr + 8, "WAVE", 4) != 0) return false;
+    uint16_t fmt = 0, ch = 0, bits = 0;
+    sr = 0;
+    std::vector<uint8_t> data;
+    while (f) {
+        char cid[4];
+        uint32_t csz = 0;
+        f.read(cid, 4);
+        f.read(reinterpret_cast<char *>(&csz), 4);
+        if (!f) break;
+        std::vector<uint8_t> payload(csz);
+        f.read(reinterpret_cast<char *>(payload.data()), csz);
+        if (csz & 1) f.seekg(1, std::ios::cur);
+        if (std::memcmp(cid, "fmt ", 4) == 0 && csz >= 16) {
+            std::memcpy(&fmt, payload.data() + 0, 2);
+            std::memcpy(&ch, payload.data() + 2, 2);
+            std::memcpy(&sr, payload.data() + 4, 4);
+            std::memcpy(&bits, payload.data() + 14, 2);
+        } else if (std::memcmp(cid, "data", 4) == 0) {
+            data = std::move(payload);
+        }
+    }
+    if (data.empty() || sr == 0 || ch == 0) return false;
+    if (fmt == 1 && bits == 16) {
+        const size_t n = data.size() / (2 * ch);
+        samples.resize(n);
+        const int16_t * p = reinterpret_cast<const int16_t *>(data.data());
+        for (size_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (uint16_t c = 0; c < ch; ++c) acc += static_cast<float>(p[i * ch + c]) / 32768.0f;
+            samples[i] = acc / ch;
+        }
+        return true;
+    }
+    if (fmt == 3 && bits == 32) {
+        const size_t n = data.size() / (4 * ch);
+        samples.resize(n);
+        const float * p = reinterpret_cast<const float *>(data.data());
+        for (size_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (uint16_t c = 0; c < ch; ++c) acc += p[i * ch + c];
+            samples[i] = acc / ch;
+        }
+        return true;
+    }
+    return false;
+}
+
+std::string norm_words(const std::string & s) {
+    std::string out;
+    bool sp = true;
+    for (unsigned char c : s) {
+        if (std::isalnum(c)) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+            sp = false;
+        } else if (!sp) {
+            out.push_back(' ');
+            sp = true;
+        }
+    }
+    if (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    const char * env_stt = std::getenv("LLAMA_VOICE_STT_MODEL");
+    std::string model_path = env_stt ? env_stt : "models/moonshine-model.gguf";
+    std::string golden_dir = "data/golden";
+    bool use_vulkan = true;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--model" && i + 1 < argc) model_path = argv[++i];
+        else if (a == "--golden-dir" && i + 1 < argc) golden_dir = argv[++i];
+        else if (a == "--cpu") use_vulkan = false;
+    }
+
+    llama_voice::MoonshineSttModel stt;
+    llama_voice::MoonshineLoadOptions opts;
+    opts.use_vulkan = use_vulkan;
+    std::string err;
+    if (!stt.load(model_path, opts, &err)) {
+        std::fprintf(stderr, "SKIP: Moonshine GGUF not found or failed (%s)\n", err.c_str());
+        return EXIT_SUCCESS;
+    }
+
+    struct Case {
+        const char * wav;
+        const char * expected;
+    };
+    const std::vector<Case> cases = {
+        {"native_studio_12step_short.wav",  "All systems are online and operating within normal parameters."},
+        {"native_studio_12step_medium.wav", "Local voice synthesis should be fast, private, and indistinguishable from studio audio. Running every transformer layer and neural vocoder stage natively on the GPU eliminates Python overhead and keeps latency low."},
+    };
+
+    bool all_ok = true;
+    for (const auto & tc : cases) {
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        const std::string full = golden_dir + "/" + tc.wav;
+        if (!load_wav_mono(full, audio, sr)) {
+            std::fprintf(stderr, "SKIP: missing WAV %s\n", full.c_str());
+            continue;
+        }
+
+        // Also test VAD segment detection on the resampled 16 kHz audio
+        auto audio_16k = llama_voice::dsp::resample_sinc(audio, sr, 16000);
+        llama_voice::dsp::VoiceActivityDetector vad;
+        auto segs = vad.detect_segments(audio_16k);
+
+        // Warmup once on first clip if Vulkan
+        static bool warmed = false;
+        if (!warmed) {
+            (void) stt.transcribe(audio_16k, 16000);
+            warmed = true;
+        }
+
+        auto res = stt.transcribe(audio_16k, 16000);
+        const double rtf = (res.total_ms / 1000.0) / std::max(res.audio_s, 1e-6);
+        const bool exact = (norm_words(res.text) == norm_words(tc.expected));
+
+        std::printf(
+            "[%s] %-32s (%.2fs, %zu vad segs) | enc=%5.1fms dec=%5.1fms (%zu tok) | TOTAL=%6.1fms (RTF=%.4f, %.1fx RT)\n"
+            "  got:  %s\n",
+            exact ? "PASS" : "FAIL",
+            tc.wav,
+            res.audio_s,
+            segs.size(),
+            res.encode_ms,
+            res.decode_ms,
+            res.tokens.size(),
+            res.total_ms,
+            rtf,
+            1.0 / rtf,
+            res.text.c_str());
+
+        if (!exact) {
+            std::printf("  want: %s\n", tc.expected);
+            all_ok = false;
+        }
+        if (segs.empty()) {
+            std::fprintf(stderr, "FAIL: VAD detected 0 speech segments on %s\n", tc.wav);
+            all_ok = false;
+        }
+    }
+
+    if (!all_ok) return EXIT_FAILURE;
+    std::printf("PASS: test_moonshine_stt (backend=%s, 0.00%% WER)\n", stt.backend_name().c_str());
+    return EXIT_SUCCESS;
+}

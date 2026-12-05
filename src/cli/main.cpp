@@ -1,0 +1,305 @@
+#include "llama_voice/kale_tts.hpp"
+#include "llama_voice/moonshine_stt.hpp"
+#include "llama_voice/omni_bridge.hpp"
+#include "llama_voice/reverb_tts.hpp"
+#include "llama_voice/studio_fx.hpp"
+#include "llama_voice/wav_io.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <sys/resource.h>
+
+namespace {
+
+void print_usage(const char * prog) {
+    std::fprintf(stderr,
+        "Usage:\n"
+        "  Reverb TTS: %s --reverb <reverb.gguf> --dac <higgs-dac.gguf> --voice <profile.json|.voice> --text <str|-> [options]\n"
+        "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
+        "  STT:        %s --stt <moonshine.gguf> --in <audio.wav> [options]\n"
+        "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
+        "Options:\n"
+        "  --text <str|->           Text to synthesize ('-' reads stdin)\n"
+        "  --out <path>             Output WAV (TTS) or optional raw float32 embeddings (Omni)\n"
+        "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
+        "  --stt <moonshine.gguf>   Moonshine Streaming GGUF for speech-to-text\n"
+        "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
+        "  --in <audio.wav>         Input WAV file for STT or Omni encoding\n"
+        "  --steps <int>            Reverb diffusion steps (default: 8)\n"
+        "  --speed <float>          Speech speed factor (default: 1.04 Reverb / 1.0 Kale)\n"
+        "  --seed <int>             Random seed (default: 42)\n"
+        "  --polish-bias <float>    Reference attention bias in polish passes (default: 0.8)\n"
+        "  --polish-guidance <f>    Polish guidance scale for codebooks 4-7 (default: 0.3)\n"
+        "  --no-fx                  Disable StudioFxChain post-processing\n"
+        "  --no-trim                Disable silence trimming\n"
+        "  --cpu                    Force CPU backend instead of Vulkan\n"
+        "  --device <int>           Vulkan GPU device index (default: 0)\n"
+        "  --threads <int>          CPU thread count (default: 8)\n"
+        "  --warmup                 Run one tiny warmup pass before timing\n"
+        "  --json-stats             Print machine-readable JSON stats to stdout\n",
+        prog, prog, prog, prog);
+}
+
+double max_rss_mb() {
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    std::string reverb_path;
+    std::string dac_path;
+    std::string kale_path;
+    std::string voice_path;
+    std::string stt_path;
+    std::string omni_path;
+    std::string in_wav_path;
+    std::string text;
+    std::string out_path;
+
+    llama_voice::ReverbLoadOptions lopts;
+    llama_voice::SynthesisOptions  sopts;
+    bool speed_set  = false;
+    bool warmup     = false;
+    bool json_stats = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
+        else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
+        else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
+        else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
+        else if (a == "--stt" && i + 1 < argc) stt_path = argv[++i];
+        else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
+        else if (a == "--in" && i + 1 < argc) in_wav_path = argv[++i];
+        else if (a == "--text" && i + 1 < argc) text = argv[++i];
+        else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (a == "--steps" && i + 1 < argc) sopts.sampler.steps = std::atoi(argv[++i]);
+        else if (a == "--speed" && i + 1 < argc) { sopts.sampler.speed = std::strtof(argv[++i], nullptr); speed_set = true; }
+        else if (a == "--seed" && i + 1 < argc) sopts.sampler.seed = std::atoi(argv[++i]);
+        else if (a == "--polish-bias" && i + 1 < argc) sopts.sampler.polish_bias = std::strtof(argv[++i], nullptr);
+        else if (a == "--polish-guidance" && i + 1 < argc) sopts.sampler.polish_guidance = std::strtof(argv[++i], nullptr);
+        else if (a == "--no-fx") sopts.studio_fx = false;
+        else if (a == "--no-trim") sopts.trim_silence = false;
+        else if (a == "--cpu") lopts.use_vulkan = false;
+        else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
+        else if (a == "--threads" && i + 1 < argc) lopts.cpu_threads = std::atoi(argv[++i]);
+        else if (a == "--warmup") warmup = true;
+        else if (a == "--json-stats") json_stats = true;
+        else if (a == "-h" || a == "--help") { print_usage(argv[0]); return EXIT_SUCCESS; }
+        else {
+            std::fprintf(stderr, "Unknown argument: %s\n", a.c_str());
+            print_usage(argv[0]);
+            return EXIT_FAILURE;
+        }
+    }
+
+    if (text == "-") {
+        std::ostringstream ss;
+        ss << std::cin.rdbuf();
+        text = ss.str();
+    }
+
+    // 1. STT mode (--stt + --in)
+    if (!stt_path.empty()) {
+        if (in_wav_path.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_wav_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::MoonshineSttModel stt;
+        llama_voice::MoonshineLoadOptions mopts;
+        mopts.use_vulkan  = lopts.use_vulkan;
+        mopts.gpu_device  = lopts.gpu_device;
+        mopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!stt.load(stt_path, mopts, &err)) {
+            std::fprintf(stderr, "Error loading STT: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        if (warmup) (void) stt.transcribe(audio, sr);
+        auto res = stt.transcribe(audio, sr);
+        const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
+        if (json_stats) {
+            std::printf("{\"backend\":\"%s\",\"audio_s\":%.4f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"tokens\":%zu,\"peak_rss_mb\":%.1f,\"text\":\"%s\"}\n",
+                        stt.backend_name().c_str(), res.audio_s, res.encode_ms, res.decode_ms, res.total_ms, rtf,
+                        res.tokens.size(), max_rss_mb(), res.text.c_str());
+        } else {
+            std::printf("%s\n", res.text.c_str());
+            std::fprintf(stderr, "[STT %s] audio=%.2fs | enc=%.1fms dec=%.1fms (%zu tok) | TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
+                         stt.backend_name().c_str(), res.audio_s, res.encode_ms, res.decode_ms, res.tokens.size(),
+                         res.total_ms, rtf, 1.0 / rtf, max_rss_mb());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    // 2. Omni Audio Encoder mode (--omni + --in)
+    if (!omni_path.empty()) {
+        if (in_wav_path.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_wav_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::OmniAudioEncoder omni;
+        llama_voice::OmniLoadOptions oopts;
+        oopts.use_vulkan  = lopts.use_vulkan;
+        oopts.gpu_device  = lopts.gpu_device;
+        oopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!omni.load(omni_path, oopts, &err)) {
+            std::fprintf(stderr, "Error loading Omni encoder: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        if (warmup) (void) omni.encode(audio, sr);
+        auto res = omni.encode(audio, sr);
+        if (!out_path.empty()) {
+            std::FILE * f = std::fopen(out_path.c_str(), "wb");
+            if (!f || std::fwrite(res.embeddings.data(), sizeof(float), res.embeddings.size(), f) != res.embeddings.size()) {
+                std::fprintf(stderr, "Error writing embeddings: %s\n", out_path.c_str());
+                if (f) std::fclose(f);
+                return EXIT_FAILURE;
+            }
+            std::fclose(f);
+        }
+        double rms = 0.0;
+        for (float x : res.embeddings) rms += static_cast<double>(x) * x;
+        rms = std::sqrt(rms / std::max<size_t>(1, res.embeddings.size()));
+        const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
+        if (json_stats) {
+            std::printf("{\"backend\":\"%s\",\"audio_s\":%.4f,\"n_tokens\":%d,\"proj_dim\":%d,\"mel_ms\":%.2f,\"encode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"rms\":%.5f,\"peak_rss_mb\":%.1f}\n",
+                        omni.backend_name().c_str(), res.audio_s, res.n_tokens, res.proj_dim,
+                        res.mel_ms, res.encode_ms, res.total_ms, rtf, rms, max_rss_mb());
+        } else {
+            std::printf("[Omni %s] audio=%.2fs -> [%d x %d] emb (rms=%.4f) | mel=%.1fms enc=%.1fms TOTAL=%.1fms (%.1fx RT, peak_rss=%.1fMB)\n",
+                        omni.backend_name().c_str(), res.audio_s, res.n_tokens, res.proj_dim, rms,
+                        res.mel_ms, res.encode_ms, res.total_ms, 1.0 / rtf, max_rss_mb());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    // 3. Kale-TTS Nano CPU fast-path mode (--kale + --text)
+    if (!kale_path.empty()) {
+        if (text.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
+        if (out_path.empty()) out_path = "out.wav";
+        llama_voice::KaleTtsModel kale;
+        llama_voice::KaleLoadOptions kopts;
+        kopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!kale.load(kale_path, kopts, &err)) {
+            std::fprintf(stderr, "Error loading Kale-TTS Nano: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::KaleSynthOptions ks;
+        ks.voice     = voice_path.empty() ? "kenzie" : voice_path;
+        ks.speed     = speed_set ? sopts.sampler.speed : 1.0f;
+        ks.rng_seed  = static_cast<uint64_t>(sopts.sampler.seed);
+        ks.studio_fx = false;
+        if (warmup) (void) kale.synthesize("Ready.", ks);
+        auto res = kale.synthesize(text, ks);
+        std::vector<int16_t> pcm;
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
+        if (!llama_voice::io::write_wav_pcm16(out_path, pcm, res.sample_rate)) {
+            std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        const double audio_s = static_cast<double>(res.audio.size()) / res.sample_rate;
+        const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+        if (json_stats) {
+            std::printf("{\"engine\":\"kale-nano\",\"backend\":\"CPU\",\"voice\":\"%s\",\"frames\":%d,\"audio_s\":%.4f,\"frontend_ms\":%.2f,\"bert_ms\":%.2f,\"pred_ms\":%.2f,\"dec_ms\":%.2f,\"vocoder_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+                        ks.voice.c_str(), res.num_frames, audio_s, res.frontend_ms, res.bert_ms,
+                        res.pred_ms, res.dec_ms, res.vocoder_ms, res.total_ms, rtf, max_rss_mb(), out_path.c_str());
+        } else {
+            std::printf("Synthesized %s (%.2fs @ %uHz, engine=kale-nano, backend=CPU, voice=%s, frames=%d)\n"
+                        "  fe=%.2fms  bert=%.1fms  pred=%.1fms  dec=%.1fms  voc=%.1fms  |  TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
+                        out_path.c_str(), audio_s, res.sample_rate, ks.voice.c_str(), res.num_frames,
+                        res.frontend_ms, res.bert_ms, res.pred_ms, res.dec_ms, res.vocoder_ms,
+                        res.total_ms, rtf, 1.0 / rtf, max_rss_mb());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    // 4. Reverb-TTS mode
+    if (reverb_path.empty() || dac_path.empty() || voice_path.empty() || text.empty()) {
+        print_usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (out_path.empty()) out_path = "out.wav";
+
+    llama_voice::VoiceProfile voice;
+    std::string err;
+    if (!voice.load_auto(voice_path, &err)) {
+        std::fprintf(stderr, "Error loading voice: %s\n", err.c_str());
+        return EXIT_FAILURE;
+    }
+
+    llama_voice::ReverbPipeline pipe;
+    if (!pipe.load(reverb_path, dac_path, lopts, &err)) {
+        std::fprintf(stderr, "Error loading pipeline: %s\n", err.c_str());
+        return EXIT_FAILURE;
+    }
+
+    if (warmup) {
+        llama_voice::SynthesisOptions w = sopts;
+        (void) pipe.synthesize("Ready.", voice, w);
+    }
+
+    auto res = pipe.synthesize(text, voice, sopts);
+    if (!llama_voice::io::write_wav_pcm16(out_path, res.audio_pcm16, res.sample_rate)) {
+        std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
+        return EXIT_FAILURE;
+    }
+
+    const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
+    const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+
+    if (json_stats) {
+        std::printf(
+            "{\"engine\":\"reverb-tts\",\"backend\":\"%s\",\"voice\":\"%s\",\"steps\":%d,\"frames\":%d,\"audio_s\":%.4f,"
+            "\"prefill_ms\":%.2f,\"main_steps_ms\":%.2f,\"polish_ms\":%.2f,\"dac_ms\":%.2f,"
+            "\"dsp_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+            pipe.acoustic_model().backend_name().c_str(),
+            voice.name.c_str(),
+            sopts.sampler.steps,
+            res.llm_stats.target_frames,
+            audio_s,
+            res.llm_stats.prefill_ms,
+            res.llm_stats.main_steps_ms,
+            res.llm_stats.polish_ms,
+            res.dac_stats.total_ms,
+            res.dsp_ms,
+            res.total_ms,
+            rtf,
+            max_rss_mb(),
+            out_path.c_str());
+    } else {
+        std::printf(
+            "Synthesized %s (%.2fs @ %uHz, engine=reverb-tts, backend=%s, steps=%d, frames=%d)\n"
+            "  prefill=%.1fms  main=%.1fms  polish=%.1fms  dac=%.1fms  dsp=%.2fms  |  TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
+            out_path.c_str(),
+            audio_s,
+            res.sample_rate,
+            pipe.acoustic_model().backend_name().c_str(),
+            sopts.sampler.steps,
+            res.llm_stats.target_frames,
+            res.llm_stats.prefill_ms,
+            res.llm_stats.main_steps_ms,
+            res.llm_stats.polish_ms,
+            res.dac_stats.total_ms,
+            res.dsp_ms,
+            res.total_ms,
+            rtf,
+            1.0 / rtf,
+            max_rss_mb());
+    }
+    return EXIT_SUCCESS;
+}
