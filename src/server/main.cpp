@@ -308,6 +308,7 @@ struct ServerState {
     llama_voice::ReverbLoadOptions     load_opts;
     std::map<std::string, VoiceEntry>  voices;
     std::string                        default_voice;
+    std::string                        kale_default_voice;
     std::mutex                         synth_mu;
     std::atomic<int64_t>               last_activity_ms{0};
     std::atomic<bool>                  stt_stream_busy{false};
@@ -1546,7 +1547,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     bool                         audio_started = false;
     const std::string            port_def_voice =
         ((role_mask & kWyoKale) != 0 && (role_mask & kWyoReverb) == 0 && state.has_kale() && !state.kale.voices().empty())
-            ? state.kale.voices()[0].name
+            ? (!state.kale_default_voice.empty() ? state.kale_default_voice : state.kale.voices()[0].name)
             : state.default_voice;
     std::string                  voice_name    = port_def_voice;
     llama_voice::WyomingTtsState wyo_tts;
@@ -1902,6 +1903,7 @@ void print_usage(const char * prog) {
         "  --voice <[name=]path>      Load a .json or .voice Reverb speaker profile (repeatable)\n"
         "  --voices-dir <dir>         Auto-load all *.json and *.voice profiles in directory\n"
         "  --default-voice <name>     Default voice name\n"
+        "  --kale-default-voice <nm>  Default voice for kale-only --wyoming-bind ports\n"
         "  --http-host <ip>           HTTP bind host (default: 127.0.0.1)\n"
         "  --http-port <port>         OpenAI HTTP port, 0 to disable (default: 18208)\n"
         "  --wyoming-host <ip>        Wyoming TCP bind host (default: 127.0.0.1)\n"
@@ -1955,6 +1957,7 @@ int main(int argc, char ** argv) {
     std::vector<std::string> voice_specs;
     std::string voices_dir;
     std::string default_voice_arg;
+    std::string kale_default_voice_arg;
     std::string http_host    = "127.0.0.1";
     int         http_port    = 18208;
     std::string wyoming_host = "127.0.0.1";
@@ -1994,6 +1997,7 @@ int main(int argc, char ** argv) {
         else if (a == "--voice" && i + 1 < argc) voice_specs.push_back(argv[++i]);
         else if (a == "--voices-dir" && i + 1 < argc) voices_dir = argv[++i];
         else if (a == "--default-voice" && i + 1 < argc) default_voice_arg = argv[++i];
+        else if (a == "--kale-default-voice" && i + 1 < argc) kale_default_voice_arg = argv[++i];
         else if (a == "--http-host" && i + 1 < argc) http_host = argv[++i];
         else if (a == "--http-port" && i + 1 < argc) http_port = std::atoi(argv[++i]);
         else if (a == "--wyoming-host" && i + 1 < argc) wyoming_host = argv[++i];
@@ -2214,6 +2218,9 @@ int main(int argc, char ** argv) {
     if (!default_voice_arg.empty() &&
         (state.voices.count(default_voice_arg) || (want_kale && state.kale.has_voice(default_voice_arg)))) {
         state.default_voice = default_voice_arg;
+    }
+    if (!kale_default_voice_arg.empty() && want_kale && state.kale.has_voice(kale_default_voice_arg)) {
+        state.kale_default_voice = kale_default_voice_arg;
     }
 
     // Warmup GPU shaders before opening sockets so first live request has zero lazy-compile latency
