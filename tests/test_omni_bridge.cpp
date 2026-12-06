@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,11 @@ int main(int argc, char ** argv) {
         (argc > 1) ? argv[1] : (env_omni ? env_omni : "models/mmproj-LFM3-Omni-2B-Q8_0.gguf");
     const std::string wav_path =
         (argc > 2) ? argv[2] : "data/golden/native_studio_12step_short.wav";
+
+    if (!std::filesystem::exists(mmproj) || !std::filesystem::exists(wav_path)) {
+        std::printf("SKIP: test_omni_bridge (optional model/wav not present: %s)\n", mmproj.c_str());
+        return EXIT_SUCCESS;
+    }
 
     std::vector<float> samples;
     uint32_t sample_rate = 0;

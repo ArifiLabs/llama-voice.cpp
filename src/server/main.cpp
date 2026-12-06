@@ -2,6 +2,7 @@
 #include "llama_voice/moonshine_stt.hpp"
 #include "llama_voice/omni_bridge.hpp"
 #include "llama_voice/reverb_tts.hpp"
+#include "llama_voice/stream_chunker.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/vad.hpp"
 #include "llama_voice/wav_io.hpp"
@@ -88,6 +89,52 @@ bool json_get_string(const std::string & src, const std::string & key, std::stri
                 case 'n':  out.push_back('\n'); break;
                 case 'r':  out.push_back('\r'); break;
                 case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    if (pos + 4 <= src.size()) {
+                        auto parse_hex4 = [&](size_t p, uint32_t & v) -> bool {
+                            v = 0;
+                            for (size_t k = 0; k < 4; ++k) {
+                                const char hc = src[p + k];
+                                uint32_t d = 0;
+                                if (hc >= '0' && hc <= '9') d = static_cast<uint32_t>(hc - '0');
+                                else if (hc >= 'a' && hc <= 'f') d = static_cast<uint32_t>(hc - 'a' + 10);
+                                else if (hc >= 'A' && hc <= 'F') d = static_cast<uint32_t>(hc - 'A' + 10);
+                                else return false;
+                                v = (v << 4) | d;
+                            }
+                            return true;
+                        };
+                        uint32_t cp = 0;
+                        if (parse_hex4(pos, cp)) {
+                            pos += 4;
+                            // Handle UTF-16 surrogate pairs (\uD800..\uDBFF + \uDC00..\uDFFF)
+                            if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= src.size() &&
+                                src[pos] == '\\' && src[pos + 1] == 'u') {
+                                uint32_t lo = 0;
+                                if (parse_hex4(pos + 2, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                    pos += 6;
+                                }
+                            }
+                            if (cp < 0x80) {
+                                out.push_back(static_cast<char>(cp));
+                            } else if (cp < 0x800) {
+                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            } else if (cp < 0x10000) {
+                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            } else {
+                                out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                        }
+                    }
+                    break;
+                }
                 default:   out.push_back(e); break;
             }
         } else {
@@ -627,6 +674,33 @@ void handle_http_client(int fd, ServerState & state) {
         (void) json_get_string(body, "voice", voice_name);
         (void) json_get_string(body, "model", model_name);
         (void) json_get_string(body, "response_format", resp_fmt);
+        bool want_stream = false;
+        (void) json_get_bool(body, "stream", want_stream);
+
+        auto send_chunked_pcm_header = [&](const char * engine_name) -> bool {
+            std::ostringstream hdr;
+            hdr << "HTTP/1.1 200 OK\r\n"
+                << "Content-Type: audio/pcm\r\n"
+                << "Transfer-Encoding: chunked\r\n"
+                << "X-Engine: " << engine_name << "\r\n"
+                << "X-Sample-Rate: 24000\r\n"
+                << "X-Channels: 1\r\n"
+                << "X-Sample-Format: s16le\r\n"
+                << "Connection: close\r\n\r\n";
+            const std::string h = hdr.str();
+            return send_all(fd, h.data(), h.size());
+        };
+        auto send_http_chunk = [&](const void * data, size_t nbytes) -> bool {
+            if (nbytes == 0) return true;
+            char sz[32];
+            std::snprintf(sz, sizeof(sz), "%zx\r\n", nbytes);
+            if (!send_all(fd, sz, std::strlen(sz))) return false;
+            if (!send_all(fd, data, nbytes)) return false;
+            return send_all(fd, "\r\n", 2);
+        };
+        auto end_http_chunks = [&]() {
+            (void) send_all(fd, "0\r\n\r\n", 5);
+        };
 
         if (state.use_kale_for(voice_name, model_name)) {
             llama_voice::KaleSynthOptions kopts;
@@ -641,6 +715,28 @@ void handle_http_client(int fd, ServerState & state) {
             }
             if (json_get_bool(body, "studio_fx", bval)) {
                 kopts.studio_fx = bval;
+            }
+            if (want_stream && resp_fmt == "pcm") {
+                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
+                if (send_chunked_pcm_header("kale-nano")) {
+                    const std::vector<int16_t> gap(2400, 0);
+                    double total_ms = 0.0;
+                    double total_s  = 0.0;
+                    for (size_t ci = 0; ci < clauses.size(); ++ci) {
+                        auto kres = state.synthesize_kale_locked(clauses[ci], kopts);
+                        std::vector<int16_t> pcm;
+                        llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
+                        total_ms += kres.total_ms;
+                        total_s  += static_cast<double>(kres.audio.size()) / kres.sample_rate;
+                        if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
+                        if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) break;
+                    }
+                    end_http_chunks();
+                    std::fprintf(stderr, "[HTTP stream] /v1/audio/speech engine=kale-nano voice=%s clauses=%zu audio=%.2fs in %.1f ms\n",
+                                 kopts.voice.c_str(), clauses.size(), total_s, total_ms);
+                }
+                ::close(fd);
+                return;
             }
             auto kres = state.synthesize_kale_locked(input_text, kopts);
             std::vector<int16_t> pcm;
@@ -678,6 +774,27 @@ void handle_http_client(int fd, ServerState & state) {
         }
         if (json_get_bool(body, "studio_fx", bval)) {
             opts.studio_fx = bval;
+        }
+
+        if (want_stream && resp_fmt == "pcm") {
+            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
+            if (send_chunked_pcm_header("reverb-tts")) {
+                const std::vector<int16_t> gap(2400, 0);
+                double total_ms = 0.0;
+                double total_s  = 0.0;
+                for (size_t ci = 0; ci < clauses.size(); ++ci) {
+                    auto res = state.synthesize_locked(clauses[ci], voice_name, &opts);
+                    total_ms += res.total_ms;
+                    total_s  += static_cast<double>(res.audio_f32.size()) / res.sample_rate;
+                    if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
+                    if (!send_http_chunk(res.audio_pcm16.data(), res.audio_pcm16.size() * sizeof(int16_t))) break;
+                }
+                end_http_chunks();
+                std::fprintf(stderr, "[HTTP stream] /v1/audio/speech engine=reverb-tts voice=%s clauses=%zu audio=%.2fs in %.1f ms\n",
+                             entry.name.c_str(), clauses.size(), total_s, total_ms);
+            }
+            ::close(fd);
+            return;
         }
 
         auto res = state.synthesize_locked(input_text, voice_name, &opts);
@@ -821,10 +938,9 @@ void handle_wyoming_client(int fd, ServerState & state) {
     const size_t chunk_b = 4096;
     const std::vector<uint8_t> gap_bytes(static_cast<size_t>(rate / 10) * 2, 0);
 
-    bool        streaming     = false;
-    bool        audio_started = false;
-    std::string voice_name    = state.default_voice;
-    std::string pending;
+    bool                         audio_started = false;
+    std::string                  voice_name    = state.default_voice;
+    llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
     bool               asr_active = false;
@@ -913,18 +1029,23 @@ void handle_wyoming_client(int fd, ServerState & state) {
             const std::string tjson = "{\"text\":\"" + json_escape(transcript) + "\"}";
             if (!wyoming_write_event(fd, "transcript", tjson)) break;
             asr_samples.clear();
-        } else if (ev.type == "synthesize" && !streaming) {
+        } else if (ev.type == "synthesize" && wyo_tts.should_handle_oneshot_synthesize()) {
             std::string text, req_voice;
             (void) json_get_string(ev.data_json, "text", text);
             (void) json_get_string(ev.data_json, "name", req_voice);
             voice_name    = req_voice.empty() ? state.default_voice : req_voice;
             audio_started = false;
-            if (!speak_clause(text)) break;
+            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, false);
+            bool ok = true;
+            for (const auto & clause : clauses) {
+                if (!speak_clause(clause)) { ok = false; break; }
+            }
+            if (!ok) break;
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
                 audio_started = false;
             }
-        } else if (ev.type == "synthesize" && streaming) {
+        } else if (ev.type == "synthesize" && !wyo_tts.should_handle_oneshot_synthesize()) {
             // Home Assistant sends a backwards-compatibility Synthesize event between
             // SynthesizeChunk and SynthesizeStop; streaming servers MUST ignore it so
             // the utterance is not synthesized twice.
@@ -932,41 +1053,28 @@ void handle_wyoming_client(int fd, ServerState & state) {
             std::string req_voice;
             (void) json_get_string(ev.data_json, "name", req_voice);
             voice_name    = req_voice.empty() ? state.default_voice : req_voice;
-            streaming     = true;
             audio_started = false;
-            pending.clear();
-        } else if (ev.type == "synthesize-chunk" && streaming) {
+            wyo_tts.on_start();
+        } else if (ev.type == "synthesize-chunk" && wyo_tts.is_streaming()) {
             std::string chunk;
             if (json_get_string(ev.data_json, "text", chunk)) {
-                pending += chunk;
-                // Flush at sentence boundary once >= 160 chars accumulated (matching live behavior)
-                if (pending.size() >= 160) {
-                    size_t cut = std::string::npos;
-                    for (size_t i = pending.size(); i-- > 1; ) {
-                        if ((pending[i - 1] == '.' || pending[i - 1] == '!' || pending[i - 1] == '?') &&
-                            std::isspace(static_cast<unsigned char>(pending[i]))) {
-                            cut = i;
-                            break;
-                        }
-                    }
-                    if (cut != std::string::npos) {
-                        const std::string ready = pending.substr(0, cut);
-                        pending = pending.substr(cut + 1);
-                        if (!speak_clause(ready)) break;
-                    }
+                const std::string ready = wyo_tts.on_chunk(chunk);
+                if (!ready.empty()) {
+                    if (!speak_clause(ready)) break;
                 }
             }
-        } else if (ev.type == "synthesize-stop" && streaming) {
-            if (!pending.empty()) {
-                if (!speak_clause(pending)) break;
-                pending.clear();
+        } else if (ev.type == "synthesize-stop" && wyo_tts.is_streaming()) {
+            const auto rem_clauses = wyo_tts.on_stop();
+            bool ok = true;
+            for (const auto & clause : rem_clauses) {
+                if (!speak_clause(clause)) { ok = false; break; }
             }
+            if (!ok) break;
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
                 audio_started = false;
             }
             if (!wyoming_write_event(fd, "synthesize-stopped")) break;
-            streaming = false;
         }
     }
     ::close(fd);

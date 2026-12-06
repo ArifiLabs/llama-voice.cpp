@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
 import struct
 import subprocess
@@ -234,28 +235,43 @@ async def test_wyoming() -> dict:
     pcm_kale, kale_ttfa, kale_tot = await wyoming_tts_oneshot("jack", phrase)
     dur_kale, rms_kale = check_pcm16_rms(pcm_kale, "Wyoming Kale")
 
-    # 3. Streaming SynthesizeStart / SynthesizeChunk / SynthesizeStop
+    # 3. Streaming SynthesizeStart / SynthesizeChunk / compat Synthesize / SynthesizeStop
     async with AsyncTcpClient("127.0.0.1", WYOMING_PORT) as client:
         t0 = time.perf_counter()
         ttfa_stream_ms = None
         await client.write_event(SynthesizeStart(voice=SynthesizeVoice(name="narrator_fast")).event())
         await client.write_event(SynthesizeChunk(text="Local voice synthesis runs natively on Vulkan. ").event())
         await client.write_event(SynthesizeChunk(text="No Python or ffmpeg required.").event())
+        # Backwards-compat Synthesize sent by Home Assistant must be ignored during streaming!
+        await client.write_event(
+            Synthesize(
+                text="Local voice synthesis runs natively on Vulkan. No Python or ffmpeg required.",
+                voice=SynthesizeVoice(name="narrator_fast"),
+            ).event()
+        )
         await client.write_event(SynthesizeStop().event())
         pcm2 = bytearray()
+        audio_starts = 0
+        audio_stops = 0
         got_stopped = False
         while True:
             ev = await client.read_event()
             assert ev is not None
-            if AudioChunk.is_type(ev.type):
+            if AudioStart.is_type(ev.type):
+                audio_starts += 1
+            elif AudioChunk.is_type(ev.type):
                 if ttfa_stream_ms is None:
                     ttfa_stream_ms = (time.perf_counter() - t0) * 1000.0
                 pcm2.extend(AudioChunk.from_event(ev).audio)
+            elif AudioStop.is_type(ev.type):
+                audio_stops += 1
             elif SynthesizeStopped.is_type(ev.type):
                 got_stopped = True
                 break
         stream_ms = (time.perf_counter() - t0) * 1000.0
-        assert got_stopped
+        assert got_stopped and audio_starts == 1 and audio_stops == 1, (
+            f"Expected single streaming utterance (starts={audio_starts}, stops={audio_stops})"
+        )
         dur2, rms2 = check_pcm16_rms(bytes(pcm2), "Wyoming Streaming")
 
     # 4. Wyoming ASR round-trip on Kale's 24 kHz PCM bytes

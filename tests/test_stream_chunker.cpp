@@ -1,0 +1,84 @@
+#include "llama_voice/stream_chunker.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#define CHECK(cond, msg)                                                           \
+    do {                                                                           \
+        if (!(cond)) {                                                             \
+            std::fprintf(stderr, "FAIL (%s:%d): %s\n", __FILE__, __LINE__, (msg)); \
+            return EXIT_FAILURE;                                                   \
+        }                                                                          \
+    } while (0)
+
+int main() {
+    using namespace llama_voice;
+
+    // 1. Regression test for Home Assistant Wyoming streaming double-speak bug:
+    //    HA sends SynthesizeStart -> SynthesizeChunk* -> compat Synthesize -> SynthesizeStop.
+    {
+        WyomingTtsState st;
+        st.on_start();
+        CHECK(st.is_streaming(), "expected streaming active after start");
+
+        std::vector<std::string> spoken;
+        if (auto c = st.on_chunk("The closet light "); !c.empty()) spoken.push_back(c);
+        if (auto c = st.on_chunk("is now on."); !c.empty()) spoken.push_back(c);
+
+        // Backwards-compat Synthesize MUST be ignored while streaming!
+        CHECK(!st.should_handle_oneshot_synthesize(), "compat synthesize must be ignored while streaming");
+
+        for (auto & rem : st.on_stop()) spoken.push_back(rem);
+        CHECK(!st.is_streaming(), "expected streaming reset after stop");
+        CHECK(spoken.size() == 1, "expected exactly ONE synthesis for short streaming utterance");
+        CHECK(spoken[0] == "The closet light is now on.", "unexpected synthesized text");
+
+        // Subsequent non-streaming one-shot synthesize on same socket MUST be allowed
+        CHECK(st.should_handle_oneshot_synthesize(), "one-shot synthesize should work after stop");
+    }
+
+    // 2. Low-TTFA first-clause flushing on multi-sentence streaming response
+    {
+        WyomingTtsState st;
+        st.on_start();
+        std::vector<std::string> spoken;
+
+        // First sentence >= 28 chars flushes IMMEDIATELY without waiting for sentence 2!
+        auto c1 = st.on_chunk("The living room lights are dimmed to 40 percent. ");
+        CHECK(!c1.empty(), "expected first sentence >= 28 chars to flush immediately for low TTFA");
+        CHECK(c1 == "The living room lights are dimmed to 40 percent.", "unexpected first clause");
+        spoken.push_back(c1);
+
+        // Second shorter sentence stays buffered until stop (or next >= 140 chars)
+        auto c2 = st.on_chunk("Would you like me to adjust the thermostat?");
+        CHECK(c2.empty(), "expected short second sentence to buffer until stop or threshold");
+
+        // Compat synthesize still ignored mid-stream
+        CHECK(!st.should_handle_oneshot_synthesize(), "compat synthesize must stay ignored mid-stream");
+
+        for (auto & rem : st.on_stop()) spoken.push_back(rem);
+        CHECK(spoken.size() == 2, "expected 2 total spoken clauses");
+        CHECK(spoken[1] == "Would you like me to adjust the thermostat?", "unexpected second clause");
+    }
+
+    // 3. Long non-streaming paragraph splitting
+    {
+        const std::string long_text =
+            "All systems are online and running natively on Vulkan. "
+            "Memory usage dropped nearly seven times compared to the legacy stack. "
+            "Voice cloning runs in six hundred milliseconds with zero Python overhead. "
+            "Idle sleep releases GPU memory cleanly when quiet.";
+        auto parts = StreamChunker::split_for_synthesis(long_text, {}, false);
+        CHECK(parts.size() >= 2, "expected long one-shot paragraph to split into multiple chunks");
+
+        auto fast_parts = StreamChunker::split_for_synthesis(long_text, {}, true);
+        CHECK(fast_parts.size() >= 2, "expected low-TTFA split to produce multiple chunks");
+        CHECK(fast_parts[0] == "All systems are online and running natively on Vulkan.",
+              "expected first low-TTFA chunk to be the first sentence alone");
+    }
+
+    std::printf("PASS: test_stream_chunker (all Wyoming guard & low-TTFA streaming checks passed)\n");
+    return EXIT_SUCCESS;
+}
