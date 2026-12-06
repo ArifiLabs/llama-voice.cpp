@@ -162,7 +162,12 @@ int main() {
     ggml_backend_free(cpu);
     return EXIT_SUCCESS;
 #else
-    const int dev_count = ggml_backend_vk_get_device_count();
+    int dev_count = 0;
+    try {
+        dev_count = ggml_backend_vk_get_device_count();
+    } catch (...) {
+        dev_count = 0;
+    }
     if (dev_count <= 0) {
         if (std::getenv("LLAMA_VOICE_REQUIRE_VULKAN")) {
             std::fprintf(stderr, "FAIL: no Vulkan devices found\n");

@@ -332,9 +332,15 @@ bool OmniAudioEncoder::load(const std::string & mmproj_gguf_path, OmniLoadOption
             impl_->owns_backend = false;
         } else {
 #ifdef LLAMA_VOICE_USE_VULKAN
-            if (opts.use_vulkan && ggml_backend_vk_get_device_count() > 0) {
-                impl_->backend      = ggml_backend_vk_init(opts.gpu_device);
-                impl_->owns_backend = true;
+            if (opts.use_vulkan) {
+                try {
+                    if (ggml_backend_vk_get_device_count() > opts.gpu_device) {
+                        impl_->backend      = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
+                        impl_->owns_backend = true;
+                    }
+                } catch (...) {
+                    impl_->backend = nullptr;
+                }
             }
 #endif
             if (!impl_->backend) {
