@@ -305,6 +305,7 @@ struct ServerState {
     std::string                        default_voice;
     std::mutex                         synth_mu;
     std::atomic<int64_t>               last_activity_ms{0};
+    std::atomic<bool>                  stt_stream_busy{false};
     int                                idle_sleep_s = 0;
 
     bool has_reverb() const noexcept { return !reverb_path.empty() && !dac_path.empty() && !voices.empty(); }
@@ -458,6 +459,36 @@ struct ServerState {
         auto res = stt.transcribe(audio, sample_rate);
         last_activity_ms.store(now_ms());
         return res;
+    }
+
+    bool stt_stream_acquire() {
+        bool expected = false;
+        if (!stt_stream_busy.compare_exchange_strong(expected, true)) return false;
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_loaded_locked(&err)) {
+            stt_stream_busy.store(false);
+            return false;
+        }
+        stt.stream_reset();
+        return true;
+    }
+
+    void stt_stream_push_locked(std::span<const float> audio_16k) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        if (stt.is_loaded()) (void) stt.stream_push(audio_16k);
+    }
+
+    llama_voice::MoonshineResult stt_stream_finish_locked() {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        auto res = stt.stream_finish();
+        last_activity_ms.store(now_ms());
+        stt_stream_busy.store(false);
+        return res;
+    }
+
+    void stt_stream_release() {
+        stt_stream_busy.store(false);
     }
 
     llama_voice::OmniEncodeResult encode_omni_locked(std::span<const float> audio, uint32_t sample_rate) {
@@ -1103,9 +1134,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
-    bool                 asr_active = false;
-    bool                 filter_acq = false;
-    uint32_t             asr_rate   = 16000;
+    bool                 asr_active     = false;
+    bool                 filter_acq     = false;
+    bool                 stt_stream_acq = false;
+    uint32_t             asr_rate       = 16000;
     uint32_t             asr_width  = 2;
     uint32_t             asr_ch     = 1;
     std::vector<float>   asr_samples;
@@ -1123,6 +1155,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         if (filter_acq && state.audio_filter) {
             state.audio_filter->release();
             filter_acq = false;
+        }
+        if (stt_stream_acq) {
+            state.stt_stream_release();
+            stt_stream_acq = false;
         }
     };
 
@@ -1257,6 +1293,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_ch    = json_get_number(ev.data_json, "channels", v) ? static_cast<uint32_t>(v) : 1;
             asr_samples.clear();
             asr_pcm16.clear();
+            if (state.has_stt() && !state.audio_filter && asr_rate == 16000) {
+                stt_stream_acq = state.stt_stream_acquire();
+            }
         } else if (ev.type == "audio-chunk" && asr_active) {
             if (asr_width == 2 && asr_ch >= 1 && !ev.payload.empty()) {
                 const size_t frames = ev.payload.size() / (2u * asr_ch);
@@ -1280,6 +1319,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     if (filter_acq && !state.audio_filter->feed(chunk_mono, asr_pcm16.size() * sizeof(int16_t))) {
                         release_asr_filter();
                     }
+                } else if (stt_stream_acq && frames > 0) {
+                    state.stt_stream_push_locked(std::span<const float>(asr_samples.data() + base, frames));
                 }
             }
         } else if (ev.type == "audio-stop" && asr_active) {
@@ -1288,24 +1329,31 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (state.has_stt() && !asr_samples.empty()) {
                 const auto t_asr0 = std::chrono::steady_clock::now();
                 bool used_filter = false;
+                bool used_stream = false;
                 double filter_ms = 0.0;
-                if (filter_acq && state.audio_filter && !asr_pcm16.empty()) {
-                    std::vector<int16_t> blended;
-                    used_filter = state.audio_filter->finish(asr_pcm16, blended);
-                    release_asr_filter();
-                    filter_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count();
-                    if (used_filter && blended.size() == asr_pcm16.size()) {
-                        asr_samples.resize(blended.size());
-                        for (size_t i = 0; i < blended.size(); ++i) {
-                            asr_samples[i] = static_cast<float>(blended[i]) / 32768.0f;
-                        }
-                        asr_rate = 16000;
-                    }
+                llama_voice::MoonshineResult res;
+                if (stt_stream_acq) {
+                    stt_stream_acq = false;
+                    used_stream    = true;
+                    res            = state.stt_stream_finish_locked();
                 } else {
-                    release_asr_filter();
+                    if (filter_acq && state.audio_filter && !asr_pcm16.empty()) {
+                        std::vector<int16_t> blended;
+                        used_filter = state.audio_filter->finish(asr_pcm16, blended);
+                        release_asr_filter();
+                        filter_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count();
+                        if (used_filter && blended.size() == asr_pcm16.size()) {
+                            asr_samples.resize(blended.size());
+                            for (size_t i = 0; i < blended.size(); ++i) {
+                                asr_samples[i] = static_cast<float>(blended[i]) / 32768.0f;
+                            }
+                            asr_rate = 16000;
+                        }
+                    } else {
+                        release_asr_filter();
+                    }
+                    res = state.transcribe_locked(asr_samples, asr_rate);
                 }
-
-                auto res = state.transcribe_locked(asr_samples, asr_rate);
                 transcript = state.transcript_rules.normalize(res.text);
                 std::string gate_note;
                 if (state.chatter_gate && !transcript.empty()) {
@@ -1317,7 +1365,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
                 std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f, %s%.0f ms%s%s) -> %s\n",
                              res.audio_s, total_ms, res.total_ms, rtf,
-                             used_filter ? "filter+" : "raw ",
+                             used_stream ? "stream " : (used_filter ? "filter+" : "raw "),
                              filter_ms,
                              gate_note.empty() ? "" : ", ",
                              gate_note.c_str(),
@@ -1718,8 +1766,13 @@ int main(int argc, char ** argv) {
         (void) state.synthesize_kale_locked("Ready.", kopts);
     }
     if (want_stt) {
-        std::vector<float> z(16000, 0.0f);
+        std::vector<float> z(24000, 0.0f);
         (void) state.transcribe_locked(z, 16000);
+        if (!state.audio_filter && state.stt_stream_acquire()) {
+            state.stt_stream_push_locked(std::span<const float>(z.data(), 12000));
+            state.stt_stream_push_locked(std::span<const float>(z.data() + 12000, 12000));
+            (void) state.stt_stream_finish_locked();
+        }
     }
     if (want_omni) {
         std::vector<float> z(16000, 0.0f);

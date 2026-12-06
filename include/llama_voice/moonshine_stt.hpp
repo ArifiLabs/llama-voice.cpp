@@ -71,6 +71,14 @@ public:
     // Transcribe mono float32 audio (automatically resampled if sample_rate != 16000).
     MoonshineResult transcribe(std::span<const float> audio, uint32_t sample_rate = 16000, int max_tokens = 0);
 
+    // True incremental streaming API (16 kHz mono float32):
+    // Encodes audio incrementally during speech using exact per-layer sliding-window KV caches
+    // + 3-frame lookahead buffers (bit-exact to offline transcribe()), so stream_finish() only
+    // encodes the final <=240 ms tail before running the decoder!
+    void            stream_reset();
+    int             stream_push(std::span<const float> audio_16k);
+    MoonshineResult stream_finish(int max_tokens = 0);
+
     // Decode token IDs using embedded Moonshine SentencePiece/BPE vocab.
     std::string decode_tokens(std::span<const int32_t> tokens) const;
 

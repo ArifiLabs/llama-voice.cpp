@@ -107,6 +107,26 @@ std::vector<ggml_fp16_t> build_sliding_window_mask(int T, int left_w, int right_
     return out;
 }
 
+// Build F16 streaming sliding-window mask [K_total, GGML_PAD(Q_len, 64)]
+// where query q corresponds to index (prev_len + q) within keys [0 .. prev_len + K_new - 1].
+std::vector<ggml_fp16_t> build_streaming_window_mask(int Q_len, int prev_len, int K_total, int left_w, int right_w) {
+    const int64_t Q_pad = GGML_PAD(Q_len, 64);
+    std::vector<float> row_f32(static_cast<size_t>(K_total));
+    std::vector<ggml_fp16_t> out(static_cast<size_t>(K_total) * static_cast<size_t>(Q_pad));
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    for (int64_t q = 0; q < Q_pad; ++q) {
+        const int qi = prev_len + ((q < Q_len) ? static_cast<int>(q) : (Q_len - 1));
+        for (int k = 0; k < K_total; ++k) {
+            const int dist = qi - k;
+            const bool allow = (dist >= 0 && dist < left_w) || (dist < 0 && -dist < right_w);
+            row_f32[static_cast<size_t>(k)] = allow ? 0.0f : neg_inf;
+        }
+        ggml_fp32_to_fp16_row(row_f32.data(), out.data() + static_cast<size_t>(q) * K_total, K_total);
+    }
+    return out;
+}
+
 } // namespace
 
 struct MoonshineSttModel::Impl {
@@ -151,6 +171,27 @@ struct MoonshineSttModel::Impl {
     std::vector<ggml_tensor *> k_self; // [64, max_dec, 10] F16
     std::vector<ggml_tensor *> v_self; // [64, max_dec, 10] F16
     int                        self_cap = 0;
+    std::vector<uint8_t>       dec_ctx_buf;
+
+    // Incremental streaming encoder state (exact conv history + per-layer sliding KV + lookahead)
+    struct StreamLayerState {
+        std::vector<float>       lookahead; // [look_n * enc_d_model]
+        int                      look_n = 0;
+        std::vector<ggml_fp16_t> kv_k;      // [enc_n_heads * prev_n * enc_head_dim] (layout [hd, prev_n, H])
+        std::vector<ggml_fp16_t> kv_v;
+        int                      prev_n = 0;
+    };
+    struct StreamState {
+        std::vector<float>            pcm_pending;
+        std::vector<float>            conv1_hist; // [4 * enc_d_model] -> layout [4, enc_d_model]
+        std::vector<float>            conv2_hist; // [4 * 2 * enc_d_model] -> layout [4, 2*enc_d_model]
+        std::vector<StreamLayerState> layers;
+        std::vector<float>            enc_accum;  // finalized post-adapter [640, T2_total]
+        int                           total_t2   = 0;
+        size_t                        total_pcm  = 0;
+        double                        push_ms    = 0.0;
+    };
+    StreamState stream;
 
     ~Impl() { reset(); }
 
@@ -212,6 +253,354 @@ struct MoonshineSttModel::Impl {
         enc_layers.clear();
         dec_layers.clear();
         vocab.clear();
+    }
+
+    void stream_reset_state() {
+        stream.pcm_pending.clear();
+        stream.conv1_hist.assign(4u * cfg.enc_d_model, 0.0f);
+        stream.conv2_hist.assign(4u * cfg.enc_d_model * 2u, 0.0f);
+        stream.layers.clear();
+        stream.layers.resize(cfg.enc_n_layers);
+        stream.enc_accum.clear();
+        stream.total_t2  = 0;
+        stream.total_pcm = 0;
+        stream.push_ms   = 0.0;
+    }
+
+    // Run embedder on an exact multiple of 4*frame_len (320 samples) updating conv1_hist & conv2_hist!
+    // Returns [enc_d_model, T2_chunk] (column-major GGML [D, T2] == row-major [T2, D]).
+    std::vector<float> embed_chunk_streaming(std::span<const float> audio_16k, int & out_t2) {
+        const int flen = static_cast<int>(cfg.frame_len);
+        const int T0   = static_cast<int>(audio_16k.size()) / flen;
+        out_t2 = 0;
+        if (T0 < 4) return {};
+
+        std::vector<float> feat(static_cast<size_t>(T0) * flen);
+        for (int t = 0; t < T0; ++t) {
+            const float * src = audio_16k.data() + static_cast<size_t>(t) * flen;
+            double mean = 0.0;
+            for (int j = 0; j < flen; ++j) mean += src[j];
+            mean /= flen;
+            double var = 0.0;
+            for (int j = 0; j < flen; ++j) {
+                const double c = src[j] - mean;
+                var += c * c;
+            }
+            const double inv_rms = 1.0 / std::sqrt(var / flen + static_cast<double>(cfg.cmvn_eps));
+            float * dst = feat.data() + static_cast<size_t>(t) * flen;
+            for (int j = 0; j < flen; ++j) {
+                const double norm = (src[j] - mean) * inv_rms;
+                dst[j] = static_cast<float>(std::asinh(static_cast<double>(comp_k) * norm));
+            }
+        }
+
+        const int T1 = (T0 - 1) / 2 + 1;
+        const int T2 = (T1 - 1) / 2 + 1;
+
+        const size_t max_nodes = 512;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+
+        ggml_tensor * t_feat   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, flen, T0);
+        ggml_tensor * t_pad4_1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, cfg.enc_d_model);
+        ggml_tensor * t_pad4_2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, cfg.enc_d_model * 2);
+        ggml_set_input(t_feat);
+        ggml_set_input(t_pad4_1);
+        ggml_set_input(t_pad4_2);
+
+        ggml_tensor * h    = ggml_silu(ctx, ggml_mul_mat(ctx, emb_linear, t_feat)); // [768, T0]
+        ggml_tensor * h_t1 = ggml_cont(ctx, ggml_transpose(ctx, h));                // [T0, 768]
+        ggml_tensor * h_p1 = ggml_concat(ctx, t_pad4_1, h_t1, 0);                   // [T0+4, 768]
+        ggml_tensor * tail1 = ggml_cont(ctx, ggml_view_2d(ctx, h_p1, 4, cfg.enc_d_model, h_p1->nb[1],
+                                                          static_cast<size_t>(T0) * sizeof(float)));
+        ggml_tensor * im1  = ggml_im2col(ctx, emb_conv1_w, ggml_reshape_3d(ctx, h_p1, T0 + 4, cfg.enc_d_model, 1),
+                                         2, 0, 0, 0, 1, 0, false, GGML_TYPE_F16);
+        h = ggml_mul_mat(ctx,
+                         ggml_reshape_2d(ctx, emb_conv1_w, 5 * cfg.enc_d_model, cfg.enc_d_model * 2),
+                         ggml_reshape_2d(ctx, im1, 5 * cfg.enc_d_model, T1));
+        h = ggml_silu(ctx, ggml_add(ctx, h, ggml_reshape_2d(ctx, emb_conv1_b, cfg.enc_d_model * 2, 1)));
+
+        ggml_tensor * h_t2 = ggml_cont(ctx, ggml_transpose(ctx, h));                // [T1, 1536]
+        ggml_tensor * h_p2 = ggml_concat(ctx, t_pad4_2, h_t2, 0);                   // [T1+4, 1536]
+        ggml_tensor * tail2 = ggml_cont(ctx, ggml_view_2d(ctx, h_p2, 4, cfg.enc_d_model * 2, h_p2->nb[1],
+                                                          static_cast<size_t>(T1) * sizeof(float)));
+        ggml_tensor * im2  = ggml_im2col(ctx, emb_conv2_w, ggml_reshape_3d(ctx, h_p2, T1 + 4, cfg.enc_d_model * 2, 1),
+                                         2, 0, 0, 0, 1, 0, false, GGML_TYPE_F16);
+        h = ggml_mul_mat(ctx,
+                         ggml_reshape_2d(ctx, emb_conv2_w, 5 * cfg.enc_d_model * 2, cfg.enc_d_model),
+                         ggml_reshape_2d(ctx, im2, 5 * cfg.enc_d_model * 2, T2));
+        h = ggml_add(ctx, h, ggml_reshape_2d(ctx, emb_conv2_b, cfg.enc_d_model, 1)); // [768, T2]
+
+        ggml_set_output(tail1);
+        ggml_set_output(tail2);
+        ggml_set_output(h);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        ggml_build_forward_expand(gf, tail1);
+        ggml_build_forward_expand(gf, tail2);
+        ggml_build_forward_expand(gf, h);
+
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: embed_chunk gallocr failed");
+        }
+        ggml_backend_tensor_set(t_feat, feat.data(), 0, feat.size() * sizeof(float));
+        ggml_backend_tensor_set(t_pad4_1, stream.conv1_hist.data(), 0, stream.conv1_hist.size() * sizeof(float));
+        ggml_backend_tensor_set(t_pad4_2, stream.conv2_hist.data(), 0, stream.conv2_hist.size() * sizeof(float));
+
+        const ggml_status st = ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+        if (st != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: embed_chunk compute failed");
+        }
+
+        ggml_backend_tensor_get(tail1, stream.conv1_hist.data(), 0, stream.conv1_hist.size() * sizeof(float));
+        ggml_backend_tensor_get(tail2, stream.conv2_hist.data(), 0, stream.conv2_hist.size() * sizeof(float));
+        std::vector<float> out(static_cast<size_t>(T2) * cfg.enc_d_model);
+        ggml_backend_tensor_get(h, out.data(), 0, out.size() * sizeof(float));
+        ggml_free(ctx);
+        out_t2 = T2;
+        return out;
+    }
+
+    // Run ONE encoder transformer layer incrementally with exact left KV ring + right lookahead!
+    // Consumes `cur_in` ([T_in, D]) and outputs `cur_out` ([T_out, D]) in-place.
+    void run_enc_layer_streaming(uint32_t l, std::vector<float> & cur, int & cur_n, bool is_final) {
+        const auto & lw   = enc_layers[l];
+        auto &       st_l = stream.layers[l];
+        const int    D    = static_cast<int>(cfg.enc_d_model);
+        const int    H    = static_cast<int>(cfg.enc_n_heads);
+        const int    Hd   = static_cast<int>(cfg.enc_head_dim);
+        const int    left_w  = (l < cfg.sliding_windows.size()) ? cfg.sliding_windows[l].first : 16;
+        const int    right_w = (l < cfg.sliding_windows.size()) ? cfg.sliding_windows[l].second : 0;
+        const int    need_look = std::max(0, right_w - 1);
+        const int    max_prev  = std::max(0, left_w - 1);
+
+        // Prepend any buffered lookahead frames from previous chunk
+        std::vector<float> inp;
+        const int total_in = st_l.look_n + cur_n;
+        if (total_in == 0) { cur.clear(); cur_n = 0; return; }
+        inp.resize(static_cast<size_t>(total_in) * D);
+        if (st_l.look_n > 0) {
+            std::memcpy(inp.data(), st_l.lookahead.data(), static_cast<size_t>(st_l.look_n) * D * sizeof(float));
+        }
+        if (cur_n > 0) {
+            std::memcpy(inp.data() + static_cast<size_t>(st_l.look_n) * D, cur.data(), static_cast<size_t>(cur_n) * D * sizeof(float));
+        }
+
+        const int emit_n = is_final ? total_in : std::max(0, total_in - need_look);
+        const int keep_look = total_in - emit_n;
+        st_l.lookahead.resize(static_cast<size_t>(keep_look) * D);
+        if (keep_look > 0) {
+            std::memcpy(st_l.lookahead.data(), inp.data() + static_cast<size_t>(emit_n) * D,
+                        static_cast<size_t>(keep_look) * D * sizeof(float));
+        }
+        st_l.look_n = keep_look;
+
+        if (emit_n == 0) {
+            cur.clear();
+            cur_n = 0;
+            return;
+        }
+
+        const int prev_n  = st_l.prev_n;
+        const int k_total = prev_n + total_in;
+        const int64_t q_pad = GGML_PAD(emit_n, 64);
+
+        const size_t max_nodes = 256;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+
+        ggml_tensor * t_in   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, total_in);
+        ggml_tensor * t_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, k_total, q_pad, 1, 1);
+        ggml_set_input(t_in);
+        ggml_set_input(t_mask);
+
+        ggml_tensor * t_prev_k = nullptr;
+        ggml_tensor * t_prev_v = nullptr;
+        if (prev_n > 0) {
+            t_prev_k = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, prev_n, H);
+            t_prev_v = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, prev_n, H);
+            ggml_set_input(t_prev_k);
+            ggml_set_input(t_prev_v);
+        }
+
+        ggml_tensor * xn = ggml_mul(ctx, ggml_norm(ctx, t_in, 1e-5f), lw.norm_attn); // [D, total_in]
+        ggml_tensor * k_new = ggml_cpy(ctx,
+            ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), Hd, H, total_in), 0, 2, 1, 3),
+            ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, total_in, H));
+        ggml_tensor * v_new = ggml_cpy(ctx,
+            ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), Hd, H, total_in), 0, 2, 1, 3),
+            ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, total_in, H));
+
+        ggml_tensor * k_all = (prev_n > 0) ? ggml_concat(ctx, t_prev_k, k_new, 1) : k_new; // [Hd, k_total, H]
+        ggml_tensor * v_all = (prev_n > 0) ? ggml_concat(ctx, t_prev_v, v_new, 1) : v_new;
+
+        // Slice emitted prefix [0..emit_n) for Q and residual
+        ggml_tensor * xn_q  = (emit_n == total_in) ? xn : ggml_view_2d(ctx, xn, D, emit_n, xn->nb[1], 0);
+        ggml_tensor * h_res = (emit_n == total_in) ? t_in : ggml_view_2d(ctx, t_in, D, emit_n, t_in->nb[1], 0);
+
+        ggml_tensor * q = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.q, xn_q), Hd, H, emit_n), 0, 2, 1, 3);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(Hd));
+        ggml_tensor * ao = ggml_flash_attn_ext(ctx, q, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
+        ao = ggml_reshape_2d(ctx, ao, Hd * H, emit_n);
+        ggml_tensor * h = ggml_add(ctx, h_res, ggml_mul_mat(ctx, lw.out, ao));
+
+        ggml_tensor * fn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_ffn);
+        ggml_tensor * ff = ggml_add(ctx, ggml_mul_mat(ctx, lw.fc1_w, fn), ggml_reshape_2d(ctx, lw.fc1_b, cfg.enc_ffn_dim, 1));
+        ff = ggml_gelu_erf(ctx, ff);
+        ff = ggml_add(ctx, ggml_mul_mat(ctx, lw.fc2_w, ff), ggml_reshape_2d(ctx, lw.fc2_b, D, 1));
+        h  = ggml_add(ctx, h, ff);
+
+        // Extract updated left KV history: last min(max_prev, prev_n + emit_n) frames of k_all[:, 0..prev_n+emit_n, :]
+        const int new_prev = std::min(max_prev, prev_n + emit_n);
+        const int kv_start = (prev_n + emit_n) - new_prev;
+        ggml_tensor * next_k = nullptr;
+        ggml_tensor * next_v = nullptr;
+        if (!is_final && new_prev > 0) {
+            next_k = ggml_cont(ctx, ggml_view_3d(ctx, k_all, Hd, new_prev, H,
+                                                 k_all->nb[1], k_all->nb[2],
+                                                 static_cast<size_t>(kv_start) * k_all->nb[1]));
+            next_v = ggml_cont(ctx, ggml_view_3d(ctx, v_all, Hd, new_prev, H,
+                                                 v_all->nb[1], v_all->nb[2],
+                                                 static_cast<size_t>(kv_start) * v_all->nb[1]));
+            ggml_set_output(next_k);
+            ggml_set_output(next_v);
+        }
+        ggml_set_output(h);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        ggml_build_forward_expand(gf, h);
+        if (next_k) {
+            ggml_build_forward_expand(gf, next_k);
+            ggml_build_forward_expand(gf, next_v);
+        }
+
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: streaming enc layer gallocr failed");
+        }
+
+        auto mask = build_streaming_window_mask(emit_n, prev_n, k_total, left_w, right_w);
+        ggml_backend_tensor_set(t_in, inp.data(), 0, inp.size() * sizeof(float));
+        ggml_backend_tensor_set(t_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+        if (prev_n > 0) {
+            ggml_backend_tensor_set(t_prev_k, st_l.kv_k.data(), 0, st_l.kv_k.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(t_prev_v, st_l.kv_v.data(), 0, st_l.kv_v.size() * sizeof(ggml_fp16_t));
+        }
+
+        const ggml_status st = ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+        if (st != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: streaming enc layer compute failed");
+        }
+
+        if (next_k) {
+            st_l.kv_k.resize(static_cast<size_t>(Hd) * new_prev * H);
+            st_l.kv_v.resize(static_cast<size_t>(Hd) * new_prev * H);
+            ggml_backend_tensor_get(next_k, st_l.kv_k.data(), 0, st_l.kv_k.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_get(next_v, st_l.kv_v.data(), 0, st_l.kv_v.size() * sizeof(ggml_fp16_t));
+            st_l.prev_n = new_prev;
+        }
+        cur.resize(static_cast<size_t>(emit_n) * D);
+        ggml_backend_tensor_get(h, cur.data(), 0, cur.size() * sizeof(float));
+        cur_n = emit_n;
+        ggml_free(ctx);
+    }
+
+    // Apply final_norm + adapter (pos_emb + proj) to newly emitted encoder frames [emit_n, 768] -> append [emit_n, 640]
+    void run_adapter_chunk(const std::vector<float> & enc_h, int n_frames) {
+        if (n_frames <= 0) return;
+        const size_t max_nodes = 128;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+
+        ggml_tensor * t_h   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.enc_d_model, n_frames);
+        ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_frames);
+        ggml_set_input(t_h);
+        ggml_set_input(t_pos);
+
+        ggml_tensor * h = ggml_mul(ctx, ggml_norm(ctx, t_h, 1e-5f), enc_final_norm);
+        ggml_tensor * p = ggml_get_rows(ctx, adapter_pos_emb, t_pos);
+        ggml_tensor * o = ggml_mul_mat(ctx, adapter_proj, ggml_add(ctx, h, p)); // [640, n_frames]
+        ggml_set_output(o);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        ggml_build_forward_expand(gf, o);
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: adapter chunk gallocr failed");
+        }
+        std::vector<int32_t> pos(static_cast<size_t>(n_frames));
+        std::iota(pos.begin(), pos.end(), stream.total_t2);
+        ggml_backend_tensor_set(t_h, enc_h.data(), 0, enc_h.size() * sizeof(float));
+        ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+        const ggml_status st = ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+        if (st != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: adapter chunk compute failed");
+        }
+        const size_t base = stream.enc_accum.size();
+        stream.enc_accum.resize(base + static_cast<size_t>(n_frames) * cfg.dec_d_model);
+        ggml_backend_tensor_get(o, stream.enc_accum.data() + base, 0,
+                                static_cast<size_t>(n_frames) * cfg.dec_d_model * sizeof(float));
+        stream.total_t2 += n_frames;
+        ggml_free(ctx);
+    }
+
+    // Project accumulated adapter output [640, T2_total] into decoder cross-attention K/V caches (single GPU graph!)
+    void build_cross_kv_from_accum() {
+        const int T2 = stream.total_t2;
+        if (T2 <= 0) return;
+        alloc_cross_cache(T2);
+
+        const size_t max_nodes = 512;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+
+        ggml_tensor * t_h = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.dec_d_model, T2);
+        ggml_set_input(t_h);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
+            const auto & dlw = dec_layers[l];
+            ggml_tensor * kc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, t_h), cfg.dec_head_dim, cfg.dec_n_heads, T2), 0, 2, 1, 3);
+            ggml_tensor * vc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, t_h), cfg.dec_head_dim, cfg.dec_n_heads, T2), 0, 2, 1, 3);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, kc, k_cross[l]));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, vc, v_cross[l]));
+        }
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: cross KV gallocr failed");
+        }
+        ggml_backend_tensor_set(t_h, stream.enc_accum.data(), 0, stream.enc_accum.size() * sizeof(float));
+        const ggml_status st = ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+        ggml_free(ctx);
+        if (st != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("MoonshineSttModel: cross KV compute failed");
+        }
+    }
+
+    int process_stream_chunk(std::span<const float> audio_chunk, bool is_final) {
+        int cur_n = 0;
+        std::vector<float> cur;
+        if (!audio_chunk.empty()) {
+            cur = embed_chunk_streaming(audio_chunk, cur_n);
+        }
+        for (uint32_t l = 0; l < cfg.enc_n_layers; ++l) {
+            run_enc_layer_streaming(l, cur, cur_n, is_final);
+        }
+        if (cur_n > 0) {
+            run_adapter_chunk(cur, cur_n);
+        }
+        return cur_n;
     }
 
     int encode_audio(std::span<const float> audio_16k) {
@@ -355,15 +744,15 @@ struct MoonshineSttModel::Impl {
         return T2;
     }
 
-    int32_t decode_step(int32_t token_id, int pos, std::vector<float> & logits_buf) {
+    int32_t decode_step(int32_t token_id, int pos) {
         const int kv_len     = pos + 1;
         const int rotary_dim = static_cast<int>(cfg.dec_head_dim * cfg.partial_rotary_factor);
         const float scale    = 1.0f / std::sqrt(static_cast<float>(cfg.dec_head_dim));
 
         const size_t max_nodes = 2048;
         const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
-        std::vector<uint8_t> ctx_buf(ctx_size);
-        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+        if (dec_ctx_buf.size() < ctx_size) dec_ctx_buf.resize(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, dec_ctx_buf.data(), true});
 
         ggml_tensor * t_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
         ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
@@ -414,8 +803,9 @@ struct MoonshineSttModel::Impl {
 
         h = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), dec_final_norm);
         ggml_tensor * logits = ggml_mul_mat(ctx, dec_lm_head, h); // [32768, 1]
-        ggml_set_output(logits);
-        ggml_build_forward_expand(gf, logits);
+        ggml_tensor * best_t = ggml_argmax(ctx, logits);         // [1] I32 on GPU (4-byte readback vs 128 KB!)
+        ggml_set_output(best_t);
+        ggml_build_forward_expand(gf, best_t);
 
         if (!ggml_gallocr_alloc_graph(allocr, gf)) {
             ggml_free(ctx);
@@ -432,18 +822,9 @@ struct MoonshineSttModel::Impl {
             throw std::runtime_error("MoonshineSttModel: decoder graph_compute failed");
         }
 
-        logits_buf.resize(cfg.vocab_size);
-        ggml_backend_tensor_get(logits, logits_buf.data(), 0, logits_buf.size() * sizeof(float));
-        ggml_free(ctx);
-
         int32_t best_id = 0;
-        float   best_v  = logits_buf[0];
-        for (uint32_t i = 1; i < cfg.vocab_size; ++i) {
-            if (logits_buf[i] > best_v) {
-                best_v  = logits_buf[i];
-                best_id = static_cast<int32_t>(i);
-            }
-        }
+        ggml_backend_tensor_get(best_t, &best_id, 0, sizeof(int32_t));
+        ggml_free(ctx);
         return best_id;
     }
 };
@@ -739,10 +1120,9 @@ MoonshineResult MoonshineSttModel::transcribe(std::span<const float> audio, uint
     impl_->alloc_self_cache(max_tokens + 2);
 
     const auto td0 = std::chrono::steady_clock::now();
-    std::vector<float> logits_buf;
     int32_t cur_tok = impl_->cfg.bos_id;
     for (int pos = 0; pos < max_tokens; ++pos) {
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos, logits_buf);
+        const int32_t next_tok = impl_->decode_step(cur_tok, pos);
         if (next_tok == impl_->cfg.eos_id) break;
         res.tokens.push_back(next_tok);
         cur_tok = next_tok;
@@ -753,6 +1133,96 @@ MoonshineResult MoonshineSttModel::transcribe(std::span<const float> audio, uint
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();
     return res;
+}
+
+void MoonshineSttModel::stream_reset() {
+    if (!is_loaded()) return;
+    impl_->stream_reset_state();
+}
+
+int MoonshineSttModel::stream_push(std::span<const float> audio_16k) {
+    if (!is_loaded() || audio_16k.empty()) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    impl_->stream.pcm_pending.insert(impl_->stream.pcm_pending.end(), audio_16k.begin(), audio_16k.end());
+    impl_->stream.total_pcm += audio_16k.size();
+
+    // Emit incremental chunks of >= 32 T2 frames (32 * 320 = 10,240 samples = 640 ms)
+    // Always aligned to 4 * frame_len = 320 samples so causal strided convs are bit-exact!
+    const size_t step_unit  = static_cast<size_t>(impl_->cfg.frame_len) * 4u;
+    const size_t chunk_min  = step_unit * 32u;
+    int emitted = 0;
+    if (impl_->stream.pcm_pending.size() >= chunk_min) {
+        const size_t n_take = (impl_->stream.pcm_pending.size() / step_unit) * step_unit;
+        emitted = impl_->process_stream_chunk(
+            std::span<const float>(impl_->stream.pcm_pending.data(), n_take), false);
+        impl_->stream.pcm_pending.erase(
+            impl_->stream.pcm_pending.begin(),
+            impl_->stream.pcm_pending.begin() + static_cast<ptrdiff_t>(n_take));
+    }
+    impl_->stream.push_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return emitted;
+}
+
+MoonshineResult MoonshineSttModel::stream_finish(int max_tokens) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!is_loaded()) throw std::runtime_error("MoonshineSttModel::stream_finish called before load()");
+
+    MoonshineResult res;
+    res.audio_s = static_cast<double>(impl_->stream.total_pcm) / static_cast<double>(impl_->cfg.sample_rate);
+    if (impl_->stream.total_pcm < impl_->cfg.frame_len * 4) return res;
+
+    // Encode remaining tail (exact frame_len multiple matching offline T0 = total_pcm / frame_len)
+    const size_t flen = impl_->cfg.frame_len;
+    const size_t rem_use = (impl_->stream.pcm_pending.size() / flen) * flen;
+    const auto te0 = std::chrono::steady_clock::now();
+    (void) impl_->process_stream_chunk(
+        std::span<const float>(impl_->stream.pcm_pending.data(), rem_use), true);
+    impl_->stream.pcm_pending.clear();
+    impl_->build_cross_kv_from_accum();
+    const auto te1 = std::chrono::steady_clock::now();
+    res.encode_ms  = std::chrono::duration<double, std::milli>(te1 - te0).count();
+    res.enc_frames = impl_->stream.total_t2;
+    if (res.enc_frames <= 0) return res;
+
+    if (max_tokens <= 0) {
+        max_tokens = std::clamp(static_cast<int>(std::ceil(res.audio_s * 10.0)) + 16, 32, 512);
+    }
+    impl_->alloc_self_cache(max_tokens + 2);
+
+    const auto td0 = std::chrono::steady_clock::now();
+    int32_t cur_tok = impl_->cfg.bos_id;
+    for (int pos = 0; pos < max_tokens; ++pos) {
+        const int32_t next_tok = impl_->decode_step(cur_tok, pos);
+        if (next_tok == impl_->cfg.eos_id) break;
+        res.tokens.push_back(next_tok);
+        cur_tok = next_tok;
+    }
+    const auto td1 = std::chrono::steady_clock::now();
+
+    res.text      = decode_tokens(res.tokens);
+    res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();
+    return res;
+}
+
+// Build F16 streaming sliding-window mask [K_total, GGML_PAD(Q_len, 64)]
+// where query q corresponds to index (prev_len + q) within keys [0 .. prev_len + K_new - 1].
+std::vector<ggml_fp16_t> build_streaming_window_mask(int Q_len, int prev_len, int K_total, int left_w, int right_w) {
+    const int64_t Q_pad = GGML_PAD(Q_len, 64);
+    std::vector<float> row_f32(static_cast<size_t>(K_total));
+    std::vector<ggml_fp16_t> out(static_cast<size_t>(K_total) * static_cast<size_t>(Q_pad));
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+
+    for (int64_t q = 0; q < Q_pad; ++q) {
+        const int qi = prev_len + ((q < Q_len) ? static_cast<int>(q) : (Q_len - 1));
+        for (int k = 0; k < K_total; ++k) {
+            const int dist = qi - k;
+            const bool allow = (dist >= 0 && dist < left_w) || (dist < 0 && -dist < right_w);
+            row_f32[static_cast<size_t>(k)] = allow ? 0.0f : neg_inf;
+        }
+        ggml_fp32_to_fp16_row(row_f32.data(), out.data() + static_cast<size_t>(q) * K_total, K_total);
+    }
+    return out;
 }
 
 } // namespace llama_voice

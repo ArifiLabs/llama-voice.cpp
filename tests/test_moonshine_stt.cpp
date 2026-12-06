@@ -131,10 +131,15 @@ int main(int argc, char ** argv) {
         llama_voice::dsp::VoiceActivityDetector vad;
         auto segs = vad.detect_segments(audio_16k);
 
-        // Warmup once on first clip if Vulkan
+        // Warmup once on first clip if Vulkan (both offline & streaming shader paths)
         static bool warmed = false;
         if (!warmed) {
             (void) stt.transcribe(audio_16k, 16000);
+            stt.stream_reset();
+            for (size_t off = 0; off < std::min<size_t>(audio_16k.size(), 24000); off += 320) {
+                (void) stt.stream_push(std::span<const float>(audio_16k.data() + off, std::min<size_t>(320, audio_16k.size() - off)));
+            }
+            (void) stt.stream_finish();
             warmed = true;
         }
 
@@ -163,6 +168,28 @@ int main(int argc, char ** argv) {
         }
         if (segs.empty()) {
             std::fprintf(stderr, "FAIL: VAD detected 0 speech segments on %s\n", tc.wav);
+            all_ok = false;
+        }
+
+        // Verify incremental streaming encoder (20 ms chunks) matches offline transcript identically!
+        stt.stream_reset();
+        for (size_t off = 0; off < audio_16k.size(); off += 320) {
+            const size_t n = std::min<size_t>(320, audio_16k.size() - off);
+            (void) stt.stream_push(std::span<const float>(audio_16k.data() + off, n));
+        }
+        auto sres = stt.stream_finish();
+        const bool stream_exact = (norm_words(sres.text) == norm_words(res.text));
+        std::printf(
+            "[%s] %-32s STREAM tail_enc=%5.1fms dec=%5.1fms | EOS->TEXT=%6.1fms (frames=%d vs %d)\n",
+            stream_exact ? "PASS" : "FAIL",
+            tc.wav,
+            sres.encode_ms,
+            sres.decode_ms,
+            sres.total_ms,
+            sres.enc_frames,
+            res.enc_frames);
+        if (!stream_exact) {
+            std::printf("  stream got:  %s\n  offline got: %s\n", sres.text.c_str(), res.text.c_str());
             all_ok = false;
         }
     }
