@@ -1,5 +1,6 @@
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/higgs_encoder.hpp"
+#include "llama_voice/silero_vad.hpp"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -15,10 +16,15 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -137,7 +143,7 @@ struct SpeakerIdModel::Impl {
     std::vector<BasicBlockW> stages[4]; // (3, 4, 6, 3)
     ggml_tensor * head_w = nullptr, * head_b = nullptr;
 
-    std::vector<std::pair<std::string, std::vector<float>>> gallery;
+    std::vector<SpeakerProfile> gallery;
 
     ~Impl() { reset(); }
 
@@ -559,17 +565,93 @@ float SpeakerIdModel::cosine_similarity(std::span<const float> a, std::span<cons
     return (na > 1e-12 && nb > 1e-12) ? static_cast<float>(dot / std::sqrt(na * nb)) : 0.0f;
 }
 
+namespace {
+
+void recompute_profile_stats(SpeakerProfile & p) {
+    if (p.exemplars.empty()) return;
+    const size_t dim = p.exemplars[0].size();
+    std::vector<float> sum(dim, 0.0f);
+    for (const auto & ex : p.exemplars) {
+        if (ex.size() != dim) continue;
+        for (size_t i = 0; i < dim; ++i) sum[i] += ex[i];
+    }
+    p.centroid = l2_normalize(sum);
+    if (p.exemplars.size() == 1) {
+        p.mean_intra_cos = 1.0f;
+        p.min_intra_cos  = 1.0f;
+        p.threshold      = 0.42f;
+        return;
+    }
+    double acc = 0.0;
+    float mn = 1.0f;
+    for (const auto & ex : p.exemplars) {
+        const float c = SpeakerIdModel::cosine_similarity(ex, p.centroid);
+        acc += c;
+        mn = std::min(mn, c);
+    }
+    p.mean_intra_cos = static_cast<float>(acc / static_cast<double>(p.exemplars.size()));
+    p.min_intra_cos  = mn;
+    p.threshold      = std::clamp(p.min_intra_cos * 0.68f, 0.38f, 0.56f);
+}
+
+std::string sanitize_profile_filename(const std::string & name) {
+    std::string out;
+    for (unsigned char c : name) {
+        if (std::isalnum(c) || c == '-' || c == '_') out.push_back(static_cast<char>(std::tolower(c)));
+        else if (c == ' ') out.push_back('_');
+    }
+    return out.empty() ? "speaker" : out;
+}
+
+} // namespace
+
 void SpeakerIdModel::enroll(const std::string & name, std::span<const float> embedding) {
-    if (!impl_ || name.empty() || embedding.empty()) return;
+    (void) enroll_sample(name, embedding, nullptr, -1.0f, false);
+}
+
+bool SpeakerIdModel::enroll_sample(
+    const std::string &    name,
+    std::span<const float> embedding,
+    float *                out_consistency,
+    float                  reject_outlier_below,
+    bool                   reset_existing) {
+    if (!impl_ || name.empty() || embedding.empty()) return false;
     auto norm = l2_normalize(embedding);
-    for (auto & [k, v] : impl_->gallery) {
-        if (k == name && v.size() == norm.size()) {
-            for (size_t i = 0; i < v.size(); ++i) v[i] += norm[i];
-            v = l2_normalize(v);
-            return;
+    if (reset_existing) {
+        remove_speaker(name);
+    }
+    for (auto & p : impl_->gallery) {
+        if (p.name == name) {
+            const float c = cosine_similarity(norm, p.centroid);
+            if (out_consistency) *out_consistency = c;
+            if (reject_outlier_below > 0.0f && p.exemplars.size() >= 1 && c < reject_outlier_below) {
+                return false;
+            }
+            if (p.exemplars.size() >= 12) {
+                p.exemplars.erase(p.exemplars.begin());
+            }
+            p.exemplars.push_back(std::move(norm));
+            recompute_profile_stats(p);
+            return true;
         }
     }
-    impl_->gallery.emplace_back(name, std::move(norm));
+    SpeakerProfile prof;
+    prof.name = name;
+    prof.exemplars.push_back(std::move(norm));
+    recompute_profile_stats(prof);
+    impl_->gallery.push_back(std::move(prof));
+    if (out_consistency) *out_consistency = 1.0f;
+    return true;
+}
+
+bool SpeakerIdModel::remove_speaker(const std::string & name) {
+    if (!impl_) return false;
+    const size_t before = impl_->gallery.size();
+    impl_->gallery.erase(
+        std::remove_if(impl_->gallery.begin(), impl_->gallery.end(),
+                       [&](const SpeakerProfile & p) { return p.name == name; }),
+        impl_->gallery.end());
+    return impl_->gallery.size() != before;
 }
 
 void SpeakerIdModel::clear_gallery() {
@@ -580,20 +662,232 @@ size_t SpeakerIdModel::gallery_size() const noexcept {
     return impl_ ? impl_->gallery.size() : 0;
 }
 
-SpeakerMatch SpeakerIdModel::identify(std::span<const float> embedding, float min_score) const {
+const std::vector<SpeakerProfile> & SpeakerIdModel::profiles() const noexcept {
+    static const std::vector<SpeakerProfile> kEmpty;
+    return impl_ ? impl_->gallery : kEmpty;
+}
+
+SpeakerMatch SpeakerIdModel::identify(std::span<const float> embedding, float min_score, float min_margin) const {
     SpeakerMatch best;
-    if (!impl_ || embedding.empty()) return best;
-    for (const auto & [name, ref] : impl_->gallery) {
-        const float s = cosine_similarity(embedding, ref);
+    if (!impl_ || embedding.empty() || impl_->gallery.empty()) return best;
+
+    float best_thresh = min_score;
+    for (const auto & p : impl_->gallery) {
+        const float c_sim = cosine_similarity(embedding, p.centroid);
+        float max_ex = c_sim;
+        for (const auto & ex : p.exemplars) {
+            max_ex = std::max(max_ex, cosine_similarity(embedding, ex));
+        }
+        const float s = 0.65f * c_sim + 0.35f * max_ex;
         if (s > best.score) {
-            best.score = s;
-            best.name  = name;
+            best.runner_up       = best.name;
+            best.runner_up_score = best.score;
+            best.score           = s;
+            best.name            = p.name;
+            best_thresh          = std::max(min_score, (p.exemplars.size() >= 3) ? p.threshold : min_score);
+        } else if (s > best.runner_up_score) {
+            best.runner_up       = p.name;
+            best.runner_up_score = s;
         }
     }
-    if (best.score < min_score) {
+    best.margin = (best.runner_up_score > -0.5f) ? (best.score - best.runner_up_score) : 1.0f;
+    if (best.score < best_thresh || (impl_->gallery.size() >= 2 && best.margin < min_margin)) {
         best.name = "unknown";
     }
     return best;
+}
+
+bool SpeakerIdModel::save_gallery_dir(const std::string & dir_path, std::string * err) const {
+    if (!impl_ || dir_path.empty()) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::create_directories(dir_path, ec);
+    if (ec) {
+        if (err) *err = "Failed to create speaker dir: " + ec.message();
+        return false;
+    }
+    for (const auto & p : impl_->gallery) {
+        const fs::path fpath = fs::path(dir_path) / (sanitize_profile_filename(p.name) + ".speaker");
+        std::ofstream ofs(fpath);
+        if (!ofs) {
+            if (err) *err = "Failed to write speaker profile: " + fpath.string();
+            return false;
+        }
+        ofs << std::setprecision(7);
+        ofs << "{\n  \"format\": \"llama-voice-speaker-v1\",\n";
+        ofs << "  \"name\": \"" << p.name << "\",\n";
+        ofs << "  \"mean_intra_cos\": " << p.mean_intra_cos << ",\n";
+        ofs << "  \"min_intra_cos\": " << p.min_intra_cos << ",\n";
+        ofs << "  \"threshold\": " << p.threshold << ",\n";
+        ofs << "  \"exemplars\": [\n";
+        for (size_t e = 0; e < p.exemplars.size(); ++e) {
+            ofs << "    [";
+            for (size_t i = 0; i < p.exemplars[e].size(); ++i) {
+                if (i) ofs << ",";
+                ofs << p.exemplars[e][i];
+            }
+            ofs << "]" << (e + 1 < p.exemplars.size() ? "," : "") << "\n";
+        }
+        ofs << "  ]\n}\n";
+    }
+    return true;
+}
+
+int SpeakerIdModel::load_gallery_dir(const std::string & dir_path, std::string * err) {
+    if (!impl_ || dir_path.empty()) return 0;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(dir_path, ec) || !fs::is_directory(dir_path, ec)) return 0;
+    int loaded_count = 0;
+    for (const auto & entry : fs::directory_iterator(dir_path, ec)) {
+        if (!entry.is_regular_file() || entry.path().extension() != ".speaker") continue;
+        std::ifstream ifs(entry.path());
+        if (!ifs) continue;
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        const std::string txt = ss.str();
+
+        std::string name;
+        const size_t npos = txt.find("\"name\"");
+        if (npos != std::string::npos) {
+            const size_t q1 = txt.find('"', txt.find(':', npos) + 1);
+            const size_t q2 = (q1 != std::string::npos) ? txt.find('"', q1 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 != std::string::npos) name = txt.substr(q1 + 1, q2 - q1 - 1);
+        }
+        const size_t epos = txt.find("\"exemplars\"");
+        if (name.empty() || epos == std::string::npos) continue;
+
+        SpeakerProfile prof;
+        prof.name = name;
+        size_t pos = txt.find('[', epos);
+        if (pos == std::string::npos) continue;
+        ++pos;
+        while (pos < txt.size()) {
+            const size_t lb = txt.find('[', pos);
+            if (lb == std::string::npos) break;
+            const size_t rb = txt.find(']', lb + 1);
+            if (rb == std::string::npos) break;
+            std::vector<float> vec;
+            vec.reserve(256);
+            std::istringstream vs(txt.substr(lb + 1, rb - lb - 1));
+            std::string tok;
+            while (std::getline(vs, tok, ',')) {
+                if (!tok.empty()) vec.push_back(std::strtof(tok.c_str(), nullptr));
+            }
+            if (vec.size() >= 64) prof.exemplars.push_back(l2_normalize(vec));
+            pos = rb + 1;
+        }
+        if (!prof.exemplars.empty()) {
+            recompute_profile_stats(prof);
+            remove_speaker(prof.name);
+            impl_->gallery.push_back(std::move(prof));
+            ++loaded_count;
+        }
+    }
+    (void) err;
+    return loaded_count;
+}
+
+SpeakerSampleQuality SpeakerIdModel::prepare_speech_clip(
+    std::span<const float> audio,
+    uint32_t               sample_rate,
+    const SileroVadModel * vad,
+    float                  vad_thresh,
+    double                 min_speech_s) {
+    SpeakerSampleQuality q;
+    if (audio.empty() || sample_rate == 0) {
+        q.tip = "No audio received — please check your microphone.";
+        return q;
+    }
+
+    std::vector<float> wav16;
+    std::span<const float> src = audio;
+    if (sample_rate != 16000) {
+        wav16 = HiggsCodecEncoder::resample_sinc(audio, static_cast<int>(sample_rate), 16000, false);
+        src   = wav16;
+    }
+    q.raw_s = static_cast<double>(src.size()) / 16000.0;
+
+    double e_sum = 0.0;
+    size_t clipped = 0;
+    for (float v : src) {
+        e_sum += static_cast<double>(v) * v;
+        if (std::fabs(v) >= 0.985f) ++clipped;
+    }
+    const double rms = std::sqrt(e_sum / std::max<size_t>(1, src.size()));
+    q.rms_dbfs     = (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -96.0f;
+    q.clipping_pct = 100.0f * static_cast<float>(clipped) / static_cast<float>(std::max<size_t>(1, src.size()));
+
+    constexpr size_t kChunk = 512;
+    const size_t n_chunks = src.size() / kChunk;
+    std::vector<bool> keep(n_chunks, false);
+    if (vad && vad->is_loaded() && n_chunks > 0) {
+        auto vst = vad->make_state();
+        for (size_t i = 0; i < n_chunks; ++i) {
+            const float p = vad->process_chunk(src.subspan(i * kChunk, kChunk), vst);
+            if (p >= vad_thresh) keep[i] = true;
+        }
+    } else {
+        const float energy_thr = std::max(0.008f, static_cast<float>(rms) * 0.35f);
+        for (size_t i = 0; i < n_chunks; ++i) {
+            double ce = 0.0;
+            for (size_t j = 0; j < kChunk; ++j) {
+                const float v = src[i * kChunk + j];
+                ce += static_cast<double>(v) * v;
+            }
+            if (std::sqrt(ce / kChunk) >= energy_thr) keep[i] = true;
+        }
+    }
+    std::vector<bool> dilated = keep;
+    for (size_t i = 0; i < n_chunks; ++i) {
+        if (!keep[i]) continue;
+        for (int d = -2; d <= 2; ++d) {
+            const int64_t j = static_cast<int64_t>(i) + d;
+            if (j >= 0 && j < static_cast<int64_t>(n_chunks)) dilated[static_cast<size_t>(j)] = true;
+        }
+    }
+    size_t kept_chunks = 0;
+    q.active_16k.reserve(src.size());
+    for (size_t i = 0; i < n_chunks; ++i) {
+        if (dilated[i]) {
+            ++kept_chunks;
+            const auto sp = src.subspan(i * kChunk, kChunk);
+            q.active_16k.insert(q.active_16k.end(), sp.begin(), sp.end());
+        }
+    }
+    q.vad_ratio = (n_chunks > 0) ? static_cast<float>(kept_chunks) / static_cast<float>(n_chunks) : 0.0f;
+    q.speech_s  = static_cast<double>(q.active_16k.size()) / 16000.0;
+
+    if (q.clipping_pct > 2.5f) {
+        q.accepted = false;
+        q.tip      = "Audio is clipping — step back slightly or lower mic gain and try again.";
+        return q;
+    }
+    if (q.rms_dbfs < -44.0f || q.speech_s < min_speech_s) {
+        q.accepted = false;
+        q.tip      = (q.rms_dbfs < -44.0f)
+            ? "Voice too quiet — move closer to the microphone and speak clearly."
+            : "Too short or mostly silence — please read the full phrase clearly.";
+        return q;
+    }
+    q.accepted = true;
+    q.tip      = "Clear capture!";
+    return q;
+}
+
+std::vector<EnrollmentPrompt> SpeakerIdModel::guided_enrollment_prompts() {
+    return {
+        {1, "Wake & Command Tone",     "Normal everyday voice",
+         "Hey Jarvis, turn on the living room lights and check the weather."},
+        {2, "Phonetically Rich",       "Clear conversational pace",
+         "The quick brown fox jumps over the lazy dog near the quiet river."},
+        {3, "Question & Intonation",   "Natural rising question tone",
+         "What time is my first meeting tomorrow, and did I leave the kitchen light on?"},
+        {4, "Calm / Soft Voice",       "Slightly quieter, relaxed evening voice",
+         "Set a timer for fifteen minutes and remind me at eight thirty tonight."},
+        {5, "Room-Distance Natural",   "Slightly louder, as if speaking across the room",
+         "Local voice recognition should work fast, stay completely private, and know who is talking."},
+    };
 }
 
 std::vector<DiarizedSegment> SpeakerIdModel::diarize(

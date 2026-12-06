@@ -27,8 +27,40 @@ struct SpeakerEmbedResult {
 
 struct SpeakerMatch {
     std::string name;
-    float       score = -1.0f;
+    float       score           = -1.0f;
+    float       margin          = 1.0f;  // score - runner_up_score (for impostor rejection)
+    std::string runner_up;
+    float       runner_up_score = -1.0f;
 };
+
+struct SpeakerProfile {
+    std::string                     name;
+    std::vector<float>              centroid;               // L2-normalized 256-dim centroid
+    std::vector<std::vector<float>> exemplars;              // Quality-verified per-prompt embeddings (up to 12)
+    float                           mean_intra_cos = 1.0f;  // Mean cosine similarity across enrollment takes
+    float                           min_intra_cos  = 1.0f;  // Minimum pairwise/centroid cosine across takes
+    float                           threshold      = 0.42f; // Auto-calibrated per-speaker threshold
+};
+
+struct SpeakerSampleQuality {
+    bool               accepted      = false;
+    double             raw_s         = 0.0;
+    double             speech_s      = 0.0;
+    float              rms_dbfs      = -96.0f;
+    float              clipping_pct  = 0.0f;
+    float              vad_ratio     = 0.0f;
+    std::vector<float> active_16k;   // VAD-trimmed 16 kHz mono speech ready for embedding
+    std::string        tip;          // Plain-English coaching message
+};
+
+struct EnrollmentPrompt {
+    int         step;
+    std::string title;
+    std::string style;
+    std::string text;
+};
+
+class SileroVadModel;
 
 struct DiarizedSegment {
     double      start_s = 0.0;
@@ -70,11 +102,40 @@ public:
     // Cosine similarity between two L2-normalized (or raw) embeddings.
     static float cosine_similarity(std::span<const float> a, std::span<const float> b);
 
-    // Enroll a speaker from an embedding or average multiple clips, and identify against enrolled gallery.
+    // Enroll a speaker from an embedding (appends exemplar & updates centroid + consistency stats).
     void enroll(const std::string & name, std::span<const float> embedding);
+
+    // Guided multi-sample enrollment with intra-speaker outlier rejection (rejects noisy/wrong-speaker takes).
+    // Returns true if accepted; sets out_consistency to cosine similarity vs existing profile centroid (1.0 for 1st take).
+    bool enroll_sample(
+        const std::string &    name,
+        std::span<const float> embedding,
+        float *                out_consistency      = nullptr,
+        float                  reject_outlier_below = 0.45f,
+        bool                   reset_existing       = false);
+
+    bool remove_speaker(const std::string & name);
     void clear_gallery();
     size_t gallery_size() const noexcept;
-    SpeakerMatch identify(std::span<const float> embedding, float min_score = 0.35f) const;
+    const std::vector<SpeakerProfile> & profiles() const noexcept;
+
+    // Identify against enrolled gallery using hybrid (0.65 centroid + 0.35 best exemplar) scoring + impostor margin gate.
+    SpeakerMatch identify(std::span<const float> embedding, float min_score = 0.35f, float min_margin = 0.06f) const;
+
+    // Persist/restore portable JSON .speaker profiles in a directory (zero audio stored, ~5 KB/person).
+    bool save_gallery_dir(const std::string & dir_path, std::string * err = nullptr) const;
+    int  load_gallery_dir(const std::string & dir_path, std::string * err = nullptr);
+
+    // VAD-trim silence & check audio capture quality (active duration, loudness, clipping) before enrollment/verification.
+    static SpeakerSampleQuality prepare_speech_clip(
+        std::span<const float> audio,
+        uint32_t               sample_rate,
+        const SileroVadModel * vad          = nullptr,
+        float                  vad_thresh   = 0.45f,
+        double                 min_speech_s = 0.80);
+
+    // Standard 5-prompt guided voice training script (covering commands, phonetics, questions, soft/calm & natural voice).
+    static std::vector<EnrollmentPrompt> guided_enrollment_prompts();
 
     // Diarize timed transcript segments: extracts per-segment embeddings, matches enrolled gallery
     // (if non-empty) or clusters unknown speakers via cosine linkage into "Speaker 1", "Speaker 2", ...

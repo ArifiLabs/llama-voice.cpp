@@ -16,6 +16,8 @@ compile_commands.json
 *.mp3
 *.flac
 *.ogg
+*.speaker
+*.voice
 /models/
 /data/
 /voices/

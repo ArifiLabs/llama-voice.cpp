@@ -343,7 +343,7 @@ int main(int argc, char ** argv) {
             }
             std::fclose(f);
         }
-        auto match = spk.gallery_size() > 0 ? spk.identify(res.embedding, 0.35f) : llama_voice::SpeakerMatch{"unknown", 0.0f};
+        auto match = spk.gallery_size() > 0 ? spk.identify(res.embedding, 0.35f) : llama_voice::SpeakerMatch{"unknown", 0.0f, 0.0f, {}, -1.0f};
         if (json_stats) {
             std::printf("{\"engine\":\"wespeaker-resnet34\",\"backend\":\"%s\",\"emb_dim\":%u,\"audio_s\":%.4f,\"fbank_ms\":%.2f,\"infer_ms\":%.2f,\"total_ms\":%.2f,\"speaker\":\"%s\",\"score\":%.4f,\"peak_rss_mb\":%.1f}\n",
                         spk.backend_name().c_str(), spk.emb_dim(), res.audio_s, res.fbank_ms, res.infer_ms, res.total_ms,

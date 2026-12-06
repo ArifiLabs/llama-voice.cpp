@@ -15,6 +15,7 @@
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/websocket.hpp"
 #include "llama_voice/whisper_stt.hpp"
+#include "llama_voice/silero_vad.hpp"
 #include "llama_voice/speaker_id.hpp"
 
 #include <atomic>
@@ -316,6 +317,7 @@ struct ServerState {
     bool                                            stt_translate  = false;
     llama_voice::OmniAudioEncoder                   omni;
     llama_voice::SpeakerIdModel                     speaker_id;
+    llama_voice::SileroVadModel                     vad;
     llama_voice::VoiceIsolatorModel                 voice_isolator;
     llama_voice::WakeWordEngine                     wake;
     std::unique_ptr<llama_voice::StreamingAudioFilter> audio_filter;
@@ -328,6 +330,10 @@ struct ServerState {
     std::string                        stt_path;
     std::string                        omni_path;
     std::string                        speaker_id_path;
+    std::string                        speaker_dir;
+    bool                               speaker_tag_transcript = false;
+    std::string                        vad_path;
+    float                              vad_threshold = 0.50f;
     std::string                        isolator_path;
     float                              audio_filter_blend = 0.35f;
     std::string                        wake_path;
@@ -342,7 +348,6 @@ struct ServerState {
     void *                             gpu_backend = nullptr;
     std::string                        gpu_backend_name;
     std::vector<llama_voice::KokoroVoiceInfo> kokoro_voices_cache;
-    std::map<std::string, std::vector<float>> speaker_gallery_cache;
     std::map<std::string, VoiceEntry>  voices;
     std::string                        default_voice;
     std::string                        kale_default_voice;
@@ -377,6 +382,8 @@ struct ServerState {
     bool has_stt() const noexcept      { return !stt_path.empty(); }
     bool has_omni() const noexcept     { return !omni_path.empty(); }
     bool has_speaker_id() const noexcept { return !speaker_id_path.empty(); }
+    bool has_enrolled_speakers() const noexcept { return has_speaker_id() && speaker_id.gallery_size() > 0; }
+    bool has_vad() const noexcept        { return !vad_path.empty() && vad.is_loaded(); }
     bool has_isolator() const noexcept { return !isolator_path.empty() && audio_filter_blend > 0.0f; }
     bool has_any_audio_filter() const noexcept { return has_isolator() || audio_filter != nullptr; }
     bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
@@ -588,11 +595,8 @@ struct ServerState {
         sopts_id.cpu_threads    = load_opts.cpu_threads;
         sopts_id.shared_backend = ensure_gpu_backend_locked();
         if (!speaker_id.load(speaker_id_path, sopts_id, err)) return false;
-        for (const auto & kv : speaker_gallery_cache) {
-            speaker_id.enroll(kv.first, kv.second);
-        }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[Server] Lazy-woke SpeakerID (%zu enrolled) in %.0f ms\n", speaker_gallery_cache.size(), ms);
+        std::fprintf(stderr, "[Server] Lazy-woke SpeakerID (%zu enrolled) in %.0f ms\n", speaker_id.gallery_size(), ms);
         return true;
     }
 
@@ -796,15 +800,119 @@ struct ServerState {
         auto res = speaker_id.embed(audio, sample_rate);
         if (!enroll_name.empty()) {
             speaker_id.enroll(enroll_name, res.embedding);
-            speaker_gallery_cache[enroll_name] = res.embedding;
-            out_match = {enroll_name, 1.0f};
+            if (!speaker_dir.empty()) (void) speaker_id.save_gallery_dir(speaker_dir);
+            out_match = {enroll_name, 1.0f, 1.0f, {}, -1.0f};
         } else if (speaker_id.gallery_size() > 0) {
-            out_match = speaker_id.identify(res.embedding, 0.35f);
+            out_match = speaker_id.identify(res.embedding, 0.38f, 0.06f);
         } else {
-            out_match = {"unknown", 0.0f};
+            out_match = {"unknown", 0.0f, 0.0f, {}, -1.0f};
         }
         last_activity_ms.store(now_ms());
         return res;
+    }
+
+    // Guided multi-sample biometric voice enrollment step (VAD quality gate + outlier rejection + persistence).
+    bool enroll_speaker_step_locked(
+        const std::string &                 name,
+        std::span<const float>              audio,
+        uint32_t                            sample_rate,
+        bool                                reset_existing,
+        llama_voice::SpeakerSampleQuality & out_q,
+        float &                             out_consistency,
+        size_t &                            out_samples,
+        double &                            out_infer_ms,
+        std::string &                       out_reason) {
+        out_consistency = 0.0f;
+        out_samples     = 0;
+        out_infer_ms    = 0.0;
+        out_q = llama_voice::SpeakerIdModel::prepare_speech_clip(
+            audio, sample_rate, has_vad() ? &vad : nullptr, vad_threshold, 0.80);
+        if (!out_q.accepted) {
+            out_reason = out_q.tip;
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_speaker_id_loaded_locked(&err)) {
+            out_reason = "Failed to load Speaker ID: " + err;
+            return false;
+        }
+        auto er = speaker_id.embed(out_q.active_16k, 16000);
+        out_infer_ms = er.total_ms;
+        last_activity_ms.store(now_ms());
+        const bool ok = speaker_id.enroll_sample(name, er.embedding, &out_consistency, 0.45f, reset_existing);
+        for (const auto & p : speaker_id.profiles()) {
+            if (p.name == name) { out_samples = p.exemplars.size(); break; }
+        }
+        if (!ok) {
+            out_reason = "Voice sample sounded different from earlier prompts (possible background voice or noise) — please retry this prompt.";
+            return false;
+        }
+        if (!speaker_dir.empty()) {
+            (void) speaker_id.save_gallery_dir(speaker_dir);
+        }
+        out_reason = (out_samples >= 5)
+            ? "Enrollment complete! Try the live verification test."
+            : "Great capture! Move to the next prompt.";
+        return true;
+    }
+
+    bool verify_speaker_locked(
+        std::span<const float>              audio,
+        uint32_t                            sample_rate,
+        llama_voice::SpeakerSampleQuality & out_q,
+        llama_voice::SpeakerMatch &         out_match,
+        double &                            out_infer_ms) {
+        out_infer_ms = 0.0;
+        out_match = {"unknown", 0.0f, 0.0f, {}, -1.0f};
+        out_q = llama_voice::SpeakerIdModel::prepare_speech_clip(
+            audio, sample_rate, has_vad() ? &vad : nullptr, vad_threshold, 0.50);
+        if (out_q.active_16k.empty()) return false;
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_speaker_id_loaded_locked(&err)) return false;
+        auto er = speaker_id.embed(out_q.active_16k, 16000);
+        out_infer_ms = er.total_ms;
+        last_activity_ms.store(now_ms());
+        if (speaker_id.gallery_size() > 0) {
+            out_match = speaker_id.identify(er.embedding, 0.38f, 0.06f);
+        }
+        return out_match.name != "unknown";
+    }
+
+    bool identify_utterance_speaker_locked(
+        std::span<const float>      audio,
+        uint32_t                    sample_rate,
+        llama_voice::SpeakerMatch & out_match) {
+        out_match = {"unknown", 0.0f, 0.0f, {}, -1.0f};
+        if (!has_enrolled_speakers() || audio.empty()) return false;
+        auto q = llama_voice::SpeakerIdModel::prepare_speech_clip(
+            audio, sample_rate, has_vad() ? &vad : nullptr, vad_threshold, 0.45);
+        std::span<const float> clip = !q.active_16k.empty() ? std::span<const float>(q.active_16k) : audio;
+        const uint32_t clip_sr      = !q.active_16k.empty() ? 16000u : sample_rate;
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_speaker_id_loaded_locked(&err)) return false;
+        auto er = speaker_id.embed(clip, clip_sr);
+        last_activity_ms.store(now_ms());
+        out_match = speaker_id.identify(er.embedding, 0.38f, 0.06f);
+        return out_match.name != "unknown";
+    }
+
+    bool remove_speaker_locked(const std::string & name) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        const bool removed = speaker_id.remove_speaker(name);
+        if (removed && !speaker_dir.empty()) {
+            std::string safe;
+            for (unsigned char c : name) {
+                if (std::isalnum(c) || c == '-' || c == '_') safe.push_back(static_cast<char>(std::tolower(c)));
+                else if (c == ' ') safe.push_back('_');
+            }
+            if (safe.empty()) safe = "speaker";
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(speaker_dir) / (safe + ".speaker"), ec);
+        }
+        return removed;
     }
 
     std::vector<llama_voice::DiarizedSegment> diarize_locked(
@@ -1031,9 +1139,10 @@ void handle_realtime_websocket(
     bool stt_streaming = false;
     bool iso_streaming = false;
 
-    // Server-side VAD & full-duplex barge-in state
+    // Server-side VAD & full-duplex barge-in state (Silero VAD v5 neural GGUF if loaded, else RMS)
     bool   server_vad_enabled = false;
     float  vad_threshold      = 0.015f;
+    float  vad_prob_threshold = state.has_vad() ? state.vad_threshold : 0.45f;
     double vad_silence_ms     = 600.0;
     double vad_min_speech_ms  = 200.0;
     bool   vad_auto_respond   = true;
@@ -1041,6 +1150,8 @@ void handle_realtime_websocket(
     double vad_speech_ms      = 0.0;
     double vad_silence_acc_ms = 0.0;
     double vad_total_audio_ms = 0.0;
+    llama_voice::SileroVadModel::State neural_vad_state;
+    std::vector<float>                 vad_pcm16k_buf;
 
     // Multi-turn chat history (for --llm-url Voice-to-Voice bridge)
     std::mutex chat_mu;
@@ -1072,13 +1183,17 @@ void handle_realtime_websocket(
            << ",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\""
            << ",\"input_sample_rate\":" << input_sr << ",\"output_sample_rate\":24000"
            << ",\"turn_detection\":" << (server_vad_enabled
-                ? ("{\"type\":\"server_vad\",\"threshold\":" + std::to_string(vad_threshold) +
+                ? ("{\"type\":\"server_vad\",\"engine\":\"" + std::string(state.has_vad() ? "silero-vad-v5" : "rms") +
+                   "\",\"threshold\":" + std::to_string(state.has_vad() ? vad_prob_threshold : vad_threshold) +
                    ",\"silence_duration_ms\":" + std::to_string(static_cast<int>(vad_silence_ms)) + "}")
                 : std::string("null"))
            << ",\"capabilities\":{\"stt\":" << (state.has_stt() ? "true" : "false")
            << ",\"tts\":" << (state.has_tts() ? "true" : "false")
            << ",\"reverb\":" << (state.has_reverb() ? "true" : "false")
            << ",\"kale\":" << (state.has_kale() ? "true" : "false")
+           << ",\"kokoro\":" << (state.has_kokoro() ? "true" : "false")
+           << ",\"vad\":\"" << (state.has_vad() ? "silero-vad-v5" : "rms") << "\""
+           << ",\"speaker_id\":" << (state.has_enrolled_speakers() ? "true" : "false")
            << ",\"llm_bridge\":" << (state.has_llm() ? "true" : "false")
            << ",\"barge_in\":true,\"server_vad\":true}}";
         return js.str();
@@ -1349,6 +1464,7 @@ void handle_realtime_websocket(
         if (!send_event("input_audio_buffer.committed", "\"item_id\":\"" + item_id + "\"")) return false;
 
         llama_voice::MoonshineResult res;
+        uint32_t spk_sr = static_cast<uint32_t>(input_sr);
         if (iso_streaming) {
             auto denoised = state.iso_stream_finish_locked();
             iso_streaming = false;
@@ -1357,6 +1473,7 @@ void handle_realtime_websocket(
                 for (size_t i = 0; i < denoised.size(); ++i) {
                     input_pcm[i] = static_cast<float>(denoised[i]) / 32768.0f;
                 }
+                spk_sr = 16000;
             }
             if (!input_pcm.empty()) {
                 res = state.transcribe_locked(input_pcm, 16000);
@@ -1367,19 +1484,36 @@ void handle_realtime_websocket(
         } else if (!input_pcm.empty()) {
             res = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
         }
+        llama_voice::SpeakerMatch spk_match{"unknown", 0.0f, 0.0f, {}, -1.0f};
+        bool spk_identified = false;
+        if (state.has_enrolled_speakers() && !input_pcm.empty() && !res.text.empty()) {
+            spk_identified = state.identify_utterance_speaker_locked(input_pcm, spk_sr, spk_match);
+        }
         input_pcm.clear();
-        last_user_text = res.text;
+        if (spk_identified && (state.has_llm() || state.speaker_tag_transcript)) {
+            last_user_text = "[Speaker: " + spk_match.name + "] " + res.text;
+        } else {
+            last_user_text = res.text;
+        }
 
         std::ostringstream fields;
         fields << "\"item_id\":\"" << item_id << "\",\"content_index\":0"
-               << ",\"transcript\":\"" << json_escape(res.text) << "\""
-               << ",\"audio_s\":" << res.audio_s
+               << ",\"transcript\":\"" << json_escape(res.text) << "\"";
+        if (state.has_enrolled_speakers()) {
+            fields << ",\"speaker\":\"" << json_escape(spk_match.name) << "\""
+                   << ",\"speaker_score\":" << spk_match.score
+                   << ",\"speaker_margin\":" << spk_match.margin;
+        }
+        fields << ",\"audio_s\":" << res.audio_s
                << ",\"encode_ms\":" << res.encode_ms
                << ",\"decode_ms\":" << res.decode_ms
                << ",\"total_ms\":" << res.total_ms;
         if (!send_event("conversation.item.input_audio_transcription.completed", fields.str())) return false;
-        std::fprintf(stderr, "[WS] /v1/realtime STT (%s) audio=%.2fs in %.1f ms -> %s\n",
-                     session_id.c_str(), res.audio_s, res.total_ms, res.text.c_str());
+        std::fprintf(stderr, "[WS] /v1/realtime STT (%s%s%s) audio=%.2fs in %.1f ms -> %s\n",
+                     session_id.c_str(),
+                     spk_identified ? " spk=" : "",
+                     spk_identified ? spk_match.name.c_str() : "",
+                     res.audio_s, res.total_ms, res.text.c_str());
         return true;
     };
 
@@ -1433,6 +1567,9 @@ void handle_realtime_websocket(
             }
             if (json_get_number(payload, "threshold", d) && d > 0.0005 && d < 0.99) {
                 vad_threshold = static_cast<float>(d);
+                if (state.has_vad() && d >= 0.05) {
+                    vad_prob_threshold = static_cast<float>(d);
+                }
             }
             if (json_get_number(payload, "silence_duration_ms", d) && d >= 100.0 && d <= 5000.0) {
                 vad_silence_ms = d;
@@ -1482,50 +1619,92 @@ void handle_realtime_websocket(
                 }
 
                 // Real-time server_vad turn detection + automatic barge-in!
+                // Uses native Silero VAD v5 GGUF (32ms neural speech prob) when loaded, else RMS energy fallback.
                 if (server_vad_enabled) {
-                    if (rms >= vad_threshold) {
-                        vad_speech_ms      += chunk_ms;
-                        vad_silence_acc_ms  = 0.0;
-                        if (!vad_in_speech && vad_speech_ms >= 60.0) {
-                            vad_in_speech = true;
-                            if (resp_active.load()) {
-                                join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
-                            }
-                            (void) send_event("input_audio_buffer.speech_started",
-                                              "\"audio_start_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
-                        }
-                    } else if (vad_in_speech) {
-                        vad_silence_acc_ms += chunk_ms;
-                        if (vad_silence_acc_ms >= vad_silence_ms) {
-                            const bool enough = (vad_speech_ms >= vad_min_speech_ms);
-                            vad_in_speech      = false;
-                            vad_speech_ms      = 0.0;
-                            vad_silence_acc_ms = 0.0;
-                            (void) send_event("input_audio_buffer.speech_stopped",
-                                              "\"audio_end_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
-                            if (enough) {
-                                if (!commit_input_audio()) break;
-                                if (vad_auto_respond && !last_user_text.empty() && state.has_tts()) {
-                                    launch_response(state.has_llm() ? std::string{} : last_user_text,
-                                                    sess_voice, sess_model, state.has_llm());
+                    auto handle_vad_step = [&](bool is_speech, double step_ms) -> bool {
+                        if (is_speech) {
+                            vad_speech_ms      += step_ms;
+                            vad_silence_acc_ms  = 0.0;
+                            if (!vad_in_speech && vad_speech_ms >= 60.0) {
+                                vad_in_speech = true;
+                                if (resp_active.load()) {
+                                    join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
                                 }
-                            } else {
-                                input_pcm.clear();
-                                release_stt_stream();
+                                (void) send_event("input_audio_buffer.speech_started",
+                                                  "\"audio_start_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
+                            }
+                        } else if (vad_in_speech) {
+                            vad_silence_acc_ms += step_ms;
+                            if (vad_silence_acc_ms >= vad_silence_ms) {
+                                const bool enough = (vad_speech_ms >= vad_min_speech_ms);
+                                vad_in_speech      = false;
+                                vad_speech_ms      = 0.0;
+                                vad_silence_acc_ms = 0.0;
+                                neural_vad_state.reset();
+                                (void) send_event("input_audio_buffer.speech_stopped",
+                                                  "\"audio_end_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
+                                if (enough) {
+                                    if (!commit_input_audio()) return false;
+                                    if (vad_auto_respond && !last_user_text.empty() && state.has_tts()) {
+                                        launch_response(state.has_llm() ? std::string{} : last_user_text,
+                                                        sess_voice, sess_model, state.has_llm());
+                                    }
+                                } else {
+                                    input_pcm.clear();
+                                    release_stt_stream();
+                                }
+                            }
+                        } else {
+                            // Trim pre-speech idle buffer to at most 400 ms prefix padding
+                            const size_t max_pad = static_cast<size_t>(input_sr) * 2u / 5u;
+                            if (!stt_streaming && !iso_streaming && input_pcm.size() > max_pad) {
+                                input_pcm.erase(input_pcm.begin(), input_pcm.end() - static_cast<ptrdiff_t>(max_pad));
+                            }
+                            vad_speech_ms = 0.0;
+                        }
+                        return true;
+                    };
+
+                    if (state.has_vad()) {
+                        const float * src_p = input_pcm.data() + old_sz;
+                        if (input_sr == 16000) {
+                            vad_pcm16k_buf.insert(vad_pcm16k_buf.end(), src_p, src_p + n_samp);
+                        } else {
+                            const size_t out_n = std::max<size_t>(1, (n_samp * 16000u) / static_cast<size_t>(input_sr));
+                            const size_t base_v = vad_pcm16k_buf.size();
+                            vad_pcm16k_buf.resize(base_v + out_n);
+                            for (size_t i = 0; i < out_n; ++i) {
+                                const double pos = (static_cast<double>(i) * static_cast<double>(input_sr)) / 16000.0;
+                                const size_t i0 = std::min(n_samp - 1, static_cast<size_t>(pos));
+                                const size_t i1 = std::min(n_samp - 1, i0 + 1);
+                                const double fr = pos - static_cast<double>(i0);
+                                vad_pcm16k_buf[base_v + i] = static_cast<float>(src_p[i0] * (1.0 - fr) + src_p[i1] * fr);
                             }
                         }
-                    } else {
-                        // Trim pre-speech idle buffer to at most 400 ms prefix padding
-                        const size_t max_pad = static_cast<size_t>(input_sr) * 2u / 5u;
-                        if (!stt_streaming && !iso_streaming && input_pcm.size() > max_pad) {
-                            input_pcm.erase(input_pcm.begin(), input_pcm.end() - static_cast<ptrdiff_t>(max_pad));
+                        bool ws_ok = true;
+                        size_t off = 0;
+                        while (off + 512u <= vad_pcm16k_buf.size()) {
+                            const float prob = state.vad.process_chunk(
+                                std::span<const float>(vad_pcm16k_buf.data() + off, 512u), neural_vad_state);
+                            off += 512u;
+                            if (!handle_vad_step(prob >= vad_prob_threshold, 32.0)) {
+                                ws_ok = false;
+                                break;
+                            }
                         }
-                        vad_speech_ms = 0.0;
+                        if (off > 0) {
+                            vad_pcm16k_buf.erase(vad_pcm16k_buf.begin(), vad_pcm16k_buf.begin() + static_cast<ptrdiff_t>(off));
+                        }
+                        if (!ws_ok) break;
+                    } else {
+                        if (!handle_vad_step(rms >= vad_threshold, chunk_ms)) break;
                     }
                 }
             }
         } else if (ev_type == "input_audio_buffer.clear") {
             input_pcm.clear();
+            vad_pcm16k_buf.clear();
+            neural_vad_state.reset();
             vad_in_speech = false;
             vad_speech_ms = 0.0;
             vad_silence_acc_ms = 0.0;
@@ -1686,12 +1865,26 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"stt_enabled\":" << (state.has_stt() ? "true" : "false")
            << ",\"omni_enabled\":" << (state.has_omni() ? "true" : "false")
            << ",\"speaker_id_enabled\":" << (state.has_speaker_id() ? "true" : "false")
+           << ",\"vad_enabled\":" << (state.has_vad() ? "true" : "false")
+           << ",\"vad_threshold\":" << state.vad_threshold
            << ",\"wake_enabled\":" << (state.has_wake() ? "true" : "false")
+           << ",\"llm_bridge_enabled\":" << (state.has_llm() ? "true" : "false")
            << ",\"realtime_ws\":true"
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.default_voice)
            << "\",\"peak_rss_mb\":" << max_rss_mb()
-           << ",\"loaded_engines\":[";
+           << ",\"enrolled_speakers\":[";
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            bool sf = true;
+            for (const auto & p : state.speaker_id.profiles()) {
+                if (!sf) js << ",";
+                sf = false;
+                js << "{\"name\":\"" << json_escape(p.name) << "\",\"samples\":" << p.exemplars.size()
+                   << ",\"consistency\":" << p.mean_intra_cos << "}";
+            }
+        }
+        js << "],\"loaded_engines\":[";
         {
             bool lf = true;
             auto add_le = [&](const char * nm) { if (!lf) js << ","; lf = false; js << "\"" << nm << "\""; };
@@ -1704,6 +1897,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.speaker_id.is_loaded()) add_le("speaker_id");
             if (state.omni.is_loaded()) add_le("omni");
             if (state.wake.is_loaded()) add_le("wake");
+            if (state.vad.is_loaded()) add_le("silero_vad");
         }
         js << "],\"voices\":[";
         bool first = true;
@@ -1755,6 +1949,98 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         js << "]}";
         const std::string s = js.str();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    auto url_decode = [](const std::string & in) -> std::string {
+        std::string out;
+        out.reserve(in.size());
+        auto hex = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < in.size(); ++i) {
+            if (in[i] == '+') {
+                out.push_back(' ');
+            } else if (in[i] == '%' && i + 2 < in.size()) {
+                const int h1 = hex(in[i + 1]), h2 = hex(in[i + 2]);
+                if (h1 >= 0 && h2 >= 0) {
+                    out.push_back(static_cast<char>((h1 << 4) | h2));
+                    i += 2;
+                } else {
+                    out.push_back(in[i]);
+                }
+            } else {
+                out.push_back(in[i]);
+            }
+        }
+        return out;
+    };
+    auto get_query_param = [&](const std::string & key) -> std::string {
+        const std::string qk = key + "=";
+        size_t pos = 0;
+        while (pos < query.size()) {
+            size_t amp = query.find('&', pos);
+            if (amp == std::string::npos) amp = query.size();
+            if (amp - pos >= qk.size() && query.compare(pos, qk.size(), qk) == 0) {
+                return url_decode(query.substr(pos + qk.size(), amp - (pos + qk.size())));
+            }
+            pos = amp + 1;
+        }
+        return {};
+    };
+
+    // Guided Voice Enrollment & Speaker Biometric Profile Management API
+    if (method == "GET" && path == "/v1/audio/speakers") {
+        const auto prompts = llama_voice::SpeakerIdModel::guided_enrollment_prompts();
+        std::ostringstream js;
+        js << "{\"speaker_id_enabled\":" << (state.has_speaker_id() ? "true" : "false")
+           << ",\"vad_enabled\":" << (state.has_vad() ? "true" : "false")
+           << ",\"persistent\":" << (!state.speaker_dir.empty() ? "true" : "false")
+           << ",\"prompts\":[";
+        for (size_t i = 0; i < prompts.size(); ++i) {
+            if (i) js << ",";
+            js << "{\"step\":" << prompts[i].step
+               << ",\"title\":\"" << json_escape(prompts[i].title) << "\""
+               << ",\"style\":\"" << json_escape(prompts[i].style) << "\""
+               << ",\"text\":\"" << json_escape(prompts[i].text) << "\"}";
+        }
+        js << "],\"speakers\":[";
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            const auto & profs = state.speaker_id.profiles();
+            for (size_t i = 0; i < profs.size(); ++i) {
+                if (i) js << ",";
+                js << "{\"name\":\"" << json_escape(profs[i].name) << "\""
+                   << ",\"samples\":" << profs[i].exemplars.size()
+                   << ",\"mean_consistency\":" << profs[i].mean_intra_cos
+                   << ",\"min_consistency\":" << profs[i].min_intra_cos
+                   << ",\"threshold\":" << profs[i].threshold << "}";
+            }
+        }
+        js << "]}";
+        const std::string s = js.str();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "DELETE" && path == "/v1/audio/speakers") {
+        const std::string name = get_query_param("name");
+        if (name.empty()) {
+            const std::string e = "{\"error\":{\"message\":\"missing ?name=<speaker> query parameter\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const bool removed = state.remove_speaker_locked(name);
+        const std::string s = "{\"removed\":" + std::string(removed ? "true" : "false") +
+                              ",\"name\":\"" + json_escape(name) + "\"}";
+        send_http_response(fd, removed ? 200 : 404, removed ? "OK" : "Not Found", "application/json", s.data(), s.size());
+        std::fprintf(stderr, "[HTTP] DELETE /v1/audio/speakers name=%s removed=%d\n", name.c_str(), removed ? 1 : 0);
         close_socket(fd);
         return;
     }
@@ -1841,6 +2127,101 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         std::fprintf(stderr, "[HTTP] /v1/audio/embeddings audio=%.2fs -> [%d x %d] in %.1f ms\n",
                      res.audio_s, res.n_tokens, res.proj_dim, res.total_ms);
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/audio/speakers/enroll-step") {
+        if (!state.has_speaker_id()) {
+            const std::string e = "{\"error\":{\"message\":\"Speaker ID model not configured (pass --speaker-id <wespeaker.gguf>)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const std::string name = get_query_param("name");
+        if (name.empty()) {
+            const std::string e = "{\"error\":{\"message\":\"missing ?name=<person> query parameter\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const std::string reset_s = get_query_param("reset");
+        const bool reset_existing = (reset_s == "1" || reset_s == "true");
+        std::vector<float> samples;
+        uint32_t sr = 16000;
+        if (!extract_audio_payload(samples, sr)) {
+            const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        llama_voice::SpeakerSampleQuality q;
+        float consistency = 0.0f;
+        size_t n_samples = 0;
+        double infer_ms = 0.0;
+        std::string tip;
+        const bool accepted = state.enroll_speaker_step_locked(
+            name, samples, sr, reset_existing, q, consistency, n_samples, infer_ms, tip);
+        std::ostringstream js;
+        js << "{\"accepted\":" << (accepted ? "true" : "false")
+           << ",\"name\":\"" << json_escape(name) << "\""
+           << ",\"samples_collected\":" << n_samples
+           << ",\"target_samples\":5"
+           << ",\"complete\":" << (n_samples >= 5 ? "true" : "false")
+           << ",\"consistency\":" << consistency
+           << ",\"raw_s\":" << q.raw_s
+           << ",\"speech_s\":" << q.speech_s
+           << ",\"rms_dbfs\":" << q.rms_dbfs
+           << ",\"clipping_pct\":" << q.clipping_pct
+           << ",\"vad_ratio\":" << q.vad_ratio
+           << ",\"infer_ms\":" << infer_ms
+           << ",\"tip\":\"" << json_escape(tip) << "\"}";
+        const std::string s = js.str();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        std::fprintf(stderr, "[HTTP] /v1/audio/speakers/enroll-step name=%s accepted=%d samples=%zu/5 cos=%.3f speech=%.2fs (%.1f dBFS) in %.1f ms\n",
+                     name.c_str(), accepted ? 1 : 0, n_samples, consistency, q.speech_s, q.rms_dbfs, infer_ms);
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/audio/speakers/verify") {
+        if (!state.has_speaker_id()) {
+            const std::string e = "{\"error\":{\"message\":\"Speaker ID model not configured (pass --speaker-id <wespeaker.gguf>)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> samples;
+        uint32_t sr = 16000;
+        if (!extract_audio_payload(samples, sr)) {
+            const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        llama_voice::SpeakerSampleQuality q;
+        llama_voice::SpeakerMatch match;
+        double infer_ms = 0.0;
+        const bool matched = state.verify_speaker_locked(samples, sr, q, match, infer_ms);
+        std::string tip = matched
+            ? ("Recognized " + match.name + "!")
+            : (q.active_16k.empty() ? q.tip : "Not recognized as an enrolled speaker (below confidence or separation margin).");
+        std::ostringstream js;
+        js << "{\"matched\":" << (matched ? "true" : "false")
+           << ",\"speaker\":\"" << json_escape(match.name) << "\""
+           << ",\"score\":" << match.score
+           << ",\"margin\":" << match.margin
+           << ",\"runner_up\":\"" << json_escape(match.runner_up) << "\""
+           << ",\"runner_up_score\":" << match.runner_up_score
+           << ",\"speech_s\":" << q.speech_s
+           << ",\"rms_dbfs\":" << q.rms_dbfs
+           << ",\"clipping_pct\":" << q.clipping_pct
+           << ",\"infer_ms\":" << infer_ms
+           << ",\"tip\":\"" << json_escape(tip) << "\"}";
+        const std::string s = js.str();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        std::fprintf(stderr, "[HTTP] /v1/audio/speakers/verify -> %s (score=%.3f, margin=%.3f, runner=%s) in %.1f ms\n",
+                     match.name.c_str(), match.score, match.margin, match.runner_up.c_str(), infer_ms);
         close_socket(fd);
         return;
     }
@@ -1938,11 +2319,22 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                               body.find("timestamp_granularities") != std::string::npos);
 
         auto res = state.transcribe_detailed_locked(samples, sr, req_lang, want_ts);
+        llama_voice::SpeakerMatch spk_match{"unknown", 0.0f, 0.0f, {}, -1.0f};
+        bool spk_ok = false;
+        if (!want_diar && state.has_enrolled_speakers() && !res.text.empty()) {
+            spk_ok = state.identify_utterance_speaker_locked(samples, sr, spk_match);
+        }
         const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
-        char xhdr[256];
-        std::snprintf(xhdr, sizeof(xhdr),
-                      "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                      res.total_ms, res.audio_s, rtf);
+        char xhdr[384];
+        if (spk_ok) {
+            std::snprintf(xhdr, sizeof(xhdr),
+                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Speaker: %s\r\nX-Speaker-Score: %.4f\r\n",
+                          res.total_ms, res.audio_s, rtf, spk_match.name.c_str(), spk_match.score);
+        } else {
+            std::snprintf(xhdr, sizeof(xhdr),
+                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          res.total_ms, res.audio_s, rtf);
+        }
         if (want_diar) {
             std::vector<std::tuple<double, double, std::string>> raw_segs;
             if (!res.segments.empty()) {
@@ -1975,7 +2367,13 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             const std::string s = llama_voice::WhisperSttModel::format_verbose_json(res, req_lang.empty() ? state.stt_lang : req_lang);
             send_http_response(fd, 200, "OK", "application/json", s.data(), s.size(), xhdr);
         } else {
-            const std::string out_json = "{\"text\":\"" + json_escape(res.text) + "\"}";
+            std::ostringstream js;
+            js << "{\"text\":\"" << json_escape(res.text) << "\"";
+            if (state.has_enrolled_speakers()) {
+                js << ",\"speaker\":\"" << json_escape(spk_match.name) << "\",\"speaker_score\":" << spk_match.score;
+            }
+            js << "}";
+            const std::string out_json = js.str();
             send_http_response(fd, 200, "OK", "application/json", out_json.data(), out_json.size(), xhdr);
         }
         std::fprintf(stderr, "[HTTP] /v1/audio/transcriptions fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f, %zu seg) -> %s\n",
@@ -2726,14 +3124,28 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     transcript = std::move(kept);
                     gate_note  = std::move(note);
                 }
+                std::string spk_note;
+                if (state.has_enrolled_speakers() && !transcript.empty() && !asr_samples.empty()) {
+                    llama_voice::SpeakerMatch sm;
+                    if (state.identify_utterance_speaker_locked(asr_samples, asr_rate, sm)) {
+                        char sbuf[128];
+                        std::snprintf(sbuf, sizeof(sbuf), "spk=%s(%.2f)", sm.name.c_str(), sm.score);
+                        spk_note = sbuf;
+                        if (state.speaker_tag_transcript) {
+                            transcript = "[" + sm.name + "] " + transcript;
+                        }
+                    }
+                }
                 const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count();
                 const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
-                std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f, %s%.0f ms%s%s) -> %s\n",
+                std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f, %s%.0f ms%s%s%s%s) -> %s\n",
                              res.audio_s, total_ms, res.total_ms, rtf,
                              used_stream ? "stream " : (used_filter ? "filter+" : "raw "),
                              filter_ms,
                              gate_note.empty() ? "" : ", ",
                              gate_note.c_str(),
+                             spk_note.empty() ? "" : ", ",
+                             spk_note.c_str(),
                              transcript.c_str());
             } else {
                 release_asr_filter();
@@ -2804,6 +3216,12 @@ void print_usage(const char * prog) {
         "  --stt-lang <code>          Default language ISO code for Whisper multilingual STT (default: en)\n"
         "  --stt-translate            Translate speech to English when using multilingual Whisper STT\n"
         "  --omni <mmproj.gguf>       Enable LFM3-Omni /v1/audio/embeddings audio encoder\n"
+        "  --speaker-id <gguf>        Enable Wespeaker ResNet34 speaker verification & diarization\n"
+        "  --speaker <name=wav>       Enroll a speaker from an audio file at startup (repeatable)\n"
+        "  --speaker-dir <dir>        Directory to persist/reload enrolled .speaker biometric profiles\n"
+        "  --speaker-tag-transcript   Prepend [Name] to Wyoming ASR transcripts when speaker matches\n"
+        "  --vad <silero-vad.gguf>    Enable native C++20 Silero VAD v5 GGUF (neural barge-in + enrollment gate)\n"
+        "  --vad-threshold <float>    Silero VAD speech probability threshold (default: 0.45)\n"
         "  --wake <openwakeword.gguf> Enable native C++20 openWakeWord Wyoming wake-word server\n"
         "  --wake-threshold <float>   Raw wake-word probability threshold (default: 0.50)\n"
         "  --wake-filtered-threshold <f> Room-noise-filtered wake threshold (default: 0.40)\n"
@@ -2870,6 +3288,10 @@ int main(int argc, char ** argv) {
     std::string wake_flag_file;
     std::string wake_log_dir;
     std::string speaker_id_path;
+    std::string speaker_dir;
+    bool        speaker_tag_transcript = false;
+    std::string vad_path;
+    float       vad_threshold = 0.45f;
     std::vector<std::pair<std::string, std::string>> speaker_refs;
     std::vector<std::string> voice_specs;
     std::string voices_dir;
@@ -2908,6 +3330,10 @@ int main(int argc, char ** argv) {
         else if (a == "--stt-translate") stt_translate = true;
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--speaker-id" && i + 1 < argc) speaker_id_path = argv[++i];
+        else if (a == "--speaker-dir" && i + 1 < argc) speaker_dir = argv[++i];
+        else if (a == "--speaker-tag-transcript") speaker_tag_transcript = true;
+        else if (a == "--vad" && i + 1 < argc) vad_path = argv[++i];
+        else if (a == "--vad-threshold" && i + 1 < argc) vad_threshold = std::strtof(argv[++i], nullptr);
         else if (a == "--speaker" && i + 1 < argc) {
             std::string kv = argv[++i];
             auto eq = kv.find('=');
@@ -3003,6 +3429,10 @@ int main(int argc, char ** argv) {
     state.stt_translate      = stt_translate;
     state.omni_path          = omni_path;
     state.speaker_id_path    = speaker_id_path;
+    state.speaker_dir        = speaker_dir;
+    state.speaker_tag_transcript = speaker_tag_transcript;
+    state.vad_path           = vad_path;
+    state.vad_threshold      = vad_threshold;
     state.isolator_path      = audio_filter_model;
     state.audio_filter_blend = audio_filter_blend;
     state.wake_path          = wake_path;
@@ -3128,21 +3558,39 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "Failed to load Speaker ID model: %s\n", err.c_str());
             return EXIT_FAILURE;
         }
+        if (!speaker_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(speaker_dir, ec);
+            const int loaded_n = state.speaker_id.load_gallery_dir(speaker_dir, &err);
+            if (loaded_n > 0) {
+                std::fprintf(stderr, "[Server] Loaded %d persisted speaker profile(s) from %s\n", loaded_n, speaker_dir.c_str());
+            }
+        }
         for (const auto & kv : speaker_refs) {
             std::vector<float> ref_a;
             uint32_t ref_sr = 0;
             if (llama_voice::io::read_audio_file(kv.second, ref_a, ref_sr)) {
                 auto er = state.speaker_id.embed(ref_a, ref_sr);
                 state.speaker_id.enroll(kv.first, er.embedding);
-                state.speaker_gallery_cache[kv.first] = er.embedding;
                 std::fprintf(stderr, "[Server] Enrolled speaker '%s' from %s\n", kv.first.c_str(), kv.second.c_str());
             } else {
                 std::fprintf(stderr, "Warning: failed to read speaker ref %s (%s)\n", kv.first.c_str(), kv.second.c_str());
             }
         }
+        if (!speaker_refs.empty() && !speaker_dir.empty()) {
+            (void) state.speaker_id.save_gallery_dir(speaker_dir);
+        }
         if (idle_sleep_s > 0 && speaker_refs.empty()) {
             state.speaker_id.unload();
         }
+    }
+    if (!vad_path.empty()) {
+        if (!state.vad.load(vad_path, &err)) {
+            std::fprintf(stderr, "Failed to load Silero VAD GGUF: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        std::fprintf(stderr, "[Server] Loaded native Silero VAD v5 GGUF (%s, thresh=%.2f, 0 VRAM)\n",
+                     vad_path.c_str(), vad_threshold);
     }
     if (want_wake) {
         if (!state.wake.load(wake_path, &err)) {
@@ -3219,12 +3667,12 @@ int main(int argc, char ** argv) {
     if (state.default_voice.empty() && want_kale && !state.kale.voices().empty()) {
         state.default_voice = state.kale.voices()[0].name;
     }
-    if (state.default_voice.empty() && want_kokoro && !state.kokoro.voices().empty()) {
-        state.default_voice = state.kokoro.resolve_voice("af_heart");
+    if (state.default_voice.empty() && want_kokoro && !state.kokoro_voices_cache.empty()) {
+        state.default_voice = "af_heart";
     }
     if (!default_voice_arg.empty() &&
         (state.voices.count(default_voice_arg) || (want_kale && state.kale.has_voice(default_voice_arg)) ||
-         (want_kokoro && state.kokoro.has_voice(default_voice_arg)))) {
+         (want_kokoro && state.has_kokoro_voice_cached(default_voice_arg)))) {
         state.default_voice = default_voice_arg;
     }
     if (!kale_default_voice_arg.empty() && want_kale && state.kale.has_voice(kale_default_voice_arg)) {
@@ -3247,7 +3695,7 @@ int main(int argc, char ** argv) {
         kopts.voice = "kenzie";
         (void) state.synthesize_kale_locked("Ready.", kopts);
     }
-    if (want_kokoro) {
+    if (want_kokoro && state.kokoro.is_loaded()) {
         llama_voice::KokoroSynthOptions kopts;
         kopts.voice = state.kokoro.resolve_voice("af_heart");
         (void) state.synthesize_kokoro_locked("Ready.", kopts);
@@ -3270,7 +3718,7 @@ int main(int argc, char ** argv) {
         std::vector<float> z(16000, 0.0f);
         (void) state.encode_omni_locked(z, 16000);
     }
-    if (want_spkid) {
+    if (want_spkid && state.speaker_id.is_loaded()) {
         std::vector<float> z(16000, 0.0f);
         llama_voice::SpeakerMatch dm;
         (void) state.embed_speaker_locked(z, 16000, "", dm);
@@ -3282,10 +3730,11 @@ int main(int argc, char ** argv) {
     const std::string bname = want_reverb ? state.pipeline.acoustic_model().backend_name()
                                           : (want_stt ? (state.stt_is_whisper ? state.whisper_stt.backend_name() : state.stt.backend_name())
                                                       : (want_omni ? state.omni.backend_name() : "CPU"));
-    const size_t total_voices = state.voices.size() + (want_kale ? state.kale.voices().size() : 0);
+    const size_t total_voices = state.voices.size() + (want_kale ? state.kale.voices().size() : 0) + state.kokoro_voices_cache.size();
     std::fprintf(stderr,
-        "llama-voice-server ready (backend=%s, reverb=%d, kale=%d, stt=%d, isolator=%d, omni=%d, wake=%d, load=%.0fms, warmup=%.0fms, voices=%zu, default=%s, peak_rss=%.1fMB)\n",
-        bname.c_str(), want_reverb ? 1 : 0, want_kale ? 1 : 0, want_stt ? 1 : 0, state.has_isolator() ? 1 : 0, want_omni ? 1 : 0, want_wake ? 1 : 0,
+        "llama-voice-server ready (backend=%s, reverb=%d, kale=%d, kokoro=%d, stt=%d, isolator=%d, vad=%d, speakers=%zu, omni=%d, wake=%d, load=%.0fms, warmup=%.0fms, voices=%zu, default=%s, peak_rss=%.1fMB)\n",
+        bname.c_str(), want_reverb ? 1 : 0, want_kale ? 1 : 0, want_kokoro ? 1 : 0, want_stt ? 1 : 0, state.has_isolator() ? 1 : 0,
+        state.has_vad() ? 1 : 0, state.speaker_id.gallery_size(), want_omni ? 1 : 0, want_wake ? 1 : 0,
         load_ms, warm_ms, total_voices, state.default_voice.c_str(), max_rss_mb());
 
     if (wyoming_binds.empty() && wyoming_port > 0) {

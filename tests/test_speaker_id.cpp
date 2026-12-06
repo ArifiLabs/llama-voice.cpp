@@ -1,5 +1,6 @@
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/kale_tts.hpp"
+#include "llama_voice/silero_vad.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -72,7 +73,79 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "FAIL: cosine_similarity sanity failed\n");
             return 1;
         }
-        std::printf("[PASS] Kaldi 80-dim Fbank + CMN + cosine_similarity unit checks (%d frames)\n", n_frames);
+
+        // Guided enrollment prompts + multi-exemplar + outlier rejection + margin gate + disk persistence unit tests
+        const auto prompts = llama_voice::SpeakerIdModel::guided_enrollment_prompts();
+        if (prompts.size() != 5) {
+            std::fprintf(stderr, "FAIL: expected 5 guided enrollment prompts, got %zu\n", prompts.size());
+            return 1;
+        }
+        // Quality gate rejects silence and accepts normal speech-level signal
+        std::vector<float> quiet(16000, 0.0001f);
+        auto q_bad = llama_voice::SpeakerIdModel::prepare_speech_clip(quiet, 16000, nullptr, 0.45f, 0.80);
+        if (q_bad.accepted) {
+            std::fprintf(stderr, "FAIL: expected silence to be rejected by prepare_speech_clip\n");
+            return 1;
+        }
+        auto q_ok = llama_voice::SpeakerIdModel::prepare_speech_clip(sine, 16000, nullptr, 0.45f, 0.80);
+        if (!q_ok.accepted || q_ok.speech_s < 0.80) {
+            std::fprintf(stderr, "FAIL: expected 1s sine to pass prepare_speech_clip (tip=%s)\n", q_ok.tip.c_str());
+            return 1;
+        }
+
+        // Multi-exemplar enrollment + outlier rejection + impostor margin gate + .speaker save/load round-trip
+        llama_voice::SpeakerIdModel unit_spk;
+        std::vector<float> e_alice1(256, 0.0f), e_alice2(256, 0.0f), e_outlier(256, 0.0f), e_bob(256, 0.0f);
+        e_alice1[0] = 1.0f;
+        e_alice2[0] = 0.96f; e_alice2[1] = 0.28f; // cos ~0.96 with alice1
+        e_outlier[2] = 1.0f;                       // orthogonal outlier (cos = 0.0)
+        e_bob[3] = 1.0f;
+        float cons = 0.0f;
+        if (!unit_spk.enroll_sample("Alice", e_alice1, &cons, 0.45f, true) || std::fabs(cons - 1.0f) > 1e-4f) {
+            std::fprintf(stderr, "FAIL: first Alice sample rejected\n");
+            return 1;
+        }
+        if (!unit_spk.enroll_sample("Alice", e_alice2, &cons, 0.45f, false) || cons < 0.90f) {
+            std::fprintf(stderr, "FAIL: second Alice sample rejected (cons=%.3f)\n", cons);
+            return 1;
+        }
+        if (unit_spk.enroll_sample("Alice", e_outlier, &cons, 0.45f, false)) {
+            std::fprintf(stderr, "FAIL: outlier sample should have been rejected!\n");
+            return 1;
+        }
+        (void) unit_spk.enroll_sample("Bob", e_bob, &cons, 0.45f, true);
+        // Ambiguous query right between Alice and Bob must be rejected by margin gate!
+        std::vector<float> e_ambig(256, 0.0f);
+        e_ambig[0] = 0.7071f; e_ambig[3] = 0.7071f;
+        auto m_ambig = unit_spk.identify(e_ambig, 0.35f, 0.06f);
+        if (m_ambig.name != "unknown") {
+            std::fprintf(stderr, "FAIL: ambiguous impostor should fail margin gate, got %s (score=%.3f, margin=%.3f)\n",
+                         m_ambig.name.c_str(), m_ambig.score, m_ambig.margin);
+            return 1;
+        }
+        // Save & reload .speaker profiles from temp dir
+        const fs::path tmp_dir = fs::temp_directory_path() / "llama_voice_spk_unit_test";
+        std::error_code ec;
+        fs::remove_all(tmp_dir, ec);
+        std::string serr;
+        if (!unit_spk.save_gallery_dir(tmp_dir.string(), &serr)) {
+            std::fprintf(stderr, "FAIL: save_gallery_dir: %s\n", serr.c_str());
+            return 1;
+        }
+        llama_voice::SpeakerIdModel reloaded;
+        const int n_loaded = reloaded.load_gallery_dir(tmp_dir.string(), &serr);
+        fs::remove_all(tmp_dir, ec);
+        if (n_loaded != 2 || reloaded.gallery_size() != 2) {
+            std::fprintf(stderr, "FAIL: expected 2 reloaded .speaker profiles, got %d (%s)\n", n_loaded, serr.c_str());
+            return 1;
+        }
+        auto m_alice = reloaded.identify(e_alice1, 0.35f, 0.06f);
+        if (m_alice.name != "Alice" || m_alice.margin < 0.5f) {
+            std::fprintf(stderr, "FAIL: reloaded Alice identify failed (%s, score=%.3f, margin=%.3f)\n",
+                         m_alice.name.c_str(), m_alice.score, m_alice.margin);
+            return 1;
+        }
+        std::printf("[PASS] Kaldi 80-dim Fbank + Guided Enrollment + Outlier Rejection + Margin Gate + .speaker Persistence (%d frames)\n", n_frames);
     }
 
     if (!fs::exists(model_path)) {

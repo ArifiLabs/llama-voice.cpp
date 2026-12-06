@@ -144,6 +144,7 @@ add_library(llama_voice_models STATIC
     src/models/whisper_stt.cpp
     src/models/speaker_id.cpp
     src/models/kokoro_tts.cpp
+    src/models/silero_vad.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -338,8 +339,16 @@ if(LLAMA_VOICE_BUILD_TESTS)
     add_executable(test_kokoro_tts tests/test_kokoro_tts.cpp)
     target_link_libraries(test_kokoro_tts PRIVATE llama_voice_models)
     target_compile_options(test_kokoro_tts PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_kokoro_tts COMMAND test_kokoro_tts WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_silero_vad tests/test_silero_vad.cpp)
+    target_link_libraries(test_silero_vad PRIVATE llama_voice_models)
+    target_compile_options(test_silero_vad PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_silero_vad COMMAND test_silero_vad WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
