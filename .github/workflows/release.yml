@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x64-vulkan:
+    name: Package Linux x64 (Vulkan + Portable)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout llama-voice.cpp
+        uses: actions/checkout@v4
+
+      - name: Checkout ggml source (ArifiLabs/llama.cpp)
+        uses: actions/checkout@v4
+        with:
+          repository: ArifiLabs/llama.cpp
+          path: third_party/llama.cpp
+          sparse-checkout: ggml
+          sparse-checkout-cone-mode: true
+
+      - name: Install build & Vulkan SDK headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ninja-build libvulkan-dev glslc spirv-headers
+
+      - name: Configure (Vulkan + Portable x86-64-v3)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_VOICE_GGML_DIR="${PWD}/third_party/llama.cpp/ggml" \
+            -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON \
+            -DLLAMA_VOICE_VULKAN=ON \
+            -DLLAMA_VOICE_PORTABLE_RELEASE=ON
+
+      - name: Build & Test
+        run: |
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure
+
+      - name: Package portable tarball
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PKG="llama-voice-${TAG}-linux-x64-vulkan"
+          mkdir -p "dist/${PKG}"
+          cp build/llama-voice-cli build/llama-voice-server "dist/${PKG}/"
+          find build -maxdepth 4 \( -name "libggml*.so*" \) -exec cp -a {} "dist/${PKG}/" \;
+          cp README.md CHANGELOG.md LICENSE "dist/${PKG}/"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          ls -lh "dist/${PKG}.tar.gz"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64-vulkan
+          path: dist/*.tar.gz
+
+  build-windows-x64-msvc:
+    name: Package Windows x64 (MSVC 2022)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout llama-voice.cpp
+        uses: actions/checkout@v4
+
+      - name: Checkout ggml source (ArifiLabs/llama.cpp)
+        uses: actions/checkout@v4
+        with:
+          repository: ArifiLabs/llama.cpp
+          path: third_party/llama.cpp
+          sparse-checkout: ggml
+          sparse-checkout-cone-mode: true
+
+      - name: Configure (MSVC x64 Static)
+        shell: pwsh
+        run: |
+          cmake -B build -A x64 `
+            -DLLAMA_VOICE_GGML_DIR="$PWD/third_party/llama.cpp/ggml" `
+            -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON `
+            -DLLAMA_VOICE_VULKAN=OFF `
+            -DBUILD_SHARED_LIBS=OFF
+
+      - name: Build & Test
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --parallel
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package portable zip
+        shell: pwsh
+        run: |
+          $TAG = $env:GITHUB_REF_NAME
+          $PKG = "llama-voice-$TAG-windows-x64"
+          New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
+          Copy-Item build/Release/llama-voice-cli.exe, build/Release/llama-voice-server.exe "dist/$PKG/"
+          Copy-Item README.md, CHANGELOG.md, LICENSE "dist/$PKG/"
+          Compress-Archive -Path "dist/$PKG" -DestinationPath "dist/$PKG.zip" -Force
+          Get-Item "dist/$PKG.zip" | Format-List Name, Length
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/*.zip
+
+  publish-release:
+    name: Attach Binaries to GitHub Release
+    needs: [build-linux-x64-vulkan, build-windows-x64-msvc]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum llama-voice-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/llama-voice-* dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" dist/llama-voice-* dist/SHA256SUMS.txt \
+              --title "llama-voice.cpp ${TAG}" \
+              --generate-notes
+          fi
