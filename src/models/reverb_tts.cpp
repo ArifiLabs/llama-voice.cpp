@@ -7,6 +7,9 @@
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "gguf.h"
+#ifdef LLAMA_VOICE_USE_CUDA
+#include "ggml-cuda.h"
+#endif
 #ifdef LLAMA_VOICE_USE_VULKAN
 #include "ggml-vulkan.h"
 #endif
@@ -558,8 +561,19 @@ void * ReverbTtsModel::raw_backend() const noexcept { return impl_ ? static_cast
 
 void * create_shared_gpu_backend(bool use_gpu, int gpu_device, int cpu_threads, std::string * name_out) {
     ggml_backend_t b = nullptr;
-#ifdef LLAMA_VOICE_USE_VULKAN
+#ifdef LLAMA_VOICE_USE_CUDA
     if (use_gpu) {
+        try {
+            if (ggml_backend_cuda_get_device_count() > gpu_device) {
+                b = ggml_backend_cuda_init(gpu_device);
+            }
+        } catch (...) {
+            b = nullptr;
+        }
+    }
+#endif
+#ifdef LLAMA_VOICE_USE_VULKAN
+    if (!b && use_gpu) {
         try {
             if (ggml_backend_vk_reg() && ggml_backend_vk_get_device_count() > gpu_device) {
                 b = ggml_backend_vk_init(static_cast<size_t>(gpu_device));

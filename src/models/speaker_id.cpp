@@ -1,4 +1,5 @@
 #include "llama_voice/speaker_id.hpp"
+#include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/higgs_encoder.hpp"
 #include "llama_voice/silero_vad.hpp"
 
@@ -302,29 +303,8 @@ bool SpeakerIdModel::load(const std::string & gguf_path, SpeakerIdLoadOptions op
         impl_->backend      = static_cast<ggml_backend_t>(opts.shared_backend);
         impl_->owns_backend = false;
     } else {
+        impl_->backend      = static_cast<ggml_backend_t>(create_shared_gpu_backend(opts.use_vulkan, opts.gpu_device, impl_->cpu_threads));
         impl_->owns_backend = true;
-#ifdef LLAMA_VOICE_USE_VULKAN
-        if (opts.use_vulkan) {
-            try {
-                if (ggml_backend_vk_reg() && ggml_backend_vk_get_device_count() > opts.gpu_device) {
-                    impl_->backend = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
-                }
-            } catch (...) {
-                impl_->backend = nullptr;
-            }
-        }
-#endif
-#ifdef LLAMA_VOICE_USE_METAL
-        if (!impl_->backend && opts.use_vulkan) {
-            ggml_backend_t mtl = ggml_backend_metal_init();
-            if (mtl && ggml_backend_metal_supports_family(mtl, 7)) impl_->backend = mtl;
-            else if (mtl) ggml_backend_free(mtl);
-        }
-#endif
-        if (!impl_->backend) {
-            impl_->backend = ggml_backend_cpu_init();
-            ggml_backend_cpu_set_n_threads(impl_->backend, impl_->cpu_threads);
-        }
     }
     if (!impl_->backend) {
         if (err) *err = "Failed to initialize backend for SpeakerIdModel";

@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      test_cuda:
+        description: "Also run Linux x64 NVIDIA CUDA build check"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -136,3 +143,40 @@ jobs:
         run: |
           ./build/llama-voice-cli --help
           ./build/llama-voice-server --help
+
+  linux-x64-cuda:
+    name: Linux x64 (NVIDIA CUDA)
+    if: github.event_name == 'workflow_dispatch' && inputs.test_cuda
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout llama-voice.cpp
+        uses: actions/checkout@v4
+
+      - name: Checkout ggml source (ArifiLabs/llama.cpp)
+        uses: actions/checkout@v4
+        with:
+          repository: ArifiLabs/llama.cpp
+          path: third_party/llama.cpp
+          sparse-checkout: ggml
+          sparse-checkout-cone-mode: true
+
+      - name: Install CUDA toolkit & Ninja
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ninja-build nvidia-cuda-toolkit
+
+      - name: Configure (NVIDIA CUDA + Portable)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89" \
+            -DLLAMA_VOICE_GGML_DIR="${PWD}/third_party/llama.cpp/ggml" \
+            -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON \
+            -DLLAMA_VOICE_CUDA=ON \
+            -DLLAMA_VOICE_VULKAN=OFF \
+            -DLLAMA_VOICE_PORTABLE_RELEASE=ON
+
+      - name: Build & Unit Test
+        run: |
+          cmake --build build -j"$(nproc)"
+          ctest --test-dir build --output-on-failure

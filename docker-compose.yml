@@ -1,0 +1,28 @@
+services:
+  llama-voice:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: llama-voice
+    restart: unless-stopped
+    ports:
+      - "10208:10208" # Web Voice Console + OpenAI HTTP + /v1/realtime WS
+      - "10207:10207" # Home Assistant Wyoming TCP (TTS + STT + Wake)
+    volumes:
+      - ./models:/data/models
+      - ./speakers:/data/speakers
+    # Uncomment for AMD / Intel Vulkan iGPU/dGPU acceleration on Linux:
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - video
+    #   - render
+    #
+    # Or for NVIDIA CUDA (switch dockerfile above to Dockerfile.cuda):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]

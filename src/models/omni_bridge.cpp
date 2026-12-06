@@ -1,4 +1,5 @@
 #include "llama_voice/omni_bridge.hpp"
+#include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/vad.hpp"
 
 #include <ggml-alloc.h>
@@ -334,34 +335,8 @@ bool OmniAudioEncoder::load(const std::string & mmproj_gguf_path, OmniLoadOption
             impl_->backend      = static_cast<ggml_backend_t>(opts.shared_backend);
             impl_->owns_backend = false;
         } else {
-#ifdef LLAMA_VOICE_USE_VULKAN
-            if (opts.use_vulkan) {
-                try {
-                    if (ggml_backend_vk_reg() && ggml_backend_vk_get_device_count() > opts.gpu_device) {
-                        impl_->backend      = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
-                        impl_->owns_backend = true;
-                    }
-                } catch (...) {
-                    impl_->backend = nullptr;
-                }
-            }
-#endif
-#ifdef LLAMA_VOICE_USE_METAL
-            if (!impl_->backend && opts.use_vulkan) {
-                ggml_backend_t mtl = ggml_backend_metal_init();
-                if (mtl && ggml_backend_metal_supports_family(mtl, 7)) {
-                    impl_->backend      = mtl;
-                    impl_->owns_backend = true;
-                } else if (mtl) {
-                    ggml_backend_free(mtl);
-                }
-            }
-#endif
-            if (!impl_->backend) {
-                impl_->backend = ggml_backend_cpu_init();
-                ggml_backend_cpu_set_n_threads(impl_->backend, std::max(1, opts.cpu_threads));
-                impl_->owns_backend = true;
-            }
+            impl_->backend      = static_cast<ggml_backend_t>(create_shared_gpu_backend(opts.use_vulkan, opts.gpu_device, std::max(1, opts.cpu_threads)));
+            impl_->owns_backend = true;
         }
         impl_->backend_name_str = ggml_backend_name(impl_->backend);
 

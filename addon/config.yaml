@@ -1,0 +1,36 @@
+name: llama-voice.cpp Unified Voice AI
+version: "0.4.0"
+slug: llama_voice_cpp
+description: Local-first pure C++20 Wyoming TTS (Kokoro 54 voices), Whisper STT, openWakeWord, Silero VAD v5 & Speaker ID Web Console
+url: https://github.com/ArifiLabs/llama-voice.cpp
+arch:
+  - amd64
+startup: application
+boot: auto
+init: false
+ingress: true
+ingress_port: 10208
+panel_icon: mdi:microphone-message
+panel_title: Voice AI
+ports:
+  10208/tcp: 10208
+  10207/tcp: 10207
+ports_description:
+  10208/tcp: Web Voice Console & OpenAI-compatible HTTP/WebSocket API
+  10207/tcp: Home Assistant Wyoming protocol (TTS + STT + Wake Word)
+map:
+  - share:rw
+options:
+  default_voice: af_heart
+  stt_language: en
+  idle_sleep_s: 300
+  speaker_tag_transcript: false
+  llm_url: ""
+  llm_model: ""
+schema:
+  default_voice: str
+  stt_language: str
+  idle_sleep_s: int(0,86400)
+  speaker_tag_transcript: bool
+  llm_url: str?
+  llm_model: str?

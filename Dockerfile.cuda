@@ -1,0 +1,57 @@
+# Multi-stage NVIDIA CUDA Docker image for llama-voice.cpp
+FROM nvidia/cuda:12.4.1-devel-ubuntu24.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake ninja-build git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . /src/llama-voice.cpp
+
+RUN git clone --depth 1 --filter=blob:none --sparse https://github.com/ArifiLabs/llama.cpp.git /src/llama.cpp \
+    && git -C /src/llama.cpp sparse-checkout set ggml
+
+ARG CUDA_ARCHITECTURES="75;80;86;89;90"
+RUN cmake -S /src/llama-voice.cpp -B /build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
+        -DLLAMA_VOICE_GGML_DIR=/src/llama.cpp/ggml \
+        -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON \
+        -DLLAMA_VOICE_CUDA=ON \
+        -DLLAMA_VOICE_VULKAN=OFF \
+        -DLLAMA_VOICE_PORTABLE_RELEASE=ON \
+        -DLLAMA_VOICE_BUILD_TESTS=OFF \
+    && cmake --build /build -j"$(nproc)"
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY --from=builder /build/llama-voice-cli /build/llama-voice-server /usr/local/bin/
+COPY --from=builder /build/ggml/src/libggml*.so* /usr/local/lib/
+RUN ldconfig
+
+RUN mkdir -p /data/models /data/speakers
+ENV LLAMA_VOICE_MODELS_DIR=/data/models
+
+EXPOSE 10208 10207
+
+ENTRYPOINT ["/bin/sh", "-c", "\
+  if [ ! -f /data/models/kokoro-82m-f16.gguf ]; then \
+    llama-voice-cli --download starter-pack --models-dir /data/models; \
+  fi && \
+  exec llama-voice-server \
+    --kokoro /data/models/kokoro-82m-f16.gguf \
+    --stt /data/models/whisper-tiny-q5_0.gguf \
+    --vad /data/models/silero-vad-v5.gguf \
+    --speaker-id /data/models/wespeaker-resnet34-f16.gguf \
+    --speaker-dir /data/speakers \
+    --wake /data/models/openwakeword.gguf \
+    --http-host 0.0.0.0 --http-port 10208 \
+    --wyoming-host 0.0.0.0 --wyoming-port 10207 \
+    --idle-sleep-s 300 \"$@\"", "--"]
