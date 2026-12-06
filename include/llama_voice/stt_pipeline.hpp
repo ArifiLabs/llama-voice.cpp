@@ -1,0 +1,118 @@
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <regex>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace llama_voice {
+
+// Persistent fail-open POSIX child process bridge for streaming 16 kHz mono PCM16 voice isolators
+// (protocol: write uint32 LE 0xFFFFFFFF to reset, [uint32 byte_len][pcm16] to stream, 0 to finish
+// and read back exact byte_len filtered PCM16; blends via phase-preserving STFT magnitude mask).
+class StreamingAudioFilter {
+public:
+    StreamingAudioFilter(std::vector<std::string> argv, float blend_strength = 0.35f, int finish_timeout_ms = 1000);
+    ~StreamingAudioFilter();
+
+    StreamingAudioFilter(const StreamingAudioFilter &) = delete;
+    StreamingAudioFilter & operator=(const StreamingAudioFilter &) = delete;
+
+    bool start();
+    void stop();
+
+    // Exclusive per-utterance streaming lifecycle (non-blocking fail-open if busy or recovering)
+    bool acquire();
+    bool feed(std::span<const int16_t> pcm16, size_t total_bytes);
+    bool finish(std::span<const int16_t> original, std::vector<int16_t> & out_pcm16);
+    void release();
+
+    float blend_strength() const noexcept { return blend_strength_; }
+
+private:
+    bool spawn_locked();
+    void kill_locked();
+    bool write_all_timeout(int fd, const void * buf, size_t n, int timeout_ms);
+    bool read_all_timeout(int fd, void * buf, size_t n, int timeout_ms);
+
+    std::vector<std::string> argv_;
+    float                    blend_strength_    = 0.35f;
+    int                      finish_timeout_ms_ = 1000;
+    int                      retry_cooldown_s_  = 30;
+
+    std::mutex               mu_;
+    int                      pid_       = -1;
+    int                      fd_in_     = -1;
+    int                      fd_out_    = -1;
+    bool                     busy_      = false;
+    std::chrono::steady_clock::time_point next_retry_{};
+};
+
+// Generic external JSON-configured post-STT transcript normalizer & pass-keyword list
+// (zero domain/personal terms hardcoded in engine source).
+struct TranscriptRule {
+    std::regex  pattern;
+    std::string replacement;
+    bool        has_context = false;
+    std::regex  context;
+};
+
+class TranscriptPostProcessor {
+public:
+    bool load_json(const std::string & path, std::string * err = nullptr);
+    bool empty() const noexcept { return rules_.empty() && pass_keywords_.empty(); }
+
+    std::string normalize(const std::string & text) const;
+    bool matches_pass_keyword(const std::string & text) const;
+
+private:
+    std::vector<TranscriptRule> rules_;
+    std::vector<std::regex>     pass_keywords_;
+};
+
+// Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:
+//   stdin:  {"text":"..."}\n
+//   stdout: {"decision":"ignore|respond","respond":0.05,"open":0.02,"ms":4.2}\n
+class ChatterGate {
+public:
+    struct Config {
+        std::vector<std::string> argv;
+        float                    drop_below       = 0.15f;
+        float                    open_below       = 0.15f;
+        int                      timeout_ms       = 500;
+        std::string              wake_events_path;
+        float                    strong_wake_peak = 0.60f;
+        double                   wake_window_s    = 15.0;
+    };
+
+    explicit ChatterGate(Config cfg);
+    ~ChatterGate();
+
+    ChatterGate(const ChatterGate &) = delete;
+    ChatterGate & operator=(const ChatterGate &) = delete;
+
+    bool start();
+    void stop();
+
+    // Returns (kept_text_or_empty, short_log_note). Always fails open to input text on any error/timeout.
+    std::pair<std::string, std::string> check(
+        const std::string &             text,
+        const TranscriptPostProcessor * rules = nullptr);
+
+private:
+    bool spawn_locked();
+    void kill_locked();
+    bool check_recent_strong_wake(float & out_peak) const;
+
+    Config     cfg_;
+    std::mutex mu_;
+    int        pid_    = -1;
+    int        fd_in_  = -1;
+    int        fd_out_ = -1;
+    std::chrono::steady_clock::time_point next_retry_{};
+};
+
+} // namespace llama_voice

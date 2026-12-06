@@ -3,6 +3,7 @@
 #include "llama_voice/omni_bridge.hpp"
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/stream_chunker.hpp"
+#include "llama_voice/stt_pipeline.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/vad.hpp"
 #include "llama_voice/wav_io.hpp"
@@ -243,8 +244,11 @@ struct VoiceEntry {
 struct ServerState {
     llama_voice::ReverbPipeline        pipeline;
     llama_voice::KaleTtsModel          kale;
-    llama_voice::MoonshineSttModel     stt;
-    llama_voice::OmniAudioEncoder      omni;
+    llama_voice::MoonshineSttModel                  stt;
+    llama_voice::OmniAudioEncoder                   omni;
+    std::unique_ptr<llama_voice::StreamingAudioFilter> audio_filter;
+    llama_voice::TranscriptPostProcessor            transcript_rules;
+    std::unique_ptr<llama_voice::ChatterGate>       chatter_gate;
     std::string                        reverb_path;
     std::string                        dac_path;
     std::string                        kale_path;
@@ -943,11 +947,20 @@ void handle_wyoming_client(int fd, ServerState & state) {
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
-    bool               asr_active = false;
-    uint32_t           asr_rate   = 16000;
-    uint32_t           asr_width  = 2;
-    uint32_t           asr_ch     = 1;
-    std::vector<float> asr_samples;
+    bool                 asr_active = false;
+    bool                 filter_acq = false;
+    uint32_t             asr_rate   = 16000;
+    uint32_t             asr_width  = 2;
+    uint32_t             asr_ch     = 1;
+    std::vector<float>   asr_samples;
+    std::vector<int16_t> asr_pcm16; // 16 kHz mono PCM16 when streaming audio filter is active
+
+    auto release_asr_filter = [&]() {
+        if (filter_acq && state.audio_filter) {
+            state.audio_filter->release();
+            filter_acq = false;
+        }
+    };
 
     auto send_pcm = [&](const std::vector<int16_t> & pcm) -> bool {
         if (pcm.empty()) return true;
@@ -996,39 +1009,90 @@ void handle_wyoming_client(int fd, ServerState & state) {
             const std::string info = build_wyoming_info_json(state);
             if (!wyoming_write_event(fd, "info", info)) break;
         } else if (ev.type == "transcribe") {
+            release_asr_filter();
             asr_active = true;
             asr_samples.clear();
+            asr_pcm16.clear();
         } else if (ev.type == "audio-start" && asr_active) {
+            release_asr_filter();
             double v = 0.0;
             asr_rate  = json_get_number(ev.data_json, "rate", v) ? static_cast<uint32_t>(v) : 16000;
             asr_width = json_get_number(ev.data_json, "width", v) ? static_cast<uint32_t>(v) : 2;
             asr_ch    = json_get_number(ev.data_json, "channels", v) ? static_cast<uint32_t>(v) : 1;
             asr_samples.clear();
+            asr_pcm16.clear();
         } else if (ev.type == "audio-chunk" && asr_active) {
             if (asr_width == 2 && asr_ch >= 1 && !ev.payload.empty()) {
                 const size_t frames = ev.payload.size() / (2u * asr_ch);
                 const int16_t * p16 = reinterpret_cast<const int16_t *>(ev.payload.data());
                 const size_t base   = asr_samples.size();
                 asr_samples.resize(base + frames);
+                std::vector<int16_t> chunk_mono;
+                if (state.audio_filter && asr_rate == 16000) chunk_mono.resize(frames);
                 for (size_t i = 0; i < frames; ++i) {
-                    float acc = 0.0f;
-                    for (uint32_t c = 0; c < asr_ch; ++c) acc += static_cast<float>(p16[i * asr_ch + c]) / 32768.0f;
-                    asr_samples[base + i] = acc / asr_ch;
+                    int32_t acc_i = 0;
+                    for (uint32_t c = 0; c < asr_ch; ++c) acc_i += p16[i * asr_ch + c];
+                    const int16_t mono16 = static_cast<int16_t>(acc_i / static_cast<int32_t>(asr_ch));
+                    asr_samples[base + i] = static_cast<float>(mono16) / 32768.0f;
+                    if (!chunk_mono.empty()) chunk_mono[i] = mono16;
+                }
+                if (!chunk_mono.empty()) {
+                    if (asr_pcm16.empty() && !filter_acq) {
+                        filter_acq = state.audio_filter->acquire();
+                    }
+                    asr_pcm16.insert(asr_pcm16.end(), chunk_mono.begin(), chunk_mono.end());
+                    if (filter_acq && !state.audio_filter->feed(chunk_mono, asr_pcm16.size() * sizeof(int16_t))) {
+                        release_asr_filter();
+                    }
                 }
             }
         } else if (ev.type == "audio-stop" && asr_active) {
             asr_active = false;
             std::string transcript;
             if (state.has_stt() && !asr_samples.empty()) {
+                const auto t_asr0 = std::chrono::steady_clock::now();
+                bool used_filter = false;
+                double filter_ms = 0.0;
+                if (filter_acq && state.audio_filter && !asr_pcm16.empty()) {
+                    std::vector<int16_t> blended;
+                    used_filter = state.audio_filter->finish(asr_pcm16, blended);
+                    release_asr_filter();
+                    filter_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count();
+                    if (used_filter && blended.size() == asr_pcm16.size()) {
+                        asr_samples.resize(blended.size());
+                        for (size_t i = 0; i < blended.size(); ++i) {
+                            asr_samples[i] = static_cast<float>(blended[i]) / 32768.0f;
+                        }
+                        asr_rate = 16000;
+                    }
+                } else {
+                    release_asr_filter();
+                }
+
                 auto res = state.transcribe_locked(asr_samples, asr_rate);
-                transcript = res.text;
+                transcript = state.transcript_rules.normalize(res.text);
+                std::string gate_note;
+                if (state.chatter_gate && !transcript.empty()) {
+                    auto [kept, note] = state.chatter_gate->check(transcript, &state.transcript_rules);
+                    transcript = std::move(kept);
+                    gate_note  = std::move(note);
+                }
+                const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count();
                 const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
-                std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (RTF=%.4f) -> %s\n",
-                             res.audio_s, res.total_ms, rtf, transcript.c_str());
+                std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f, %s%.0f ms%s%s) -> %s\n",
+                             res.audio_s, total_ms, res.total_ms, rtf,
+                             used_filter ? "filter+" : "raw ",
+                             filter_ms,
+                             gate_note.empty() ? "" : ", ",
+                             gate_note.c_str(),
+                             transcript.c_str());
+            } else {
+                release_asr_filter();
             }
             const std::string tjson = "{\"text\":\"" + json_escape(transcript) + "\"}";
             if (!wyoming_write_event(fd, "transcript", tjson)) break;
             asr_samples.clear();
+            asr_pcm16.clear();
         } else if (ev.type == "synthesize" && wyo_tts.should_handle_oneshot_synthesize()) {
             std::string text, req_voice;
             (void) json_get_string(ev.data_json, "text", text);
@@ -1077,7 +1141,16 @@ void handle_wyoming_client(int fd, ServerState & state) {
             if (!wyoming_write_event(fd, "synthesize-stopped")) break;
         }
     }
+    release_asr_filter();
     ::close(fd);
+}
+
+std::vector<std::string> split_cmdline(const std::string & cmd) {
+    std::vector<std::string> out;
+    std::istringstream iss(cmd);
+    std::string tok;
+    while (iss >> tok) out.push_back(tok);
+    return out;
 }
 
 void print_usage(const char * prog) {
@@ -1098,6 +1171,13 @@ void print_usage(const char * prog) {
         "  --steps <int>              Default Reverb diffusion steps (default: 8)\n"
         "  --speed <float>            Default Reverb speed (default: 1.04)\n"
         "  --no-fx                    Disable StudioFxChain by default\n"
+        "  --audio-filter-cmd <cmd>   Optional streaming 16kHz PCM denoiser/isolator worker command\n"
+        "  --audio-filter-blend <f>   STFT phase-preserving blend strength 0..1 (default: 0.35)\n"
+        "  --transcript-rules <json>  Optional post-STT regex replacement & pass-keyword rules JSON\n"
+        "  --chatter-gate-cmd <cmd>   Optional fail-open JSONL post-STT chatter gate worker command\n"
+        "  --chatter-drop-below <f>   Chatter gate respond threshold (default: 0.15)\n"
+        "  --chatter-open-below <f>   Chatter gate open threshold (default: 0.15)\n"
+        "  --wake-events <jsonl>      Optional wake-word events JSONL for strong-wake bypass\n"
         "  --idle-sleep-s <sec>       Unload GPU weights after N idle seconds (default: 0 = off)\n"
         "  --cpu                      Force CPU backend\n"
         "  --device <int>             Vulkan GPU device index (default: 0)\n"
@@ -1128,6 +1208,13 @@ int main(int argc, char ** argv) {
     llama_voice::ReverbLoadOptions lopts;
     llama_voice::SynthesisOptions  def_sopts;
     int                            idle_sleep_s = 0;
+    std::string                    audio_filter_cmd;
+    float                          audio_filter_blend = 0.35f;
+    std::string                    transcript_rules_path;
+    std::string                    chatter_gate_cmd;
+    float                          chatter_drop_below = 0.15f;
+    float                          chatter_open_below = 0.15f;
+    std::string                    wake_events_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1146,6 +1233,13 @@ int main(int argc, char ** argv) {
         else if (a == "--steps" && i + 1 < argc) def_sopts.sampler.steps = std::atoi(argv[++i]);
         else if (a == "--speed" && i + 1 < argc) def_sopts.sampler.speed = std::strtof(argv[++i], nullptr);
         else if (a == "--no-fx") def_sopts.studio_fx = false;
+        else if (a == "--audio-filter-cmd" && i + 1 < argc) audio_filter_cmd = argv[++i];
+        else if (a == "--audio-filter-blend" && i + 1 < argc) audio_filter_blend = std::strtof(argv[++i], nullptr);
+        else if (a == "--transcript-rules" && i + 1 < argc) transcript_rules_path = argv[++i];
+        else if (a == "--chatter-gate-cmd" && i + 1 < argc) chatter_gate_cmd = argv[++i];
+        else if (a == "--chatter-drop-below" && i + 1 < argc) chatter_drop_below = std::strtof(argv[++i], nullptr);
+        else if (a == "--chatter-open-below" && i + 1 < argc) chatter_open_below = std::strtof(argv[++i], nullptr);
+        else if (a == "--wake-events" && i + 1 < argc) wake_events_path = argv[++i];
         else if (a == "--idle-sleep-s" && i + 1 < argc) idle_sleep_s = std::atoi(argv[++i]);
         else if (a == "--cpu") lopts.use_vulkan = false;
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
@@ -1198,6 +1292,26 @@ int main(int argc, char ** argv) {
         if (!state.stt.load(stt_path, mopts, &err)) {
             std::fprintf(stderr, "Failed to load STT model: %s\n", err.c_str());
             return EXIT_FAILURE;
+        }
+        if (!transcript_rules_path.empty()) {
+            if (!state.transcript_rules.load_json(transcript_rules_path, &err)) {
+                std::fprintf(stderr, "Failed to load transcript rules: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+        }
+        if (!audio_filter_cmd.empty() && audio_filter_blend > 0.0f) {
+            state.audio_filter = std::make_unique<llama_voice::StreamingAudioFilter>(
+                split_cmdline(audio_filter_cmd), audio_filter_blend);
+            (void) state.audio_filter->start();
+        }
+        if (!chatter_gate_cmd.empty()) {
+            llama_voice::ChatterGate::Config cg;
+            cg.argv             = split_cmdline(chatter_gate_cmd);
+            cg.drop_below       = chatter_drop_below;
+            cg.open_below       = chatter_open_below;
+            cg.wake_events_path = wake_events_path;
+            state.chatter_gate  = std::make_unique<llama_voice::ChatterGate>(std::move(cg));
+            (void) state.chatter_gate->start();
         }
     }
     if (want_omni) {

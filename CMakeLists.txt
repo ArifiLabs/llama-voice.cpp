@@ -87,6 +87,7 @@ endif()
 # Phase 1: Native Studio DSP & Audio Core (zero external dependencies)
 add_library(llama_voice_dsp STATIC
     src/dsp/studio_fx.cpp
+    src/dsp/stft_blend.cpp
     src/dsp/vad.cpp
 )
 target_include_directories(llama_voice_dsp PUBLIC
@@ -104,6 +105,7 @@ add_library(llama_voice_models STATIC
     src/models/higgs_dac.cpp
     src/models/reverb_tts.cpp
     src/models/moonshine_stt.cpp
+    src/models/stt_pipeline.cpp
     src/models/kale_tts.cpp
     src/models/omni_bridge.cpp
 )
@@ -143,6 +145,10 @@ if(LLAMA_VOICE_BUILD_TESTS)
     add_executable(test_studio_fx tests/test_studio_fx.cpp)
     target_link_libraries(test_studio_fx PRIVATE llama_voice_dsp)
     add_test(NAME test_studio_fx COMMAND test_studio_fx)
+
+    add_executable(test_stft_blend tests/test_stft_blend.cpp)
+    target_link_libraries(test_stft_blend PRIVATE llama_voice_dsp)
+    add_test(NAME test_stft_blend COMMAND test_stft_blend)
 
     add_executable(test_text_normalizer tests/test_text_normalizer.cpp)
     target_link_libraries(test_text_normalizer PRIVATE llama_voice_models)
