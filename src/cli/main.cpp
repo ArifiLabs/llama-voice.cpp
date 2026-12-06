@@ -12,6 +12,7 @@
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/whisper_stt.hpp"
 #include "llama_voice/speaker_id.hpp"
+#include "llama_voice/model_hub.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -36,7 +37,12 @@ void print_usage(const char * prog) {
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
+        "  Models Hub: %s --download <preset|starter-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
+        "  --download <preset>      Download pre-converted MIT/Apache-2.0 GGUF (zero Python; e.g. starter-pack, kokoro-82m, silero-vad)\n"
+        "  --hf <repo:file.gguf>    Download any GGUF directly from Hugging Face (e.g. angeloarifi/llama-voice-gguf:silero-vad-v5.gguf)\n"
+        "  --models-dir <dir>       Destination directory for --download / --hf (default: models)\n"
+        "  --list-models            List built-in pre-converted GGUF presets & licenses\n"
         "  --text <str|->           Text to synthesize ('-' reads stdin)\n"
         "  --out <path>             Output WAV (TTS), .voice (Clone), or raw float32 embeddings (Omni)\n"
         "  --clone-encoder <gguf>   Higgs Audio V2 Codec Encoder GGUF for pure C++20 zero-Python voice cloning\n"
@@ -73,7 +79,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: 8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -111,6 +117,13 @@ int main(int argc, char ** argv) {
     std::string response_fmt   = "text";
     std::string text;
     std::string out_path;
+    std::string download_preset;
+    std::string hf_spec;
+    std::string models_dir = "models";
+    bool        list_models = false;
+    if (const char * env_md = std::getenv("LLAMA_VOICE_MODELS_DIR"); env_md && env_md[0] != '\0') {
+        models_dir = env_md;
+    }
 
     llama_voice::ReverbLoadOptions lopts;
     llama_voice::SynthesisOptions  sopts;
@@ -156,6 +169,10 @@ int main(int argc, char ** argv) {
         else if (a == "--lang" && i + 1 < argc) lang = argv[++i];
         else if (a == "--text" && i + 1 < argc) text = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
+        else if (a == "--download" && i + 1 < argc) download_preset = argv[++i];
+        else if (a == "--hf" && i + 1 < argc) hf_spec = argv[++i];
+        else if (a == "--models-dir" && i + 1 < argc) models_dir = argv[++i];
+        else if (a == "--list-models") list_models = true;
         else if (a == "--steps" && i + 1 < argc) sopts.sampler.steps = std::atoi(argv[++i]);
         else if (a == "--speed" && i + 1 < argc) { sopts.sampler.speed = std::strtof(argv[++i], nullptr); speed_set = true; }
         else if (a == "--seed" && i + 1 < argc) sopts.sampler.seed = std::atoi(argv[++i]);
@@ -174,6 +191,55 @@ int main(int argc, char ** argv) {
             print_usage(argv[0]);
             return EXIT_FAILURE;
         }
+    }
+
+    if (list_models) {
+        llama_voice::hub::print_presets();
+        return EXIT_SUCCESS;
+    }
+
+    if (!download_preset.empty() || !hf_spec.empty()) {
+        std::string err;
+        if (!hf_spec.empty()) {
+            const size_t colon = hf_spec.find(':');
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= hf_spec.size()) {
+                std::fprintf(stderr, "Error: --hf expects <org/repo:filename.gguf>\n");
+                return EXIT_FAILURE;
+            }
+            const std::string repo = hf_spec.substr(0, colon);
+            const std::string file = hf_spec.substr(colon + 1);
+            std::filesystem::path saved;
+            if (!llama_voice::hub::download_hf_file(repo, file, models_dir, "", &saved, &err)) {
+                std::fprintf(stderr, "Error: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            std::printf("Downloaded %s\n", saved.string().c_str());
+            return EXIT_SUCCESS;
+        }
+        std::vector<std::string> targets;
+        if (download_preset == "starter-pack" || download_preset == "all") {
+            targets = {"kokoro-82m", "whisper-tiny-q5_0", "silero-vad", "wespeaker", "openwakeword"};
+        } else {
+            targets.push_back(download_preset);
+        }
+        for (const auto & t : targets) {
+            const llama_voice::hub::ModelPreset * found = nullptr;
+            for (const auto & p : llama_voice::hub::builtin_presets()) {
+                if (t == p.preset || t == p.filename) { found = &p; break; }
+            }
+            if (!found) {
+                std::fprintf(stderr, "Unknown model preset: %s\n\n", t.c_str());
+                llama_voice::hub::print_presets();
+                return EXIT_FAILURE;
+            }
+            std::filesystem::path saved;
+            if (!llama_voice::hub::download_hf_file(found->repo, found->filename, models_dir, found->sha256, &saved, &err)) {
+                std::fprintf(stderr, "Error: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            std::printf("Ready: %s (%s, %s)\n", saved.string().c_str(), found->size_str, found->license);
+        }
+        return EXIT_SUCCESS;
     }
 
     if (text == "-") {
