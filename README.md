@@ -3,12 +3,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release v0.3.0" /></a>
-  <img src="https://img.shields.io/badge/Binary-2.2%20MB%20C%2B%2B20-10b981" alt="2.2 MB C++20" />
-  <img src="https://img.shields.io/badge/Backends-Vulkan%20%2B%20Metal%20%2B%20AVX--512-0ea5e9" alt="Vulkan + Metal + AVX-512" />
+  <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release v0.4.0" /></a>
+  <img src="https://img.shields.io/badge/Binary-2.4%20MB%20C%2B%2B20-10b981" alt="2.4 MB C++20" />
+  <img src="https://img.shields.io/badge/Backends-Vulkan%20%2B%20CUDA%20%2B%20Metal%20%2B%20AVX--512-0ea5e9" alt="Vulkan + CUDA + Metal + AVX-512" />
   <a href="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml"><img src="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml/badge.svg" alt="CI Linux + Windows Vulkan + macOS Metal" /></a>
-  <img src="https://img.shields.io/badge/Protocols-OpenAI%20HTTP%20%2B%20Realtime%20WS%20%7C%20Wyoming-8b5cf6" alt="OpenAI HTTP + Realtime WS + Home Assistant Wyoming" />
-  <img src="https://img.shields.io/badge/Parity-0.00%25%20WER%20%C2%B7%2019%2F19%20ctest-22c55e" alt="0.00% WER Parity" />
+  <img src="https://img.shields.io/badge/Protocols-Web%20UI%20%7C%20OpenAI%20HTTP%2FWS%20%7C%20Wyoming-8b5cf6" alt="Web Console + OpenAI HTTP + Realtime WS + Home Assistant Wyoming" />
+  <img src="https://img.shields.io/badge/Parity-0.00%25%20WER%20%C2%B7%2020%2F20%20ctest-22c55e" alt="0.00% WER Parity" />
 </p>
 
 ---
@@ -17,19 +17,14 @@
 
 Running a private local voice assistant (Home Assistant, a Jarvis-style home setup, or an offline voice app) usually means babysitting **four to six separate Python, PyTorch, ONNX Runtime, Node.js, and `ffmpeg` daemons** eating **`3.3–3.6 GB` of RAM** forever — or paying per-minute cloud voice APIs.
 
-**`llama-voice.cpp` replaces the entire voice stack with ONE `2.2 MB` pure C++20 binary (`1.6 MB` CLI)** — **zero Python, zero PyTorch, zero ONNX Runtime, zero Node.js, zero `ffmpeg`, zero subprocesses** in the hot path — built on the same portable **`ggml-vulkan` / `ggml-metal`** + **AVX-512/AVX2/NEON** foundation as sister project [`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp):
+**`llama-voice.cpp` replaces the entire voice stack with ONE `2.4 MB` pure C++20 binary (`1.8 MB` CLI)** — **zero Python, zero PyTorch, zero ONNX Runtime, zero Node.js, zero `ffmpeg`, zero subprocesses** in the hot path — built on the same portable **`ggml-vulkan` / `ggml-cuda` / `ggml-metal`** + **AVX-512/AVX2/NEON** foundation as sister project [`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp):
 
-- **All-in-One Single-PID Voice Assistant (`2.2 MB`, 11 Native Engines)** → **`465 MiB` active RAM (`652 MiB` peak)** running live TTS, STT, streaming denoiser, speaker ID, chatter-gate, wake word & full-duplex `/v1/realtime` WS across **5 ports simultaneously** sharing **1 GPU context** (**`7×` less RAM** than legacy multi-daemon stacks) with **`0` idle VRAM**.
-- **Native `Kokoro-82M` Multilingual TTS (54 Voices, Single `216 MiB` GGUF)** → Pure C++20/ggml (`Vulkan` / `Metal` / `CPU`) packing all **54 Apache-2.0 voices across 9 languages** + US/GB CMUdict/KG2P + 114-symbol IPA vocab into one file: **`10.1× RT` on Radeon 780M `Vulkan0`** (`286 ms` for `2.83 s` — **`2.1×` faster** than ONNX Runtime CPU), exact `67,800/67,800` frame parity, `log-STFT r = 0.9910`, **`0.00%` WER**.
-- **Studio Voice Cloning (`Reverb-TTS` + `HiggsDAC` on `Vulkan`/`Metal`)** → **`323 ms` progressive first-clause TTFA** (`550 ms` multi-sentence pipelined TTFA), **`612 ms`** short 8-step (`6.8× RT`, **`2.49×` faster** than PyTorch + `ffmpeg`), **`161.1 ms` FP32 HiggsDAC** (`27.0× RT`, `-14.4 ms` ABBA-proven LC-GEMM, exact **`65.00 dB` SNR**), **`0.00%` WER**, **100% voice-agnostic**.
-- **Instant Smart-Home Replies (`Kale-TTS Nano` on CPU AVX-512)** → **`40.0–44.3 ms`** end-to-end (`89–99× RT`, **`5.39×` faster** than Python + ORT + Node.js), **`0.02 ms`** built-in C++ G2P frontend, **`0` VRAM**, **`22.6 MiB`** self-contained GGUF (10 US/UK voices), **`cos = 1.000000`**, **`0.00%` WER**.
-- **Private Streaming & Long-Form Ears (`Moonshine Streaming` + `OpenAI Whisper` `Q8_0`/`Q5_0`)** →
-  - **`Moonshine Streaming STT`:** **`63.7 ms` EOS→text** (`12.0 ms` tail encode, **`6.8×` faster** medium tail encode), **`0.00%` WER** exact parity vs `libtranscribe.so`.
-  - **`OpenAI Whisper STT` (`tiny` → `large-v3-turbo`, 99 languages):** **`57.4 ms` (`59.2× RT`)** on `Q5_0` (`36.9 MiB`, `-51%`), **`145.7 ms` (`239× RT`)** on `34.8 s` VAD-chunked long-form `Q8_0` (`42.9 MiB`), **`0.00%` WER**, native **SRT / VTT / `verbose_json` timestamps** & zero-PyTorch converter.
-- **Native Speaker Recognition & Diarization (`Wespeaker ResNet34-LM`, `12.7 MiB` GGUF)** → Exact ONNX Runtime parity (**`cos = 0.999994` F32 / `0.999955` F16 Vulkan0**), **`48.5 ms` infer (`69× RT`)**, dynamic gallery enrollment/ID (`POST /v1/audio/speaker`) & per-segment STT diarization (`--diarize`, `?diarize=true`).
-- **Native Streaming Denoiser (`Inworld Voice Isolator v1`) + Zero-Python Voice Cloner (`Higgs Encoder`)** → Stock `realtime.gguf` causal streaming (**`113.9 ms` EOS**, `38.4 dB` noise atten, `r = 1.000000`) + `708 ms` WAV→`.voice` cloning (`0.00%` WER).
-- **Always-On Wake Word (`openWakeWord`) + Chatter-Gate (`Sidechat`) + `LFM3-Omni` Bridge** → **`50× RT`** wake word (`4.71 MiB`, `≤ 9e-6`), **`9.8–15.8 ms`** ModernBERT `Sidechat` (`37.3 MiB`, `0` VRAM), and **`15.0 ms` (`280× RT`)** `LFM3-Omni` audio encoder (`117 MiB` selective loader).
-- **Zero-Dep Audio Codecs (WAV/FLAC/MP3/Ogg-Opus) + Full-Duplex Voice-to-Voice Barge-In (`/v1/realtime` + `--llm-url`)** → Pure C++20 lossless RFC 9639 FLAC (`max_err=0`), CC0 `minimp3`, MIT-0 `dr_flac`, runtime `libopus`, real-time RMS `server_vad`, instant mid-stream `response.cancelled` barge-in, and **`210.3 ms` Voice-to-Voice TTFA** straight to any OpenAI-compatible LLM (`llama.cpp` server).
+- **Zero-Python One-Command Setup + Embedded Web Voice Console (`GET /`)** → Pull verified MIT/Apache-2.0 pre-converted GGUFs straight from [Hugging Face](https://huggingface.co/angeloarifi/llama-voice-gguf) with **`llama-voice-cli --download starter-pack`** (built-in SHA-256 verification), launch `llama-voice-server`, and open **`http://127.0.0.1:10208/`** for a built-in dark Web Console with **5-Step Guided Voice ID Training**, **Live Voice-to-Voice Chat**, **69-Voice TTS Studio**, and **Transcribe & Diarize**.
+- **All-in-One Single-PID Voice Assistant (`2.4 MB`, 12 Native Engines)** → **`465 MiB` active RAM (`652 MiB` peak)** running live TTS, STT, streaming denoiser, neural VAD, speaker biometrics, chatter-gate, wake word & full-duplex `/v1/realtime` WS across **5 ports simultaneously** sharing **1 GPU context** (**`7×` less RAM**) with **fine-grained per-engine lazy GPU wake (`196 ms`)** & **`0` idle VRAM**.
+- **Native `Silero VAD v5` (`1.18 MiB`, `0` VRAM) + Guided Biometric Voice ID (`Wespeaker`, `12.7 MiB`)** → **`207–211× RT`** neural VAD (`max_abs_err = 6.9e-6` vs ORT, zero false barge-in on loud noise) paired with Face-ID-style **5-step guided voice enrollment**, outlier rejection, impostor margin gate, `.speaker` persistence (`--speaker-dir`, zero raw audio saved), and live speaker-aware attribution across `/v1/realtime`, HTTP STT & Home Assistant Wyoming!
+- **Native `Kokoro-82M` Multilingual TTS (54 Voices, Single `216 MiB` GGUF)** → Pure C++20/ggml (`Vulkan` / `CUDA` / `Metal` / `CPU`) with **clause-pipelined streaming (`373 ms` TTFA)** + built-in **zero-dep US/GB English + French, Spanish, Italian & Brazilian Portuguese G2P** (**`0.00%` exact Whisper WER** on EN/FR/ES), **`10.0–10.2× RT` on Radeon 780M `Vulkan0`** (`2.1×` faster than ORT CPU), exact `67,800/67,800` frame parity.
+- **Studio Voice Cloning (`Reverb-TTS` + `HiggsDAC`) & `40 ms` CPU Replies (`Kale-Nano`)** → **`323 ms` progressive TTFA**, **`612 ms`** 8-step (`6.8× RT`, `2.49×` faster than PyTorch), **`161.1 ms` FP32 HiggsDAC** (`27.0× RT`, `65.00 dB` SNR), plus **`40.0–44.3 ms`** `Kale-Nano` (`89–99× RT`, `0` VRAM, `22.6 MiB` GGUF).
+- **Private Streaming & Long-Form Ears (`Moonshine` + `Whisper` `Q5_0`/`Q8_0`) + O(1) `93.1 ms` Streaming Denoiser** → **`63.7 ms`** `Moonshine` EOS, **`57.4 ms` (`59.2× RT`)** `Whisper Q5_0` (`36.9 MiB`, 99 languages, `239× RT` long-form SRT/VTT), **`93.1 ms` O(1) EOS** `Inworld Voice Isolator` (`r = 1.000000`, `SNR = 169.3 dB`), **`50× RT`** `openWakeWord`, **`10 ms`** `Sidechat`, **`280× RT`** `LFM3-Omni` (`117 MiB`), and **zero-dep WAV/FLAC/MP3/Ogg-Opus** + **`210.3 ms` Voice-to-Voice TTFA** (`--llm-url`).
 
 <p align="center">
   <img src="./docs/assets/arifi-llamavoice-x-card.png" alt="ArifiLabs llama-voice.cpp v0.2.0 Verified 9-Engine SER7 A/B & Single-PID Scorecard" width="100%" />
@@ -134,6 +129,25 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 ---
 
 ## Copy-Paste Launch Recipes
+
+### 0. Zero-Python 60-Second Quickstart (Download Starter Pack + Open Web Voice Console)
+```bash
+# 1. Download all 5 open-license MIT/Apache-2.0 GGUFs directly from Hugging Face (~272 MiB, SHA-256 verified, zero Python!)
+./build/llama-voice-cli --download starter-pack --models-dir models
+
+# 2. Launch the unified Web Console + OpenAI HTTP/WS + Home Assistant Wyoming server
+./build/llama-voice-server \
+  --kokoro models/kokoro-82m-f16.gguf \
+  --stt models/whisper-tiny-q5_0.gguf \
+  --vad models/silero-vad-v5.gguf \
+  --speaker-id models/wespeaker-resnet34-f16.gguf --speaker-dir ./speakers \
+  --wake models/openwakeword.gguf \
+  --http-port 10208 --wyoming-port 10207 --idle-sleep-s 300
+
+# 3. Open http://127.0.0.1:10208/ in your browser to train Voice IDs, chat live, test 54 voices & transcribe!
+# Or run via Docker Compose:
+docker compose up -d
+```
 
 ### 1. Unified Single-PID Voice Assistant Server (OpenAI HTTP + `/v1/realtime` WS + Multi-Port Wyoming)
 ```bash
@@ -254,28 +268,34 @@ python3 tools/convert_speaker_id_to_gguf.py voxceleb_resnet34_LM.onnx -o models/
 
 ---
 
-## Building from Source (Linux Vulkan · Windows Vulkan · macOS Apple Silicon Metal)
+## Building & Installing (Linux Vulkan/CUDA · Windows Vulkan/Scoop · macOS Metal/Homebrew · Docker · Home Assistant)
 
 ```bash
 git clone https://github.com/ArifiLabs/llama-voice.cpp.git
 cd llama-voice.cpp
 
-# Linux / Windows (Vulkan GPU):
+# Linux / Windows (Vulkan GPU — AMD, Intel & NVIDIA):
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_VOICE_VULKAN=ON
+# NVIDIA CUDA (optional native cuBLAS/CUDA build):
+# cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_VOICE_CUDA=ON -DLLAMA_VOICE_VULKAN=OFF
 # macOS Apple Silicon (Metal GPU — enabled automatically on Apple):
 # cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DLLAMA_VOICE_METAL=ON
 
 cmake --build build -j$(nproc)
 
-# Run all 19 native parity, codec, DSP, STFT, streaming, vocoder, TTS, Kokoro, Moonshine, Whisper, SpeakerID, Omni, Wake, Sidechat, Cloner, Isolator & WS suites
+# Run all 20 native parity, codec, DSP, STFT, streaming, vocoder, TTS, Kokoro, Moonshine, Whisper, SpeakerID, Silero VAD, Omni, Wake, Sidechat, Cloner, Isolator & WS suites
 ctest --test-dir build --output-on-failure
 ```
 
-*(Prebuilt **Linux x64 Vulkan** `.tar.gz`, **Windows x64 Vulkan** `.zip`, and **macOS `arm64` Apple Silicon Metal** `.tar.gz` binaries are published automatically on the [Releases page](https://github.com/ArifiLabs/llama-voice.cpp/releases). See [`CHANGELOG.md`](./CHANGELOG.md) for full release notes.)*
+- **Prebuilt Binaries:** **Linux x64 Vulkan** `.tar.gz`, **Windows x64 Vulkan** `.zip`, and **macOS `arm64` Apple Silicon Metal** `.tar.gz` on the [Releases page](https://github.com/ArifiLabs/llama-voice.cpp/releases).
+- **Pre-Converted Open-License GGUFs:** [`huggingface.co/angeloarifi/llama-voice-gguf`](https://huggingface.co/angeloarifi/llama-voice-gguf) (`llama-voice-cli --download starter-pack`).
+- **Turnkey Packages:** [`Dockerfile`](./Dockerfile) / [`Dockerfile.cuda`](./Dockerfile.cuda) / [`docker-compose.yml`](./docker-compose.yml) · **Home Assistant Add-on** ([`addon/`](./addon/DOCS.md)) · **Homebrew** ([`packaging/homebrew/llama-voice.rb`](./packaging/homebrew/llama-voice.rb)) · **Scoop** ([`packaging/scoop/llama-voice.json`](./packaging/scoop/llama-voice.json)). See [`CHANGELOG.md`](./CHANGELOG.md) for full release notes.
 
 ---
 
 ## Engineering Docs & Verified Receipts
+
+- **[R-012 `v0.4.0` 12-Engine Silero VAD, Guided Voice ID, Web Console, Romance G2P & Packaging Report](./docs/receipts/2026-12-06-v0.4.0-benchmark-report.md)** — Full `v0.4.0` Silero VAD v5 (`207× RT`, `6.9e-6`), 5-step Guided Voice ID enrollment & impostor rejection, embedded Web Console, O(1) `93.1 ms` VoiceIsolator EOS, Kokoro FR/ES `0.00%` WER & HF `--download` receipts
 
 - **[R-011 `v0.3.0` 11-Engine, Kokoro-82M, Speaker ID, Full-Duplex & Codec Report](./docs/receipts/2026-12-06-v0.3.0-benchmark-report.md)** — Full `v0.3.0` Kokoro-82M, Wespeaker ResNet34-LM, Whisper `Q8_0`/`Q5_0` & long-form, FLAC/MP3/Opus, `323 ms` TTFA & `210 ms` Voice-to-Voice barge-in receipts
 - **[R-008..R-010 `v0.2.0` 9-Engine, ABBA & Single-PID Live Report](./docs/receipts/2026-12-06-v0.2.0-benchmark-report.md)** — Full `v0.2.0` Whisper, streaming VoiceIsolator, FP32 HiggsDAC `LC-GEMM`, pipelined TTFA, cloner, wake word, Sidechat, `/v1/realtime` & 1-PID SER7 consolidation receipts

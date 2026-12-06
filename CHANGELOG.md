@@ -2,6 +2,26 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## v0.4.0 — 2026-12-06
+
+**12-Engine Complete Local Voice Platform: Native `Silero VAD v5`, Guided Biometric Voice ID Training & Embedded Web Voice Console, Zero-Python Hugging Face Model Downloader (`--download`), `Kokoro-82M` Romance G2P & Streaming, O(1) Streaming Denoiser, Per-Engine Lazy GPU Wake & Universal Packaging (Docker, CUDA, Home Assistant Add-on, Homebrew, Scoop)**
+
+### New Native Engine & Biometric Speaker Recognition
+- **Native `Silero VAD v5` GGUF (`L-022`, `1.18 MiB`, `0` VRAM):** Pure C++20 SIMD neural speech detector with zero-PyTorch converter (`tools/convert_silero_vad_to_gguf.py`). Verified exact ONNX Runtime 1.31.1 parity (`max_abs_err = 6.9e-6`, `mean_abs_err = 3e-7`) at **`0.151 ms/chunk` (`207–211× RT` CPU)**; wired into `/v1/realtime` `server_vad` & mid-stream barge-in (zero false triggers on white noise) and Voice ID enrollment quality gating (`--vad`, `--vad-threshold`).
+- **Guided Multi-Sample Voice Biometric Enrollment & Speaker-Aware Mode (`L-022`):** Upgraded `SpeakerIdModel` to Face-ID/Siri-style multi-exemplar profiles (`centroid` + up to 12 exemplars + auto-calibrated per-speaker threshold), Silero VAD speech/loudness/clipping quality coaching (`prepare_speech_clip()`), intra-speaker outlier rejection (`< 0.45`), inter-speaker impostor margin gate (`+0.06`), and portable `.speaker` JSON persistence (`--speaker-dir`, zero raw audio stored). Added `GET /v1/audio/speakers`, `POST /v1/audio/speakers/enroll-step`, `POST /v1/audio/speakers/verify`, `DELETE /v1/audio/speakers`, plus automatic speaker attribution across `/v1/realtime` (`[Speaker: <name>] ` LLM tagging), `/v1/audio/transcriptions` (`X-Speaker`), and Wyoming ASR (`--speaker-tag-transcript`).
+
+### Embedded Web UI & Zero-Python Model Distribution
+- **Embedded Single-File Web Voice Console (`L-023`, `GET /`):** Zero-external-dependency `37.5 KB` dark console compiled directly into `llama-voice-server` with four tabs: **Guided 5-Step Voice ID Enrollment Wizard** (live mic ring + real-time coaching + Step 6 Live Recognition Test + profile gallery), **Full-Duplex `/v1/realtime` Voice Chat** (live mic + Silero VAD barge-in + speaker badges), **69-Voice TTS Studio** (Reverb/Kokoro/Kale with WAV/FLAC/Opus playback), and **Transcribe & Diarize** (file upload or mic -> JSON/SRT/VTT + diarization).
+- **Pre-Converted Hugging Face GGUF Pack & Zero-Python `--download` / `--hf` (`L-024`):** Published 7 verified MIT/Apache-2.0 GGUF models (`silero-vad-v5`, `openwakeword`, `wespeaker-resnet34-f16`, `whisper-tiny` `Q5_0`/`Q8_0`/`F16`, `kokoro-82m-f16`) to `https://huggingface.co/angeloarifi/llama-voice-gguf` and added built-in FIPS-180-4 SHA-256 verified model downloading (`llama-voice-cli --download starter-pack`, `--list-models`, `--hf <repo:file>`).
+
+### Performance, Multilingual & Reliability Upgrades
+- **O(1) Incremental `VoiceIsolator` EOS + Per-Engine Lazy GPU Wake + Socket Hardening (`L-020`):** Moved Stage-2 band heads, 2048-pt iFFT overlap-add, and exact 48→16 kHz polyphase Hann-sinc decimation into `process_stream_frames()`, cutting EOS latency **`113.9 ms -> 93.1 ms`** (`dec = 5.0 ms` O(1) flat, bit-exact `r = 1.000000`, `SNR = 169.3 dB`). Added fine-grained per-engine lazy GPU wake (`Kokoro` wakes alone in `196 ms` while other GPU models stay asleep; 54 Kokoro voices stay cached while sleeping) and bounded 30s/60s HTTP socket deadlines with `EAGAIN`/`EWOULDBLOCK` retry on long-lived Wake/WS sockets.
+- **`Kokoro-82M` Clause-Pipelined Streaming & Pure C++20 Romance G2P (`L-021`):** Added `synthesize_stream()` (`373 ms` first-clause TTFA on an 11.4 s paragraph) and zero-dep UTF-8 grapheme-to-IPA rules for French (`fr`), Spanish (`es`), Italian (`it`), and Brazilian Portuguese (`pt-br`) — verified at **`0.00%` exact Whisper multilingual WER** on French (`ff_siwis`, `10.2× RT`) and Spanish (`ef_dora`, `10.0× RT`).
+
+### Packaging & Hardware Expansion (`L-025`)
+- **Unified NVIDIA CUDA + Vulkan + Metal + CPU Backend:** Added `-DLLAMA_VOICE_CUDA=ON` (`GGML_CUDA=ON`) and consolidated all 9 GPU models onto `create_shared_gpu_backend()` (`CUDA -> Vulkan -> Metal -> CPU`), plus optional `linux-x64-cuda` CI workflow dispatch.
+- **Turnkey Packaging:** Added multi-stage `Dockerfile` (Vulkan/CPU), `Dockerfile.cuda` (NVIDIA CUDA 12.4), `docker-compose.yml`, Home Assistant Add-on (`repository.yaml` + `addon/` with Sidebar Ingress), macOS/Linux Homebrew formula (`packaging/homebrew/llama-voice.rb`), and Windows Scoop manifest (`packaging/scoop/llama-voice.json`). All **`20/20`** `ctest` suites passing with zero warnings.
+
 ## v0.3.0 — 2026-12-06
 
 **11-Engine Universal Voice AI Stack: Native `Kokoro-82M` (54 Voices), Speaker Diarization, Full-Duplex Voice-to-Voice Barge-In, Zero-Dep FLAC/MP3/Opus, Whisper Quants/SRT & Triple-Platform GPU Releases (Linux Vulkan + Windows Vulkan + macOS Metal)**
