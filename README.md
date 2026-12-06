@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release v0.4.0" /></a>
+  <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release v0.4.1" /></a>
   <img src="https://img.shields.io/badge/Binary-2.4%20MB%20C%2B%2B20-10b981" alt="2.4 MB C++20" />
   <img src="https://img.shields.io/badge/Backends-Vulkan%20%2B%20CUDA%20%2B%20Metal%20%2B%20AVX--512-0ea5e9" alt="Vulkan + CUDA + Metal + AVX-512" />
   <a href="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml"><img src="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml/badge.svg" alt="CI Linux + Windows Vulkan + macOS Metal" /></a>
@@ -19,15 +19,16 @@ Running a private local voice assistant (Home Assistant, a Jarvis-style home set
 
 **`llama-voice.cpp` replaces the entire voice stack with ONE `2.4 MB` pure C++20 binary (`1.8 MB` CLI)** — **zero Python, zero PyTorch, zero ONNX Runtime, zero Node.js, zero `ffmpeg`, zero subprocesses** in the hot path — built on the same portable **`ggml-vulkan` / `ggml-cuda` / `ggml-metal`** + **AVX-512/AVX2/NEON** foundation as sister project [`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp):
 
+- **Stage-2 Multi-Factor Wake Shield & Context-Aware `ChatterGate` (`25 ms`, `v0.4.1`)** → Pairs always-on `openWakeWord` (`50× RT`, `0` VRAM) with **`--wake-verify`** (`POST /v1/wake/verify`): **`24.3 ms`** WeSpeaker owner verification, **`25.4 ms`** TTS **self-voice hard-block** (`--wake-block-speaker` / `*_self`, blocks even at `0.999` Stage-1 peak), **`25.6 ms`** owner playback barge-in vs **`26.9 ms`** non-owner reject, plus GPU Moonshine token confidence (`avg_logprob`) to drop weak-wake hallucinations!
 - **Zero-Python One-Command Setup + Embedded Web Voice Console (`GET /`)** → Pull verified MIT/Apache-2.0 pre-converted GGUFs straight from [Hugging Face](https://huggingface.co/angeloarifi/llama-voice-gguf) with **`llama-voice-cli --download starter-pack`** (built-in SHA-256 verification), launch `llama-voice-server`, and open **`http://127.0.0.1:10208/`** for a built-in dark Web Console with **5-Step Guided Voice ID Training**, **Live Voice-to-Voice Chat**, **69-Voice TTS Studio**, and **Transcribe & Diarize**.
-- **All-in-One Single-PID Voice Assistant (`2.4 MB`, 12 Native Engines)** → **`465 MiB` active RAM (`652 MiB` peak)** running live TTS, STT, streaming denoiser, neural VAD, speaker biometrics, chatter-gate, wake word & full-duplex `/v1/realtime` WS across **5 ports simultaneously** sharing **1 GPU context** (**`7×` less RAM**) with **fine-grained per-engine lazy GPU wake (`196 ms`)** & **`0` idle VRAM**.
+- **All-in-One Single-PID Voice Assistant (`2.4 MB`, 12 Native Engines)** → **`465 MiB` active RAM (`665–704 MB` full-stack peak)** running live TTS, STT, O(1) streaming denoiser, neural VAD, speaker biometrics, Stage-2 wake shield, chatter-gate & full-duplex `/v1/realtime` WS across **5 ports simultaneously** sharing **1 GPU context** (**`5.1–7×` less RAM**) with **fine-grained per-engine lazy GPU wake (`196 ms`)** & **`0` idle VRAM**.
 - **Native `Silero VAD v5` (`1.18 MiB`, `0` VRAM) + Guided Biometric Voice ID (`Wespeaker`, `12.7 MiB`)** → **`207–211× RT`** neural VAD (`max_abs_err = 6.9e-6` vs ORT, zero false barge-in on loud noise) paired with Face-ID-style **5-step guided voice enrollment**, outlier rejection, impostor margin gate, `.speaker` persistence (`--speaker-dir`, zero raw audio saved), and live speaker-aware attribution across `/v1/realtime`, HTTP STT & Home Assistant Wyoming!
 - **Native `Kokoro-82M` Multilingual TTS (54 Voices, Single `216 MiB` GGUF)** → Pure C++20/ggml (`Vulkan` / `CUDA` / `Metal` / `CPU`) with **clause-pipelined streaming (`373 ms` TTFA)** + built-in **zero-dep US/GB English + French, Spanish, Italian & Brazilian Portuguese G2P** (**`0.00%` exact Whisper WER** on EN/FR/ES), **`10.0–10.2× RT` on Radeon 780M `Vulkan0`** (`2.1×` faster than ORT CPU), exact `67,800/67,800` frame parity.
 - **Studio Voice Cloning (`Reverb-TTS` + `HiggsDAC`) & `40 ms` CPU Replies (`Kale-Nano`)** → **`323 ms` progressive TTFA**, **`612 ms`** 8-step (`6.8× RT`, `2.49×` faster than PyTorch), **`161.1 ms` FP32 HiggsDAC** (`27.0× RT`, `65.00 dB` SNR), plus **`40.0–44.3 ms`** `Kale-Nano` (`89–99× RT`, `0` VRAM, `22.6 MiB` GGUF).
-- **Private Streaming & Long-Form Ears (`Moonshine` + `Whisper` `Q5_0`/`Q8_0`) + O(1) `93.1 ms` Streaming Denoiser** → **`63.7 ms`** `Moonshine` EOS, **`57.4 ms` (`59.2× RT`)** `Whisper Q5_0` (`36.9 MiB`, 99 languages, `239× RT` long-form SRT/VTT), **`93.1 ms` O(1) EOS** `Inworld Voice Isolator` (`r = 1.000000`, `SNR = 169.3 dB`), **`50× RT`** `openWakeWord`, **`10 ms`** `Sidechat`, **`280× RT`** `LFM3-Omni` (`117 MiB`), and **zero-dep WAV/FLAC/MP3/Ogg-Opus** + **`210.3 ms` Voice-to-Voice TTFA** (`--llm-url`).
+- **Private Streaming & Long-Form Ears (`Moonshine` + `Whisper` `Q5_0`/`Q8_0`) + O(1) `93.1 ms` Streaming Denoiser** → **`63.7 ms`** `Moonshine` EOS (+ GPU `avg_logprob` confidence), **`57.4 ms` (`59.2× RT`)** `Whisper Q5_0` (`36.9 MiB`, 99 languages, `239× RT` long-form SRT/VTT), **`93.1 ms` O(1) EOS** `Inworld Voice Isolator` (`r = 1.000000`, `SNR = 169.3 dB`), **`50× RT`** `openWakeWord`, **`10 ms`** `Sidechat`, **`280× RT`** `LFM3-Omni` (`117 MiB`), and **zero-dep WAV/FLAC/MP3/Ogg-Opus** + **`210.3 ms` Voice-to-Voice TTFA** (`--llm-url`).
 
 <p align="center">
-  <img src="./docs/assets/arifi-llamavoice-x-card.png" alt="ArifiLabs llama-voice.cpp v0.2.0 Verified 9-Engine SER7 A/B & Single-PID Scorecard" width="100%" />
+  <img src="./docs/assets/arifi-llamavoice-x-card.png" alt="ArifiLabs llama-voice.cpp v0.4.1 Verified 12-Engine SER7 A/B & Single-PID Scorecard" width="100%" />
 </p>
 
 ---
@@ -39,7 +40,7 @@ Running a private local voice assistant (Home Assistant, a Jarvis-style home set
 </p>
 
 - **Brother Llama ([`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp))** is the **thinking brain** — running 4B to 763B LLMs on portable Vulkan.
-- **Sister Llama (`ArifiLabs/llama-voice.cpp`)** is the **ears & voice** — always-on wake word, streaming noise isolation, Moonshine & 99-language Whisper STT, 40 ms CPU replies, zero-Python voice cloning, and `/v1/realtime` WebSocket in one `1.6 MB` binary.
+- **Sister Llama (`ArifiLabs/llama-voice.cpp`)** is the **ears & voice** — always-on wake word + 25 ms Stage-2 self-voice shield, native Silero VAD v5, 5-step Guided Voice ID, O(1) streaming noise isolation, Moonshine & 99-language Whisper STT, 40 ms CPU replies, Kokoro multilingual TTS, zero-Python voice cloning, embedded Web Voice Console, and `/v1/realtime` WebSocket in one `2.4 MB` binary.
 - Together, they turn a single consumer AMD mini-PC (like a Radeon 780M / 890M box) into a completely private, zero-cloud Jarvis or Home Assistant hub — sharing tuned `ggml-vulkan` kernels and GPU-only `--idle-sleep-s` memory management.
 
 ---
@@ -50,47 +51,46 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 
 | Voice Workflow | Engine in `llama-voice.cpp` | Compute Target | Verified SER7 Speed | Why It Helps (Plain English) |
 |---|---|---|---|---|
-| **Multilingual Studio TTS** *(54 voices across 9 languages)* | **`Kokoro-82M`** (`216 MiB` single GGUF, Apache-2.0) | **Vulkan / Metal / CPU** | **`286 ms` (`10.1× RT`)** · **`0.00%` WER** | Packs all 54 voices + US/GB G2P + 114-symbol IPA into one GGUF; `2.1×` faster than ONNX Runtime CPU with exact `67800/67800` frame parity. |
+| **Multilingual Studio TTS** *(54 voices across 9 languages)* | **`Kokoro-82M`** (`216 MiB` single GGUF, Apache-2.0) | **Vulkan / CUDA / Metal / CPU** | **`286 ms` (`10.2× RT`)** · **`373 ms` TTFA** | Packs 54 voices + EN/FR/ES/IT/PT-BR pure C++20 G2P + streaming into one GGUF; `2.1×` faster than ORT CPU with `0.00%` EN/FR/ES WER. |
 | **Instant Smart-Home Replies** *(lights, timers, quick answers)* | **`Kale-TTS Nano`** (`22.6 MiB` single GGUF, 10 US/UK voices) | **CPU AVX-512** (`0` VRAM) | **`40–44 ms`** (`89–99× RT`) · **`0.00%` WER** | Replies faster than a light switch without touching your GPU, leaving 100% of VRAM for your LLM. |
-| **Studio Voice Cloning & Briefings** *(Jarvis persona, narration)* | **`Reverb-TTS`** (24L Qwen3) + **`HiggsDAC`** (`Q8_0` + `F16`) | **Vulkan / Metal / CPU** | **`323 ms` TTFA** · **`612 ms` (`6.8–8.3× RT`)** | Clone any speaker from a short clean clip with studio broadcast polish — `2.5×` faster & `7×` smaller RAM than PyTorch. |
-| **Always-On Private Ears** *(wake-word follow-up, long-form SRT/VTT)* | **`Moonshine Streaming`** & **`OpenAI Whisper`** (`F16`/`Q8_0`/`Q5_0`) | **Vulkan / Metal / CPU** | **`63.7 ms` Moonshine** · **`57.4 ms` Whisper Q5 (`59× RT`)** | Auto-detects Moonshine or Whisper GGUF via `--stt`; 99 languages, `>30s` VAD long-form (`239× RT`), SRT/VTT timestamps, `0.00%` WER. |
-| **Speaker ID & Diarization** *(who spoke when in meetings/home)* | **`Wespeaker ResNet34-LM`** (`12.7 MiB` F16 GGUF, Apache-2.0) | **Vulkan / Metal / CPU** | **`48.5 ms` (`69× RT`)** · **`cos = 0.999994`** | Exact ONNX parity speaker embeddings, dynamic enrollment (`POST /v1/audio/speaker`), and per-segment STT diarization (`?diarize=true`). |
-| **Streaming Noise Isolation** *(TV / kitchen / fan noise suppression)* | **`Inworld Voice Isolator v1`** (`realtime.gguf`, RoPE Attn + AVX-512 Mamba-1) | **Vulkan + AVX-512** | **`113.9 ms` EOS** (`38.4 dB` atten · `r=1.000000`) | Loads stock `realtime.gguf` natively on shared `Vulkan0` (`29×` lower EOS latency than subprocess worker). |
-| **Speech-Native Multimodal LLMs** *(tone & audio understanding)* | **`LFM3-Omni` Audio Encoder** (`117 MiB` selective loader) | **Portable Vulkan** *(or CPU)* | **`15.0 ms` GPU** (`278–282× RT`) | Streams 2048-dim audio tokens straight from stock `mmproj` GGUFs while skipping `366 MiB` of unused vision weights. |
-| **Always-On Wake Word** *(hands-free trigger)* | **`openWakeWord`** (`4.71 MiB` single GGUF, 5 models) + `RoomNoiseFilter` | **CPU SIMD** (`0` VRAM) | **`50× RT`** (`1.6 ms/chunk`) · **`≤ 9e-6` exact** | Replaces Python + TFLite containers at `39 MB` RAM and `3.4×` faster speed while keeping the GPU 100% idle. |
-| **Chatter-Gate & Voice Cloner** *(zero-Python enrollment & filtering)* | **`Sidechat`** (`37.3 MiB` GGUF) + **`Higgs Encoder`** (`316 MiB` F16 GGUF) | **CPU / Vulkan** | **`10–14 ms`** gate · **`708 ms`** WAV clone | Kills the last Python worker (`Sidechat` chatter gate) and clones any speaker WAV natively without PyTorch. |
-| **Drop-In Assistant Protocols** *(Home Assistant, OpenWebUI, Realtime apps)* | **OpenAI HTTP + `/v1/realtime` WS** + **Multi-Port Wyoming** (`--wyoming-bind`) | Single C++20 process | **`18.5 ms` WS TTFA** · **`0.7 ms`** Studio DSP | One daemon replaces 4–5 containers and speaks OpenAI HTTP, Realtime WebSocket & role-scoped Wyoming ports out of the box. |
+| **Studio Voice Cloning & Briefings** *(Jarvis persona, narration)* | **`Reverb-TTS`** (24L Qwen3) + **`HiggsDAC`** (`Q8_0` + `F16`) | **Vulkan / CUDA / Metal / CPU** | **`323 ms` TTFA** · **`612 ms` (`6.8–8.3× RT`)** | Clone any speaker from a short clean clip with studio broadcast polish — `2.5×` faster & `7×` smaller RAM than PyTorch. |
+| **Always-On Private Ears** *(wake-word follow-up, long-form SRT/VTT)* | **`Moonshine Streaming`** & **`OpenAI Whisper`** (`F16`/`Q8_0`/`Q5_0`) | **Vulkan / CUDA / Metal / CPU** | **`63.7 ms` Moonshine** · **`57.4 ms` Whisper Q5 (`59× RT`)** | Auto-detects Moonshine (+ GPU `avg_logprob`) or Whisper GGUF via `--stt`; 99 langs, `>30s` VAD long-form (`239× RT`), SRT/VTT, `0.00%` WER. |
+| **Neural VAD & Guided Voice ID** *(noise-immune barge-in & who spoke)* | **`Silero VAD v5`** (`1.18 MiB`) + **`Wespeaker ResNet34-LM`** (`12.7 MiB`) | **CPU SIMD + GPU** | **`207× RT` VAD** · **`44.4 ms` verify** | Zero noise false triggers (`6.9e-6` vs ORT), 5-step Web Voice ID enrollment wizard, outlier/impostor gate & live speaker diarization (`cos=0.999994`). |
+| **Stage-2 Wake Shield & Denoiser** *(zero self-wakes & clean audio)* | **`openWakeWord`** + **Stage-2 Wake Gate** + **`VoiceIsolator v1`** | **CPU SIMD + Vulkan** | **`25.4 ms` self-block** · **`93.1 ms` O(1) EOS** | Blocks assistant TTS self-wakes even at `0.999`, lets owners barge in (`25.6 ms`), and suppresses TV/kitchen noise (`36.1×` faster EOS, `r=1.000000`). |
+| **Speech-Native Multimodal LLMs** *(tone & audio understanding)* | **`LFM3-Omni` Audio Encoder** (`117 MiB` selective loader) | **Vulkan / CUDA / Metal / CPU** | **`15.0 ms` GPU** (`278–282× RT`) | Streams 2048-dim audio tokens straight from stock `mmproj` GGUFs while skipping `366 MiB` of unused vision weights. |
+| **Chatter-Gate & Voice Cloner** *(zero-Python enrollment & filtering)* | **`Sidechat`** (`37.3 MiB` GGUF) + **`Higgs Encoder`** (`316 MiB` F16 GGUF) | **CPU / Vulkan** | **`10–14 ms`** gate · **`708 ms`** WAV clone | Context-aware `ChatterGate` (wake + SNR + Moonshine confidence) kills TV hallucinations; clones any speaker WAV natively without PyTorch. |
+| **Drop-In Hub & Protocols** *(Browser, Home Assistant, OpenWebUI, Realtime)* | **Embedded Web Console (`GET /`) + OpenAI HTTP/WS + Multi-Port Wyoming** | Single `2.4 MB` C++20 PID | **`18.5 ms` WS TTFA** · **`196 ms` lazy wake** | One daemon replaces 4–5 containers with built-in Web Console, `--download starter-pack`, Docker/CUDA/HA Add-on & `0` idle VRAM. |
 
 ---
 
 ## What Makes This Engine Fast & Tiny (Plain English + Real Tech)
 
-1. **Zero-Runtime Single-PID Consolidation (`1.6 MB` Server · `1.1 MB` CLI):** Hosts **9 native C++20/ggml audio engines** + OpenAI HTTP, RFC 6455 `/v1/realtime` WebSocket, and repeatable multi-port Wyoming TCP (`--wyoming-bind`) with zero Python, PyTorch, ONNX Runtime, TFLite, Node.js, `ffmpeg`, or external denoiser subprocesses — cutting live multi-daemon RAM from `3,267 MiB` down to **`465.3 MiB` active (`652.2 MiB` peak)** sharing **one Vulkan0 context**.
-2. **In-Place KV Cache + Zero-Transpose FP32 `HiggsDAC` + Pipelined Clause Streaming:** `Reverb-TTS` pairs pre-allocated in-place K/V caches (`-1.72%` ABBA win), GPU `log_softmax`+`argmax` sampler (`-6.6/-15.8 ms`), and dual-bucket FlashAttention warmup (`-195 ms` cold stall) with FP32 zero-transpose `LC-GEMM` `HiggsDAC` (`175.5 → 161.1 ms` = **`-14.4 ms` ABBA win**, bit-exact **`65.00 dB` SNR**) and producer-consumer clause pipelining (**`549.7 ms` multi-sentence TTFA**, `3.3×` faster).
-3. **Self-Contained `22.6 MiB` `Kale-Nano` GGUF + `0.02 ms` C++ Frontend:** `tools/convert_kale_gguf.py` packs the acoustic network, 10 US/UK voices, US/GB CMUdict lexicons, and neural `KG2P` BiGRU models into one file — replacing a `200 ms` Node.js frontend with a `0.02 ms` zero-alloc binary search and unit-stride AVX-512 factored Cooley-Tukey RFFT/IRFFT (`40–44 ms`, `89–99× RT`, `0` VRAM).
-4. **Native Vulkan `Moonshine` + 99-Lang `Whisper` + Streaming `VoiceIsolator` + `openWakeWord` & `Sidechat`:** Incremental sliding-window `Moonshine` (`63.7 ms` EOS, `6.8×` faster med tail), auto-detected `OpenAI Whisper` (`66.7 ms`, `50.9× RT`), causal streaming `Inworld Voice Isolator v1` (`113.9 ms` EOS, `29.5×` lower latency, `r=1.000000`), `50× RT` `openWakeWord`, `10 ms` ModernBERT `Sidechat`, and `708 ms` zero-Python `Higgs` WAV voice cloning — all in-process.
-5. **Selective `117 MiB` `LFM3-Omni` Bridge & GPU-Only Idle-Sleep:** Reads only audio + projector tensors from stock `483 MiB` `mmproj` files (`-75.8%` RAM, `280× RT` GPU) and `--idle-sleep-s` evicts GPU weights cleanly to **`0` VRAM** while keeping CPU `openWakeWord`, `Kale-Nano`, and `Sidechat` permanently hot 24/7.
+1. **Zero-Runtime Single-PID Consolidation (`2.4 MB` Server · `1.8 MB` CLI):** Hosts **12 native C++20/ggml audio engines** + an embedded `37.5 KB` Web Voice Console (`GET /`), OpenAI HTTP, RFC 6455 `/v1/realtime` WebSocket, and repeatable multi-port Wyoming TCP (`--wyoming-bind`) with zero Python, PyTorch, ONNX Runtime, TFLite, Node.js, `ffmpeg`, or subprocesses — sharing **one unified GPU context** (`CUDA → Vulkan → Metal → CPU`) with **per-engine lazy GPU wake (`196 ms`)** and **`0` idle VRAM**.
+2. **25 ms Stage-2 Multi-Factor Wake Shield + Silero VAD v5 + Guided Voice ID (`v0.4.0–v0.4.1`):** Pairs always-on `openWakeWord` (`50× RT`, `0` VRAM) with `POST /v1/wake/verify` (`--wake-verify`) — WeSpeaker owner verification (`24.3 ms`), TTS self-voice hard-blocking (`--wake-block-speaker` / `*_self`, `25.4 ms` even at `0.999` peak), playback barge-in gating (`25.6 ms`), and GPU Moonshine token confidence (`avg_logprob`) inside `ChatterGate` — alongside native `Silero VAD v5` (`207× RT`, `6.9e-6` vs ORT) and a Face-ID-style 5-step Web Voice ID Training Wizard.
+3. **In-Place KV Cache + Zero-Transpose FP32 `HiggsDAC` + Pipelined Clause Streaming:** `Reverb-TTS` pairs pre-allocated in-place K/V caches (`-1.72%` ABBA win), GPU `log_softmax`+`argmax` sampler (`-6.6/-15.8 ms`), and dual-bucket FlashAttention warmup (`-195 ms` cold stall) with FP32 zero-transpose `LC-GEMM` `HiggsDAC` (`175.5 → 161.1 ms` = **`-14.4 ms` ABBA win**, bit-exact **`65.00 dB` SNR**) and producer-consumer clause pipelining (**`323.2 ms` HTTP / `549.7 ms` Wyoming TTFA**), plus **`Kokoro-82M`** clause streaming (`373 ms` TTFA) & pure C++20 EN/FR/ES/IT/PT-BR G2P (`0.00%` WER).
+4. **Self-Contained `22.6 MiB` `Kale-Nano` GGUF + O(1) `93.1 ms` Streaming `VoiceIsolator`:** Packs `Kale-Nano`'s acoustic net, 10 US/UK voices, CMUdict, and neural `KG2P` into one file (`40–44 ms`, `89–99× RT`, `0` VRAM), and runs incremental Stage-2 band heads + 2048-pt iFFT + 48→16 kHz resampling inside `VoiceIsolator::process_stream_frames()` (**`93.1 ms` EOS**, `36.1×` lower than subprocess worker, `r=1.000000`, `169.3 dB` SNR).
+5. **Selective `117 MiB` `LFM3-Omni` Bridge & Zero-Python Hugging Face Distribution:** Reads only audio + projector tensors from stock `483 MiB` `mmproj` files (`-75.8%` RAM, `280× RT` GPU), pulls 7 verified MIT/Apache-2.0 GGUFs straight from Hugging Face via `llama-voice-cli --download starter-pack` (pure C++20 SHA-256), and evicts GPU weights cleanly to **`0` VRAM** under `--idle-sleep-s` while CPU engines stay hot 24/7.
 
 ---
 
 ## Full Verified A/B, ABBA & Single-PID Benchmarks (SER7)
 
-> **Radical Transparency Rule:** Every number below was measured on **SER7** (AMD Ryzen 7 7840HS 8C/16T AVX-512 · **AMD Radeon 780M iGPU** Mesa `RADV PHOENIX` `wave64` · Linux x64) with exclusive GPU lock (`scripts/gpu_lock.py`), `seed=42`, neutral voice-agnostic prompts, 3-run medians, strict same-binary ABBA kill-switches, and automatic round-trip STT verification (**`19/19` ctest green** on Linux x64 Vulkan, Windows x64 Vulkan & macOS `arm64` Metal). Full receipts: **[`v0.3.0` 11-Engine Report](./docs/receipts/2026-12-06-v0.3.0-benchmark-report.md)** · **[`v0.2.0` 9-Engine & Single-PID Report](./docs/receipts/2026-12-06-v0.2.0-benchmark-report.md)** · [`R-007` Quiet-SER7 4-Engine Baseline](./docs/receipts/2026-12-05-ab-benchmark-report.md).
+> **Radical Transparency Rule:** Every number below was measured on **SER7** (AMD Ryzen 7 7840HS 8C/16T AVX-512 · **AMD Radeon 780M iGPU** Mesa `RADV PHOENIX` `wave64` · Linux x64) with exclusive GPU lock (`scripts/gpu_lock.py`), `seed=42`, neutral voice-agnostic prompts, 3-run medians, strict same-binary ABBA kill-switches, adversarial self-wake verification, and automatic round-trip STT verification (**`20/20` ctest green** on Linux x64 Vulkan, Windows x64 Vulkan & macOS `arm64` Metal). Full receipts: **[`v0.4.x` 12-Engine Report](./docs/receipts/2026-12-06-v0.4.0-benchmark-report.md)** · **[`v0.4.1` Changelog](./CHANGELOG.md)** · **[`v0.3.0` 11-Engine Report](./docs/receipts/2026-12-06-v0.3.0-benchmark-report.md)** · **[`v0.2.0` 9-Engine & Single-PID Report](./docs/receipts/2026-12-06-v0.2.0-benchmark-report.md)**.
 
 ### 1. Whole-Stack Voice Assistant Consolidation (Live SER7 Jarvis Footprint)
 
-| Metric | Legacy Multi-Daemon Stack (Python/PyTorch/ORT/TFLite/Node/`ffmpeg`) | Unified `llama-voice-server v0.2.0` (6 Live Engines + 15 Voices, 5 Ports) | Verified Win |
+| Metric | Legacy Multi-Daemon Stack (Python/PyTorch/ORT/TFLite/Node/`ffmpeg`) | Unified `llama-voice-server v0.4.1` (10 Live Engines + 79 Voices, 5 Ports) | Verified Win |
 |---|---:|---:|---|
-| **Voice Daemons / Subprocesses** | 4–5 daemons + Node.js, `ffmpeg`, `inworld-worker` | **1 single PID (`1.6 MB` binary), 0 subprocesses** | **100% zero-Python / zero-subprocess** |
-| **Active / Ready RAM** | `3,267 MiB` (`3,070` Reverb + `162` Kale + `35` STT) | **`465.3 MiB` active** (`~16 MiB` idle-sleep) | **`7.0×` smaller active RAM** |
-| **Peak RAM (All Engines Active)** | `3,591 MB` combined (`2,939` + `477` + `176`) | **`652.2 MiB` peak** (1 shared `Vulkan0` context) | **`5.5×` smaller peak RAM** |
-| **Idle VRAM Policy** | `3.07 GiB` permanently pinned | **`0 Bytes`** (GPU-only `--idle-sleep-s`; CPU stays hot) | **Never starves `llama.cpp`** |
+| **Voice Daemons / Subprocesses** | 4–5 daemons + Node.js, `ffmpeg`, `inworld-worker` | **1 single PID (`2.4 MB` binary), 0 subprocesses** | **100% zero-Python / zero-subprocess** |
+| **Active / Ready RAM** | `3,267 MiB` (`3,070` Reverb + `162` Kale + `35` STT) | **`465.3 MiB` active** (`~25 MiB` idle-sleep) | **`7.0×` smaller active RAM** |
+| **Peak RAM (Full Live Stack)** | `3,591 MB` combined (`2,939` + `477` + `176`) | **`665–704 MB` peak** (per-engine lazy `Vulkan0` wake) | **`5.1–5.4×` smaller peak RAM** |
+| **Idle VRAM Policy** | `3.07 GiB` permanently pinned | **`0 Bytes`** (`196 ms` per-engine wake; CPU hot 24/7) | **Never starves `llama.cpp`** |
 
-### 2. Text-to-Speech & Native Voice Cloning A/B (`Reverb-TTS`, `HiggsDAC`, `Kale-Nano`)
+### 2. Text-to-Speech & Native Voice Cloning A/B (`Kokoro-82M`, `Reverb-TTS`, `HiggsDAC`, `Kale-Nano`)
 
-| Engine & Case | Audio | Legacy Baseline (PyTorch / ORT+Node) | `llama-voice.cpp v0.2.0` (Native C++20) | Speedup | Round-Trip WER & Parity |
+| Engine & Case | Audio | Legacy Baseline (PyTorch / ORT+Node) | `llama-voice.cpp v0.4.1` (Native C++20) | Speedup | Round-Trip WER & Parity |
 |---|---:|---:|---:|---:|---|
-| **Kokoro-82M · 54 Voices (`216 MiB` GGUF)** | `2.83–4.67 s` | `603.0 ms` ONNX Runtime CPU (`4.7× RT`) | **`286.4 ms` (`9.9–10.1× RT`, Vulkan0)** | **`2.1×`** | **Exact `67800/67800`** · `r=0.9910` · **`0.00%` WER** |
+| **Kokoro-82M · 54 Voices + EN/FR/ES G2P** | `2.83–4.67 s` | `603.0 ms` ORT CPU · EN-only G2P | **`286.4 ms` (`10.0–10.2× RT`)** · **`373 ms` TTFA** | **`2.1×`** | **Exact `67800/67800`** · **`0.00%` EN/FR/ES WER** |
 | **Reverb-TTS · Progressive / Pipelined TTFA** | `4.95–6.65 s` | `~1,840 ms` sequential TTFA | **`323.2 ms` HTTP PCM · `549.7 ms` Wyo** | **`3.3–5.7×` TTFA** | **Progressive first-clause + producer-consumer** |
 | **Reverb-TTS · Short 8-step** | `4.16 s` | `1,525.4 ms` (`2.71× RT`) | **`611.8 ms` (`6.8× RT`)** | **`2.49×`** | **`0.00%` WER** (`65.00 dB` DAC SNR) |
 | **Reverb-TTS · Studio 12-step** | `4.11 s` | `1,873.1 ms` (`2.20× RT`) | **`753.5 ms` (`5.5× RT`)** | **`2.49×`** | **`0.00%` WER** (exact match) |
@@ -100,17 +100,19 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 | **Kale-Nano · Short US / UK (`0` VRAM)** | `3.8–4.0 s` | `238.6 ms` (`200.7` Node + `37.9` ORT) | **`40.0–44.3 ms`** (`0.02 ms` C++ FE) | **`5.39×`** | **`89–99× RT`** · **`0.00%` WER** · `18.5 ms` WS TTFA |
 | **Kale-Nano · Medium US & Standalone RSS** | `11.29 s` | `281.7 ms` · `476.5 MB` (excl. Node) | **`113.7 ms` (`99.4× RT`)** · **`69–113 MB`** | **`2.48×` / `4.2–6.9×`** | **`cos = 1.000000`** (8/8 stages, `22.6 MiB` GGUF) |
 
-### 3. STT (`Moonshine` & `Whisper`), Denoiser (`VoiceIsolator`), Wake/Gate, `LFM3-Omni` & Same-Binary ABBA
+### 3. Stage-2 Wake Shield, Silero VAD v5, STT, O(1) Denoiser, `LFM3-Omni` & Same-Binary ABBA
 
-| Engine / Proof | Clip / Mode | Reference Baseline | `llama-voice.cpp v0.2.0` | Gain & Verification |
+| Engine / Proof | Clip / Mode | Reference Baseline | `llama-voice.cpp v0.4.1` | Gain & Verification |
 |---|---|---:|---:|---|
-| **Moonshine Incremental Streaming STT** | Short / Medium EOS | `125.5 ms` med tail (`128–596 ms` batch ref) | **`63.7 ms` EOS** (`12.0` / `18.4 ms` tail) | **`6.8×` med tail** (`1.12–1.48×` batch) · `0.00%` WER |
+| **Stage-2 Wake Gate & Self-Voice Shield** | Owner / Self-TTS / Playback | Stage-1 `openWakeWord` only | **`24.3 ms` owner · `25.4 ms` block · `25.6 ms` barge-in** | **Blocks self-TTS at `0.999` + Moonshine prob gate** |
+| **Native `Silero VAD v5` (`1.18 MiB`, 0 VRAM)** | 512-sample chunks (CPU SIMD) | RMS energy / Python ORT | **`0.151 ms/chunk` (`207–211× RT`)** | **`max_abs_err=6.9e-6` vs ORT · 0 noise triggers** |
+| **Guided 5-Step Voice ID (`ResNet34-LM`)** | `3.75 s` (`12.7 MiB` F16 GGUF) | `voxceleb_resnet34_LM.onnx` ORT | **`44.4 ms` live verify (`48.5 ms` infer)** | **`cos=0.999994` · outlier & impostor rejected** |
+| **Inworld Voice Isolator v1 (O(1) Streaming)** | `realtime.gguf` (16-fr chunks) | `3,364 ms` (`113.9 ms` v0.3) | **`93.1 ms` EOS (`dec=5.0 ms` O(1))** | **`36.1×` lower EOS** · `r=1.000000` · `169.3 dB` SNR |
+| **Moonshine Streaming STT + Confidence** | Short / Medium EOS | `125.5 ms` med tail (`128–596 ms` batch) | **`63.7 ms` EOS** (`12.0` / `18.4 ms` tail) + GPU `avg_logprob` | **`6.8×` med tail** · drops weak hallucinations · `0%` WER |
 | **OpenAI Whisper STT (`Q5_0` / `Q8_0` / `F16`)** | `3.40 s` / `34.8 s` long-form | `75.4 MiB` F16 (`64.8 ms`) | **`57.4 ms` Q5 (`59.2× RT`, `36.9 MiB`)** · **`145.7 ms` Q8 long (`239× RT`)** | **`-51%` size** · **`0.00%` WER** · SRT/VTT/JSON |
-| **Wespeaker ResNet34-LM Speaker ID & Diarize** | `3.75 s` (`12.7 MiB` F16 GGUF) | `voxceleb_resnet34_LM.onnx` ORT | **`48.5 ms` infer (`68.9× RT`, Vulkan0)** | **`cos=0.999994` F32 / `0.999955` F16** · diarization |
-| **Full-Duplex `/v1/realtime` Voice-to-Voice** | Whisper `Q8_0` → `--llm-url` SSE → Kale | Cloud Realtime API (`400–900 ms`) | **`210.3 ms` E2E TTFA** + live barge-in | **`server_vad` + `response.cancelled` + 0 cloud** |
+| **Full-Duplex `/v1/realtime` Voice-to-Voice** | Whisper `Q8_0` → `--llm-url` SSE → Kale | Cloud Realtime API (`400–900 ms`) | **`210.3 ms` E2E TTFA** + Silero VAD barge-in | **Speaker-aware `[Speaker: Name]` + 0 cloud** |
 | **Zero-Dep Audio Codecs (WAV/FLAC/MP3/Opus)** | Pure C++20 I/O (`0` `ffmpeg`) | External `ffmpeg` subprocess | **RFC 9639 FLAC (`2.36×`, `max_err=0`)** | **MP3 / Opus / FLAC `0.00%` Whisper round-trip** |
-| **Inworld Voice Isolator v1 (Streaming)** | `realtime.gguf` (16-fr chunks) | `3,364 ms` EOS (`inworld-worker` subprocess) | **`113.9 ms` EOS** (`38.4 dB` noise atten) | **`29.5×` lower EOS** · `r=1.000000` stream vs batch |
-| **openWakeWord + Sidechat Chatter-Gate** | CPU SIMD (`0` VRAM) | Python TFLite + Python ORT daemons | **`1.6 ms/chunk` (`50× RT`)** · **`9.8–15.8 ms`** | **`3.4×` faster wake** (`≤ 9e-6`) · exact Sidechat parity |
+| **openWakeWord + Context-Aware Sidechat** | CPU SIMD (`0` VRAM) | Python TFLite + Python ORT | **`1.6 ms/chunk` (`50× RT`)** · **`9.8–15.8 ms`** | **`3.4×` faster wake** · SNR/prob `ChatterGate` |
 | **LFM3-Omni Audio Bridge (`Vulkan0`)** | `4.16 s` / `12.76 s` | `483 MiB` full `mmproj` | **`15.0 ms` / `45.2 ms` GPU (`117 MiB`)** | **`278–282× RT`** · **`-75.8%` RAM** · `cos=0.9999` |
 | **ABBA · `HiggsDAC` FP32 `LC-GEMM`** | Same binary (`GGML_ARIFI_DAC_LC_GEMM`) | `175.5 ms` (Off) | **`161.1 ms` (`27.0× RT`, On)** | **`-14.4 ms` (`-8.2%`) WIN** · exact **`65.00 dB` SNR** |
 | **ABBA · Reverb GPU Sampler & In-Place KV** | Same binary (`GGML_ARIFI_REVERB_*`) | CPU readback / `1,777.4 ± 8.1 ms` | **GPU sampler / `1,746.9 ± 3.7 ms`** | **`-6.6/-15.8 ms`** sampler · **`-1.72%`** strict KV WIN |
@@ -119,12 +121,12 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 
 ## Us vs. Legacy & Cloud Voice Stacks
 
-| Alternative | Typical Cost / Pain Point | `ArifiLabs/llama-voice.cpp v0.2.0` |
+| Alternative | Typical Cost / Pain Point | `ArifiLabs/llama-voice.cpp v0.4.1` |
 |---|---|---|
-| **Python + PyTorch TTS + `ffmpeg`** | ~`3.0 GB` RAM, `1.5–3.8 s` latency, spawns `ffmpeg` per call, `3 s` startup | **`421 MB`** standalone, **`550 ms` pipelined TTFA / `612 ms` short (`2.49×` faster)**, **`0.7 ms`** in-process DSP |
+| **Python + PyTorch TTS + `ffmpeg`** | ~`3.0 GB` RAM, `1.5–3.8 s` latency, spawns `ffmpeg` per call, `3 s` startup | **`421 MB`** standalone, **`323 ms` progressive TTFA / `286 ms` Kokoro (54 voices)**, **`0.7 ms`** in-process DSP |
 | **ONNX Runtime + Node.js Fast TTS** | ~`477 MB` RAM + `200 ms` Node.js subprocess overhead on every sentence | **`69–113 MB`**, **`40–44 ms`** total E2E (**`5.39×` faster**), **`18.5 ms` WS TTFA**, single `22.6 MiB` GGUF |
-| **Multi-Container Home Assistant Stacks** | 4–5 containers (`Piper`/`Kokoro` + `Whisper` + `openWakeWord` + `Sidechat` + denoiser) = `3.3+ GB` RAM | **1 PID (`1.6 MB` binary)** speaking **Wyoming TCP, OpenAI HTTP & `/v1/realtime` WS** (`465 MiB` active, `0` idle VRAM) |
-| **Cloud Voice APIs** *(ElevenLabs, OpenAI, Deepgram)* | Ongoing per-character/minute fees, `300–900 ms` network round-trip, household audio leaves home | **`$0` forever**, `40 ms` CPU / `550 ms` cloned studio TTFA, **99-lang Whisper + Moonshine**, **100% offline & private** |
+| **Multi-Container Home Assistant Stacks** | 4–5 containers (`Piper`/`Kokoro` + `Whisper` + `openWakeWord` + `Sidechat` + denoiser) = `3.6 GB` peak | **1 PID (`2.4 MB` binary)** + embedded Web Console + **25 ms Stage-2 Wake Shield** (`665–704 MB` peak, `0` idle VRAM) |
+| **Cloud Voice APIs** *(ElevenLabs, OpenAI, Deepgram)* | Ongoing per-character/minute fees, `300–900 ms` network round-trip, household audio leaves home | **`$0` forever**, `40 ms` CPU / `210 ms` V2V TTFA, **99-lang Whisper + Moonshine + Voice ID**, **100% offline & private** |
 
 ---
 
@@ -141,7 +143,7 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
   --stt models/whisper-tiny-q5_0.gguf \
   --vad models/silero-vad-v5.gguf \
   --speaker-id models/wespeaker-resnet34-f16.gguf --speaker-dir ./speakers \
-  --wake models/openwakeword.gguf \
+  --wake models/openwakeword.gguf --wake-verify \
   --http-port 10208 --wyoming-port 10207 --idle-sleep-s 300
 
 # 3. Open http://127.0.0.1:10208/ in your browser to train Voice IDs, chat live, test 54 voices & transcribe!
@@ -151,7 +153,7 @@ docker compose up -d
 
 ### 1. Unified Single-PID Voice Assistant Server (OpenAI HTTP + `/v1/realtime` WS + Multi-Port Wyoming)
 ```bash
-# One 1.6 MB server for Jarvis, Home Assistant Assist, OpenWebUI & Realtime voice apps
+# One 2.4 MB server for Jarvis, Home Assistant Assist, OpenWebUI & Realtime voice apps
 ./build/llama-voice-server \
   --reverb models/reverb-tts-q8_0.gguf \
   --dac models/higgs-dac-decoder-f16.gguf \
