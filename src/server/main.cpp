@@ -913,7 +913,7 @@ void handle_wyoming_client(int fd, ServerState & state) {
             const std::string tjson = "{\"text\":\"" + json_escape(transcript) + "\"}";
             if (!wyoming_write_event(fd, "transcript", tjson)) break;
             asr_samples.clear();
-        } else if (ev.type == "synthesize") {
+        } else if (ev.type == "synthesize" && !streaming) {
             std::string text, req_voice;
             (void) json_get_string(ev.data_json, "text", text);
             (void) json_get_string(ev.data_json, "name", req_voice);
@@ -924,6 +924,10 @@ void handle_wyoming_client(int fd, ServerState & state) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
                 audio_started = false;
             }
+        } else if (ev.type == "synthesize" && streaming) {
+            // Home Assistant sends a backwards-compatibility Synthesize event between
+            // SynthesizeChunk and SynthesizeStop; streaming servers MUST ignore it so
+            // the utterance is not synthesized twice.
         } else if (ev.type == "synthesize-start") {
             std::string req_voice;
             (void) json_get_string(ev.data_json, "name", req_voice);
@@ -1125,6 +1129,22 @@ int main(int argc, char ** argv) {
         studio_opts.sampler.speed = 1.05f;
         studio_opts.studio_fx     = true;
         state.voices[base_name + "_studio"] = {base_name + "_studio", base_name + " (12-step studio)", vp, studio_opts};
+
+        auto brisk_opts = def_sopts;
+        brisk_opts.sampler.steps           = 12;
+        brisk_opts.sampler.speed           = 1.06f;
+        brisk_opts.sampler.polish_bias     = 0.4f;
+        brisk_opts.sampler.polish_guidance = 0.2f;
+        brisk_opts.studio_fx               = false;
+        state.voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (12-step brisk)", vp, brisk_opts};
+
+        auto mild_opts = def_sopts;
+        mild_opts.sampler.steps           = 12;
+        mild_opts.sampler.speed           = 1.00f;
+        mild_opts.sampler.polish_bias     = 0.4f;
+        mild_opts.sampler.polish_guidance = 0.2f;
+        mild_opts.studio_fx               = false;
+        state.voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts};
 
         if (state.default_voice.empty()) state.default_voice = base_name;
     };
