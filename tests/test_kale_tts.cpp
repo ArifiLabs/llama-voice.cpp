@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -94,6 +95,11 @@ int main(int argc, char ** argv) {
     int threads = 8;
     for (int i = 3; i < argc; ++i) {
         if (std::string(argv[i]) == "--threads" && i + 1 < argc) threads = std::atoi(argv[++i]);
+    }
+
+    if (argc <= 1 && (!std::filesystem::exists(model_path) || !std::filesystem::exists(golden_dir + "/kale_kenzie_short_ids.npy"))) {
+        std::printf("SKIP: test_kale_tts (optional model/golden not present: %s)\n", model_path.c_str());
+        return EXIT_SUCCESS;
     }
 
     llama_voice::KaleTtsModel model;

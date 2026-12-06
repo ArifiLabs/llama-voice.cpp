@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x64-vulkan:
+    name: Linux x64 (Vulkan + Portable)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout llama-voice.cpp
+        uses: actions/checkout@v4
+
+      - name: Checkout ggml source (ArifiLabs/llama.cpp)
+        uses: actions/checkout@v4
+        with:
+          repository: ArifiLabs/llama.cpp
+          path: third_party/llama.cpp
+          sparse-checkout: ggml
+          sparse-checkout-cone-mode: true
+
+      - name: Install build & Vulkan SDK headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ninja-build libvulkan-dev glslc
+
+      - name: Configure (Vulkan + Portable x86-64-v3)
+        run: |
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_VOICE_GGML_DIR="${PWD}/third_party/llama.cpp/ggml" \
+            -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON \
+            -DLLAMA_VOICE_VULKAN=ON \
+            -DLLAMA_VOICE_PORTABLE_RELEASE=ON
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Run unit tests (ctest)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify CLI & Server binaries
+        run: |
+          ./build/llama-voice-cli --help
+          ./build/llama-voice-server --help
+
+  windows-x64-msvc:
+    name: Windows x64 (MSVC 2022)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout llama-voice.cpp
+        uses: actions/checkout@v4
+
+      - name: Checkout ggml source (ArifiLabs/llama.cpp)
+        uses: actions/checkout@v4
+        with:
+          repository: ArifiLabs/llama.cpp
+          path: third_party/llama.cpp
+          sparse-checkout: ggml
+          sparse-checkout-cone-mode: true
+
+      - name: Configure (MSVC x64)
+        shell: pwsh
+        run: |
+          cmake -B build -A x64 `
+            -DLLAMA_VOICE_GGML_DIR="$PWD/third_party/llama.cpp/ggml" `
+            -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON `
+            -DLLAMA_VOICE_VULKAN=OFF `
+            -DBUILD_SHARED_LIBS=OFF
+
+      - name: Build
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Run unit tests (ctest)
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Verify CLI & Server binaries
+        shell: pwsh
+        run: |
+          .\build\Release\llama-voice-cli.exe --help
+          .\build\Release\llama-voice-server.exe --help

@@ -45,6 +45,8 @@ if(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE OR NOT LLAMA_VOICE_GGML_LIB_DIR OR NOT EXI
         set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
         set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
         set(CMAKE_INSTALL_RPATH "$ORIGIN")
+        set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+        set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     else()
         set(GGML_NATIVE ON CACHE BOOL "" FORCE)
     endif()
@@ -178,6 +180,7 @@ if(LLAMA_VOICE_BUILD_TESTS)
     target_link_libraries(test_ggml_vulkan PRIVATE llama_voice_ggml)
     target_compile_options(test_ggml_vulkan PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_ggml_vulkan COMMAND test_ggml_vulkan)
 
@@ -185,6 +188,7 @@ if(LLAMA_VOICE_BUILD_TESTS)
     target_link_libraries(test_higgs_dac PRIVATE llama_voice_models)
     target_compile_options(test_higgs_dac PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_higgs_dac COMMAND test_higgs_dac)
 

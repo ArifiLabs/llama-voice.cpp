@@ -6,8 +6,9 @@
   <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release v0.1.0" /></a>
   <img src="https://img.shields.io/badge/Binary-711%20KB%20C%2B%2B20-10b981" alt="711 KB C++20" />
   <img src="https://img.shields.io/badge/Backend-Portable%20Vulkan%20%2B%20AVX--512-0ea5e9" alt="Portable Vulkan + AVX-512" />
-  <img src="https://img.shields.io/badge/Protocols-OpenAI%20HTTP%20%7C%20HA%20Wyoming-8b5cf6" alt="OpenAI HTTP + Home Assistant Wyoming" />
-  <img src="https://img.shields.io/badge/Parity-0.00%25%20WER%20%C2%B7%2011%2F11%20ctest-22c55e" alt="0.00% WER Parity" />
+  <a href="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml"><img src="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml/badge.svg" alt="CI Linux + Windows" /></a>
+  <img src="https://img.shields.io/badge/Protocols-OpenAI%20HTTP%20%2B%20Realtime%20WS%20%7C%20Wyoming-8b5cf6" alt="OpenAI HTTP + Realtime WS + Home Assistant Wyoming" />
+  <img src="https://img.shields.io/badge/Parity-0.00%25%20WER%20%C2%B7%2014%2F14%20ctest-22c55e" alt="0.00% WER Parity" />
 </p>
 
 ---
@@ -24,7 +25,11 @@ Running a private local voice assistant (Home Assistant, a Jarvis-style home set
 - **Private Streaming Ears (`Moonshine STT` on `Vulkan0`)** → **`113–409 ms`** (`30–36× RT`), **`1.12×–1.48×` faster** than reference `libtranscribe.so` with **`6/6` exact character-for-character transcript matches (`0.00%` WER diff)** + built-in Hann-windowed sinc resampler & adaptive VAD.
 - **Multimodal Audio Bridge (`LFM3-Omni` on `Vulkan0`)** → **`15.0 ms` GPU encode (`278–282× RT`)**, loading only **`117 MiB`** directly from stock `483 MiB` `mmproj` GGUFs (**`-75.8%` footprint**), **`cos = 0.999862`** vs CPU.
 - **Always-On Wake Word (`openWakeWord` on CPU AVX-512 / AVX2)** → **`50× RT`** (`1.6 ms` per `80 ms` frame = `< 2%` of 1 CPU core, **`3.4×` faster than TFLite**), **`0` VRAM**, **`39 MB` standalone RAM**, **`4.71 MiB`** single GGUF bundle (melspectrogram + speech embedding + all 5 built-in wake words), **`≤ 9e-6` exact parity** vs `pyopen_wakeword`, built-in dual-path `RoomNoiseFilter`, dynamic threshold flag file & Wyoming `Detect`/`Detection` protocol.
-- **Low-TTFA Clause Streaming & Native Audio Pipeline** → **`40–42 ms` TTFA** on HTTP chunked PCM (`/v1/audio/speech` with `"stream": true`) and Wyoming streaming, native C++20 radix-2 STFT phase-preserving denoiser blend, external JSON regex transcript rules, and fail-open chatter-gate bridge.
+- **Native Chatter-Gate (`Sidechat` Two-Tower ModernBERT on CPU)** → **`9.8–14.5 ms`**, **`0` VRAM**, **`37.29 MiB`** deduplicated Q8_0 GGUF (replacing `198 MB` ONNX + `260 MB` Python/ORT worker) with exact probability parity (`0.9999 vs 0.9999` pass, `0.0058 vs 0.0051` drop).
+- **True Incremental Streaming STT (`Moonshine`) + GPU `argmax`** → Per-layer sliding-window streaming encoder + GPU `ggml_argmax` decoder cuts end-of-speech latency to **`63.7 ms` EOS→text** (`12.0 ms` tail encode) on short utterances and **`6.8×` faster tail encode** (`18.4 ms` vs `125.5 ms`) on medium utterances with **`0.00%` WER** bit-exact frame parity.
+- **Zero-Python Native Voice Cloning (`Higgs Audio V2` Encoder GGUF)** → Pure C++20/Vulkan HuBERT + DAC encoder + 8-stage RVQ enrolls any 3–10 s WAV directly into `.voice` (or one-shot clone-and-speak with optional Moonshine auto-transcribe!) in **`~708 ms`** (`peak_rss = 414 MB`, **`95.8%` F16 / `98.6%` F32 CB0 parity** vs PyTorch, **`0.00%` round-trip WER**).
+- **Pure C++20 OpenAI Realtime WebSocket (`/v1/realtime`) + Multi-Port Wyoming (`--wyoming-bind`)** → Zero-dependency RFC 6455 WebSocket full-duplex streaming TTS (`18.5 ms` Kale TTFA / `699 ms` Reverb) + STT transcription, plus repeatable `--wyoming-bind <role=host:port>` so one single daemon serves all Home Assistant ports sharing one Vulkan context.
+- **Low-TTFA Clause Streaming & Native Audio Pipeline** → **`40–42 ms` TTFA** on HTTP chunked PCM (`/v1/audio/speech` with `"stream": true`) and Wyoming streaming, native C++20 radix-2 STFT phase-preserving denoiser blend, external JSON regex transcript rules, and built-in `Sidechat` chatter gate.
 - **Polite Shared-GPU Neighbor (`--idle-sleep-s`)** → Evicts GPU voice buffers back to **`0` VRAM** when quiet (while keeping `/health` `200 OK`) so sibling `llama.cpp` never fights your voice assistant for memory.
 
 <p align="center">
@@ -56,7 +61,8 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 | **Always-On Private Ears** *(wake-word follow-up, dictation)* | **`Moonshine Streaming STT`** + Sinc Resampler + Adaptive VAD | **Portable Vulkan** *(or CPU)* | **`113–409 ms`** (`30–36× RT`) · **`6/6` exact** | Turns any 48/24/16 kHz mic stream into text `1.12–1.48×` faster than `libtranscribe.so` with zero Python wrapper. |
 | **Speech-Native Multimodal LLMs** *(tone & audio understanding)* | **`LFM3-Omni` Audio Encoder** (`117 MiB` selective loader) | **Portable Vulkan** *(or CPU)* | **`15.0 ms` GPU** (`278–282× RT`) | Streams 2048-dim audio tokens straight from stock `mmproj` GGUFs while skipping `366 MiB` of unused vision weights. |
 | **Always-On Wake Word** *(hands-free trigger)* | **`openWakeWord`** (`4.71 MiB` single GGUF, 5 models) + `RoomNoiseFilter` | **CPU SIMD** (`0` VRAM) | **`50× RT`** (`1.6 ms/chunk`) · **`≤ 9e-6` exact** | Replaces Python + TFLite containers at `39 MB` RAM and `3.4×` faster speed while keeping the GPU 100% idle. |
-| **Drop-In Assistant Protocols** *(Home Assistant, OpenWebUI, apps)* | **OpenAI HTTP** (`/v1/audio/*`) + **Home Assistant Wyoming TCP** | Single C++20 process | **`0.7 ms`** native Studio DSP | One daemon replaces 4–5 containers and speaks Wyoming TTS/ASR/Wake + OpenAI out of the box. |
+| **Chatter-Gate & Voice Cloner** *(zero-Python enrollment & filtering)* | **`Sidechat`** (`37.3 MiB` GGUF) + **`Higgs Encoder`** (`316 MiB` F16 GGUF) | **CPU / Vulkan** | **`10–14 ms`** gate · **`708 ms`** WAV clone | Kills the last Python worker (`Sidechat` chatter gate) and clones any speaker WAV natively without PyTorch. |
+| **Drop-In Assistant Protocols** *(Home Assistant, OpenWebUI, Realtime apps)* | **OpenAI HTTP + `/v1/realtime` WS** + **Multi-Port Wyoming** (`--wyoming-bind`) | Single C++20 process | **`18.5 ms` WS TTFA** · **`0.7 ms`** Studio DSP | One daemon replaces 4–5 containers and speaks OpenAI HTTP, Realtime WebSocket & role-scoped Wyoming ports out of the box. |
 
 ---
 
@@ -173,16 +179,39 @@ curl -s http://127.0.0.1:8090/v1/audio/transcriptions -H "Content-Type: audio/wa
 curl -s http://127.0.0.1:8090/v1/audio/embeddings     -H "Content-Type: audio/wav" --data-binary @mic.wav
 ```
 
-### 5. Always-On Wake Word (`openWakeWord` · `50× RT` · `0` VRAM · `39 MB` RAM)
+### 5. Always-On Wake Word (`openWakeWord`) & Native Chatter-Gate (`Sidechat`)
 ```bash
-# One-time offline conversion (packs melspectrogram + speech_embedding + all 5 wake words into 4.71 MiB)
+# One-time offline conversion: openWakeWord (4.71 MiB) & Sidechat (37.29 MiB)
 python3 tools/convert_openwakeword_to_gguf.py --models-dir /path/to/openwakeword/models --out models/openwakeword.gguf
+python3 tools/convert_sidechat_to_gguf.py     --model-dir  /path/to/sidechat            --out models/sidechat.gguf
 
-# Scan a WAV clip via CLI (50x RT on 1 CPU thread, zero TFLite/Python)
-./build/llama-voice-cli --wake models/openwakeword.gguf --in clip.wav
+# Single unified multi-port Wyoming + OpenAI HTTP + Realtime WS daemon (zero Python!)
+./build/llama-voice-server \
+  --reverb models/reverb-tts-f16.gguf --dac models/higgs-dac-decoder-f32.gguf --voice speaker=/path/to/speaker.voice \
+  --kale models/kale-nano.gguf \
+  --stt /path/to/moonshine/model.gguf --chatter-gate-model models/sidechat.gguf \
+  --wake models/openwakeword.gguf \
+  --wyoming-bind reverb=127.0.0.1:10207 --wyoming-bind kale=127.0.0.1:10206 \
+  --wyoming-bind stt=127.0.0.1:10301    --wyoming-bind wake=127.0.0.1:10400 \
+  --http-port 8090 --idle-sleep-s 300
+```
 
-# Or run standalone / unified Home Assistant Wyoming wake-word server
-./build/llama-voice-server --wake models/openwakeword.gguf --wyoming-port 10400 --http-port 0
+### 6. Native Zero-Python Voice Cloning (`Higgs Audio V2` Encoder GGUF)
+```bash
+# One-time offline conversion of the Higgs encoder (316 MiB F16 GGUF)
+python3 tools/convert_higgs_encoder_gguf.py --codec-dir /path/to/higgs-codec --out models/higgs-codec-encoder-f16.gguf
+
+# Enroll any 3-10s WAV directly into .voice in ~708 ms on Vulkan (or omit --clone-text and pass --stt to auto-transcribe!)
+./build/llama-voice-cli \
+  --clone-encoder models/higgs-codec-encoder-f16.gguf \
+  --clone-wav reference.wav --stt /path/to/moonshine/model.gguf \
+  --out my_voice.voice
+
+# Or one-shot clone-and-speak with zero intermediate files
+./build/llama-voice-cli \
+  --reverb models/reverb-tts-f16.gguf --dac models/higgs-dac-decoder-f32.gguf \
+  --clone-encoder models/higgs-codec-encoder-f16.gguf --clone-wav reference.wav --stt /path/to/moonshine/model.gguf \
+  --text "Hello! This voice was cloned and spoken in pure C++20." --out cloned_reply.wav
 ```
 
 ---
@@ -196,7 +225,7 @@ cd llama-voice.cpp
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_VOICE_VULKAN=ON
 cmake --build build -j$(nproc)
 
-# Run all 11 native parity, DSP, STFT, streaming, vocoder, TTS, STT, Omni & Wake-Word suites
+# Run all 14 native parity, DSP, STFT, streaming, vocoder, TTS, STT, Omni, Wake-Word, Sidechat, Cloner & WebSocket suites
 ctest --test-dir build --output-on-failure
 ```
 
