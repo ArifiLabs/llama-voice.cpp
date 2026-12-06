@@ -10,6 +10,7 @@
 #include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/whisper_stt.hpp"
+#include "llama_voice/speaker_id.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +33,7 @@ void print_usage(const char * prog) {
         "  Denoise:    %s --denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
+        "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
         "Options:\n"
         "  --text <str|->           Text to synthesize ('-' reads stdin)\n"
         "  --out <path>             Output WAV (TTS), .voice (Clone), or raw float32 embeddings (Omni)\n"
@@ -48,6 +50,9 @@ void print_usage(const char * prog) {
         "  --blend <float>          STFT phase-preserving blend strength for --denoise (default: 1.0)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
         "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
+        "  --speaker-id <gguf>      Native C++20/ggml Wespeaker ResNet34-LM speaker embedding & diarization\n"
+        "  --speaker <name=audio>   Enroll reference speaker clip (repeatable) for identification/diarization\n"
+        "  --diarize                Enable per-segment speaker diarization on STT output\n"
         "  --word <name>            Wake word model to scan (default: all models in bundle)\n"
         "  --threshold <float>      Wake-word detection threshold (default: 0.50)\n"
         "  --room-filter            Enable RoomNoiseFilter dual-path for wake-word scanning\n"
@@ -64,7 +69,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: 8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -86,6 +91,9 @@ int main(int argc, char ** argv) {
     std::string wake_word;
     float       wake_thresh      = 0.5f;
     bool        wake_room_filter = false;
+    std::string speaker_id_path;
+    std::vector<std::pair<std::string, std::string>> speaker_refs;
+    bool        diarize          = false;
     std::string in_wav_path;
     std::string clone_enc_path;
     std::string clone_wav_path;
@@ -120,6 +128,15 @@ int main(int argc, char ** argv) {
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
+        else if (a == "--speaker-id" && i + 1 < argc) speaker_id_path = argv[++i];
+        else if (a == "--speaker" && i + 1 < argc) {
+            std::string kv = argv[++i];
+            auto eq = kv.find('=');
+            if (eq != std::string::npos && eq > 0 && eq + 1 < kv.size()) {
+                speaker_refs.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+            }
+        }
+        else if (a == "--diarize") diarize = true;
         else if (a == "--word" && i + 1 < argc) wake_word = argv[++i];
         else if (a == "--threshold" && i + 1 < argc) wake_thresh = std::strtof(argv[++i], nullptr);
         else if (a == "--room-filter") wake_room_filter = true;
@@ -275,6 +292,66 @@ int main(int argc, char ** argv) {
         return EXIT_SUCCESS;
     }
 
+    // 0b. Standalone Speaker ID / Verification mode (--speaker-id without --stt)
+    if (!speaker_id_path.empty() && stt_path.empty()) {
+        if (in_wav_path.empty()) {
+            std::fprintf(stderr, "Error: --speaker-id requires --in <audio>\n");
+            return EXIT_FAILURE;
+        }
+        llama_voice::SpeakerIdModel spk;
+        llama_voice::SpeakerIdLoadOptions sopts_id;
+        sopts_id.use_vulkan  = lopts.use_vulkan;
+        sopts_id.gpu_device  = lopts.gpu_device;
+        sopts_id.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!spk.load(speaker_id_path, sopts_id, &err)) {
+            std::fprintf(stderr, "Error loading Speaker ID model: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        for (const auto & kv : speaker_refs) {
+            std::vector<float> ref_a;
+            uint32_t ref_sr = 0;
+            if (!llama_voice::io::read_audio_file(kv.second, ref_a, ref_sr)) {
+                std::fprintf(stderr, "Error reading speaker ref %s: %s\n", kv.first.c_str(), kv.second.c_str());
+                return EXIT_FAILURE;
+            }
+            auto er = spk.embed(ref_a, ref_sr);
+            spk.enroll(kv.first, er.embedding);
+        }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        if (warmup) (void) spk.embed(audio, sr);
+        auto res = spk.embed(audio, sr);
+        if (!out_path.empty()) {
+            std::FILE * f = std::fopen(out_path.c_str(), "wb");
+            if (!f || std::fwrite(res.embedding.data(), sizeof(float), res.embedding.size(), f) != res.embedding.size()) {
+                std::fprintf(stderr, "Error writing speaker embedding: %s\n", out_path.c_str());
+                if (f) std::fclose(f);
+                return EXIT_FAILURE;
+            }
+            std::fclose(f);
+        }
+        auto match = spk.gallery_size() > 0 ? spk.identify(res.embedding, 0.35f) : llama_voice::SpeakerMatch{"unknown", 0.0f};
+        if (json_stats) {
+            std::printf("{\"engine\":\"wespeaker-resnet34\",\"backend\":\"%s\",\"emb_dim\":%u,\"audio_s\":%.4f,\"fbank_ms\":%.2f,\"infer_ms\":%.2f,\"total_ms\":%.2f,\"speaker\":\"%s\",\"score\":%.4f,\"peak_rss_mb\":%.1f}\n",
+                        spk.backend_name().c_str(), spk.emb_dim(), res.audio_s, res.fbank_ms, res.infer_ms, res.total_ms,
+                        match.name.c_str(), match.score, max_rss_mb());
+        } else {
+            std::printf("[SpeakerID %s] audio=%.2fs dim=%u | fbank=%.1fms infer=%.1fms TOTAL=%.1fms (%.1fx RT, peak_rss=%.1fMB)",
+                        spk.backend_name().c_str(), res.audio_s, spk.emb_dim(), res.fbank_ms, res.infer_ms, res.total_ms,
+                        res.audio_s / (res.total_ms / 1000.0 + 1e-9), max_rss_mb());
+            if (spk.gallery_size() > 0) {
+                std::printf(" | match=%s (cos=%.4f)", match.name.c_str(), match.score);
+            }
+            std::printf("\n");
+        }
+        return EXIT_SUCCESS;
+    }
+
     // 1. STT mode (--stt / --whisper + --in, auto-detects Whisper vs Moonshine)
     if (!stt_path.empty() && clone_enc_path.empty()) {
         if (in_wav_path.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
@@ -298,10 +375,53 @@ int main(int argc, char ** argv) {
             llama_voice::WhisperTranscribeOptions topts;
             topts.language   = lang;
             topts.translate  = stt_translate;
-            topts.timestamps = stt_timestamps || (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
+            topts.timestamps = stt_timestamps || diarize || !speaker_id_path.empty() ||
+                               (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
             if (warmup) (void) whisper.transcribe(audio, sr, topts);
             auto res = whisper.transcribe(audio, sr, topts);
             const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
+
+            if (!speaker_id_path.empty() && (diarize || !speaker_refs.empty())) {
+                llama_voice::SpeakerIdModel spk;
+                llama_voice::SpeakerIdLoadOptions sopts_id;
+                sopts_id.use_vulkan  = lopts.use_vulkan;
+                sopts_id.gpu_device  = lopts.gpu_device;
+                sopts_id.cpu_threads = lopts.cpu_threads;
+                if (!spk.load(speaker_id_path, sopts_id, &err)) {
+                    std::fprintf(stderr, "Error loading Speaker ID model: %s\n", err.c_str());
+                    return EXIT_FAILURE;
+                }
+                for (const auto & kv : speaker_refs) {
+                    std::vector<float> ref_a;
+                    uint32_t ref_sr = 0;
+                    if (llama_voice::io::read_audio_file(kv.second, ref_a, ref_sr)) {
+                        spk.enroll(kv.first, spk.embed(ref_a, ref_sr).embedding);
+                    }
+                }
+                std::vector<std::tuple<double, double, std::string>> raw_segs;
+                if (!res.segments.empty()) {
+                    for (const auto & sg : res.segments) {
+                        raw_segs.emplace_back(sg.start_s, sg.end_s, sg.text);
+                    }
+                } else {
+                    raw_segs.emplace_back(0.0, res.audio_s, res.text);
+                }
+                auto dsegs = spk.diarize(audio, sr, raw_segs, 0.45f);
+                if (response_fmt == "json" || response_fmt == "verbose_json" || json_stats) {
+                    std::printf("{\"engine\":\"whisper+wespeaker\",\"audio_s\":%.4f,\"segments\":[", res.audio_s);
+                    for (size_t i = 0; i < dsegs.size(); ++i) {
+                        std::printf("%s{\"start\":%.2f,\"end\":%.2f,\"speaker\":\"%s\",\"score\":%.4f,\"text\":\"%s\"}",
+                                    i ? "," : "", dsegs[i].start_s, dsegs[i].end_s,
+                                    dsegs[i].speaker.c_str(), dsegs[i].score, dsegs[i].text.c_str());
+                    }
+                    std::printf("]}\n");
+                } else {
+                    for (const auto & d : dsegs) {
+                        std::printf("[%.2f -> %.2f] %s: %s\n", d.start_s, d.end_s, d.speaker.c_str(), d.text.c_str());
+                    }
+                }
+                return EXIT_SUCCESS;
+            }
             if (response_fmt == "srt") {
                 std::printf("%s", llama_voice::WhisperSttModel::format_srt(res.segments).c_str());
             } else if (response_fmt == "vtt") {

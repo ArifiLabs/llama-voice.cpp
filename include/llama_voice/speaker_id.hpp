@@ -1,0 +1,92 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace llama_voice {
+
+struct SpeakerIdLoadOptions {
+    bool   use_vulkan     = true;
+    int    gpu_device     = 0;
+    int    cpu_threads    = 8;
+    void * shared_backend = nullptr;
+};
+
+struct SpeakerEmbedResult {
+    std::vector<float> embedding;     // L2-normalized 256-dim unit vector
+    std::vector<float> raw_embedding; // Raw model output before L2 norm (for exact ONNX parity)
+    double             audio_s   = 0.0;
+    double             fbank_ms  = 0.0;
+    double             infer_ms  = 0.0;
+    double             total_ms  = 0.0;
+};
+
+struct SpeakerMatch {
+    std::string name;
+    float       score = -1.0f;
+};
+
+struct DiarizedSegment {
+    double      start_s = 0.0;
+    double      end_s   = 0.0;
+    std::string speaker;
+    float       score   = 0.0f;
+    std::string text;
+};
+
+// Pure C++20/ggml Speaker Verification & Diarization engine (Wespeaker ResNet34-LM, 256-dim embedding, ~13 MiB F16 GGUF).
+class SpeakerIdModel {
+public:
+    SpeakerIdModel();
+    ~SpeakerIdModel();
+    SpeakerIdModel(const SpeakerIdModel &) = delete;
+    SpeakerIdModel & operator=(const SpeakerIdModel &) = delete;
+    SpeakerIdModel(SpeakerIdModel &&) noexcept;
+    SpeakerIdModel & operator=(SpeakerIdModel &&) noexcept;
+
+    static bool is_speaker_id_gguf(const std::string & gguf_path);
+
+    bool load(const std::string & gguf_path, SpeakerIdLoadOptions opts = {}, std::string * err = nullptr);
+    void unload();
+    bool is_loaded() const noexcept;
+
+    uint32_t            emb_dim() const noexcept;
+    const std::string & backend_name() const noexcept;
+    void *              raw_backend() const noexcept;
+
+    // Extract L2-normalized speaker embedding from mono float32 audio (auto-resamples to 16 kHz).
+    SpeakerEmbedResult embed(std::span<const float> audio, uint32_t sample_rate = 16000);
+
+    // Low-level inference from precomputed Kaldi 80-dim Fbank [T, 80] row-major (for exact ONNX numerical parity).
+    SpeakerEmbedResult embed_fbank(std::span<const float> fbank_t_by_80, int n_frames);
+
+    // Exact Kaldi 80-dim Fbank extractor (16 kHz, 25 ms Povey window, 10 ms hop, 0.97 pre-emph, utterance CMN).
+    static std::vector<float> compute_kaldi_fbank80(std::span<const float> audio_16k, int & out_frames);
+
+    // Cosine similarity between two L2-normalized (or raw) embeddings.
+    static float cosine_similarity(std::span<const float> a, std::span<const float> b);
+
+    // Enroll a speaker from an embedding or average multiple clips, and identify against enrolled gallery.
+    void enroll(const std::string & name, std::span<const float> embedding);
+    void clear_gallery();
+    size_t gallery_size() const noexcept;
+    SpeakerMatch identify(std::span<const float> embedding, float min_score = 0.35f) const;
+
+    // Diarize timed transcript segments: extracts per-segment embeddings, matches enrolled gallery
+    // (if non-empty) or clusters unknown speakers via cosine linkage into "Speaker 1", "Speaker 2", ...
+    std::vector<DiarizedSegment> diarize(
+        std::span<const float>                           audio,
+        uint32_t                                         sample_rate,
+        const std::vector<std::tuple<double, double, std::string>> & segments,
+        float                                            cluster_threshold = 0.50f);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace llama_voice

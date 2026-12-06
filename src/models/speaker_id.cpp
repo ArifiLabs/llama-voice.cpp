@@ -1,0 +1,669 @@
+#include "llama_voice/speaker_id.hpp"
+#include "llama_voice/higgs_encoder.hpp"
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "gguf.h"
+#ifdef LLAMA_VOICE_USE_VULKAN
+#include "ggml-vulkan.h"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace llama_voice {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+ggml_tensor * req_t(ggml_context * ctx, const std::string & name, std::string * err) {
+    ggml_tensor * t = ggml_get_tensor(ctx, name.c_str());
+    if (!t && err) *err = "Missing SpeakerId GGUF tensor: " + name;
+    return t;
+}
+
+// 512-point radix-2 Cooley-Tukey real FFT -> power spectrum [257]
+void fft512_power(const float * in, float * power_out) {
+    std::array<float, 512> re{};
+    std::array<float, 512> im{};
+    for (int i = 0; i < 512; ++i) re[static_cast<size_t>(i)] = in[i];
+
+    // Bit-reversal permutation
+    for (int i = 1, j = 0; i < 512; ++i) {
+        int bit = 256;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(re[static_cast<size_t>(i)], re[static_cast<size_t>(j)]);
+    }
+    for (int len = 2; len <= 512; len <<= 1) {
+        const double ang = -2.0 * kPi / static_cast<double>(len);
+        const float wlen_re = static_cast<float>(std::cos(ang));
+        const float wlen_im = static_cast<float>(std::sin(ang));
+        const int half = len >> 1;
+        for (int i = 0; i < 512; i += len) {
+            float w_re = 1.0f, w_im = 0.0f;
+            for (int j = 0; j < half; ++j) {
+                const size_t u = static_cast<size_t>(i + j);
+                const size_t v = static_cast<size_t>(i + j + half);
+                const float vr = re[v] * w_re - im[v] * w_im;
+                const float vi = re[v] * w_im + im[v] * w_re;
+                re[v] = re[u] - vr;
+                im[v] = im[u] - vi;
+                re[u] += vr;
+                im[u] += vi;
+                const float nw_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = nw_re;
+            }
+        }
+    }
+    for (int k = 0; k <= 256; ++k) {
+        const float r = re[static_cast<size_t>(k)];
+        const float m = im[static_cast<size_t>(k)];
+        power_out[k] = r * r + m * m;
+    }
+}
+
+struct BasicBlockW {
+    ggml_tensor * c1_w = nullptr, * c1_b = nullptr;
+    ggml_tensor * c2_w = nullptr, * c2_b = nullptr;
+    ggml_tensor * ds_w = nullptr, * ds_b = nullptr;
+};
+
+// Conv2D helper on GGML tensor layout [W (time), H (freq), C, 1] with weight [KW, KH, IC, OC]
+ggml_tensor * conv2d_bias(
+    ggml_context * ctx,
+    ggml_tensor *  x,
+    ggml_tensor *  w,
+    ggml_tensor *  b,
+    int            stride,
+    int            pad) {
+    // ggml_im2col expects kernel [KW, KH, IC, OC] and input [W, H, IC, N]
+    // Convert kernel to F16 if needed or keep F32; ggml_im2col works with F16 kernel + F32 input -> F32 output!
+    ggml_tensor * im = ggml_im2col(ctx, w, x, stride, stride, pad, pad, 1, 1, true, GGML_TYPE_F32);
+    // im: [KW*KH*IC, OW, OH, 1], w: [KW, KH, IC, OC] -> reshape w to [KW*KH*IC, OC]
+    const int64_t K  = w->ne[0] * w->ne[1] * w->ne[2];
+    const int64_t OC = w->ne[3];
+    const int64_t OW = im->ne[1];
+    const int64_t OH = im->ne[2];
+    ggml_tensor * w2d  = ggml_reshape_2d(ctx, w, K, OC);
+    ggml_tensor * im2d = ggml_reshape_2d(ctx, im, K, OW * OH);
+    ggml_tensor * y    = ggml_mul_mat(ctx, w2d, im2d); // [OC, OW*OH]
+    if (b) {
+        y = ggml_add(ctx, y, ggml_reshape_2d(ctx, b, OC, 1));
+    }
+    // Transpose [OC, OW*OH] -> [OW*OH, OC] -> reshape [OW, OH, OC, 1]
+    ggml_tensor * yt = ggml_cont(ctx, ggml_transpose(ctx, y));
+    return ggml_reshape_4d(ctx, yt, OW, OH, OC, 1);
+}
+
+std::vector<float> l2_normalize(std::span<const float> v) {
+    double ss = 0.0;
+    for (float x : v) ss += static_cast<double>(x) * static_cast<double>(x);
+    const float inv = (ss > 1e-12) ? static_cast<float>(1.0 / std::sqrt(ss)) : 0.0f;
+    std::vector<float> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = v[i] * inv;
+    return out;
+}
+
+} // namespace
+
+struct SpeakerIdModel::Impl {
+    uint32_t    emb_dim     = 256;
+    int         cpu_threads = 8;
+    std::string backend_name_str;
+
+    ggml_backend_t        backend      = nullptr;
+    bool                  owns_backend = true;
+    ggml_context *        ctx_weights  = nullptr;
+    ggml_backend_buffer_t buf_weights  = nullptr;
+    ggml_gallocr_t        allocr       = nullptr;
+
+    ggml_tensor * stem_w = nullptr, * stem_b = nullptr;
+    std::vector<BasicBlockW> stages[4]; // (3, 4, 6, 3)
+    ggml_tensor * head_w = nullptr, * head_b = nullptr;
+
+    std::vector<std::pair<std::string, std::vector<float>>> gallery;
+
+    ~Impl() { reset(); }
+
+    void reset() {
+        if (allocr) { ggml_gallocr_free(allocr); allocr = nullptr; }
+        if (buf_weights) { ggml_backend_buffer_free(buf_weights); buf_weights = nullptr; }
+        if (ctx_weights) { ggml_free(ctx_weights); ctx_weights = nullptr; }
+        if (backend) {
+            if (owns_backend) ggml_backend_free(backend);
+            backend      = nullptr;
+            owns_backend = true;
+        }
+        for (auto & s : stages) s.clear();
+        stem_w = stem_b = head_w = head_b = nullptr;
+    }
+
+    // Run full ResNet34-LM + TSTP + Head on [T, 80] Kaldi Fbank -> raw 256-dim embedding
+    std::vector<float> run_network(std::span<const float> fbank, int T) {
+        constexpr int64_t F = 80;
+        const int64_t W = static_cast<int64_t>(T);
+
+        // Transpose [T, 80] -> GGML [W=T, H=80, C=1, N=1]
+        std::vector<float> inp(static_cast<size_t>(W * F));
+        for (int64_t t = 0; t < W; ++t) {
+            for (int64_t f = 0; f < F; ++f) {
+                inp[static_cast<size_t>(f * W + t)] = fbank[static_cast<size_t>(t * F + f)];
+            }
+        }
+
+        const size_t max_nodes = 1024;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+
+        ggml_tensor * t_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, W, F, 1, 1);
+        ggml_set_input(t_in);
+
+        // Stem: Conv2d(1 -> 32, k=3, s=1, p=1) + ReLU
+        ggml_tensor * x = ggml_relu(ctx, conv2d_bias(ctx, t_in, stem_w, stem_b, 1, 1));
+
+        // 4 ResNet stages (3, 4, 6, 3)
+        for (int si = 0; si < 4; ++si) {
+            for (size_t bi = 0; bi < stages[si].size(); ++bi) {
+                const auto & blk = stages[si][bi];
+                const int s1 = (si > 0 && bi == 0) ? 2 : 1;
+                ggml_tensor * h = ggml_relu(ctx, conv2d_bias(ctx, x, blk.c1_w, blk.c1_b, s1, 1));
+                h = conv2d_bias(ctx, h, blk.c2_w, blk.c2_b, 1, 1);
+                ggml_tensor * sc = blk.ds_w ? conv2d_bias(ctx, x, blk.ds_w, blk.ds_b, s1, 0) : x;
+                x = ggml_relu(ctx, ggml_add(ctx, h, sc));
+            }
+        }
+
+        // Pull [W_out, H_out=10, C=256, 1] back to host for exact unbiased TSTP (mean || std) + 5120->256 head
+        // (At T=300, W_out=38 -> only 38*10*256*4 = 389 KB!)
+        ggml_set_output(x);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        ggml_build_forward_expand(gf, x);
+
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("SpeakerIdModel: gallocr failed");
+        }
+        ggml_backend_tensor_set(t_in, inp.data(), 0, inp.size() * sizeof(float));
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            throw std::runtime_error("SpeakerIdModel: graph_compute failed");
+        }
+
+        const int64_t W_out = x->ne[0];
+        const int64_t H_out = x->ne[1]; // 10
+        const int64_t C_out = x->ne[2]; // 256
+        std::vector<float> feat(static_cast<size_t>(W_out * H_out * C_out));
+        ggml_backend_tensor_get(x, feat.data(), 0, feat.size() * sizeof(float));
+        ggml_free(ctx);
+
+        // Exact TSTP: mean & unbiased std (div by W_out - 1, + 1e-7) over W_out, flattened [C_out, H_out] -> [2560] each
+        const size_t CH = static_cast<size_t>(C_out * H_out);
+        std::vector<float> stats(CH * 2u, 0.0f);
+        const double inv_w  = 1.0 / static_cast<double>(std::max<int64_t>(1, W_out));
+        const double inv_w1 = 1.0 / static_cast<double>(std::max<int64_t>(1, W_out - 1));
+        for (int64_t c = 0; c < C_out; ++c) {
+            for (int64_t h = 0; h < H_out; ++h) {
+                const float * row = feat.data() + static_cast<size_t>((c * H_out + h) * W_out);
+                double sum = 0.0;
+                for (int64_t t = 0; t < W_out; ++t) sum += row[t];
+                const double mu = sum * inv_w;
+                double var = 0.0;
+                for (int64_t t = 0; t < W_out; ++t) {
+                    const double d = static_cast<double>(row[t]) - mu;
+                    var += d * d;
+                }
+                const size_t idx = static_cast<size_t>(c * H_out + h);
+                stats[idx]      = static_cast<float>(mu);
+                stats[CH + idx] = static_cast<float>(std::sqrt(var * inv_w1 + 1e-7));
+            }
+        }
+
+        // Run final linear projection head on backend (supports F16 or F32 head_w cleanly!)
+        const size_t h_ctx_sz = ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false);
+        std::vector<uint8_t> h_buf(h_ctx_sz);
+        ggml_context * hctx = ggml_init({h_ctx_sz, h_buf.data(), true});
+        ggml_tensor * ts = ggml_new_tensor_1d(hctx, GGML_TYPE_F32, static_cast<int64_t>(stats.size()));
+        ggml_set_input(ts);
+        ggml_tensor * y = ggml_add(hctx, ggml_mul_mat(hctx, head_w, ts), head_b);
+        ggml_set_output(y);
+        ggml_cgraph * hgf = ggml_new_graph_custom(hctx, 32, false);
+        ggml_build_forward_expand(hgf, y);
+        ggml_gallocr_t halloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        ggml_gallocr_alloc_graph(halloc, hgf);
+        ggml_backend_tensor_set(ts, stats.data(), 0, stats.size() * sizeof(float));
+        ggml_backend_graph_compute(backend, hgf);
+        std::vector<float> emb(emb_dim);
+        ggml_backend_tensor_get(y, emb.data(), 0, emb.size() * sizeof(float));
+        ggml_gallocr_free(halloc);
+        ggml_free(hctx);
+        return emb;
+    }
+};
+
+SpeakerIdModel::SpeakerIdModel() : impl_(std::make_unique<Impl>()) {}
+SpeakerIdModel::~SpeakerIdModel() = default;
+SpeakerIdModel::SpeakerIdModel(SpeakerIdModel &&) noexcept = default;
+SpeakerIdModel & SpeakerIdModel::operator=(SpeakerIdModel &&) noexcept = default;
+
+bool SpeakerIdModel::is_speaker_id_gguf(const std::string & gguf_path) {
+    gguf_init_params gp{true, nullptr};
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!gctx) return false;
+    bool ok = false;
+    const int64_t id = gguf_find_key(gctx, "general.architecture");
+    if (id >= 0) {
+        const char * arch = gguf_get_val_str(gctx, id);
+        if (arch && std::strcmp(arch, "wespeaker_resnet34") == 0) ok = true;
+    }
+    gguf_free(gctx);
+    return ok;
+}
+
+bool SpeakerIdModel::is_loaded() const noexcept {
+    return impl_ && impl_->backend != nullptr && impl_->buf_weights != nullptr;
+}
+
+void SpeakerIdModel::unload() {
+    if (impl_) impl_->reset();
+}
+
+uint32_t SpeakerIdModel::emb_dim() const noexcept { return impl_ ? impl_->emb_dim : 256; }
+const std::string & SpeakerIdModel::backend_name() const noexcept { return impl_->backend_name_str; }
+void * SpeakerIdModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
+
+bool SpeakerIdModel::load(const std::string & gguf_path, SpeakerIdLoadOptions opts, std::string * err) {
+    impl_->reset();
+    impl_->cpu_threads = std::max(1, opts.cpu_threads);
+
+    if (opts.shared_backend) {
+        impl_->backend      = static_cast<ggml_backend_t>(opts.shared_backend);
+        impl_->owns_backend = false;
+    } else {
+        impl_->owns_backend = true;
+#ifdef LLAMA_VOICE_USE_VULKAN
+        if (opts.use_vulkan) {
+            try {
+                if (ggml_backend_vk_get_device_count() > opts.gpu_device) {
+                    impl_->backend = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
+                }
+            } catch (...) {
+                impl_->backend = nullptr;
+            }
+        }
+#endif
+        if (!impl_->backend) {
+            impl_->backend = ggml_backend_cpu_init();
+            ggml_backend_cpu_set_n_threads(impl_->backend, impl_->cpu_threads);
+        }
+    }
+    if (!impl_->backend) {
+        if (err) *err = "Failed to initialize backend for SpeakerIdModel";
+        return false;
+    }
+    impl_->backend_name_str = ggml_backend_name(impl_->backend);
+
+    ggml_context * ctx_meta = nullptr;
+    gguf_init_params gp{true, &ctx_meta};
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!gctx || !ctx_meta) {
+        if (err) *err = "Failed to open SpeakerId GGUF: " + gguf_path;
+        if (gctx) gguf_free(gctx);
+        impl_->reset();
+        return false;
+    }
+    impl_->ctx_weights = ctx_meta;
+
+    const int64_t ek = gguf_find_key(gctx, "speaker.emb_dim");
+    impl_->emb_dim   = (ek >= 0) ? gguf_get_val_u32(gctx, ek) : 256;
+
+    impl_->buf_weights = ggml_backend_alloc_ctx_tensors(ctx_meta, impl_->backend);
+    if (!impl_->buf_weights) {
+        if (err) *err = "Failed to allocate SpeakerId weights on " + impl_->backend_name_str;
+        gguf_free(gctx);
+        impl_->reset();
+        return false;
+    }
+    ggml_backend_buffer_set_usage(impl_->buf_weights, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::ifstream fin(gguf_path, std::ios::binary);
+    if (!fin) {
+        if (err) *err = "Failed to open SpeakerId GGUF for streaming: " + gguf_path;
+        gguf_free(gctx);
+        impl_->reset();
+        return false;
+    }
+    const size_t  data_offset = gguf_get_data_offset(gctx);
+    const int64_t n_tensors   = gguf_get_n_tensors(gctx);
+    std::vector<uint8_t> staging;
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * cname = gguf_get_tensor_name(gctx, i);
+        ggml_tensor * t    = ggml_get_tensor(ctx_meta, cname);
+        if (!t) continue;
+        const size_t nbytes = ggml_nbytes(t);
+        staging.resize(nbytes);
+        fin.seekg(static_cast<std::streamoff>(data_offset + gguf_get_tensor_offset(gctx, i)), std::ios::beg);
+        if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nbytes))) {
+            if (err) *err = std::string("Short read on SpeakerId tensor: ") + cname;
+            gguf_free(gctx);
+            impl_->reset();
+            return false;
+        }
+        ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
+    }
+    gguf_free(gctx);
+
+    impl_->stem_w = req_t(ctx_meta, "stem.w", err);
+    impl_->stem_b = req_t(ctx_meta, "stem.b", err);
+    impl_->head_w = req_t(ctx_meta, "head.w", err);
+    impl_->head_b = req_t(ctx_meta, "head.b", err);
+    if (!impl_->stem_w || !impl_->stem_b || !impl_->head_w || !impl_->head_b) {
+        impl_->reset();
+        return false;
+    }
+
+    constexpr int kBlocks[4] = {3, 4, 6, 3};
+    for (int si = 0; si < 4; ++si) {
+        impl_->stages[si].resize(static_cast<size_t>(kBlocks[si]));
+        for (int bi = 0; bi < kBlocks[si]; ++bi) {
+            const std::string p = "s" + std::to_string(si + 1) + ".b" + std::to_string(bi);
+            auto & b = impl_->stages[si][static_cast<size_t>(bi)];
+            b.c1_w = req_t(ctx_meta, p + ".c1.w", err);
+            b.c1_b = req_t(ctx_meta, p + ".c1.b", err);
+            b.c2_w = req_t(ctx_meta, p + ".c2.w", err);
+            b.c2_b = req_t(ctx_meta, p + ".c2.b", err);
+            if (!b.c1_w || !b.c1_b || !b.c2_w || !b.c2_b) {
+                impl_->reset();
+                return false;
+            }
+            if (si > 0 && bi == 0) {
+                b.ds_w = req_t(ctx_meta, p + ".ds.w", err);
+                b.ds_b = req_t(ctx_meta, p + ".ds.b", err);
+                if (!b.ds_w || !b.ds_b) {
+                    impl_->reset();
+                    return false;
+                }
+            }
+        }
+    }
+
+    impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    return impl_->allocr != nullptr;
+}
+
+std::vector<float> SpeakerIdModel::compute_kaldi_fbank80(std::span<const float> audio_16k, int & out_frames) {
+    constexpr int kSr      = 16000;
+    constexpr int kFrame   = 400; // 25 ms
+    constexpr int kHop     = 160; // 10 ms
+    constexpr int kNfft    = 512;
+    constexpr int kBins    = kNfft / 2 + 1; // 257
+    constexpr int kMels    = 80;
+    constexpr float kPreEmph = 0.97f;
+
+    if (audio_16k.size() < static_cast<size_t>(kFrame)) {
+        out_frames = 0;
+        return {};
+    }
+    const int n_frames = static_cast<int>((audio_16k.size() - kFrame) / kHop) + 1;
+    out_frames = n_frames;
+
+    // Precompute Povey window & Kaldi HTK 80-mel filterbank [20 Hz .. 7600 Hz] once
+    static const std::array<float, kFrame> kPovey = [] {
+        std::array<float, kFrame> w{};
+        for (int n = 0; n < kFrame; ++n) {
+            const double h = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(n) / static_cast<double>(kFrame - 1));
+            w[static_cast<size_t>(n)] = static_cast<float>(std::pow(std::max(0.0, h), 0.85));
+        }
+        return w;
+    }();
+    static const std::vector<float> kMelFb = [] {
+        auto hz2mel = [](double f) { return 1127.0 * std::log(1.0 + f / 700.0); };
+        const double low_m  = hz2mel(20.0);
+        const double high_m = hz2mel(7600.0);
+        const double delta  = (high_m - low_m) / static_cast<double>(kMels + 1);
+        std::vector<float> fb(static_cast<size_t>(kMels * kBins), 0.0f);
+        for (int m = 0; m < kMels; ++m) {
+            const double left  = low_m + delta * m;
+            const double mid   = low_m + delta * (m + 1);
+            const double right = low_m + delta * (m + 2);
+            for (int k = 0; k < kBins; ++k) {
+                const double freq = static_cast<double>(k) * (static_cast<double>(kSr) / static_cast<double>(kNfft));
+                const double mel  = hz2mel(freq);
+                double w = 0.0;
+                if (mel >= left && mel <= mid) w = (mel - left) / (mid - left);
+                else if (mel > mid && mel <= right) w = (right - mel) / (right - mid);
+                fb[static_cast<size_t>(m * kBins + k)] = static_cast<float>(w);
+            }
+        }
+        return fb;
+    }();
+
+    std::vector<float> feats(static_cast<size_t>(n_frames * kMels), 0.0f);
+    std::array<float, kNfft> buf{};
+    std::array<float, kBins> pwr{};
+
+    for (int t = 0; t < n_frames; ++t) {
+        const float * src = audio_16k.data() + static_cast<size_t>(t) * kHop;
+        // DC removal + pre-emphasis + Povey window (matching torchaudio.compliance.kaldi.fbank)
+        double dc = 0.0;
+        for (int n = 0; n < kFrame; ++n) dc += src[n];
+        const float mean_dc = static_cast<float>(dc / kFrame);
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        for (int n = 0; n < kFrame; ++n) {
+            const float cur  = (src[n] - mean_dc) * 32768.0f;
+            const float prev = (n > 0 ? (src[n - 1] - mean_dc) * 32768.0f : cur);
+            buf[static_cast<size_t>(n)] = (cur - kPreEmph * prev) * kPovey[static_cast<size_t>(n)];
+        }
+        fft512_power(buf.data(), pwr.data());
+        for (int m = 0; m < kMels; ++m) {
+            const float * mf = kMelFb.data() + static_cast<size_t>(m * kBins);
+            float e = 0.0f;
+            for (int k = 0; k < kBins; ++k) e += mf[k] * pwr[static_cast<size_t>(k)];
+            feats[static_cast<size_t>(t * kMels + m)] = std::log(std::max(e, 1.1920929e-7f));
+        }
+    }
+
+    // Per-utterance Cepstral Mean Normalization (CMN — Wespeaker standard)
+    for (int m = 0; m < kMels; ++m) {
+        double sum = 0.0;
+        for (int t = 0; t < n_frames; ++t) sum += feats[static_cast<size_t>(t * kMels + m)];
+        const float mu = static_cast<float>(sum / static_cast<double>(n_frames));
+        for (int t = 0; t < n_frames; ++t) feats[static_cast<size_t>(t * kMels + m)] -= mu;
+    }
+    return feats;
+}
+
+SpeakerEmbedResult SpeakerIdModel::embed_fbank(std::span<const float> fbank_t_by_80, int n_frames) {
+    if (!is_loaded()) throw std::runtime_error("SpeakerIdModel::embed_fbank called before load()");
+    const auto t0 = std::chrono::steady_clock::now();
+    SpeakerEmbedResult res;
+    if (n_frames < 8 || fbank_t_by_80.size() < static_cast<size_t>(n_frames * 80)) return res;
+    res.raw_embedding = impl_->run_network(fbank_t_by_80, n_frames);
+    res.embedding     = l2_normalize(res.raw_embedding);
+    res.infer_ms      = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    res.total_ms      = res.infer_ms;
+    return res;
+}
+
+SpeakerEmbedResult SpeakerIdModel::embed(std::span<const float> audio, uint32_t sample_rate) {
+    if (!is_loaded()) throw std::runtime_error("SpeakerIdModel::embed called before load()");
+    const auto t0 = std::chrono::steady_clock::now();
+    SpeakerEmbedResult res;
+    if (audio.empty()) return res;
+
+    std::vector<float> wav16;
+    std::span<const float> src = audio;
+    if (sample_rate != 16000) {
+        wav16 = HiggsCodecEncoder::resample_sinc(audio, static_cast<int>(sample_rate), 16000, false);
+        src   = wav16;
+    }
+    res.audio_s = static_cast<double>(src.size()) / 16000.0;
+
+    // Pad very short clips (< 0.3s) by reflection/repetition so ResNet34 always has >= 24 frames (W_out >= 3)
+    std::vector<float> padded;
+    if (src.size() < 4800) {
+        padded.reserve(4800);
+        while (padded.size() < 4800) {
+            const size_t take = std::min(src.size(), 4800 - padded.size());
+            padded.insert(padded.end(), src.begin(), src.begin() + static_cast<ptrdiff_t>(take));
+        }
+        src = padded;
+    }
+
+    int n_frames = 0;
+    const auto tf0 = std::chrono::steady_clock::now();
+    auto fbank = compute_kaldi_fbank80(src, n_frames);
+    const auto tf1 = std::chrono::steady_clock::now();
+    res.raw_embedding = impl_->run_network(fbank, n_frames);
+    const auto ti1 = std::chrono::steady_clock::now();
+    res.embedding     = l2_normalize(res.raw_embedding);
+
+    res.fbank_ms = std::chrono::duration<double, std::milli>(tf1 - tf0).count();
+    res.infer_ms = std::chrono::duration<double, std::milli>(ti1 - tf1).count();
+    res.total_ms = std::chrono::duration<double, std::milli>(ti1 - t0).count();
+    return res;
+}
+
+float SpeakerIdModel::cosine_similarity(std::span<const float> a, std::span<const float> b) {
+    const size_t n = std::min(a.size(), b.size());
+    if (n == 0) return 0.0f;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return (na > 1e-12 && nb > 1e-12) ? static_cast<float>(dot / std::sqrt(na * nb)) : 0.0f;
+}
+
+void SpeakerIdModel::enroll(const std::string & name, std::span<const float> embedding) {
+    if (!impl_ || name.empty() || embedding.empty()) return;
+    auto norm = l2_normalize(embedding);
+    for (auto & [k, v] : impl_->gallery) {
+        if (k == name && v.size() == norm.size()) {
+            for (size_t i = 0; i < v.size(); ++i) v[i] += norm[i];
+            v = l2_normalize(v);
+            return;
+        }
+    }
+    impl_->gallery.emplace_back(name, std::move(norm));
+}
+
+void SpeakerIdModel::clear_gallery() {
+    if (impl_) impl_->gallery.clear();
+}
+
+size_t SpeakerIdModel::gallery_size() const noexcept {
+    return impl_ ? impl_->gallery.size() : 0;
+}
+
+SpeakerMatch SpeakerIdModel::identify(std::span<const float> embedding, float min_score) const {
+    SpeakerMatch best;
+    if (!impl_ || embedding.empty()) return best;
+    for (const auto & [name, ref] : impl_->gallery) {
+        const float s = cosine_similarity(embedding, ref);
+        if (s > best.score) {
+            best.score = s;
+            best.name  = name;
+        }
+    }
+    if (best.score < min_score) {
+        best.name = "unknown";
+    }
+    return best;
+}
+
+std::vector<DiarizedSegment> SpeakerIdModel::diarize(
+    std::span<const float>                                       audio,
+    uint32_t                                                     sample_rate,
+    const std::vector<std::tuple<double, double, std::string>> & segments,
+    float                                                        cluster_threshold) {
+    std::vector<DiarizedSegment> out;
+    if (!is_loaded() || audio.empty() || segments.empty()) return out;
+
+    // Resample once to 16 kHz for fast slicing across segments
+    std::vector<float> wav16;
+    std::span<const float> src = audio;
+    if (sample_rate != 16000) {
+        wav16 = HiggsCodecEncoder::resample_sinc(audio, static_cast<int>(sample_rate), 16000, false);
+        src   = wav16;
+    }
+
+    // Online centroid clustering when no enrolled gallery matches
+    struct Cluster {
+        std::string        label;
+        std::vector<float> centroid;
+        int                count = 0;
+    };
+    std::vector<Cluster> clusters;
+
+    out.reserve(segments.size());
+    for (const auto & [s0, s1, txt] : segments) {
+        const size_t i0 = std::min(src.size(), static_cast<size_t>(std::max(0.0, s0) * 16000.0));
+        const size_t i1 = std::min(src.size(), static_cast<size_t>(std::max(s0, s1) * 16000.0));
+        DiarizedSegment ds;
+        ds.start_s = s0;
+        ds.end_s   = s1;
+        ds.text    = txt;
+        if (i1 <= i0 + 800) {
+            ds.speaker = out.empty() ? "Speaker 1" : out.back().speaker;
+            ds.score   = 0.0f;
+            out.push_back(std::move(ds));
+            continue;
+        }
+        auto er = embed(src.subspan(i0, i1 - i0), 16000);
+        if (gallery_size() > 0) {
+            auto m = identify(er.embedding, cluster_threshold);
+            if (m.name != "unknown") {
+                ds.speaker = m.name;
+                ds.score   = m.score;
+                out.push_back(std::move(ds));
+                continue;
+            }
+        }
+        int best_c = -1;
+        float best_s = -1.0f;
+        for (size_t ci = 0; ci < clusters.size(); ++ci) {
+            const float s = cosine_similarity(er.embedding, clusters[ci].centroid);
+            if (s > best_s) {
+                best_s = s;
+                best_c = static_cast<int>(ci);
+            }
+        }
+        if (best_c >= 0 && best_s >= cluster_threshold) {
+            auto & cl = clusters[static_cast<size_t>(best_c)];
+            for (size_t j = 0; j < cl.centroid.size(); ++j) {
+                cl.centroid[j] = cl.centroid[j] * static_cast<float>(cl.count) + er.embedding[j];
+            }
+            cl.count += 1;
+            cl.centroid = l2_normalize(cl.centroid);
+            ds.speaker = cl.label;
+            ds.score   = best_s;
+        } else {
+            Cluster nc;
+            nc.label    = "Speaker " + std::to_string(clusters.size() + 1);
+            nc.centroid = er.embedding;
+            nc.count    = 1;
+            ds.speaker  = nc.label;
+            ds.score    = 1.0f;
+            clusters.push_back(std::move(nc));
+        }
+        out.push_back(std::move(ds));
+    }
+    return out;
+}
+
+} // namespace llama_voice
