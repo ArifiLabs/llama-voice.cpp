@@ -32,7 +32,7 @@ Running a private local voice assistant (Home Assistant, a Jarvis-style home set
 - **OpenAI HTTP + RFC 6455 `/v1/realtime` WebSocket + Multi-Port Wyoming (`--wyoming-bind`)** → Producer-consumer pipelined clause streaming (`18.5 ms` Kale / `550 ms` Reverb TTFA), full-duplex `/v1/realtime` WS, and GPU-only `--idle-sleep-s` (keeps CPU `openWakeWord`/`Kale`/`Sidechat` permanently hot while evicting GPU weights to **`0` VRAM**).
 
 <p align="center">
-  <img src="./docs/assets/arifi-llamavoice-x-card.png" alt="ArifiLabs llama-voice.cpp Verified 4-Engine Quiet-SER7 A/B Scorecard" width="100%" />
+  <img src="./docs/assets/arifi-llamavoice-x-card.png" alt="ArifiLabs llama-voice.cpp v0.2.0 Verified 9-Engine SER7 A/B & Single-PID Scorecard" width="100%" />
 </p>
 
 ---
@@ -44,8 +44,8 @@ Running a private local voice assistant (Home Assistant, a Jarvis-style home set
 </p>
 
 - **Brother Llama ([`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp))** is the **thinking brain** — running 4B to 763B LLMs on portable Vulkan.
-- **Sister Llama (`ArifiLabs/llama-voice.cpp`)** is the **ears & voice** — hearing live mic input, speaking instant 40 ms replies, cloning studio voices, and encoding multimodal audio in one `711 KB` binary.
-- Together, they turn a single consumer AMD mini-PC (like a Radeon 780M / 890M box) into a completely private, zero-cloud Jarvis or Home Assistant hub — sharing tuned `ggml-vulkan` kernels and polite `--idle-sleep-s` memory management.
+- **Sister Llama (`ArifiLabs/llama-voice.cpp`)** is the **ears & voice** — always-on wake word, streaming noise isolation, Moonshine & 99-language Whisper STT, 40 ms CPU replies, zero-Python voice cloning, and `/v1/realtime` WebSocket in one `1.6 MB` binary.
+- Together, they turn a single consumer AMD mini-PC (like a Radeon 780M / 890M box) into a completely private, zero-cloud Jarvis or Home Assistant hub — sharing tuned `ggml-vulkan` kernels and GPU-only `--idle-sleep-s` memory management.
 
 ---
 
@@ -68,74 +68,76 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 
 ## What Makes This Engine Fast & Tiny (Plain English + Real Tech)
 
-1. **Zero-Runtime Consolidation (`711 KB` Server · `627 KB` CLI):** No Python interpreter, no PyTorch wheel, no ONNX Runtime, no Node.js subprocess, and no `ffmpeg` pipes. Weights are `mmap`-loaded straight from GGUF, cutting ready RAM from `3,267 MiB` (live SER7 legacy stack) down to **`471 MB`**.
-2. **In-Place KV Cache + Fused Vulkan `HiggsDAC`:** `Reverb-TTS` pre-allocates unified layer K/V caches and updates diffusion slices in place via `ggml_cpy` (**`-1.72%` strict non-overlapping ABBA win**, `-3.3%` process wall time), paired with GPU `COL2IM_1D` and fused Vulkan `Snake1D` periodic activations (`65.00 dB` SNR vs PyTorch FP32).
-3. **Self-Contained `22.6 MiB` `Kale-Nano` GGUF + `0.02 ms` C++ Frontend:** `tools/convert_kale_gguf.py` packs the acoustic network, 10 US/UK voices, US/GB CMUdict lexicons, and neural `KG2P` BiGRU models into a single file — replacing a `200 ms` Node.js frontend with a `0.02 ms` zero-alloc binary search and unit-stride AVX-512 factored Cooley-Tukey RFFT/IRFFT (`600 = 25×24`, `150 = 15×10`).
-4. **Native Vulkan `Moonshine` STT + Built-In Audio DSP:** Full Hann-windowed sinc resampling, adaptive energy VAD, native text normalization (`3×` fewer number/unit errors than Python), and broadcast biquad EQ + lookahead limiter run in-process in under `0.7 ms`.
-5. **Selective `117 MiB` `LFM3-Omni` Bridge & Idle-Sleep VRAM Eviction:** Reads only audio + projector tensors from stock `483 MiB` `mmproj` files (`-75.8%` RAM) and supports `--idle-sleep-s` to release GPU buffers cleanly between voice turns.
+1. **Zero-Runtime Single-PID Consolidation (`1.6 MB` Server · `1.1 MB` CLI):** Hosts **9 native C++20/ggml audio engines** + OpenAI HTTP, RFC 6455 `/v1/realtime` WebSocket, and repeatable multi-port Wyoming TCP (`--wyoming-bind`) with zero Python, PyTorch, ONNX Runtime, TFLite, Node.js, `ffmpeg`, or external denoiser subprocesses — cutting live multi-daemon RAM from `3,267 MiB` down to **`465.3 MiB` active (`652.2 MiB` peak)** sharing **one Vulkan0 context**.
+2. **In-Place KV Cache + Zero-Transpose FP32 `HiggsDAC` + Pipelined Clause Streaming:** `Reverb-TTS` pairs pre-allocated in-place K/V caches (`-1.72%` ABBA win), GPU `log_softmax`+`argmax` sampler (`-6.6/-15.8 ms`), and dual-bucket FlashAttention warmup (`-195 ms` cold stall) with FP32 zero-transpose `LC-GEMM` `HiggsDAC` (`175.5 → 161.1 ms` = **`-14.4 ms` ABBA win**, bit-exact **`65.00 dB` SNR**) and producer-consumer clause pipelining (**`549.7 ms` multi-sentence TTFA**, `3.3×` faster).
+3. **Self-Contained `22.6 MiB` `Kale-Nano` GGUF + `0.02 ms` C++ Frontend:** `tools/convert_kale_gguf.py` packs the acoustic network, 10 US/UK voices, US/GB CMUdict lexicons, and neural `KG2P` BiGRU models into one file — replacing a `200 ms` Node.js frontend with a `0.02 ms` zero-alloc binary search and unit-stride AVX-512 factored Cooley-Tukey RFFT/IRFFT (`40–44 ms`, `89–99× RT`, `0` VRAM).
+4. **Native Vulkan `Moonshine` + 99-Lang `Whisper` + Streaming `VoiceIsolator` + `openWakeWord` & `Sidechat`:** Incremental sliding-window `Moonshine` (`63.7 ms` EOS, `6.8×` faster med tail), auto-detected `OpenAI Whisper` (`66.7 ms`, `50.9× RT`), causal streaming `Inworld Voice Isolator v1` (`113.9 ms` EOS, `29.5×` lower latency, `r=1.000000`), `50× RT` `openWakeWord`, `10 ms` ModernBERT `Sidechat`, and `708 ms` zero-Python `Higgs` WAV voice cloning — all in-process.
+5. **Selective `117 MiB` `LFM3-Omni` Bridge & GPU-Only Idle-Sleep:** Reads only audio + projector tensors from stock `483 MiB` `mmproj` files (`-75.8%` RAM, `280× RT` GPU) and `--idle-sleep-s` evicts GPU weights cleanly to **`0` VRAM** while keeping CPU `openWakeWord`, `Kale-Nano`, and `Sidechat` permanently hot 24/7.
 
 ---
 
-## Full Verified A/B & ABBA Benchmarks (Quiet SER7)
+## Full Verified A/B, ABBA & Single-PID Benchmarks (SER7)
 
-> **Radical Transparency Rule:** Every number below was measured on a quiet, settled **SER7** (AMD Ryzen 7 7840HS 8C/16T AVX-512 · **AMD Radeon 780M iGPU** Mesa `RADV PHOENIX` `wave64` · Linux x64) with live voice daemons paused, exclusive GPU lock (`scripts/gpu_lock.py`), `seed=42`, neutral voice-agnostic prompts, 3-run medians, and automatic round-trip Moonshine STT verification on both native and baseline WAVs. Full receipt: [`docs/receipts/2026-12-05-ab-benchmark-report.md`](./docs/receipts/2026-12-05-ab-benchmark-report.md).
+> **Radical Transparency Rule:** Every number below was measured on **SER7** (AMD Ryzen 7 7840HS 8C/16T AVX-512 · **AMD Radeon 780M iGPU** Mesa `RADV PHOENIX` `wave64` · Linux x64) with exclusive GPU lock (`scripts/gpu_lock.py`), `seed=42`, neutral voice-agnostic prompts, 3-run medians, strict same-binary ABBA kill-switches, and automatic round-trip STT verification (`16/16` ctest green on Linux x64 Vulkan & Windows x64 MSVC). Full receipts: **[`v0.2.0` 9-Engine & Single-PID Report](./docs/receipts/2026-12-06-v0.2.0-benchmark-report.md)** · [`R-007` Quiet-SER7 4-Engine Baseline](./docs/receipts/2026-12-05-ab-benchmark-report.md).
 
 ### 1. Whole-Stack Voice Assistant Consolidation (Live SER7 Jarvis Footprint)
 
-| Metric | Legacy Multi-Daemon Stack (Live SER7) | Unified `llama-voice-server` (All 4 Engines) | Verified Win |
+| Metric | Legacy Multi-Daemon Stack (Python/PyTorch/ORT/TFLite/Node/`ffmpeg`) | Unified `llama-voice-server v0.2.0` (6 Live Engines + 15 Voices, 5 Ports) | Verified Win |
 |---|---:|---:|---|
-| **Voice Daemons / Runtimes** | 3–4 daemons (Python + PyTorch + ORT + Node + `ffmpeg`) | **1 binary (`711 KB` C++20)** | **Zero external runtimes** |
-| **Ready / Idle RAM** | `3,267 MiB` (`3,070` Reverb + `162` Kale + `35` STT) | **`471.0 MB`** (all 4 engines + 13 voices) | **`6.9×` smaller ready RAM** |
-| **Active Peak RAM** | `3,591 MB` (`2,939` + `477` + `176` combined) | **`706.2 MB`** (all 4 engines exercised) | **`5.1×` smaller peak RAM** |
-| **Idle VRAM Policy** | `3.07 GiB` permanently pinned | **`0 Bytes`** (`--idle-sleep-s`) | **Never starves `llama.cpp`** |
+| **Voice Daemons / Subprocesses** | 4–5 daemons + Node.js, `ffmpeg`, `inworld-worker` | **1 single PID (`1.6 MB` binary), 0 subprocesses** | **100% zero-Python / zero-subprocess** |
+| **Active / Ready RAM** | `3,267 MiB` (`3,070` Reverb + `162` Kale + `35` STT) | **`465.3 MiB` active** (`~16 MiB` idle-sleep) | **`7.0×` smaller active RAM** |
+| **Peak RAM (All Engines Active)** | `3,591 MB` combined (`2,939` + `477` + `176`) | **`652.2 MiB` peak** (1 shared `Vulkan0` context) | **`5.5×` smaller peak RAM** |
+| **Idle VRAM Policy** | `3.07 GiB` permanently pinned | **`0 Bytes`** (GPU-only `--idle-sleep-s`; CPU stays hot) | **Never starves `llama.cpp`** |
 
-### 2. Text-to-Speech A/B (`Reverb-TTS` Vulkan & `Kale-Nano` AVX-512)
+### 2. Text-to-Speech & Native Voice Cloning A/B (`Reverb-TTS`, `HiggsDAC`, `Kale-Nano`)
 
-| Engine & Case | Audio | Legacy Baseline (PyTorch / ORT+Node) | `llama-voice.cpp` (Native C++20) | Speedup | Round-Trip WER & Parity |
+| Engine & Case | Audio | Legacy Baseline (PyTorch / ORT+Node) | `llama-voice.cpp v0.2.0` (Native C++20) | Speedup | Round-Trip WER & Parity |
 |---|---:|---:|---:|---:|---|
-| **Reverb-TTS · Short 8-step** | `4.16 s` | `1,525.4 ms` (`2.71× RT`) | **`611.8 ms` (`6.8× RT`)** | **`2.49×`** | **`0.00%` WER** (`65.0 dB` DAC SNR) |
+| **Reverb-TTS · Pipelined Multi-Sentence TTFA** | `6.65 s` | `~1,840 ms` sequential TTFA | **`549.7 ms` Wyoming · `557.3 ms` WS** | **`3.3×` TTFA** | **Producer-consumer clause pipelining** |
+| **Reverb-TTS · Short 8-step** | `4.16 s` | `1,525.4 ms` (`2.71× RT`) | **`611.8 ms` (`6.8× RT`)** | **`2.49×`** | **`0.00%` WER** (`65.00 dB` DAC SNR) |
 | **Reverb-TTS · Studio 12-step** | `4.11 s` | `1,873.1 ms` (`2.20× RT`) | **`753.5 ms` (`5.5× RT`)** | **`2.49×`** | **`0.00%` WER** (exact match) |
-| **Reverb-TTS · Medium 8-step** | `12.76 s` | `3,528.2 ms` (`3.62× RT`) | **`1,572.7 ms` (`8.1× RT`)** | **`2.24×`** | **Exact transcript match** vs Python |
-| **Reverb-TTS · Numbers/Units** | `12.08 s` | `3,824.7 ms` (`15%` WER) | **`1,464.2 ms` (`8.3× RT`, `5%` WER)** | **`2.61×`** | **`3×` fewer WER errors** vs Python |
+| **Reverb-TTS · Medium / Numbers 8-step** | `12.1–12.8 s` | `3,528–3,825 ms` (`15%` num WER) | **`1,464–1,573 ms` (`8.1–8.3× RT`)** | **`2.24–2.61×`** | **`3×` fewer number WER errors** (`5%`) |
 | **Reverb-TTS · Standalone RSS** | — | `2,938.7 MB` (`3,070 MiB` systemd) | **`420.9 MB`** | **`7.0×` less** | `cos = 0.999979` · `39/39 TOKENS_EXACT` |
-| **Kale-Nano · Short US (`kenzie`)** | `3.95 s` | `238.6 ms` (`200.7` Node + `37.9` ORT) | **`44.28 ms`** (`0.02 ms` C++ FE) | **`5.39×`** | **`0.00%` WER** · `89.2× RT` |
-| **Kale-Nano · Short UK (`jack`)** | `3.77 s` | — | **`39.96 ms`** (`0` VRAM) | — | **`0.00%` WER** · `94.5× RT` |
-| **Kale-Nano · Medium US (`kenzie`)** | `11.29 s` | `281.7 ms` (`187.9` Node + `93.9` ORT) | **`113.68 ms`** | **`2.48×`** | **Exact match** · `99.4× RT` |
-| **Kale-Nano · Standalone RSS** | — | `476.5 MB` (excl. Node) | **`69–113 MB`** (`22.6 MiB` GGUF) | **`4.2–6.9×` less** | **`cos = 1.000000`** (8/8 stages, `69–97 dB`) |
+| **Higgs Audio V2 Cloner (WAV → `.voice`)** | `3–10 s` ref | Python + PyTorch enrollment script | **`708 ms` Vulkan0** (`414 MB` RSS) | **Zero Python** | **`95.8%` F16 / `98.6%` F32 CB0** · `0.00%` WER |
+| **Kale-Nano · Short US / UK (`0` VRAM)** | `3.8–4.0 s` | `238.6 ms` (`200.7` Node + `37.9` ORT) | **`40.0–44.3 ms`** (`0.02 ms` C++ FE) | **`5.39×`** | **`89–99× RT`** · **`0.00%` WER** · `18.5 ms` WS TTFA |
+| **Kale-Nano · Medium US & Standalone RSS** | `11.29 s` | `281.7 ms` · `476.5 MB` (excl. Node) | **`113.7 ms` (`99.4× RT`)** · **`69–113 MB`** | **`2.48×` / `4.2–6.9×`** | **`cos = 1.000000`** (8/8 stages, `22.6 MiB` GGUF) |
 
-### 3. Speech-to-Text (`Moonshine`), Multimodal Audio (`LFM3-Omni`) & Same-Binary ABBA
+### 3. STT (`Moonshine` & `Whisper`), Denoiser (`VoiceIsolator`), Wake/Gate, `LFM3-Omni` & Same-Binary ABBA
 
-| Engine / Proof | Clip / Mode | Reference Baseline | `llama-voice.cpp` (`Vulkan0`) | Gain & Verification |
+| Engine / Proof | Clip / Mode | Reference Baseline | `llama-voice.cpp v0.2.0` | Gain & Verification |
 |---|---|---:|---:|---|
-| **Moonshine STT · Short** | `4.0–4.2 s` (`reverb` & `kale`) | `128.0–133.1 ms` (`libtranscribe.so`) | **`112.6–114.5 ms` (`35–36× RT`)** | **`1.12–1.18×` faster** · `0.00%` WER exact |
-| **Moonshine STT · Medium** | `11.3–12.8 s` (`reverb` & `kale`) | `496.8–596.4 ms` (`libtranscribe.so`) | **`370.4–408.9 ms` (`31× RT`)** | **`1.34–1.46×` faster** · `0.00%` WER exact |
-| **Moonshine STT · Numbers** | `12.08 s` (`reverb_numbers`) | `586.7 ms` (`libtranscribe.so`) | **`396.9 ms` (`30.4× RT`)** | **`1.48×` faster** · **`6/6` char-exact** |
-| **LFM3-Omni Audio Bridge** | `4.16 s` / `12.76 s` | `483 MiB` full `mmproj` | **`15.0 ms` / `45.2 ms` GPU (`117 MiB`)** | **`278–282× RT`** · **`-75.8%` RAM** · `cos=0.9999` |
-| **ABBA · In-Place KV Cache** | Same binary (`GGML_ARIFI_REVERB_KV_INPLACE`) | `1,777.4 ± 8.1 ms` (Off) | **`1,746.9 ± 3.7 ms` (On)** | **`-1.72%` strict non-overlapping WIN** |
+| **Moonshine Incremental Streaming STT** | Short / Medium EOS | `125.5 ms` med tail (`128–596 ms` batch ref) | **`63.7 ms` EOS** (`12.0` / `18.4 ms` tail) | **`6.8×` med tail** (`1.12–1.48×` batch) · `0.00%` WER |
+| **OpenAI Whisper STT (99 Languages)** | `3.40 s` (`whisper-tiny` F16) | CPU `129.9 ms` (`26.1× RT`) | **`66.7 ms` (`50.9× RT`, Vulkan0)** | **`0.00%` WER** · zero-PyTorch converter · auto-detected |
+| **Inworld Voice Isolator v1 (Streaming)** | `realtime.gguf` (16-fr chunks) | `3,364 ms` EOS (`inworld-worker` subprocess) | **`113.9 ms` EOS** (`38.4 dB` noise atten) | **`29.5×` lower EOS** · `r=1.000000` stream vs batch |
+| **openWakeWord + Sidechat Chatter-Gate** | CPU SIMD (`0` VRAM) | Python TFLite + Python ORT daemons | **`1.6 ms/chunk` (`50× RT`)** · **`9.8–15.8 ms`** | **`3.4×` faster wake** (`≤ 9e-6`) · exact Sidechat parity |
+| **LFM3-Omni Audio Bridge (`Vulkan0`)** | `4.16 s` / `12.76 s` | `483 MiB` full `mmproj` | **`15.0 ms` / `45.2 ms` GPU (`117 MiB`)** | **`278–282× RT`** · **`-75.8%` RAM** · `cos=0.9999` |
+| **ABBA · `HiggsDAC` FP32 `LC-GEMM`** | Same binary (`GGML_ARIFI_DAC_LC_GEMM`) | `175.5 ms` (Off) | **`161.1 ms` (`27.0× RT`, On)** | **`-14.4 ms` (`-8.2%`) WIN** · exact **`65.00 dB` SNR** |
+| **ABBA · Reverb GPU Sampler & In-Place KV** | Same binary (`GGML_ARIFI_REVERB_*`) | CPU readback / `1,777.4 ± 8.1 ms` | **GPU sampler / `1,746.9 ± 3.7 ms`** | **`-6.6/-15.8 ms`** sampler · **`-1.72%`** strict KV WIN |
 
 ---
 
 ## Us vs. Legacy & Cloud Voice Stacks
 
-| Alternative | Typical Cost / Pain Point | `ArifiLabs/llama-voice.cpp` |
+| Alternative | Typical Cost / Pain Point | `ArifiLabs/llama-voice.cpp v0.2.0` |
 |---|---|---|
-| **Python + PyTorch TTS + `ffmpeg`** | ~`3.0 GB` RAM, `1.5–3.8 s` latency, spawns `ffmpeg` per call, `3 s` startup | **`421 MB`** standalone, **`612 ms`** short (`2.49×` faster), **`0.7 ms`** in-process DSP |
-| **ONNX Runtime + Node.js Fast TTS** | ~`477 MB` RAM + `200 ms` Node.js subprocess overhead on every sentence | **`69–113 MB`**, **`40–44 ms`** total E2E (**`5.39×` faster**), single `22.6 MiB` GGUF |
-| **Multi-Container Home Assistant Stacks** | 3–4 Docker containers (`Piper`/`Kokoro` + `Faster-Whisper` + Wyoming bridges) = `3.3+ GB` RAM | **1 binary (`711 KB`)** speaking both **Wyoming TCP** & **OpenAI HTTP** (`471 MB` ready) |
-| **Cloud Voice APIs** *(ElevenLabs, OpenAI, Deepgram)* | Ongoing per-character/minute fees, `300–900 ms` network round-trip, household audio leaves home | **`$0` forever**, `40 ms` CPU / `612 ms` cloned studio voice, **100% offline & private** |
+| **Python + PyTorch TTS + `ffmpeg`** | ~`3.0 GB` RAM, `1.5–3.8 s` latency, spawns `ffmpeg` per call, `3 s` startup | **`421 MB`** standalone, **`550 ms` pipelined TTFA / `612 ms` short (`2.49×` faster)**, **`0.7 ms`** in-process DSP |
+| **ONNX Runtime + Node.js Fast TTS** | ~`477 MB` RAM + `200 ms` Node.js subprocess overhead on every sentence | **`69–113 MB`**, **`40–44 ms`** total E2E (**`5.39×` faster**), **`18.5 ms` WS TTFA**, single `22.6 MiB` GGUF |
+| **Multi-Container Home Assistant Stacks** | 4–5 containers (`Piper`/`Kokoro` + `Whisper` + `openWakeWord` + `Sidechat` + denoiser) = `3.3+ GB` RAM | **1 PID (`1.6 MB` binary)** speaking **Wyoming TCP, OpenAI HTTP & `/v1/realtime` WS** (`465 MiB` active, `0` idle VRAM) |
+| **Cloud Voice APIs** *(ElevenLabs, OpenAI, Deepgram)* | Ongoing per-character/minute fees, `300–900 ms` network round-trip, household audio leaves home | **`$0` forever**, `40 ms` CPU / `550 ms` cloned studio TTFA, **99-lang Whisper + Moonshine**, **100% offline & private** |
 
 ---
 
 ## Copy-Paste Launch Recipes
 
-### 1. Unified 4-Engine Voice Assistant Server (OpenAI HTTP + Home Assistant Wyoming)
+### 1. Unified Single-PID Voice Assistant Server (OpenAI HTTP + `/v1/realtime` WS + Multi-Port Wyoming)
 ```bash
-# One 711 KB server for Jarvis, Home Assistant Assist, OpenWebUI & local voice apps
+# One 1.6 MB server for Jarvis, Home Assistant Assist, OpenWebUI & Realtime voice apps
 ./build/llama-voice-server \
   --reverb models/reverb-tts-q8_0.gguf \
   --dac models/higgs-dac-decoder-f16.gguf \
   --kale models/kale-nano.gguf \
-  --stt /path/to/moonshine/model.gguf \
+  --stt /path/to/moonshine_or_whisper.gguf \
+  --audio-filter-model /path/to/realtime.gguf \
   --omni /path/to/mmproj-LFM3-Omni-2B-Q8_0.gguf \
   --voice narrator=/path/to/en_male_narrator_1.json \
   --http-port 8090 --wyoming-port 10200 \
@@ -250,6 +252,7 @@ ctest --test-dir build --output-on-failure
 
 ## Engineering Docs & Verified Receipts
 
+- **[R-008..R-010 `v0.2.0` 9-Engine, ABBA & Single-PID Live Report](./docs/receipts/2026-12-06-v0.2.0-benchmark-report.md)** — Full `v0.2.0` Whisper, streaming VoiceIsolator, FP32 HiggsDAC `LC-GEMM`, pipelined TTFA, cloner, wake word, Sidechat, `/v1/realtime` & 1-PID SER7 consolidation receipts
 - **[R-007 Full 4-Engine A/B & ABBA Benchmark Report](./docs/receipts/2026-12-05-ab-benchmark-report.md)** — Quiet SER7 head-to-head vs Python PyTorch, ORT+Node, `libtranscribe.so` & live Jarvis RAM
 - **[Architecture Blueprint](./ARCHITECTURE.md)** — Zero-dependency C++20 graph architecture, GGUF schemas, Vulkan kernels & Wyoming/HTTP protocols
 - **[Tooling & Benchmarking Methodology](./docs/TOOLING-AND-METHODOLOGY.md)** — GPU lock, ABBA kill-switches, SNR/WER parity gates & receipt discipline
