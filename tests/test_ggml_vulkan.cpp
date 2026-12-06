@@ -169,7 +169,7 @@ int main() {
 #ifdef LLAMA_VOICE_USE_VULKAN
     int dev_count = 0;
     try {
-        dev_count = ggml_backend_vk_get_device_count();
+        dev_count = ggml_backend_vk_reg() ? ggml_backend_vk_get_device_count() : 0;
     } catch (...) {
         dev_count = 0;
     }

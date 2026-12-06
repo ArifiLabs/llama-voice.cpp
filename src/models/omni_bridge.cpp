@@ -337,7 +337,7 @@ bool OmniAudioEncoder::load(const std::string & mmproj_gguf_path, OmniLoadOption
 #ifdef LLAMA_VOICE_USE_VULKAN
             if (opts.use_vulkan) {
                 try {
-                    if (ggml_backend_vk_get_device_count() > opts.gpu_device) {
+                    if (ggml_backend_vk_reg() && ggml_backend_vk_get_device_count() > opts.gpu_device) {
                         impl_->backend      = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
                         impl_->owns_backend = true;
                     }

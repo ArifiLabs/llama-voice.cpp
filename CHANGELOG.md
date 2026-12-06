@@ -2,6 +2,22 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## v0.3.0 — 2026-12-06
+
+**11-Engine Universal Voice AI Stack: Native `Kokoro-82M` (54 Voices), Speaker Diarization, Full-Duplex Voice-to-Voice Barge-In, Zero-Dep FLAC/MP3/Opus, Whisper Quants/SRT & Triple-Platform GPU Releases (Linux Vulkan + Windows Vulkan + macOS Metal)**
+
+### New Native C++20/ggml Engines
+- **Native `Kokoro-82M` Multilingual TTS (`L-018`):** Pure C++20/ggml engine (12-layer shared ALBERT, TextEncoder, 6× SIMD+parallel BiLSTMs, F0/N `AdainResBlk1d`, SineGen, fused GPU `Decoder` + `iSTFTNet Generator`, exact 20-pt periodic Hann STFT/iSTFT) with zero-PyTorch `tools/convert_kokoro_to_gguf.py` packing Apache-2.0 `hexgrad/Kokoro-82M` + **all 54 voices across 9 languages** + 114-symbol IPA vocab + US/GB CMUdict & KG2P into one **`216 MiB` F16 GGUF**. Verified exact `67,800/67,800` sample duration parity, `log-STFT Pearson r = 0.9910`, `0.00%` Whisper round-trip WER, and **`10.1× RT` on Radeon 780M `Vulkan0`** (**`2.1×` faster** than ONNX Runtime CPU). Wired across CLI (`--kokoro`, `--ipa`), OpenAI HTTP, `/v1/realtime` WS, Home Assistant Wyoming, and idle-sleep.
+- **Native Speaker Recognition & Diarization (`L-017`):** Pure C++20/ggml `Wespeaker ResNet34-LM` (`12.66 MiB` F16 GGUF via zero-dep `tools/convert_speaker_id_to_gguf.py`, Apache-2.0): exact Kaldi 80-dim Fbank+CMN, 36-conv ResNet34 on Vulkan/Metal/CPU, Bessel TSTP pooling, gallery enrollment/identification, and unsupervised cosine diarization. Exact ONNX Runtime parity (`cos = 0.999994` F32 / `0.999955` F16 Vulkan0 / `0.999995` CPU) at **`48.5 ms` infer (`69× RT`)**. Wired into CLI (`--speaker-id`, `--speaker name=audio`, `--diarize`) and server (`POST /v1/audio/speaker`, `POST /v1/audio/transcriptions?diarize=true`).
+
+### Whisper, Audio Codecs & Full-Duplex Realtime Upgrades
+- **Whisper `Q8_0`/`Q5_0` Quants, Timestamps, VAD Long-Form (`> 30 s`) & SRT/VTT (`L-014`):** Zero-PyTorch vectorized NumPy `Q8_0` (`42.85 MiB`, `-43%`) & `Q5_0` (`36.94 MiB`, `-51%`, **`57.4 ms` / `59.2× RT`** Vulkan0), OpenAI `ApplyTimestampRules` decoding, backward-scanning VAD silence-trough long-form chunking (`34.8 s` in `145.7 ms` = `239× RT`, `0.00%` WER), and `text|json|srt|vtt|verbose_json` output across CLI & `/v1/audio/transcriptions`.
+- **Zero-Dep WAV/FLAC/MP3/Ogg-Opus Audio I/O & Technical-Unit Normalizer (`L-015`):** Vendored CC0 `minimp3.h` + MIT-0 `dr_flac.h`, pure C++20 MIT RFC 9639 lossless FLAC encoder (`2.36×`, `max_err = 0.00e+00`), pure C++20 Ogg-Opus muxer/demuxer with zero-link runtime `dlopen`/`LoadLibrary` for BSD-3 `libopus` & optional `libmp3lame`, wired across all CLI & HTTP speech/transcription/embedding/speaker endpoints (`0.00%` Whisper round-trip WER). Extended `TextNormalizer` with quant names (`Q5_0`, `Q4_K_M`), arches (`x64`, `arm64`), media acronyms (`MP3`, `FLAC`, `SRT`, `VTT`, `JSON`, `WS`, `TTFA`, `EOS`), and units (`kbps`, `Mbps`, `Gbps`, `km/h`, `m/s`).
+- **Sub-350 ms Progressive Reverb TTFA + True Full-Duplex Barge-In, `server_vad` & `--llm-url` Bridge (`L-016`):** Progressive first-clause splitting cuts long single-sentence Reverb HTTP PCM TTFA to **`323.2 ms`**; pure C++20 SSE OpenAI `/v1/chat/completions` bridge (`--llm-url`) delivers **`210.3 ms` end-to-end Voice-to-Voice TTFA** (Whisper → LLM SSE → Kale-Nano) over `/v1/realtime` with live RMS `server_vad` and immediate mid-stream `response.cancelled` barge-in.
+
+### Cross-Platform GPU Backends, CI & Releases
+- **macOS Apple Silicon `Metal` + Windows x64 `Vulkan` + Linux x64 `Vulkan` Matrix (`L-019`):** Added `LLAMA_VOICE_METAL` (`GGML_METAL=ON` + embedded Metal shaders) across all 9 GPU neural engines, guarded x86 ISA flags for `arm64` / `AppleClang`, upgraded Windows CI & releases to LunarG Vulkan SDK (`LLAMA_VOICE_VULKAN=ON`), and automated triple-platform CI (`19/19` `ctest` suites) & prebuilt release binaries for Linux x64 Vulkan, Windows x64 Vulkan, and macOS `arm64` Metal.
+
 ## v0.2.0 — 2026-12-06
 
 **100% Zero-Python, Single-PID Voice Assistant Engine (Linux x64 Vulkan + Windows x64 MSVC)**
