@@ -42,19 +42,29 @@ struct WhisperLoadOptions {
 };
 
 struct WhisperTranscribeOptions {
-    std::string language   = "en";  // ISO-639-1 code (99 languages for multilingual models)
-    bool        translate  = false; // Translate speech to English
-    int         max_tokens = 224;   // Max generated text tokens per 30s window
+    std::string language     = "en";  // ISO-639-1 code (99 languages for multilingual models)
+    bool        translate    = false; // Translate speech to English
+    bool        timestamps   = false; // Emit segment start/end timestamps using Whisper timestamp tokens
+    bool        vad_longform = true;  // Split >30s audio cleanly on silence pauses instead of mid-word
+    int         max_tokens   = 224;   // Max generated text tokens per 30s window
+};
+
+struct WhisperSegment {
+    double               start_s = 0.0;
+    double               end_s   = 0.0;
+    std::string          text;
+    std::vector<int32_t> tokens;
 };
 
 struct WhisperResult {
-    std::string          text;
-    std::vector<int32_t> tokens;
-    double               audio_s   = 0.0;
-    double               mel_ms    = 0.0;
-    double               encode_ms = 0.0;
-    double               decode_ms = 0.0;
-    double               total_ms  = 0.0;
+    std::string                 text;
+    std::vector<int32_t>        tokens;
+    std::vector<WhisperSegment> segments;
+    double                      audio_s   = 0.0;
+    double                      mel_ms    = 0.0;
+    double                      encode_ms = 0.0;
+    double                      decode_ms = 0.0;
+    double                      total_ms  = 0.0;
 };
 
 // Pure C++20/ggml OpenAI Whisper STT engine (tiny / base / small / medium / large-v3 / large-v3-turbo,
@@ -86,6 +96,11 @@ public:
         WhisperTranscribeOptions opts      = {});
 
     std::string decode_tokens(std::span<const int32_t> tokens) const;
+
+    // Subtitle / OpenAI response formatters
+    static std::string format_srt(const std::vector<WhisperSegment> & segments);
+    static std::string format_vtt(const std::vector<WhisperSegment> & segments);
+    static std::string format_verbose_json(const WhisperResult & result, const std::string & language = "en");
 
 private:
     struct Impl;

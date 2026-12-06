@@ -783,6 +783,110 @@ std::string WhisperSttModel::decode_tokens(std::span<const int32_t> tokens) cons
     return out.substr(a, b - a);
 }
 
+namespace {
+
+std::string format_ts_srt(double sec, char sep) {
+    if (sec < 0.0) sec = 0.0;
+    const int64_t total_ms = static_cast<int64_t>(std::llround(sec * 1000.0));
+    const int64_t hrs = total_ms / 3600000;
+    const int64_t min = (total_ms / 60000) % 60;
+    const int64_t s   = (total_ms / 1000) % 60;
+    const int64_t ms  = total_ms % 1000;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%02lld:%02lld:%02lld%c%03lld",
+                  static_cast<long long>(hrs), static_cast<long long>(min),
+                  static_cast<long long>(s), sep, static_cast<long long>(ms));
+    return buf;
+}
+
+std::string escape_json_str(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+// Find lowest-RMS silence boundary in [min_sec, max_sec] within chunk `src` (16 kHz)
+size_t find_vad_split_sample(std::span<const float> chunk_16k, double min_sec = 20.0, double max_sec = 30.0) {
+    const size_t sr = 16000;
+    const size_t n = chunk_16k.size();
+    const size_t lo = std::min(n, static_cast<size_t>(min_sec * sr));
+    const size_t hi = std::min(n, static_cast<size_t>(max_sec * sr));
+    const size_t win = 3200; // 200 ms window
+    const size_t hop = 800;  // 50 ms step
+    if (hi <= lo + win) return n;
+
+    double best_energy = std::numeric_limits<double>::infinity();
+    size_t best_pos = hi;
+    // Scan backward from hi to lo so we take the latest silence boundary (closest to 30s) on ties
+    for (size_t pos = hi - win; ; ) {
+        double e = 0.0;
+        for (size_t i = 0; i < win; ++i) {
+            const double v = chunk_16k[pos + i];
+            e += v * v;
+        }
+        if (e < best_energy) {
+            best_energy = e;
+            best_pos = pos + win / 2;
+        }
+        if (pos < lo + hop) break;
+        pos -= hop;
+    }
+    return best_pos;
+}
+
+} // namespace
+
+std::string WhisperSttModel::format_srt(const std::vector<WhisperSegment> & segments) {
+    std::string out;
+    int idx = 1;
+    for (const auto & seg : segments) {
+        if (seg.text.empty()) continue;
+        out += std::to_string(idx++) + "\n";
+        out += format_ts_srt(seg.start_s, ',') + " --> " + format_ts_srt(seg.end_s, ',') + "\n";
+        out += seg.text + "\n\n";
+    }
+    return out;
+}
+
+std::string WhisperSttModel::format_vtt(const std::vector<WhisperSegment> & segments) {
+    std::string out = "WEBVTT\n\n";
+    for (const auto & seg : segments) {
+        if (seg.text.empty()) continue;
+        out += format_ts_srt(seg.start_s, '.') + " --> " + format_ts_srt(seg.end_s, '.') + "\n";
+        out += seg.text + "\n\n";
+    }
+    return out;
+}
+
+std::string WhisperSttModel::format_verbose_json(const WhisperResult & result, const std::string & language) {
+    std::string out = "{\"task\":\"transcribe\",\"language\":\"" + escape_json_str(language.empty() ? "en" : language) + "\"";
+    char num[64];
+    std::snprintf(num, sizeof(num), ",\"duration\":%.3f", result.audio_s);
+    out += num;
+    out += ",\"text\":\"" + escape_json_str(result.text) + "\",\"segments\":[";
+    bool first = true;
+    int id = 0;
+    for (const auto & seg : result.segments) {
+        if (seg.text.empty()) continue;
+        if (!first) out += ",";
+        first = false;
+        std::snprintf(num, sizeof(num), "{\"id\":%d,\"start\":%.2f,\"end\":%.2f,\"text\":\"",
+                      id++, seg.start_s, seg.end_s);
+        out += num;
+        out += escape_json_str(seg.text) + "\"}";
+    }
+    out += "]}";
+    return out;
+}
+
 WhisperResult WhisperSttModel::transcribe(
     std::span<const float>   audio,
     uint32_t                 sample_rate,
@@ -802,6 +906,8 @@ WhisperResult WhisperSttModel::transcribe(
 
     const auto & c = impl_->cfg;
     const size_t chunk_samples = static_cast<size_t>(c.n_audio_ctx) * 2u * 160u; // 480000 (30s)
+    const bool use_ts = opts.timestamps && (c.ts_begin_id > c.eot_id) &&
+                        (static_cast<uint32_t>(c.ts_begin_id + 1500) < c.n_vocab);
 
     // Build prompt tokens once
     std::vector<int32_t> prompt;
@@ -812,7 +918,7 @@ WhisperResult WhisperSttModel::transcribe(
         if (it != c.lang_to_id.end()) prompt.push_back(it->second);
         prompt.push_back(opts.translate && c.translate_id > 0 ? c.translate_id : c.transcribe_id);
     }
-    if (c.notimestamps_id > 0) {
+    if (!use_ts && c.notimestamps_id > 0) {
         prompt.push_back(c.notimestamps_id);
     }
 
@@ -821,15 +927,27 @@ WhisperResult WhisperSttModel::transcribe(
         static_cast<int>(c.n_text_ctx) - static_cast<int>(prompt.size()) - 1);
 
     std::string full_text;
-    for (size_t off = 0; off < src.size(); off += chunk_samples) {
-        const size_t len = std::min(chunk_samples, src.size() - off);
+    size_t off = 0;
+    while (off < src.size()) {
+        const size_t rem = src.size() - off;
+        size_t len = std::min(chunk_samples, rem);
+        if (!use_ts && opts.vad_longform && rem > chunk_samples) {
+            len = find_vad_split_sample(src.subspan(off, chunk_samples), 20.0, 30.0);
+        }
+        const double chunk_off_s = static_cast<double>(off) / 16000.0;
+        const double chunk_dur_s = static_cast<double>(len) / 16000.0;
+        const int32_t max_ts_id  = use_ts
+            ? std::min<int32_t>(static_cast<int32_t>(c.n_vocab) - 1,
+                                c.ts_begin_id + static_cast<int32_t>(std::ceil(chunk_dur_s / 0.02)) + 2)
+            : c.ts_begin_id;
+
         const auto tm0 = std::chrono::steady_clock::now();
         auto mel = impl_->compute_log_mel(src.subspan(off, len));
         const auto tm1 = std::chrono::steady_clock::now();
         impl_->run_encoder(mel);
         const auto te1 = std::chrono::steady_clock::now();
 
-        auto pick_best = [&](const std::vector<float> & logits, bool allow_eot) -> int32_t {
+        auto pick_best_plain = [&](const std::vector<float> & logits, bool allow_eot) -> int32_t {
             int32_t best = c.eot_id;
             float best_v = -std::numeric_limits<float>::infinity();
             const int32_t limit = std::min<int32_t>(static_cast<int32_t>(logits.size()), c.eot_id + 1);
@@ -843,16 +961,91 @@ WhisperResult WhisperSttModel::transcribe(
             return best;
         };
 
+        // OpenAI Whisper ApplyTimestampRules-compatible greedy selector
+        int32_t last_ts_id = c.ts_begin_id;
+        auto pick_best_ts = [&](const std::vector<float> & logits, const std::vector<int32_t> & gen) -> int32_t {
+            const int32_t vocab_lim = static_cast<int32_t>(logits.size());
+            const int32_t ts_hi     = std::min<int32_t>(vocab_lim - 1, max_ts_id);
+            const bool is_first     = gen.empty();
+            const bool last_was_ts  = !gen.empty() && gen.back() >= c.ts_begin_id;
+            const bool prev2_was_ts = gen.size() >= 2 && gen[gen.size() - 2] >= c.ts_begin_id;
+
+            // Step 0: must pick opening timestamp anywhere within the chunk duration
+            if (is_first) {
+                int32_t best = c.ts_begin_id;
+                float best_v = -std::numeric_limits<float>::infinity();
+                for (int32_t id = c.ts_begin_id; id <= ts_hi; ++id) {
+                    if (logits[static_cast<size_t>(id)] > best_v) {
+                        best_v = logits[static_cast<size_t>(id)];
+                        best   = id;
+                    }
+                }
+                return best;
+            }
+
+            // Right after an opening timestamp (<|t0|> at step 1 or after a closing <|t_prev|>): must emit text
+            if (last_was_ts && (gen.size() == 1 || prev2_was_ts)) {
+                return pick_best_plain(logits, /*allow_eot=*/false);
+            }
+
+            // Right after a closing timestamp (preceded by text): must emit EOT or next opening timestamp >= last_ts_id
+            if (last_was_ts && !prev2_was_ts) {
+                int32_t best = c.eot_id;
+                float best_v = logits[static_cast<size_t>(c.eot_id)];
+                for (int32_t id = std::max(c.ts_begin_id, last_ts_id); id <= ts_hi; ++id) {
+                    if (logits[static_cast<size_t>(id)] > best_v) {
+                        best_v = logits[static_cast<size_t>(id)];
+                        best   = id;
+                    }
+                }
+                return best;
+            }
+
+            // Inside text: compare best text token vs timestamp probability mass (logsumexp of valid timestamps)
+            int32_t best_text = 0;
+            float best_text_v = -std::numeric_limits<float>::infinity();
+            for (int32_t id = 0; id < c.eot_id && id < vocab_lim; ++id) {
+                if (logits[static_cast<size_t>(id)] > best_text_v) {
+                    best_text_v = logits[static_cast<size_t>(id)];
+                    best_text   = id;
+                }
+            }
+            int32_t best_ts = std::min(ts_hi, std::max(c.ts_begin_id, last_ts_id + 1));
+            float best_ts_v = -std::numeric_limits<float>::infinity();
+            const int32_t ts_lo = std::max(c.ts_begin_id, last_ts_id + 1);
+            for (int32_t id = ts_lo; id <= ts_hi; ++id) {
+                if (logits[static_cast<size_t>(id)] > best_ts_v) {
+                    best_ts_v = logits[static_cast<size_t>(id)];
+                    best_ts   = id;
+                }
+            }
+            // Sum timestamp probability mass in log-space (exact OpenAI Whisper rule)
+            double ts_lse = -std::numeric_limits<double>::infinity();
+            if (best_ts_v > -1e30f) {
+                double sum_exp = 0.0;
+                for (int32_t id = ts_lo; id <= ts_hi; ++id) {
+                    sum_exp += std::exp(static_cast<double>(logits[static_cast<size_t>(id)] - best_ts_v));
+                }
+                ts_lse = static_cast<double>(best_ts_v) + std::log(std::max(sum_exp, 1e-12));
+            }
+            if (ts_lse > static_cast<double>(best_text_v)) {
+                return best_ts;
+            }
+            return best_text;
+        };
+
         // Prefill prompt tokens -> first generated token
         auto logits = impl_->run_decoder_step(prompt, 0);
         int n_past  = static_cast<int>(prompt.size());
         std::vector<int32_t> gen;
-        int32_t next_tok = pick_best(logits, /*allow_eot=*/true);
+        int32_t next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
 
         for (int step = 0; step < max_gen && next_tok != c.eot_id; ++step) {
             gen.push_back(next_tok);
             total_res.tokens.push_back(next_tok);
-            // Simple repetition loop guard (6 identical tokens or repeating 3-gram)
+            if (use_ts && next_tok >= c.ts_begin_id) {
+                last_ts_id = next_tok;
+            }
             const size_t gsz = gen.size();
             if (gsz >= 6 && gen[gsz - 1] == gen[gsz - 2] && gen[gsz - 2] == gen[gsz - 3] &&
                 gen[gsz - 3] == gen[gsz - 4] && gen[gsz - 4] == gen[gsz - 5]) {
@@ -865,7 +1058,7 @@ WhisperResult WhisperSttModel::transcribe(
             }
             logits   = impl_->run_decoder_step({next_tok}, n_past);
             n_past  += 1;
-            next_tok = pick_best(logits, /*allow_eot=*/true);
+            next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
         }
         const auto td1 = std::chrono::steady_clock::now();
 
@@ -873,10 +1066,80 @@ WhisperResult WhisperSttModel::transcribe(
         total_res.encode_ms += std::chrono::duration<double, std::milli>(te1 - tm1).count();
         total_res.decode_ms += std::chrono::duration<double, std::milli>(td1 - te1).count();
 
-        const std::string chunk_text = decode_tokens(gen);
-        if (!chunk_text.empty()) {
-            if (!full_text.empty()) full_text += " ";
-            full_text += chunk_text;
+        double last_closed_ts_s = 0.0;
+        if (use_ts) {
+            // Parse paired timestamp segments: <|t_start|> text... <|t_end|>
+            double cur_start = 0.0;
+            bool has_start = false;
+            std::vector<int32_t> seg_toks;
+            for (int32_t id : gen) {
+                if (id >= c.ts_begin_id) {
+                    const double ts_s = static_cast<double>(id - c.ts_begin_id) * 0.02;
+                    if (!has_start) {
+                        cur_start = ts_s;
+                        has_start = true;
+                        seg_toks.clear();
+                    } else if (!seg_toks.empty()) {
+                        const std::string stext = decode_tokens(seg_toks);
+                        if (!stext.empty()) {
+                            WhisperSegment seg;
+                            seg.start_s = chunk_off_s + cur_start;
+                            seg.end_s   = chunk_off_s + std::min(ts_s, chunk_dur_s);
+                            if (seg.end_s < seg.start_s) seg.end_s = seg.start_s;
+                            seg.text    = stext;
+                            seg.tokens  = seg_toks;
+                            total_res.segments.push_back(std::move(seg));
+                            if (!full_text.empty()) full_text += " ";
+                            full_text += stext;
+                        }
+                        last_closed_ts_s = ts_s;
+                        has_start = false;
+                        seg_toks.clear();
+                    } else {
+                        cur_start = ts_s;
+                    }
+                } else if (id >= 0 && id < c.eot_id) {
+                    if (!has_start) {
+                        cur_start = 0.0;
+                        has_start = true;
+                    }
+                    seg_toks.push_back(id);
+                }
+            }
+            if (!seg_toks.empty()) {
+                const std::string stext = decode_tokens(seg_toks);
+                if (!stext.empty()) {
+                    WhisperSegment seg;
+                    seg.start_s = chunk_off_s + cur_start;
+                    seg.end_s   = chunk_off_s + chunk_dur_s;
+                    seg.text    = stext;
+                    seg.tokens  = seg_toks;
+                    total_res.segments.push_back(std::move(seg));
+                    if (!full_text.empty()) full_text += " ";
+                    full_text += stext;
+                }
+            }
+        } else {
+            const std::string chunk_text = decode_tokens(gen);
+            if (!chunk_text.empty()) {
+                WhisperSegment seg;
+                seg.start_s = chunk_off_s;
+                seg.end_s   = chunk_off_s + chunk_dur_s;
+                seg.text    = chunk_text;
+                seg.tokens  = gen;
+                total_res.segments.push_back(std::move(seg));
+                if (!full_text.empty()) full_text += " ";
+                full_text += chunk_text;
+            }
+        }
+
+        // Advance seek offset cleanly: if timestamp-seeking on >30s audio found a closed segment boundary, seek there!
+        if (use_ts && rem > chunk_samples && last_closed_ts_s >= 5.0 && last_closed_ts_s < 29.5) {
+            off += static_cast<size_t>(std::llround(last_closed_ts_s * 16000.0));
+        } else if (use_ts && opts.vad_longform && rem > chunk_samples) {
+            off += find_vad_split_sample(src.subspan(off, chunk_samples), 20.0, 30.0);
+        } else {
+            off += len;
         }
     }
 

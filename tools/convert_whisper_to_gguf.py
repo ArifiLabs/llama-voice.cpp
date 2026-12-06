@@ -34,6 +34,48 @@ GGUF_TYPE_STRING = 8
 GGUF_TYPE_ARRAY = 9
 GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
+GGML_TYPE_Q5_0 = 6
+GGML_TYPE_Q8_0 = 8
+
+
+def quantize_q8_0(arr: np.ndarray) -> bytes:
+    """Bit-exact GGML Q8_0 block quantization (34 bytes per 32 floats)."""
+    x = np.ascontiguousarray(arr, dtype=np.float32)
+    assert x.shape[-1] % 32 == 0, f"Q8_0 requires innermost dim % 32 == 0, got {x.shape}"
+    blocks = x.reshape(-1, 32)
+    amax = np.max(np.abs(blocks), axis=1)
+    d = (amax / 127.0).astype(np.float32)
+    d16 = d.astype("<f2")
+    inv_d = np.where(d != 0.0, 1.0 / d, 0.0)[:, None]
+    qs = np.clip(np.rint(blocks * inv_d), -127, 127).astype(np.int8)
+    out = np.empty((blocks.shape[0], 34), dtype=np.uint8)
+    out[:, :2] = d16.view(np.uint8).reshape(-1, 2)
+    out[:, 2:] = qs.view(np.uint8)
+    return out.tobytes()
+
+
+def quantize_q5_0(arr: np.ndarray) -> bytes:
+    """Bit-exact GGML Q5_0 block quantization (22 bytes per 32 floats)."""
+    x = np.ascontiguousarray(arr, dtype=np.float32)
+    assert x.shape[-1] % 32 == 0, f"Q5_0 requires innermost dim % 32 == 0, got {x.shape}"
+    blocks = x.reshape(-1, 32)
+    idx = np.argmax(np.abs(blocks), axis=1)
+    signed_max = blocks[np.arange(blocks.shape[0]), idx]
+    d = (signed_max / -16.0).astype(np.float32)
+    d16 = d.astype("<f2")
+    inv_d = np.where(d != 0.0, 1.0 / d, 0.0)[:, None]
+    xi = np.clip(np.trunc(blocks * inv_d + 16.5), 0, 31).astype(np.uint8)
+    xi0 = xi[:, :16]
+    xi1 = xi[:, 16:]
+    qs = (xi0 & 0x0F) | ((xi1 & 0x0F) << 4)
+    bits = ((xi >> 4) & 1).astype(np.uint32)
+    shifts = np.arange(32, dtype=np.uint32)[None, :]
+    qh = np.bitwise_or.reduce(bits << shifts, axis=1).astype("<u4")
+    out = np.empty((blocks.shape[0], 22), dtype=np.uint8)
+    out[:, :2] = d16.view(np.uint8).reshape(-1, 2)
+    out[:, 2:6] = qh.view(np.uint8).reshape(-1, 4)
+    out[:, 6:] = qs
+    return out.tobytes()
 
 
 def slaney_mel_filters(sr: int = 16000, n_fft: int = 400, n_mels: int = 80) -> np.ndarray:
@@ -117,7 +159,7 @@ class GgufWriter:
         self.path = Path(path)
         self.alignment = alignment
         self.kvs: list[tuple[str, int, object]] = []
-        self.tensors: list[tuple[str, np.ndarray, int]] = []
+        self.tensors: list[tuple[str, tuple[int, ...], bytes, int]] = []
 
     def add_u32(self, k: str, v: int) -> None:
         self.kvs.append((k, GGUF_TYPE_UINT32, int(v)))
@@ -137,14 +179,21 @@ class GgufWriter:
     def add_u32_array(self, k: str, vals: list[int]) -> None:
         self.kvs.append((k, GGUF_TYPE_ARRAY, (GGUF_TYPE_UINT32, [int(x) for x in vals])))
 
-    def add_tensor(self, name: str, arr: np.ndarray, force_f32: bool = True) -> None:
-        if force_f32:
-            data = np.ascontiguousarray(arr, dtype="<f4")
-            gtype = GGML_TYPE_F32
-        else:
-            data = np.ascontiguousarray(arr, dtype="<f2")
+    def add_tensor(self, name: str, arr: np.ndarray, qtype: str = "f32") -> None:
+        qt = qtype.lower()
+        if qt == "q8_0" and arr.shape[-1] % 32 == 0:
+            raw = quantize_q8_0(arr)
+            gtype = GGML_TYPE_Q8_0
+        elif qt == "q5_0" and arr.shape[-1] % 32 == 0:
+            raw = quantize_q5_0(arr)
+            gtype = GGML_TYPE_Q5_0
+        elif qt == "f16":
+            raw = np.ascontiguousarray(arr, dtype="<f2").tobytes()
             gtype = GGML_TYPE_F16
-        self.tensors.append((name, data, gtype))
+        else:
+            raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+            gtype = GGML_TYPE_F32
+        self.tensors.append((name, tuple(arr.shape), raw, gtype))
 
     @staticmethod
     def _w_str(buf: bytearray, s: str) -> None:
@@ -178,14 +227,14 @@ class GgufWriter:
                         buf += struct.pack("<I", it)
 
         offset = 0
-        for name, arr, gtype in self.tensors:
+        for name, shape, raw, gtype in self.tensors:
             self._w_str(buf, name)
-            dims = list(reversed(arr.shape))
+            dims = list(reversed(shape))
             buf += struct.pack("<I", len(dims))
             for d in dims:
                 buf += struct.pack("<Q", int(d))
             buf += struct.pack("<IQ", gtype, offset)
-            nbytes = arr.nbytes
+            nbytes = len(raw)
             offset += ((nbytes + self.alignment - 1) // self.alignment) * self.alignment
 
         pad = (self.alignment - (len(buf) % self.alignment)) % self.alignment
@@ -194,8 +243,7 @@ class GgufWriter:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "wb") as f:
             f.write(buf)
-            for _, arr, _ in self.tensors:
-                raw = arr.tobytes()
+            for _, _, raw, _ in self.tensors:
                 f.write(raw)
                 rem = (self.alignment - (len(raw) % self.alignment)) % self.alignment
                 if rem:
@@ -310,9 +358,9 @@ def convert(model_src: str, out_path: str, dtype: str = "f16") -> None:
     w.add_u32_array("whisper.lang_ids", lang_ids)
     w.add_str_array("tokenizer.ggml.tokens", tokens)
 
-    w.add_tensor("mel_filters", slaney_mel_filters(16000, 400, n_mels), force_f32=True)
+    w.add_tensor("mel_filters", slaney_mel_filters(16000, 400, n_mels), qtype="f32")
 
-    use_f16 = (dtype.lower() == "f16")
+    qdt = dtype.lower()
     converted = 0
     for k, arr in sd.items():
         name = k[6:] if k.startswith("model.") else k
@@ -324,7 +372,14 @@ def convert(model_src: str, out_path: str, dtype: str = "f16") -> None:
             and "embed_positions" not in name
             and "layer_norm" not in name
         )
-        w.add_tensor(name, arr, force_f32=not (use_f16 and is_proj_w))
+        if not is_proj_w:
+            tensor_q = "f32"
+        elif name == "decoder.embed_tokens.weight" and qdt == "q5_0":
+            # Keep tied token embeddings at Q8_0 for crisp vocab logit fidelity
+            tensor_q = "q8_0"
+        else:
+            tensor_q = qdt
+        w.add_tensor(name, arr, qtype=tensor_q)
         converted += 1
 
     w.write()
@@ -340,7 +395,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Convert HF OpenAI Whisper model to llama-voice.cpp GGUF")
     ap.add_argument("model", help="HuggingFace repo ID (e.g. openai/whisper-tiny) or local dir")
     ap.add_argument("-o", "--out", required=True, help="Output .gguf path")
-    ap.add_argument("--dtype", choices=["f16", "f32"], default="f16", help="Weight dtype for 2D projections (default: f16)")
+    ap.add_argument("--dtype", choices=["f16", "f32", "q8_0", "q5_0"], default="f16",
+                    help="Weight dtype/quantization for 2D projections (default: f16)")
     args = ap.parse_args()
     convert(args.model, args.out, args.dtype)
 

@@ -27,7 +27,7 @@ void print_usage(const char * prog) {
         "  Reverb TTS: %s --reverb <reverb.gguf> --dac <higgs-dac.gguf> --voice <profile.json|.voice> --text <str|-> [options]\n"
         "  Clone:      %s --clone-encoder <higgs-enc.gguf> --clone-wav <ref.wav> [--clone-text <str> | --stt <moonshine.gguf>] --out <speaker.voice> [options]\n"
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
-        "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [options]\n"
+        "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
@@ -91,7 +91,9 @@ int main(int argc, char ** argv) {
     std::string clone_text;
     std::string save_voice_path;
     std::string lang = "en";
-    bool        stt_translate = false;
+    bool        stt_translate  = false;
+    bool        stt_timestamps = false;
+    std::string response_fmt   = "text";
     std::string text;
     std::string out_path;
 
@@ -109,6 +111,10 @@ int main(int argc, char ** argv) {
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
         else if (a == "--translate") stt_translate = true;
+        else if (a == "--timestamps") stt_timestamps = true;
+        else if (a == "--response-format" && i + 1 < argc) response_fmt = argv[++i];
+        else if (a == "--srt") { response_fmt = "srt"; stt_timestamps = true; }
+        else if (a == "--vtt") { response_fmt = "vtt"; stt_timestamps = true; }
         else if (a == "--denoise" && i + 1 < argc) denoise_path = argv[++i];
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
@@ -289,19 +295,26 @@ int main(int argc, char ** argv) {
                 return EXIT_FAILURE;
             }
             llama_voice::WhisperTranscribeOptions topts;
-            topts.language  = lang;
-            topts.translate = stt_translate;
+            topts.language   = lang;
+            topts.translate  = stt_translate;
+            topts.timestamps = stt_timestamps || (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
             if (warmup) (void) whisper.transcribe(audio, sr, topts);
             auto res = whisper.transcribe(audio, sr, topts);
             const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
-            if (json_stats) {
-                std::printf("{\"engine\":\"whisper\",\"backend\":\"%s\",\"audio_s\":%.4f,\"mel_ms\":%.2f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"tokens\":%zu,\"peak_rss_mb\":%.1f,\"text\":\"%s\"}\n",
+            if (response_fmt == "srt") {
+                std::printf("%s", llama_voice::WhisperSttModel::format_srt(res.segments).c_str());
+            } else if (response_fmt == "vtt") {
+                std::printf("%s", llama_voice::WhisperSttModel::format_vtt(res.segments).c_str());
+            } else if (response_fmt == "verbose_json") {
+                std::printf("%s\n", llama_voice::WhisperSttModel::format_verbose_json(res, lang).c_str());
+            } else if (json_stats || response_fmt == "json") {
+                std::printf("{\"engine\":\"whisper\",\"backend\":\"%s\",\"audio_s\":%.4f,\"mel_ms\":%.2f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"tokens\":%zu,\"segments\":%zu,\"peak_rss_mb\":%.1f,\"text\":\"%s\"}\n",
                             whisper.backend_name().c_str(), res.audio_s, res.mel_ms, res.encode_ms, res.decode_ms, res.total_ms, rtf,
-                            res.tokens.size(), max_rss_mb(), res.text.c_str());
+                            res.tokens.size(), res.segments.size(), max_rss_mb(), res.text.c_str());
             } else {
                 std::printf("%s\n", res.text.c_str());
-                std::fprintf(stderr, "[Whisper %s] audio=%.2fs | mel=%.1fms enc=%.1fms dec=%.1fms (%zu tok) | TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
-                             whisper.backend_name().c_str(), res.audio_s, res.mel_ms, res.encode_ms, res.decode_ms, res.tokens.size(),
+                std::fprintf(stderr, "[Whisper %s] audio=%.2fs | mel=%.1fms enc=%.1fms dec=%.1fms (%zu tok, %zu seg) | TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
+                             whisper.backend_name().c_str(), res.audio_s, res.mel_ms, res.encode_ms, res.decode_ms, res.tokens.size(), res.segments.size(),
                              res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
             }
             return EXIT_SUCCESS;

@@ -495,6 +495,44 @@ struct ServerState {
         return kale.synthesize(text, opts);
     }
 
+    llama_voice::WhisperResult transcribe_detailed_locked(
+        std::span<const float> audio,
+        uint32_t               sample_rate,
+        const std::string &    lang_override,
+        bool                   want_timestamps) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to reload STT after idle sleep: " + err);
+        }
+        if (stt_is_whisper) {
+            llama_voice::WhisperTranscribeOptions wopts;
+            wopts.language   = lang_override.empty() ? stt_lang : lang_override;
+            wopts.translate  = stt_translate;
+            wopts.timestamps = want_timestamps;
+            auto wr = whisper_stt.transcribe(audio, sample_rate, wopts);
+            last_activity_ms.store(now_ms());
+            return wr;
+        }
+        auto mr = stt.transcribe(audio, sample_rate);
+        last_activity_ms.store(now_ms());
+        llama_voice::WhisperResult wr;
+        wr.text      = std::move(mr.text);
+        wr.tokens    = std::move(mr.tokens);
+        wr.audio_s   = mr.audio_s;
+        wr.encode_ms = mr.encode_ms;
+        wr.decode_ms = mr.decode_ms;
+        wr.total_ms  = mr.total_ms;
+        if (!wr.text.empty()) {
+            llama_voice::WhisperSegment seg;
+            seg.start_s = 0.0;
+            seg.end_s   = wr.audio_s;
+            seg.text    = wr.text;
+            wr.segments.push_back(std::move(seg));
+        }
+        return wr;
+    }
+
     llama_voice::MoonshineResult transcribe_locked(std::span<const float> audio, uint32_t sample_rate) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
@@ -1305,16 +1343,58 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
 
-        auto res = state.transcribe_locked(samples, sr);
+        // Extract optional multipart or query-string parameters (response_format, language)
+        auto get_param = [&](const std::string & key) -> std::string {
+            const std::string qk = key + "=";
+            const size_t qp = query.find(qk);
+            if (qp != std::string::npos) {
+                size_t qe = query.find('&', qp + qk.size());
+                return query.substr(qp + qk.size(), qe == std::string::npos ? std::string::npos : qe - (qp + qk.size()));
+            }
+            const std::string needle = "name=\"" + key + "\"";
+            const size_t mp = body.find(needle);
+            if (mp != std::string::npos) {
+                const size_t hs = body.find("\r\n\r\n", mp);
+                if (hs != std::string::npos) {
+                    const size_t vs = hs + 4;
+                    size_t ve = body.find("\r\n--", vs);
+                    if (ve != std::string::npos) {
+                        std::string v = body.substr(vs, ve - vs);
+                        while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+                        return v;
+                    }
+                }
+            }
+            return {};
+        };
+        const std::string resp_fmt = get_param("response_format");
+        const std::string req_lang = get_param("language");
+        const bool want_ts = (resp_fmt == "srt" || resp_fmt == "vtt" || resp_fmt == "verbose_json" ||
+                              body.find("timestamp_granularities") != std::string::npos);
+
+        auto res = state.transcribe_detailed_locked(samples, sr, req_lang, want_ts);
         const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
         char xhdr[256];
         std::snprintf(xhdr, sizeof(xhdr),
                       "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
                       res.total_ms, res.audio_s, rtf);
-        const std::string out_json = "{\"text\":\"" + json_escape(res.text) + "\"}";
-        send_http_response(fd, 200, "OK", "application/json", out_json.data(), out_json.size(), xhdr);
-        std::fprintf(stderr, "[HTTP] /v1/audio/transcriptions audio=%.2fs in %.1f ms (RTF=%.4f) -> %s\n",
-                     res.audio_s, res.total_ms, rtf, res.text.c_str());
+        if (resp_fmt == "text") {
+            send_http_response(fd, 200, "OK", "text/plain; charset=utf-8", res.text.data(), res.text.size(), xhdr);
+        } else if (resp_fmt == "srt") {
+            const std::string s = llama_voice::WhisperSttModel::format_srt(res.segments);
+            send_http_response(fd, 200, "OK", "text/plain; charset=utf-8", s.data(), s.size(), xhdr);
+        } else if (resp_fmt == "vtt") {
+            const std::string s = llama_voice::WhisperSttModel::format_vtt(res.segments);
+            send_http_response(fd, 200, "OK", "text/vtt; charset=utf-8", s.data(), s.size(), xhdr);
+        } else if (resp_fmt == "verbose_json") {
+            const std::string s = llama_voice::WhisperSttModel::format_verbose_json(res, req_lang.empty() ? state.stt_lang : req_lang);
+            send_http_response(fd, 200, "OK", "application/json", s.data(), s.size(), xhdr);
+        } else {
+            const std::string out_json = "{\"text\":\"" + json_escape(res.text) + "\"}";
+            send_http_response(fd, 200, "OK", "application/json", out_json.data(), out_json.size(), xhdr);
+        }
+        std::fprintf(stderr, "[HTTP] /v1/audio/transcriptions fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f, %zu seg) -> %s\n",
+                     resp_fmt.empty() ? "json" : resp_fmt.c_str(), res.audio_s, res.total_ms, rtf, res.segments.size(), res.text.c_str());
         close_socket(fd);
         return;
     }

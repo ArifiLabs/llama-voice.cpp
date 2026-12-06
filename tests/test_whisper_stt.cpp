@@ -97,6 +97,51 @@ int main(int argc, char ** argv) {
                         res.decode_ms, res.total_ms, rtf, 1.0 / (rtf + 1e-9));
             std::printf("  target: \"%s\"\n  output: \"%s\"\n", target.c_str(), res.text.c_str());
             check(norm_words(res.text) == norm_words(target), "Whisper round-trip exact 0% WER match");
+
+            // 3. Timestamp mode + SRT/VTT/verbose_json formatters
+            llama_voice::WhisperTranscribeOptions ts_opts;
+            ts_opts.timestamps = true;
+            auto ts_res = whisper.transcribe(kres.audio, kres.sample_rate, ts_opts);
+            std::printf("[test_whisper_stt] timestamps mode: %zu segs, text=\"%s\"\n",
+                        ts_res.segments.size(), ts_res.text.c_str());
+            check(!ts_res.segments.empty(), "timestamp mode emits >= 1 segment");
+            check(norm_words(ts_res.text) == norm_words(target), "timestamp mode exact 0% WER match");
+            if (!ts_res.segments.empty()) {
+                check(ts_res.segments.front().start_s >= 0.0 && ts_res.segments.back().end_s <= ts_res.audio_s + 0.5,
+                      "segment timestamps in audio bounds");
+                check(ts_res.segments.front().end_s > ts_res.segments.front().start_s,
+                      "segment end_s > start_s");
+            }
+            const std::string srt = llama_voice::WhisperSttModel::format_srt(ts_res.segments);
+            const std::string vtt = llama_voice::WhisperSttModel::format_vtt(ts_res.segments);
+            const std::string vj  = llama_voice::WhisperSttModel::format_verbose_json(ts_res, "en");
+            check(srt.find("-->") != std::string::npos && srt.find("00:00:") != std::string::npos, "SRT formatted");
+            check(vtt.rfind("WEBVTT", 0) == 0 && vtt.find("-->") != std::string::npos, "WebVTT formatted");
+            check(vj.find("\"segments\":[{") != std::string::npos, "verbose_json formatted");
+
+            // 4. Long-form (> 30s) VAD-segmented transcription test (36.5s stitched audio with clean pauses)
+            const std::string s2 = "The temperature is seventy two degrees.";
+            auto kres2 = kale.synthesize(s2, kopts);
+            std::vector<float> long_wav;
+            const size_t sr_k = kres.sample_rate;
+            long_wav.insert(long_wav.end(), kres.audio.begin(), kres.audio.end());
+            long_wav.insert(long_wav.end(), sr_k * 29, 0.0f); // silence pushing s2 cleanly past 30s!
+            long_wav.insert(long_wav.end(), kres2.audio.begin(), kres2.audio.end());
+            auto lres = whisper.transcribe(long_wav, kres.sample_rate, ts_opts);
+            std::printf("[test_whisper_stt] long-form (%.1fs, %zu segs, %.1fms): \"%s\"\n",
+                        lres.audio_s, lres.segments.size(), lres.total_ms, lres.text.c_str());
+            check(lres.audio_s > 33.0, "long-form clip > 33s");
+            check(lres.segments.size() >= 2, "long-form produced >= 2 segments");
+            check(norm_words(lres.text).find("good evening") != std::string::npos, "long-form kept opening sentence");
+            check(norm_words(lres.text).find("72 degrees") != std::string::npos ||
+                  norm_words(lres.text).find("seventy two degrees") != std::string::npos,
+                  "long-form kept post-30s sentence");
+            if (lres.segments.size() >= 2) {
+                std::printf("  long-form seg[0]=[%.2fs..%.2fs] seg[-1]=[%.2fs..%.2fs]\n",
+                            lres.segments.front().start_s, lres.segments.front().end_s,
+                            lres.segments.back().start_s, lres.segments.back().end_s);
+                check(lres.segments.back().start_s >= 28.0, "post-30s segment timestamp shifted past 28s");
+            }
         }
     }
 
