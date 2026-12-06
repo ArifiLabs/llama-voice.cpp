@@ -1,0 +1,368 @@
+#pragma once
+
+#include <atomic>
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+
+namespace llama_voice {
+
+struct ChatMessage {
+    std::string role;
+    std::string content;
+};
+
+struct LlmStreamConfig {
+    std::string base_url;      // e.g. "http://127.0.0.1:8080/v1" or "http://127.0.0.1:8080"
+    std::string model;         // e.g. "default" or model name
+    std::string api_key;       // optional Bearer token
+    std::string system_prompt; // optional system instruction
+    int         max_tokens  = 256;
+    float       temperature = 0.7f;
+    int         timeout_s   = 30;
+};
+
+namespace detail {
+
+inline std::string llm_json_escape(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+inline bool llm_extract_delta_content(const std::string & json, std::string & out) {
+    // Look for "delta":{... "content":"..." ...} (or fallback "message":{... "content":"..." ...})
+    size_t anchor = json.find("\"delta\"");
+    if (anchor == std::string::npos) anchor = json.find("\"message\"");
+    if (anchor == std::string::npos) anchor = 0;
+    const size_t key = json.find("\"content\"", anchor);
+    if (key == std::string::npos) return false;
+    size_t pos = json.find(':', key + 9);
+    if (pos == std::string::npos) return false;
+    ++pos;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < json.size()) {
+        const char c = json[pos++];
+        if (c == '"') return true;
+        if (c == '\\' && pos < json.size()) {
+            const char e = json[pos++];
+            if (e == 'n') out.push_back('\n');
+            else if (e == 'r') out.push_back('\r');
+            else if (e == 't') out.push_back('\t');
+            else if (e == '"' || e == '\\' || e == '/') out.push_back(e);
+            else if (e == 'u' && pos + 4 <= json.size()) {
+                unsigned int cp = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const char h = json[pos + k];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9') cp |= static_cast<unsigned int>(h - '0');
+                    else if (h >= 'a' && h <= 'f') cp |= static_cast<unsigned int>(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F') cp |= static_cast<unsigned int>(h - 'A' + 10);
+                }
+                pos += 4;
+                if (cp < 0x80u) out.push_back(static_cast<char>(cp));
+                else if (cp < 0x800u) {
+                    out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                } else {
+                    out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                    out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                }
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+inline bool parse_http_url(const std::string & url, std::string & host, std::string & port, std::string & path) {
+    std::string s = url;
+    if (s.rfind("http://", 0) == 0) s.erase(0, 7);
+    else if (s.rfind("https://", 0) == 0) return false; // plain HTTP local/LAN bridge
+    const size_t slash = s.find('/');
+    const std::string hostport = (slash == std::string::npos) ? s : s.substr(0, slash);
+    path = (slash == std::string::npos) ? "" : s.substr(slash);
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    if (path.empty()) path = "/v1/chat/completions";
+    else if (path.size() >= 3 && path.compare(path.size() - 3, 3, "/v1") == 0) path += "/chat/completions";
+    else if (path.find("/chat/completions") == std::string::npos) path += "/chat/completions";
+
+    const size_t colon = hostport.rfind(':');
+    if (colon != std::string::npos) {
+        host = hostport.substr(0, colon);
+        port = hostport.substr(colon + 1);
+    } else {
+        host = hostport;
+        port = "80";
+    }
+    return !host.empty() && !port.empty();
+}
+
+} // namespace detail
+
+// Pure C++20 streaming HTTP/1.1 SSE OpenAI Chat Completions client (connects directly to llama.cpp server).
+// Calls `on_delta(text)` for each streamed assistant token; stops immediately if `cancel` becomes true.
+inline bool stream_openai_chat(
+    const LlmStreamConfig &                         cfg,
+    const std::vector<ChatMessage> &                messages,
+    const std::function<bool(const std::string &)> & on_delta,
+    const std::atomic<bool> &                       cancel,
+    std::string *                                   full_out = nullptr,
+    std::string *                                   err      = nullptr) {
+    std::string host, port, path;
+    if (!detail::parse_http_url(cfg.base_url, host, port, path)) {
+        if (err) *err = "Invalid --llm-url (expected http://host:port[/v1]): " + cfg.base_url;
+        return false;
+    }
+
+    struct addrinfo hints{};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo * res = nullptr;
+    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+        if (err) *err = "Failed to resolve LLM host: " + host;
+        return false;
+    }
+
+#if defined(_WIN32)
+    SOCKET sock = INVALID_SOCKET;
+    auto close_s = [](SOCKET s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+#else
+    int sock = -1;
+    auto close_s = [](int s) { if (s >= 0) ::close(s); };
+#endif
+
+    for (auto * p = res; p != nullptr; p = p->ai_next) {
+        sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+#if defined(_WIN32)
+        if (sock == INVALID_SOCKET) continue;
+        DWORD tv = static_cast<DWORD>(cfg.timeout_s * 1000);
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+        ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+#else
+        if (sock < 0) continue;
+        struct timeval tv{};
+        tv.tv_sec = cfg.timeout_s;
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        if (::connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
+        close_s(sock);
+#if defined(_WIN32)
+        sock = INVALID_SOCKET;
+#else
+        sock = -1;
+#endif
+    }
+    ::freeaddrinfo(res);
+#if defined(_WIN32)
+    if (sock == INVALID_SOCKET) {
+#else
+    if (sock < 0) {
+#endif
+        if (err) *err = "Failed to connect to LLM server at " + host + ":" + port;
+        return false;
+    }
+
+    // Build JSON request body
+    std::ostringstream jb;
+    jb << "{\"model\":\"" << detail::llm_json_escape(cfg.model.empty() ? "default" : cfg.model)
+       << "\",\"stream\":true,\"max_tokens\":" << cfg.max_tokens
+       << ",\"temperature\":" << cfg.temperature
+       << ",\"messages\":[";
+    bool first = true;
+    for (const auto & m : messages) {
+        if (!first) jb << ",";
+        first = false;
+        jb << "{\"role\":\"" << detail::llm_json_escape(m.role)
+           << "\",\"content\":\"" << detail::llm_json_escape(m.content) << "\"}";
+    }
+    jb << "]}";
+    const std::string body = jb.str();
+
+    std::ostringstream req;
+    req << "POST " << path << " HTTP/1.1\r\n"
+        << "Host: " << host << ":" << port << "\r\n"
+        << "Content-Type: application/json\r\n"
+        << "Accept: text/event-stream\r\n";
+    if (!cfg.api_key.empty()) {
+        req << "Authorization: Bearer " << cfg.api_key << "\r\n";
+    }
+    req << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    const std::string req_str = req.str();
+
+    size_t sent = 0;
+    while (sent < req_str.size()) {
+        const auto n = ::send(sock, req_str.data() + sent, static_cast<int>(req_str.size() - sent), 0);
+        if (n <= 0) {
+            close_s(sock);
+            if (err) *err = "Failed sending HTTP request to LLM server";
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    // Read HTTP headers + stream response body (handles both SSE text/event-stream and plain JSON fallback, chunked or raw)
+    std::string hdr_buf;
+    std::string raw_body;
+    bool got_hdr = false;
+    bool is_chunked = false;
+    bool is_sse = false;
+    int  http_status = 0;
+
+    std::string sse_line_buf;
+    std::string chunk_buf;
+    size_t chunk_rem = 0;
+    bool chunk_expect_crlf = false;
+    bool done_stream = false;
+    std::string accum;
+
+    auto handle_body_bytes = [&](const char * data, size_t len) -> bool {
+        if (!is_sse) {
+            raw_body.append(data, len);
+            return true;
+        }
+        sse_line_buf.append(data, len);
+        size_t nl = 0;
+        while ((nl = sse_line_buf.find('\n')) != std::string::npos) {
+            std::string line = sse_line_buf.substr(0, nl);
+            sse_line_buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("data:", 0) != 0) continue;
+            std::string payload = line.substr(5);
+            while (!payload.empty() && payload.front() == ' ') payload.erase(payload.begin());
+            if (payload == "[DONE]") {
+                done_stream = true;
+                return false;
+            }
+            std::string delta;
+            if (detail::llm_extract_delta_content(payload, delta) && !delta.empty()) {
+                accum += delta;
+                if (cancel.load() || !on_delta(delta)) {
+                    done_stream = true;
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
+
+    auto feed_chunked = [&](const char * data, size_t len) -> bool {
+        chunk_buf.append(data, len);
+        while (!chunk_buf.empty() && !done_stream) {
+            if (chunk_expect_crlf) {
+                if (chunk_buf.size() < 2) break;
+                chunk_buf.erase(0, 2);
+                chunk_expect_crlf = false;
+            }
+            if (chunk_rem == 0) {
+                const size_t crlf = chunk_buf.find("\r\n");
+                if (crlf == std::string::npos) break;
+                const std::string hex = chunk_buf.substr(0, crlf);
+                chunk_buf.erase(0, crlf + 2);
+                try {
+                    chunk_rem = std::stoull(hex, nullptr, 16);
+                } catch (...) {
+                    done_stream = true;
+                    return false;
+                }
+                if (chunk_rem == 0) {
+                    done_stream = true;
+                    return false;
+                }
+            }
+            const size_t take = std::min(chunk_rem, chunk_buf.size());
+            if (take > 0) {
+                const bool keep = handle_body_bytes(chunk_buf.data(), take);
+                chunk_buf.erase(0, take);
+                chunk_rem -= take;
+                if (chunk_rem == 0) chunk_expect_crlf = true;
+                if (!keep) return false;
+            }
+        }
+        return !done_stream;
+    };
+
+    char rbuf[4096];
+    while (!done_stream && !cancel.load()) {
+        const auto n = ::recv(sock, rbuf, sizeof(rbuf), 0);
+        if (n <= 0) break;
+        if (!got_hdr) {
+            hdr_buf.append(rbuf, static_cast<size_t>(n));
+            const size_t he = hdr_buf.find("\r\n\r\n");
+            if (he != std::string::npos) {
+                got_hdr = true;
+                const std::string hdrs = hdr_buf.substr(0, he);
+                const std::string rest = hdr_buf.substr(he + 4);
+                // Parse status code
+                const size_t sp1 = hdrs.find(' ');
+                if (sp1 != std::string::npos) http_status = std::atoi(hdrs.c_str() + sp1 + 1);
+                std::string low = hdrs;
+                for (char & c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                is_chunked = (low.find("transfer-encoding: chunked") != std::string::npos);
+                is_sse     = (low.find("text/event-stream") != std::string::npos);
+                if (http_status < 200 || http_status >= 300) {
+                    close_s(sock);
+                    if (err) *err = "LLM server returned HTTP " + std::to_string(http_status);
+                    return false;
+                }
+                if (!rest.empty()) {
+                    const bool ok = is_chunked ? feed_chunked(rest.data(), rest.size())
+                                               : handle_body_bytes(rest.data(), rest.size());
+                    if (!ok) break;
+                }
+            }
+        } else {
+            const bool ok = is_chunked ? feed_chunked(rbuf, static_cast<size_t>(n))
+                                       : handle_body_bytes(rbuf, static_cast<size_t>(n));
+            if (!ok) break;
+        }
+    }
+    close_s(sock);
+
+    // Non-streaming JSON fallback if LLM server ignored stream:true
+    if (!is_sse && !raw_body.empty() && !cancel.load()) {
+        std::string content;
+        if (detail::llm_extract_delta_content(raw_body, content) && !content.empty()) {
+            accum = content;
+            (void) on_delta(content);
+        }
+    }
+    if (full_out) *full_out = accum;
+    return got_hdr && http_status >= 200 && http_status < 300;
+}
+
+} // namespace llama_voice

@@ -77,6 +77,13 @@ int main() {
         CHECK(fast_parts.size() >= 2, "expected low-TTFA split to produce multiple chunks");
         CHECK(fast_parts[0] == "All systems are online and running natively on Vulkan.",
               "expected first low-TTFA chunk to be the first sentence alone");
+
+        // 4. Progressive first-clause split on long single sentence (> 56 chars)
+        const std::string long_single =
+            "Good evening everyone, all local voice engines are online and ready for your next command.";
+        auto prog = StreamChunker::split_for_synthesis(long_single, {}, true);
+        CHECK(prog.size() == 2, "expected long opening sentence to split at comma for low TTFA");
+        CHECK(prog[0] == "Good evening everyone,", "expected short opening clause");
     }
 
     std::printf("PASS: test_stream_chunker (all Wyoming guard & low-TTFA streaming checks passed)\n");

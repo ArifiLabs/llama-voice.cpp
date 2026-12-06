@@ -10,6 +10,7 @@
 #include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/audio_codecs.hpp"
+#include "llama_voice/llm_client.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/websocket.hpp"
 #include "llama_voice/whisper_stt.hpp"
@@ -321,7 +322,10 @@ struct ServerState {
     std::atomic<int64_t>               last_activity_ms{0};
     std::atomic<bool>                  stt_stream_busy{false};
     std::atomic<bool>                  iso_stream_busy{false};
+    llama_voice::LlmStreamConfig       llm_cfg;
     int                                idle_sleep_s = 0;
+
+    bool has_llm() const noexcept      { return !llm_cfg.base_url.empty(); }
 
     bool has_reverb() const noexcept   { return !reverb_path.empty() && !dac_path.empty() && !voices.empty(); }
     bool has_kale() const noexcept     { return !kale_path.empty(); }
@@ -673,10 +677,15 @@ template <typename SynthFn, typename SendFn>
 bool run_pipelined_clauses(
     const std::vector<std::string> & clauses,
     SynthFn &&                       synth_fn,
-    SendFn &&                        send_fn) {
-    if (clauses.empty()) return true;
+    SendFn &&                        send_fn,
+    const std::atomic<bool> *        ext_cancel = nullptr) {
+    auto is_cancelled = [&]() -> bool {
+        return g_stop.load() || (ext_cancel && ext_cancel->load());
+    };
+    if (clauses.empty() || is_cancelled()) return !is_cancelled();
     if (clauses.size() == 1) {
         auto item = synth_fn(0, clauses[0]);
+        if (is_cancelled()) return false;
         if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
         return send_fn(item);
     }
@@ -689,7 +698,7 @@ bool run_pipelined_clauses(
     constexpr size_t                  kMaxQueue = 2;
 
     std::thread producer([&]() {
-        for (size_t i = 0; i < clauses.size() && !cancelled.load() && !g_stop.load(); ++i) {
+        for (size_t i = 0; i < clauses.size() && !cancelled.load() && !is_cancelled(); ++i) {
             PipelinedClauseAudio item;
             try {
                 item = synth_fn(i, clauses[i]);
@@ -699,8 +708,8 @@ bool run_pipelined_clauses(
             }
             if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
             std::unique_lock<std::mutex> lk(q_mu);
-            q_cv.wait(lk, [&]() { return queue.size() < kMaxQueue || cancelled.load() || g_stop.load(); });
-            if (cancelled.load() || g_stop.load()) break;
+            q_cv.wait(lk, [&]() { return queue.size() < kMaxQueue || cancelled.load() || is_cancelled(); });
+            if (cancelled.load() || is_cancelled()) break;
             queue.push_back(std::move(item));
             lk.unlock();
             q_cv.notify_one();
@@ -717,13 +726,18 @@ bool run_pipelined_clauses(
         PipelinedClauseAudio item;
         {
             std::unique_lock<std::mutex> lk(q_mu);
-            q_cv.wait(lk, [&]() { return !queue.empty() || prod_done; });
+            q_cv.wait(lk, [&]() { return !queue.empty() || prod_done || is_cancelled(); });
+            if (is_cancelled()) {
+                ok = false;
+                cancelled.store(true);
+                break;
+            }
             if (queue.empty()) break;
             item = std::move(queue.front());
             queue.pop_front();
         }
         q_cv.notify_one();
-        if (!send_fn(item)) {
+        if (is_cancelled() || !send_fn(item)) {
             ok = false;
             cancelled.store(true);
             q_cv.notify_all();
@@ -731,6 +745,7 @@ bool run_pipelined_clauses(
         }
     }
 
+    q_cv.notify_all();
     if (producer.joinable()) producer.join();
     return ok;
 }
@@ -796,16 +811,21 @@ void handle_realtime_websocket(
         }
         return true;
     };
+    std::mutex ws_send_mu;
     auto send_fn = [&](const void * src, size_t n) -> bool {
+        return send_all(fd, src, n);
+    };
+    auto send_fn_locked = [&](const void * src, size_t n) -> bool {
+        std::lock_guard<std::mutex> lk(ws_send_mu);
         return send_all(fd, src, n);
     };
 
     static std::atomic<uint64_t> g_sess_seq{1};
     const uint64_t sid_num = g_sess_seq.fetch_add(1);
     const std::string session_id = "sess_" + std::to_string(sid_num);
-    uint64_t ev_seq   = 1;
-    uint64_t item_seq = 1;
-    uint64_t resp_seq = 1;
+    std::atomic<uint64_t> ev_seq{1};
+    std::atomic<uint64_t> item_seq{1};
+    std::atomic<uint64_t> resp_seq{1};
 
     std::string sess_voice = state.default_voice;
     std::string sess_model;
@@ -816,11 +836,32 @@ void handle_realtime_websocket(
     int   input_sr    = 24000; // OpenAI Realtime PCM16 default (also supports 16000)
     float sess_speed  = 0.0f;  // 0 = engine default
     bool  sess_fx     = true;
-    std::string sess_instructions;
+    std::string sess_instructions = state.llm_cfg.system_prompt;
     std::string last_user_text;
     std::vector<float> input_pcm;
     bool stt_streaming = false;
     bool iso_streaming = false;
+
+    // Server-side VAD & full-duplex barge-in state
+    bool   server_vad_enabled = false;
+    float  vad_threshold      = 0.015f;
+    double vad_silence_ms     = 600.0;
+    double vad_min_speech_ms  = 200.0;
+    bool   vad_auto_respond   = true;
+    bool   vad_in_speech      = false;
+    double vad_speech_ms      = 0.0;
+    double vad_silence_acc_ms = 0.0;
+    double vad_total_audio_ms = 0.0;
+
+    // Multi-turn chat history (for --llm-url Voice-to-Voice bridge)
+    std::mutex chat_mu;
+    std::vector<llama_voice::ChatMessage> chat_history;
+
+    // Active background response thread (enables true full-duplex barge-in & response.cancel!)
+    std::thread                        resp_thread;
+    std::shared_ptr<std::atomic<bool>> active_cancel;
+    std::atomic<bool>                  resp_active{false};
+    std::string                        active_resp_id;
 
     auto release_stt_stream = [&]() {
         if (stt_streaming) {
@@ -841,33 +882,319 @@ void handle_realtime_websocket(
            << ",\"voice\":\"" << json_escape(sess_voice) << "\""
            << ",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\""
            << ",\"input_sample_rate\":" << input_sr << ",\"output_sample_rate\":24000"
+           << ",\"turn_detection\":" << (server_vad_enabled
+                ? ("{\"type\":\"server_vad\",\"threshold\":" + std::to_string(vad_threshold) +
+                   ",\"silence_duration_ms\":" + std::to_string(static_cast<int>(vad_silence_ms)) + "}")
+                : std::string("null"))
            << ",\"capabilities\":{\"stt\":" << (state.has_stt() ? "true" : "false")
            << ",\"tts\":" << (state.has_tts() ? "true" : "false")
            << ",\"reverb\":" << (state.has_reverb() ? "true" : "false")
-           << ",\"kale\":" << (state.has_kale() ? "true" : "false") << "}}";
+           << ",\"kale\":" << (state.has_kale() ? "true" : "false")
+           << ",\"llm_bridge\":" << (state.has_llm() ? "true" : "false")
+           << ",\"barge_in\":true,\"server_vad\":true}}";
         return js.str();
     };
 
     auto send_event = [&](const std::string & type, const std::string & extra_fields = "") -> bool {
         std::ostringstream js;
-        js << "{\"event_id\":\"evt_" << sid_num << "_" << (ev_seq++) << "\",\"type\":\"" << type << "\"";
+        js << "{\"event_id\":\"evt_" << sid_num << "_" << ev_seq.fetch_add(1) << "\",\"type\":\"" << type << "\"";
         if (!extra_fields.empty()) js << "," << extra_fields;
         js << "}";
+        std::lock_guard<std::mutex> lk(ws_send_mu);
         return llama_voice::ws::write_text(send_fn, js.str());
+    };
+
+    auto join_or_cancel_response = [&](bool do_cancel, bool emit_cancelled_ev) {
+        if (do_cancel && active_cancel) {
+            active_cancel->store(true);
+        }
+        if (resp_thread.joinable()) {
+            resp_thread.join();
+        }
+        if (do_cancel && emit_cancelled_ev && !active_resp_id.empty()) {
+            (void) send_event("response.cancelled", "\"response_id\":\"" + active_resp_id + "\"");
+        }
+        active_resp_id.clear();
+        active_cancel.reset();
+        resp_active.store(false);
+    };
+
+    auto launch_response = [&](std::string explicit_text, std::string r_voice, std::string r_model, bool use_llm_bridge) {
+        join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/false);
+        const std::string resp_id = "resp_" + std::to_string(sid_num) + "_" + std::to_string(resp_seq.fetch_add(1));
+        const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq.fetch_add(1));
+        auto cancel = std::make_shared<std::atomic<bool>>(false);
+        active_cancel  = cancel;
+        active_resp_id = resp_id;
+        resp_active.store(true);
+
+        const float speed_snap = sess_speed;
+        const bool  fx_snap    = sess_fx;
+        const std::string instr_snap = sess_instructions;
+        const std::string user_snap  = last_user_text;
+
+        resp_thread = std::thread([&, resp_id, item_id, cancel, explicit_text, r_voice, r_model,
+                                   use_llm_bridge, speed_snap, fx_snap, instr_snap, user_snap]() {
+            auto finish_guard = [&]() { resp_active.store(false); };
+            if (!send_event("response.created",
+                            "\"response\":{\"id\":\"" + resp_id + "\",\"object\":\"realtime.response\",\"status\":\"in_progress\"}")) {
+                finish_guard(); return;
+            }
+            if (!send_event("response.output_item.added",
+                            "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
+                            "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\"}")) {
+                finish_guard(); return;
+            }
+
+            const bool use_kale = state.use_kale_for(r_voice, r_model);
+            double total_ms = 0.0;
+            double total_s  = 0.0;
+            bool   ok       = true;
+
+            auto stream_pcm_deltas = [&](const int16_t * pcm, size_t n_samp) -> bool {
+                constexpr size_t kChunkSamp = 2400; // 100 ms @ 24 kHz
+                for (size_t off = 0; off < n_samp; off += kChunkSamp) {
+                    if (cancel->load() || g_stop.load()) return false;
+                    const size_t cnt = std::min(kChunkSamp, n_samp - off);
+                    const std::string b64 = llama_voice::ws::base64_encode(
+                        reinterpret_cast<const uint8_t *>(pcm + off), cnt * sizeof(int16_t));
+                    std::ostringstream df;
+                    df << "\"response_id\":\"" << resp_id << "\",\"item_id\":\"" << item_id
+                       << "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" << b64 << "\"";
+                    if (!send_event("response.audio.delta", df.str())) return false;
+                }
+                return true;
+            };
+
+            auto synth_one_clause = [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
+                PipelinedClauseAudio item;
+                item.index = ci;
+                if (use_kale) {
+                    llama_voice::KaleSynthOptions kopts;
+                    kopts.voice = r_voice.empty() ? "kenzie" : r_voice;
+                    if (speed_snap > 0.0f) kopts.speed = speed_snap;
+                    kopts.studio_fx = fx_snap;
+                    auto kres = state.synthesize_kale_locked(clause, kopts);
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+                    item.synth_ms = kres.total_ms;
+                    item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+                } else {
+                    const auto & entry = state.resolve_voice(r_voice);
+                    llama_voice::SynthesisOptions opts = entry.defaults;
+                    if (speed_snap > 0.0f) opts.sampler.speed = speed_snap;
+                    opts.studio_fx = fx_snap;
+                    auto rres = state.synthesize_locked(clause, r_voice, &opts);
+                    item.pcm      = std::move(rres.audio_pcm16);
+                    item.synth_ms = rres.total_ms;
+                    item.audio_s  = static_cast<double>(rres.audio_f32.size()) / rres.sample_rate;
+                }
+                return item;
+            };
+
+            const std::vector<int16_t> gap(2400, 0);
+            std::string full_transcript;
+
+            if (use_llm_bridge && state.has_llm()) {
+                // Full streaming Voice-to-Voice pipeline: LLM SSE -> live StreamChunker -> concurrent TTS -> WS audio deltas
+                std::vector<llama_voice::ChatMessage> msgs;
+                if (!instr_snap.empty()) {
+                    msgs.push_back({"system", instr_snap});
+                }
+                {
+                    std::lock_guard<std::mutex> clk(chat_mu);
+                    for (const auto & m : chat_history) msgs.push_back(m);
+                    msgs.push_back({"user", user_snap});
+                }
+
+                std::mutex cq_mu;
+                std::condition_variable cq_cv;
+                std::deque<std::string> clause_q;
+                bool llm_done = false;
+                size_t clause_idx = 0;
+
+                // TTS consumer thread synthesizes clauses as soon as LLM produces them!
+                std::thread tts_worker([&]() {
+                    while (true) {
+                        std::string clause;
+                        {
+                            std::unique_lock<std::mutex> lk(cq_mu);
+                            cq_cv.wait(lk, [&]() { return !clause_q.empty() || llm_done || cancel->load() || g_stop.load(); });
+                            if (cancel->load() || g_stop.load()) break;
+                            if (clause_q.empty()) break;
+                            clause = std::move(clause_q.front());
+                            clause_q.pop_front();
+                        }
+                        try {
+                            auto item = synth_one_clause(clause_idx++, clause);
+                            if (cancel->load() || g_stop.load()) break;
+                            total_ms += item.synth_ms;
+                            total_s  += item.audio_s;
+                            if (item.index > 0 && !stream_pcm_deltas(gap.data(), gap.size())) { cancel->store(true); break; }
+                            if (!stream_pcm_deltas(item.pcm.data(), item.pcm.size())) { cancel->store(true); break; }
+                        } catch (const std::exception & e) {
+                            std::fprintf(stderr, "[WS LLM->TTS] clause synth error: %s\n", e.what());
+                            break;
+                        }
+                    }
+                });
+
+                std::string pending_text;
+                bool first_clause = true;
+                std::string llm_err;
+                const bool llm_ok = llama_voice::stream_openai_chat(
+                    state.llm_cfg,
+                    msgs,
+                    [&](const std::string & delta) -> bool {
+                        if (cancel->load() || g_stop.load()) return false;
+                        (void) send_event("response.audio_transcript.delta",
+                                          "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                          "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" + json_escape(delta) + "\"");
+                        pending_text += delta;
+                        std::string ready = llama_voice::StreamChunker::pop_ready_clause(pending_text, first_clause);
+                        if (!ready.empty()) {
+                            first_clause = false;
+                            {
+                                std::lock_guard<std::mutex> lk(cq_mu);
+                                clause_q.push_back(std::move(ready));
+                            }
+                            cq_cv.notify_one();
+                        }
+                        return true;
+                    },
+                    *cancel,
+                    &full_transcript,
+                    &llm_err);
+
+                if (!cancel->load() && !pending_text.empty()) {
+                    for (auto & tail : llama_voice::StreamChunker::split_for_synthesis(pending_text, {}, false)) {
+                        std::lock_guard<std::mutex> lk(cq_mu);
+                        clause_q.push_back(std::move(tail));
+                    }
+                    cq_cv.notify_one();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(cq_mu);
+                    llm_done = true;
+                }
+                cq_cv.notify_all();
+                if (tts_worker.joinable()) tts_worker.join();
+
+                if (!llm_ok && !cancel->load()) {
+                    (void) send_event("error", "\"error\":{\"type\":\"server_error\",\"message\":\"" + json_escape(llm_err) + "\"}");
+                    ok = false;
+                } else if (!cancel->load() && !full_transcript.empty()) {
+                    std::lock_guard<std::mutex> clk(chat_mu);
+                    chat_history.push_back({"user", user_snap});
+                    chat_history.push_back({"assistant", full_transcript});
+                    if (chat_history.size() > 20) chat_history.erase(chat_history.begin(), chat_history.begin() + 2);
+                }
+            } else {
+                full_transcript = explicit_text;
+                if (!send_event("response.audio_transcript.delta",
+                                "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" + json_escape(full_transcript) + "\"")) {
+                    finish_guard(); return;
+                }
+                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(full_transcript, {}, true);
+                ok = run_pipelined_clauses(
+                    clauses,
+                    synth_one_clause,
+                    [&](const PipelinedClauseAudio & item) -> bool {
+                        total_ms += item.synth_ms;
+                        total_s  += item.audio_s;
+                        if (item.index > 0 && !stream_pcm_deltas(gap.data(), gap.size())) return false;
+                        return stream_pcm_deltas(item.pcm.data(), item.pcm.size());
+                    },
+                    cancel.get());
+            }
+
+            if (cancel->load()) {
+                std::fprintf(stderr, "[WS] /v1/realtime cancelled (%s %s)\n", session_id.c_str(), resp_id.c_str());
+                finish_guard();
+                return;
+            }
+            if (!ok) {
+                finish_guard();
+                return;
+            }
+
+            (void) send_event("response.audio_transcript.done",
+                              "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                              "\",\"output_index\":0,\"content_index\":0,\"transcript\":\"" + json_escape(full_transcript) + "\"");
+            (void) send_event("response.audio.done",
+                              "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0");
+            (void) send_event("response.output_item.done",
+                              "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
+                              "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\"}");
+            std::ostringstream rf;
+            rf << "\"response\":{\"id\":\"" << resp_id << "\",\"object\":\"realtime.response\",\"status\":\"completed\""
+               << ",\"engine\":\"" << (use_kale ? "kale-nano" : "reverb-tts") << "\""
+               << ",\"audio_s\":" << total_s << ",\"total_ms\":" << total_ms << "}";
+            (void) send_event("response.done", rf.str());
+            std::fprintf(stderr, "[WS] /v1/realtime TTS (%s engine=%s voice=%s llm=%d) audio=%.2fs in %.1f ms\n",
+                         session_id.c_str(), use_kale ? "kale-nano" : "reverb-tts", r_voice.c_str(),
+                         use_llm_bridge ? 1 : 0, total_s, total_ms);
+            finish_guard();
+        });
+    };
+
+    auto commit_input_audio = [&]() -> bool {
+        if (!state.has_stt()) {
+            input_pcm.clear();
+            release_stt_stream();
+            (void) send_event("error", "\"error\":{\"type\":\"server_error\",\"message\":\"STT not configured (pass --stt)\"}");
+            return false;
+        }
+        const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq.fetch_add(1));
+        if (!send_event("input_audio_buffer.committed", "\"item_id\":\"" + item_id + "\"")) return false;
+
+        llama_voice::MoonshineResult res;
+        if (iso_streaming) {
+            auto denoised = state.iso_stream_finish_locked();
+            iso_streaming = false;
+            if (!denoised.empty()) {
+                input_pcm.resize(denoised.size());
+                for (size_t i = 0; i < denoised.size(); ++i) {
+                    input_pcm[i] = static_cast<float>(denoised[i]) / 32768.0f;
+                }
+            }
+            if (!input_pcm.empty()) {
+                res = state.transcribe_locked(input_pcm, 16000);
+            }
+        } else if (stt_streaming) {
+            res = state.stt_stream_finish_locked();
+            stt_streaming = false;
+        } else if (!input_pcm.empty()) {
+            res = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
+        }
+        input_pcm.clear();
+        last_user_text = res.text;
+
+        std::ostringstream fields;
+        fields << "\"item_id\":\"" << item_id << "\",\"content_index\":0"
+               << ",\"transcript\":\"" << json_escape(res.text) << "\""
+               << ",\"audio_s\":" << res.audio_s
+               << ",\"encode_ms\":" << res.encode_ms
+               << ",\"decode_ms\":" << res.decode_ms
+               << ",\"total_ms\":" << res.total_ms;
+        if (!send_event("conversation.item.input_audio_transcription.completed", fields.str())) return false;
+        std::fprintf(stderr, "[WS] /v1/realtime STT (%s) audio=%.2fs in %.1f ms -> %s\n",
+                     session_id.c_str(), res.audio_s, res.total_ms, res.text.c_str());
+        return true;
     };
 
     if (!send_event("session.created", "\"session\":" + make_session_json())) {
         close_socket(fd);
         return;
     }
-    std::fprintf(stderr, "[WS] /v1/realtime connected (%s voice=%s model=%s)\n",
-                 session_id.c_str(), sess_voice.c_str(), sess_model.c_str());
+    std::fprintf(stderr, "[WS] /v1/realtime connected (%s voice=%s model=%s llm=%d)\n",
+                 session_id.c_str(), sess_voice.c_str(), sess_model.c_str(), state.has_llm() ? 1 : 0);
 
     llama_voice::ws::Opcode op = llama_voice::ws::Opcode::Text;
     std::string payload;
-    while (!g_stop.load() && llama_voice::ws::read_message(recv_exact, send_fn, op, payload)) {
+    while (!g_stop.load() && llama_voice::ws::read_message(recv_exact, send_fn_locked, op, payload)) {
         if (op == llama_voice::ws::Opcode::Close) {
-            (void) llama_voice::ws::write_frame(send_fn, llama_voice::ws::Opcode::Close, nullptr, 0);
+            (void) llama_voice::ws::write_frame(send_fn_locked, llama_voice::ws::Opcode::Close, nullptr, 0);
             break;
         }
         if (op != llama_voice::ws::Opcode::Text) {
@@ -896,6 +1223,23 @@ void handle_realtime_websocket(
             if (json_get_bool(payload, "studio_fx", b)) {
                 sess_fx = b;
             }
+            // Server-side VAD configuration (OpenAI Realtime turn_detection)
+            if (payload.find("\"server_vad\"") != std::string::npos) {
+                server_vad_enabled = true;
+            } else if (payload.find("\"turn_detection\":null") != std::string::npos ||
+                       payload.find("\"turn_detection\": null") != std::string::npos ||
+                       payload.find("\"turn_detection\":\"none\"") != std::string::npos) {
+                server_vad_enabled = false;
+            }
+            if (json_get_number(payload, "threshold", d) && d > 0.0005 && d < 0.99) {
+                vad_threshold = static_cast<float>(d);
+            }
+            if (json_get_number(payload, "silence_duration_ms", d) && d >= 100.0 && d <= 5000.0) {
+                vad_silence_ms = d;
+            }
+            if (json_get_bool(payload, "create_response", b)) {
+                vad_auto_respond = b;
+            }
             if (!send_event("session.updated", "\"session\":" + make_session_json())) break;
         } else if (ev_type == "input_audio_buffer.append") {
             std::string b64;
@@ -909,9 +1253,16 @@ void handle_realtime_websocket(
                 const size_t old_sz = input_pcm.size();
                 input_pcm.resize(old_sz + n_samp);
                 const auto * s16 = reinterpret_cast<const int16_t *>(bytes.data());
+                double sum_sq = 0.0;
                 for (size_t i = 0; i < n_samp; ++i) {
-                    input_pcm[old_sz + i] = static_cast<float>(s16[i]) / 32768.0f;
+                    const float v = static_cast<float>(s16[i]) / 32768.0f;
+                    input_pcm[old_sz + i] = v;
+                    sum_sq += static_cast<double>(v) * static_cast<double>(v);
                 }
+                const double rms      = std::sqrt(sum_sq / static_cast<double>(n_samp));
+                const double chunk_ms = (static_cast<double>(n_samp) * 1000.0) / static_cast<double>(input_sr);
+                vad_total_audio_ms   += chunk_ms;
+
                 if (state.has_stt() && input_sr == 16000) {
                     if (state.has_isolator()) {
                         if (!iso_streaming && old_sz == 0) {
@@ -929,59 +1280,65 @@ void handle_realtime_websocket(
                         }
                     }
                 }
+
+                // Real-time server_vad turn detection + automatic barge-in!
+                if (server_vad_enabled) {
+                    if (rms >= vad_threshold) {
+                        vad_speech_ms      += chunk_ms;
+                        vad_silence_acc_ms  = 0.0;
+                        if (!vad_in_speech && vad_speech_ms >= 60.0) {
+                            vad_in_speech = true;
+                            if (resp_active.load()) {
+                                join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
+                            }
+                            (void) send_event("input_audio_buffer.speech_started",
+                                              "\"audio_start_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
+                        }
+                    } else if (vad_in_speech) {
+                        vad_silence_acc_ms += chunk_ms;
+                        if (vad_silence_acc_ms >= vad_silence_ms) {
+                            const bool enough = (vad_speech_ms >= vad_min_speech_ms);
+                            vad_in_speech      = false;
+                            vad_speech_ms      = 0.0;
+                            vad_silence_acc_ms = 0.0;
+                            (void) send_event("input_audio_buffer.speech_stopped",
+                                              "\"audio_end_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
+                            if (enough) {
+                                if (!commit_input_audio()) break;
+                                if (vad_auto_respond && !last_user_text.empty() && state.has_tts()) {
+                                    launch_response(state.has_llm() ? std::string{} : last_user_text,
+                                                    sess_voice, sess_model, state.has_llm());
+                                }
+                            } else {
+                                input_pcm.clear();
+                                release_stt_stream();
+                            }
+                        }
+                    } else {
+                        // Trim pre-speech idle buffer to at most 400 ms prefix padding
+                        const size_t max_pad = static_cast<size_t>(input_sr) * 2u / 5u;
+                        if (!stt_streaming && !iso_streaming && input_pcm.size() > max_pad) {
+                            input_pcm.erase(input_pcm.begin(), input_pcm.end() - static_cast<ptrdiff_t>(max_pad));
+                        }
+                        vad_speech_ms = 0.0;
+                    }
+                }
             }
         } else if (ev_type == "input_audio_buffer.clear") {
             input_pcm.clear();
+            vad_in_speech = false;
+            vad_speech_ms = 0.0;
+            vad_silence_acc_ms = 0.0;
             release_stt_stream();
             if (!send_event("input_audio_buffer.cleared")) break;
         } else if (ev_type == "input_audio_buffer.commit") {
-            if (!state.has_stt()) {
-                input_pcm.clear();
-                release_stt_stream();
-                (void) send_event("error", "\"error\":{\"type\":\"server_error\",\"message\":\"STT not configured (pass --stt)\"}");
-                continue;
-            }
-            const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq++);
-            if (!send_event("input_audio_buffer.committed", "\"item_id\":\"" + item_id + "\"")) break;
-
-            llama_voice::MoonshineResult res;
-            if (iso_streaming) {
-                auto denoised = state.iso_stream_finish_locked();
-                iso_streaming = false;
-                if (!denoised.empty()) {
-                    input_pcm.resize(denoised.size());
-                    for (size_t i = 0; i < denoised.size(); ++i) {
-                        input_pcm[i] = static_cast<float>(denoised[i]) / 32768.0f;
-                    }
-                }
-                if (!input_pcm.empty()) {
-                    res = state.transcribe_locked(input_pcm, 16000);
-                }
-            } else if (stt_streaming) {
-                res = state.stt_stream_finish_locked();
-                stt_streaming = false;
-            } else if (!input_pcm.empty()) {
-                res = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
-            }
-            input_pcm.clear();
-            last_user_text = res.text;
-
-            std::ostringstream fields;
-            fields << "\"item_id\":\"" << item_id << "\",\"content_index\":0"
-                   << ",\"transcript\":\"" << json_escape(res.text) << "\""
-                   << ",\"audio_s\":" << res.audio_s
-                   << ",\"encode_ms\":" << res.encode_ms
-                   << ",\"decode_ms\":" << res.decode_ms
-                   << ",\"total_ms\":" << res.total_ms;
-            if (!send_event("conversation.item.input_audio_transcription.completed", fields.str())) break;
-            std::fprintf(stderr, "[WS] /v1/realtime STT (%s) audio=%.2fs in %.1f ms -> %s\n",
-                         session_id.c_str(), res.audio_s, res.total_ms, res.text.c_str());
+            if (!commit_input_audio()) break;
         } else if (ev_type == "conversation.item.create") {
             std::string txt;
             if (json_get_string(payload, "text", txt) && !txt.empty()) {
                 last_user_text = txt;
             }
-            const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq++);
+            const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq.fetch_add(1));
             std::ostringstream fields;
             fields << "\"item\":{\"id\":\"" << item_id << "\",\"object\":\"realtime.item\",\"type\":\"message\",\"role\":\"user\""
                    << ",\"content\":[{\"type\":\"input_text\",\"text\":\"" << json_escape(last_user_text) << "\"}]}";
@@ -991,112 +1348,35 @@ void handle_realtime_websocket(
                 (void) send_event("error", "\"error\":{\"type\":\"server_error\",\"message\":\"TTS not configured\"}");
                 continue;
             }
-            std::string speak_text;
+            std::string explicit_text;
             std::string r_voice = sess_voice;
             std::string r_model = sess_model;
             (void) json_get_string(payload, "voice", r_voice);
             (void) json_get_string(payload, "model", r_model);
-            if (!json_get_string(payload, "text", speak_text) || speak_text.empty()) {
-                if (!json_get_string(payload, "instructions", speak_text) || speak_text.empty()) {
-                    speak_text = !last_user_text.empty() ? last_user_text : sess_instructions;
+            const bool has_explicit_text = json_get_string(payload, "text", explicit_text) && !explicit_text.empty();
+            bool use_llm = !has_explicit_text && state.has_llm() && !last_user_text.empty();
+            if (!has_explicit_text && !use_llm) {
+                if (!json_get_string(payload, "instructions", explicit_text) || explicit_text.empty()) {
+                    explicit_text = !last_user_text.empty() ? last_user_text : sess_instructions;
                 }
             }
-            if (speak_text.empty()) {
+            if (!use_llm && explicit_text.empty()) {
                 (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no text to synthesize (pass text/instructions or create/commit an item first)\"}");
                 continue;
             }
-
-            const std::string resp_id = "resp_" + std::to_string(sid_num) + "_" + std::to_string(resp_seq++);
-            const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq++);
-
-            if (!send_event("response.created",
-                            "\"response\":{\"id\":\"" + resp_id + "\",\"object\":\"realtime.response\",\"status\":\"in_progress\"}")) break;
-            if (!send_event("response.output_item.added",
-                            "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
-                            "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\"}")) break;
-            if (!send_event("response.audio_transcript.delta",
-                            "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0,"
-                            "\"delta\":\"" + json_escape(speak_text) + "\"")) break;
-            if (!send_event("response.audio_transcript.done",
-                            "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0,"
-                            "\"transcript\":\"" + json_escape(speak_text) + "\"")) break;
-
-            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(speak_text, {}, true);
-            const bool use_kale = state.use_kale_for(r_voice, r_model);
-            double total_ms = 0.0;
-            double total_s  = 0.0;
-            bool   ok       = true;
-
-            auto stream_pcm_deltas = [&](const int16_t * pcm, size_t n_samp) -> bool {
-                // Stream ~100 ms chunks (2400 samples = 4800 bytes at 24 kHz)
-                constexpr size_t kChunkSamp = 2400;
-                for (size_t off = 0; off < n_samp; off += kChunkSamp) {
-                    const size_t cnt = std::min(kChunkSamp, n_samp - off);
-                    const std::string b64 = llama_voice::ws::base64_encode(
-                        reinterpret_cast<const uint8_t *>(pcm + off), cnt * sizeof(int16_t));
-                    std::ostringstream df;
-                    df << "\"response_id\":\"" << resp_id << "\",\"item_id\":\"" << item_id
-                       << "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" << b64 << "\"";
-                    if (!send_event("response.audio.delta", df.str())) return false;
-                }
-                return true;
-            };
-
-            const std::vector<int16_t> gap(2400, 0);
-            ok = run_pipelined_clauses(
-                clauses,
-                [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
-                    PipelinedClauseAudio item;
-                    item.index = ci;
-                    if (use_kale) {
-                        llama_voice::KaleSynthOptions kopts;
-                        kopts.voice = r_voice.empty() ? "kenzie" : r_voice;
-                        if (sess_speed > 0.0f) kopts.speed = sess_speed;
-                        kopts.studio_fx = sess_fx;
-                        auto kres = state.synthesize_kale_locked(clause, kopts);
-                        llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
-                        item.synth_ms = kres.total_ms;
-                        item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
-                    } else {
-                        const auto & entry = state.resolve_voice(r_voice);
-                        llama_voice::SynthesisOptions opts = entry.defaults;
-                        if (sess_speed > 0.0f) opts.sampler.speed = sess_speed;
-                        opts.studio_fx = sess_fx;
-                        auto rres = state.synthesize_locked(clause, r_voice, &opts);
-                        item.pcm      = std::move(rres.audio_pcm16);
-                        item.synth_ms = rres.total_ms;
-                        item.audio_s  = static_cast<double>(rres.audio_f32.size()) / rres.sample_rate;
-                    }
-                    return item;
-                },
-                [&](const PipelinedClauseAudio & item) -> bool {
-                    total_ms += item.synth_ms;
-                    total_s  += item.audio_s;
-                    if (item.index > 0 && !stream_pcm_deltas(gap.data(), gap.size())) return false;
-                    return stream_pcm_deltas(item.pcm.data(), item.pcm.size());
-                });
-            if (!ok) break;
-
-            if (!send_event("response.audio.done",
-                            "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0")) break;
-            if (!send_event("response.output_item.done",
-                            "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
-                            "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\"}")) break;
-            std::ostringstream rf;
-            rf << "\"response\":{\"id\":\"" << resp_id << "\",\"object\":\"realtime.response\",\"status\":\"completed\""
-               << ",\"engine\":\"" << (use_kale ? "kale-nano" : "reverb-tts") << "\""
-               << ",\"audio_s\":" << total_s << ",\"total_ms\":" << total_ms << "}";
-            if (!send_event("response.done", rf.str())) break;
-            std::fprintf(stderr, "[WS] /v1/realtime TTS (%s engine=%s voice=%s) clauses=%zu audio=%.2fs in %.1f ms\n",
-                         session_id.c_str(), use_kale ? "kale-nano" : "reverb-tts", r_voice.c_str(),
-                         clauses.size(), total_s, total_ms);
+            launch_response(std::move(explicit_text), std::move(r_voice), std::move(r_model), use_llm);
         } else if (ev_type == "response.cancel") {
-            if (!send_event("response.cancelled")) break;
+            const bool was_active = resp_active.load() || !active_resp_id.empty();
+            join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
+            if (!was_active) {
+                if (!send_event("response.cancelled")) break;
+            }
         } else {
             (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unsupported event type: " + json_escape(ev_type) + "\"}");
         }
     }
 
+    join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/false);
     release_stt_stream();
     close_socket(fd);
     std::fprintf(stderr, "[WS] /v1/realtime closed (%s)\n", session_id.c_str());
@@ -2222,6 +2502,7 @@ int main(int argc, char ** argv) {
     float                          chatter_drop_below = 0.15f;
     float                          chatter_open_below = 0.15f;
     std::string                    wake_events_path;
+    llama_voice::LlmStreamConfig   llm_cfg;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -2281,6 +2562,10 @@ int main(int argc, char ** argv) {
         else if (a == "--chatter-drop-below" && i + 1 < argc) chatter_drop_below = std::strtof(argv[++i], nullptr);
         else if (a == "--chatter-open-below" && i + 1 < argc) chatter_open_below = std::strtof(argv[++i], nullptr);
         else if (a == "--wake-events" && i + 1 < argc) wake_events_path = argv[++i];
+        else if (a == "--llm-url" && i + 1 < argc) llm_cfg.base_url = argv[++i];
+        else if (a == "--llm-model" && i + 1 < argc) llm_cfg.model = argv[++i];
+        else if (a == "--llm-api-key" && i + 1 < argc) llm_cfg.api_key = argv[++i];
+        else if (a == "--llm-system" && i + 1 < argc) llm_cfg.system_prompt = argv[++i];
         else if (a == "--idle-sleep-s" && i + 1 < argc) idle_sleep_s = std::atoi(argv[++i]);
         else if (a == "--cpu") lopts.use_vulkan = false;
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
@@ -2319,6 +2604,7 @@ int main(int argc, char ** argv) {
     state.wake_flag_file = wake_flag_file;
     state.wake_log_dir   = wake_log_dir;
     state.load_opts      = lopts;
+    state.llm_cfg        = llm_cfg;
     state.idle_sleep_s   = idle_sleep_s;
     std::string err;
     const auto t_load0 = std::chrono::steady_clock::now();

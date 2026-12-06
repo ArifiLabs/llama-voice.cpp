@@ -130,13 +130,47 @@ public:
         }
         if (sents.empty()) return out;
 
+        // Progressive low-TTFA first-clause split: if the opening sentence is long (> first_clause_min_chars),
+        // split it cleanly at the earliest natural comma/semicolon/colon or conjunction boundary (>= 18 chars)
+        // so first audio starts playing in ~320-400 ms while the rest synthesizes concurrently!
+        if (low_ttfa_first && sents[0].size() > cfg.first_clause_min_chars) {
+            const std::string & s0 = sents[0];
+            size_t cut = std::string::npos;
+            const size_t max_scan = std::min(s0.size() - 12, std::max<size_t>(cfg.first_clause_min_chars + 24, 80));
+            for (size_t i = 18; i < max_scan; ++i) {
+                const char c = s0[i];
+                if ((c == ',' || c == ';' || c == ':') && i + 1 < s0.size() &&
+                    std::isspace(static_cast<unsigned char>(s0[i + 1]))) {
+                    cut = i + 1;
+                    break;
+                }
+            }
+            if (cut == std::string::npos) {
+                for (const char * conj : {" and ", " but ", " so ", " because ", " while "}) {
+                    const size_t p = s0.find(conj, 18);
+                    if (p != std::string::npos && p < max_scan) {
+                        cut = p;
+                        break;
+                    }
+                }
+            }
+            if (cut != std::string::npos) {
+                std::string head = trim(s0.substr(0, cut));
+                std::string tail = trim(s0.substr(cut));
+                if (has_speech_chars(head) && has_speech_chars(tail)) {
+                    sents[0] = std::move(head);
+                    sents.insert(sents.begin() + 1, std::move(tail));
+                }
+            }
+        }
+
         std::string group;
         for (const auto & s : sents) {
             const bool is_first_group = out.empty();
             const size_t limit = (low_ttfa_first && is_first_group) ? cfg.first_sentence_min_chars : cfg.max_oneshot_chars;
             if (group.empty()) {
                 group = s;
-                if (low_ttfa_first && is_first_group && group.size() >= limit) {
+                if (low_ttfa_first && is_first_group && (group.size() >= limit || sents.size() > 1)) {
                     out.push_back(std::move(group));
                     group.clear();
                 }
