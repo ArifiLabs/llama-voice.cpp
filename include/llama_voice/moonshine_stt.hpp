@@ -44,11 +44,13 @@ struct MoonshineLoadOptions {
 struct MoonshineResult {
     std::string          text;
     std::vector<int32_t> tokens;
-    double               audio_s    = 0.0;
-    double               encode_ms  = 0.0;
-    double               decode_ms  = 0.0;
-    double               total_ms   = 0.0;
-    int                  enc_frames = 0;
+    double               audio_s     = 0.0;
+    double               encode_ms   = 0.0;
+    double               decode_ms   = 0.0;
+    double               total_ms    = 0.0;
+    int                  enc_frames  = 0;
+    float                avg_logprob = 0.0f; // Mean log(max_softmax_prob) across emitted tokens
+    float                avg_prob    = 1.0f; // Mean max_softmax_prob across emitted tokens
 };
 
 class MoonshineSttModel {

@@ -30,5 +30,6 @@ __pycache__/
 .pytest_cache/
 .vscode/
 .idea/
+.wrangler/
 *.swp
 .DS_Store

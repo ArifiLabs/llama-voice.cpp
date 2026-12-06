@@ -87,6 +87,9 @@ public:
     // Highest score seen on a given model since last reset.
     float peak_score(const std::string & model_name) const;
 
+    // Copy the most recent up to max_samples 16 kHz mono PCM16 samples from the rolling buffer.
+    std::vector<int16_t> recent_audio_16k(size_t max_samples = 40000) const;
+
 private:
     struct FeaturePipe {
         static constexpr size_t kMaxSamples   = 10 * 16000;
@@ -128,6 +131,7 @@ private:
     dsp::RoomNoiseFilter       room_filter_;
     std::vector<DetectorState> detectors_;
     int64_t                    audio_ms_ = 0;
+    size_t                     total_samples_ = 0;
 };
 
 } // namespace llama_voice

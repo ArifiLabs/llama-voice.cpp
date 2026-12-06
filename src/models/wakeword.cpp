@@ -817,7 +817,8 @@ void WakeWordSession::reset() {
     pipe_raw_.reset(engine_);
     pipe_flt_.reset(engine_);
     room_filter_.reset();
-    audio_ms_ = 0;
+    audio_ms_      = 0;
+    total_samples_ = 0;
     const float * zemb = engine_.impl_->zero_emb.data();
     for (auto & d : detectors_) {
         for (size_t i = 0; i < kMaxEmb; ++i) {
@@ -889,7 +890,8 @@ std::vector<WakeWordDetection> WakeWordSession::process(
         }
     }
 
-    audio_ms_ += static_cast<int64_t>((pcm16.size() * 1000) / 16000);
+    audio_ms_      += static_cast<int64_t>((pcm16.size() * 1000) / 16000);
+    total_samples_ += pcm16.size();
     return hits;
 }
 
@@ -898,6 +900,18 @@ float WakeWordSession::peak_score(const std::string & model_name) const {
         if (d.name == model_name) return d.peak;
     }
     return 0.0f;
+}
+
+std::vector<int16_t> WakeWordSession::recent_audio_16k(size_t max_samples) const {
+    const size_t avail = std::min({max_samples, total_samples_, pipe_raw_.audio.size()});
+    std::vector<int16_t> out(avail);
+    if (avail == 0) return out;
+    const size_t start = pipe_raw_.audio.size() - avail;
+    for (size_t i = 0; i < avail; ++i) {
+        const float v = std::clamp(pipe_raw_.audio[start + i], -32768.0f, 32767.0f);
+        out[i] = static_cast<int16_t>(std::lround(v));
+    }
+    return out;
 }
 
 } // namespace llama_voice

@@ -1,5 +1,6 @@
 #include "llama_voice/platform.hpp"
 #include "llama_voice/sidechat.hpp"
+#include "llama_voice/stt_pipeline.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -52,6 +53,69 @@ int main(int argc, char ** argv) {
         }
     }
 
-    std::printf("PASS: test_sidechat (peak_rss=%.1f MB)\n", llama_voice::platform::peak_rss_mb());
+    // Hardened ChatterGate adversarial checks (v0.4.1)
+    llama_voice::ChatterGate::Config cg_cfg;
+    cg_cfg.native_model_path = gguf_path;
+    cg_cfg.agent             = agent;
+    llama_voice::ChatterGate cg(cg_cfg);
+    if (!cg.start()) {
+        std::fprintf(stderr, "FAIL: ChatterGate::start() failed\n");
+        return EXIT_FAILURE;
+    }
+
+    // 1. Self-voice hard drop
+    {
+        llama_voice::ChatterGateContext ctx;
+        ctx.speaker_blocked = true;
+        auto [kept, note] = cg.check("Turn on the kitchen lights.", nullptr, ctx);
+        if (!kept.empty()) {
+            std::fprintf(stderr, "FAIL: self-voice must drop, got %s (%s)\n", kept.c_str(), note.c_str());
+            return EXIT_FAILURE;
+        }
+    }
+    // 2. Weak unverified wake + garbled low-confidence ASR drop
+    {
+        llama_voice::ChatterGateContext ctx;
+        ctx.has_wake_context    = true;
+        ctx.wake_peak           = 0.38f;
+        ctx.wake_verified_owner = false;
+        ctx.asr_has_confidence  = true;
+        ctx.asr_avg_logprob     = -1.35f;
+        auto [kept, note] = cg.check("Close the device.", nullptr, ctx);
+        if (!kept.empty()) {
+            std::fprintf(stderr, "FAIL: low-conf weak-wake ASR must drop, got %s (%s)\n", kept.c_str(), note.c_str());
+            return EXIT_FAILURE;
+        }
+    }
+    // 3. Long YouTube outro on weak unverified wake must drop via Sidechat
+    {
+        llama_voice::ChatterGateContext ctx;
+        ctx.has_wake_context    = true;
+        ctx.wake_peak           = 0.34f;
+        ctx.wake_verified_owner = false;
+        auto [kept, note] = cg.check(
+            "I hope to see you in our first room. Can you imagine how much you can control the program seeing me in the front door? I'm in the process. Thank you for watching. Bye for now.",
+            nullptr, ctx);
+        std::printf("  [ChatterGate YouTube outro] -> kept=%zu (%s)\n", kept.size(), note.c_str());
+        if (!kept.empty()) {
+            std::fprintf(stderr, "FAIL: YouTube outro should drop, got %s (%s)\n", kept.c_str(), note.c_str());
+            return EXIT_FAILURE;
+        }
+    }
+    // 4. Owner-verified weak wake passes immediately
+    {
+        llama_voice::ChatterGateContext ctx;
+        ctx.has_wake_context    = true;
+        ctx.wake_peak           = 0.35f;
+        ctx.wake_verified_owner = true;
+        auto [kept, note] = cg.check("Turn on the kitchen.", nullptr, ctx);
+        if (kept.empty()) {
+            std::fprintf(stderr, "FAIL: owner-verified wake must pass (%s)\n", note.c_str());
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_sidechat + ChatterGate v0.4.1 adversarial checks (peak_rss=%.1f MB)\n",
+                llama_voice::platform::peak_rss_mb());
     return EXIT_SUCCESS;
 }

@@ -748,7 +748,7 @@ struct MoonshineSttModel::Impl {
         return T2;
     }
 
-    int32_t decode_step(int32_t token_id, int pos) {
+    int32_t decode_step(int32_t token_id, int pos, float * out_prob = nullptr) {
         const int kv_len     = pos + 1;
         const int rotary_dim = static_cast<int>(cfg.dec_head_dim * cfg.partial_rotary_factor);
         const float scale    = 1.0f / std::sqrt(static_cast<float>(cfg.dec_head_dim));
@@ -810,6 +810,13 @@ struct MoonshineSttModel::Impl {
         ggml_tensor * best_t = ggml_argmax(ctx, logits);         // [1] I32 on GPU (4-byte readback vs 128 KB!)
         ggml_set_output(best_t);
         ggml_build_forward_expand(gf, best_t);
+        ggml_tensor * best_p = nullptr;
+        if (out_prob != nullptr) {
+            ggml_tensor * probs = ggml_soft_max(ctx, logits);    // [32768, 1] F32 on GPU
+            best_p = ggml_get_rows(ctx, ggml_reshape_2d(ctx, probs, 1, cfg.vocab_size), best_t); // [1, 1] F32 (4-byte readback)
+            ggml_set_output(best_p);
+            ggml_build_forward_expand(gf, best_p);
+        }
 
         if (!ggml_gallocr_alloc_graph(allocr, gf)) {
             ggml_free(ctx);
@@ -828,6 +835,11 @@ struct MoonshineSttModel::Impl {
 
         int32_t best_id = 0;
         ggml_backend_tensor_get(best_t, &best_id, 0, sizeof(int32_t));
+        if (out_prob != nullptr && best_p != nullptr) {
+            float bp = 1.0f;
+            ggml_backend_tensor_get(best_p, &bp, 0, sizeof(float));
+            *out_prob = bp;
+        }
         ggml_free(ctx);
         return best_id;
     }
@@ -1118,14 +1130,24 @@ MoonshineResult MoonshineSttModel::transcribe(std::span<const float> audio, uint
 
     const auto td0 = std::chrono::steady_clock::now();
     int32_t cur_tok = impl_->cfg.bos_id;
+    double sum_logprob = 0.0;
+    double sum_prob    = 0.0;
     for (int pos = 0; pos < max_tokens; ++pos) {
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos);
+        float tok_prob = 1.0f;
+        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob);
         if (next_tok == impl_->cfg.eos_id) break;
         res.tokens.push_back(next_tok);
+        const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
+        sum_logprob += std::log(static_cast<double>(clamped));
+        sum_prob    += static_cast<double>(clamped);
         cur_tok = next_tok;
     }
     const auto td1 = std::chrono::steady_clock::now();
 
+    if (!res.tokens.empty()) {
+        res.avg_logprob = static_cast<float>(sum_logprob / static_cast<double>(res.tokens.size()));
+        res.avg_prob    = static_cast<float>(sum_prob / static_cast<double>(res.tokens.size()));
+    }
     res.text      = decode_tokens(res.tokens);
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();
@@ -1188,14 +1210,24 @@ MoonshineResult MoonshineSttModel::stream_finish(int max_tokens) {
 
     const auto td0 = std::chrono::steady_clock::now();
     int32_t cur_tok = impl_->cfg.bos_id;
+    double sum_logprob = 0.0;
+    double sum_prob    = 0.0;
     for (int pos = 0; pos < max_tokens; ++pos) {
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos);
+        float tok_prob = 1.0f;
+        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob);
         if (next_tok == impl_->cfg.eos_id) break;
         res.tokens.push_back(next_tok);
+        const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
+        sum_logprob += std::log(static_cast<double>(clamped));
+        sum_prob    += static_cast<double>(clamped);
         cur_tok = next_tok;
     }
     const auto td1 = std::chrono::steady_clock::now();
 
+    if (!res.tokens.empty()) {
+        res.avg_logprob = static_cast<float>(sum_logprob / static_cast<double>(res.tokens.size()));
+        res.avg_prob    = static_cast<float>(sum_prob / static_cast<double>(res.tokens.size()));
+    }
     res.text      = decode_tokens(res.tokens);
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();

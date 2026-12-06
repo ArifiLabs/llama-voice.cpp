@@ -577,20 +577,69 @@ bool ChatterGate::check_recent_strong_wake(float & out_peak) const {
 
 std::pair<std::string, std::string> ChatterGate::check(
     const std::string &             text,
-    const TranscriptPostProcessor * rules) {
+    const TranscriptPostProcessor * rules,
+    const ChatterGateContext &      ctx) {
     if (text.empty()) return {text, "ChatterGate: empty"};
-    if (count_words(text) <= 2) return {text, "ChatterGate: pass (short)"};
-    if (rules && rules->matches_pass_keyword(text)) return {text, "ChatterGate: pass (keyword)"};
+    if (ctx.speaker_blocked) {
+        return {"", "ChatterGate: DROP (self-voice)"};
+    }
 
+    const size_t n_words = count_words(text);
+    const bool kw_match  = (rules != nullptr) && rules->matches_pass_keyword(text);
+
+    // 1. Determine wake confidence from live context (preferred) or wake events log fallback.
     float wake_peak = 0.0f;
-    if (check_recent_strong_wake(wake_peak)) {
+    bool  has_strong_wake = false;
+    bool  weak_unverified = false;
+    if (ctx.has_wake_context) {
+        wake_peak       = ctx.wake_peak;
+        has_strong_wake = ctx.wake_verified_owner || (wake_peak >= cfg_.strong_wake_peak);
+        weak_unverified = !has_strong_wake && (wake_peak > 0.0f);
+    } else if (check_recent_strong_wake(wake_peak)) {
+        has_strong_wake = true;
+    }
+
+    // 2. Owner-verified or strong wake passes immediately.
+    if (ctx.wake_verified_owner) {
+        char buf[80];
+        std::snprintf(buf, sizeof(buf), "ChatterGate: pass (owner wake %.2f)", wake_peak);
+        return {text, buf};
+    }
+    if (has_strong_wake) {
         char buf[64];
         std::snprintf(buf, sizeof(buf), "ChatterGate: pass (strong wake %.2f)", wake_peak);
         return {text, buf};
     }
 
+    // 3. On weak unverified wakes, drop severely garbled low-confidence ASR hallucinations
+    // (e.g. muffled phone/TV audio turning into bogus short commands like "Close the device.").
+    if (weak_unverified && ctx.asr_has_confidence && ctx.asr_avg_logprob < cfg_.weak_wake_min_logprob) {
+        const bool short_clear_kw = kw_match && n_words <= 6 && ctx.asr_avg_logprob >= (cfg_.weak_wake_min_logprob - 0.30f);
+        if (!short_clear_kw) {
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "ChatterGate: DROP (weak wake %.2f + low-conf ASR %.2f, snr=%.1fdB)",
+                          wake_peak, ctx.asr_avg_logprob, ctx.audio_snr_db);
+            return {"", buf};
+        }
+    }
+
+    // 4. Short-command keyword bypass ONLY for bounded utterances (<= max_keyword_bypass_words),
+    // never for long multi-sentence TV/YouTube monologues that happen to contain "room"/"music"/"youtube".
+    if (kw_match && n_words <= cfg_.max_keyword_bypass_words) {
+        return {text, "ChatterGate: pass (keyword)"};
+    }
+
+    // 5. Short <=2-word bypass applies to follow-up turns / non-weak contexts, NOT weak unverified wakes
+    // (prevents stray fragments like "All right." or "Thank you." from bypassing Sidechat).
+    if (n_words <= 2 && !weak_unverified) {
+        return {text, "ChatterGate: pass (short)"};
+    }
+
+    const float eff_drop = weak_unverified ? std::max(cfg_.drop_below, cfg_.weak_wake_drop_below) : cfg_.drop_below;
+    const float eff_open = weak_unverified ? std::max(cfg_.open_below, cfg_.weak_wake_drop_below) : cfg_.open_below;
+
     if (native_model_ && native_model_->is_loaded()) {
-        return native_model_->gate_transcript(text, cfg_.drop_below, cfg_.open_below);
+        return native_model_->gate_transcript(text, eff_drop, eff_open);
     }
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -622,7 +671,7 @@ std::pair<std::string, std::string> ChatterGate::check(
     (void) mini_find_num(resp, "ms", ms);
 
     char note[160];
-    if (decision == "ignore" && respond < cfg_.drop_below && open < cfg_.open_below) {
+    if (decision == "ignore" && respond < eff_drop && open < eff_open) {
         std::snprintf(note, sizeof(note), "ChatterGate: DROP (%s, resp=%.3f, open=%.3f, %.1f ms)",
                       decision.c_str(), respond, open, ms);
         return {"", note};

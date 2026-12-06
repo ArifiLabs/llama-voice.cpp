@@ -300,6 +300,95 @@ SocketHandle create_listen_socket(const std::string & host, int port) {
     return fd;
 }
 
+std::string to_lower_ascii(const std::string & s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+    return out;
+}
+
+float compute_audio_snr_db(std::span<const float> audio_16k, float & out_rms_dbfs) {
+    if (audio_16k.empty()) {
+        out_rms_dbfs = -96.0f;
+        return 0.0f;
+    }
+    double total_sq = 0.0;
+    for (float s : audio_16k) total_sq += static_cast<double>(s) * static_cast<double>(s);
+    const double full_rms = std::sqrt(total_sq / static_cast<double>(audio_16k.size()));
+    out_rms_dbfs = static_cast<float>(20.0 * std::log10(std::max(full_rms, 1e-6)));
+
+    constexpr size_t kFrame = 320; // 20 ms @ 16 kHz
+    const size_t n_frames = audio_16k.size() / kFrame;
+    if (n_frames < 4) return 0.0f;
+    std::vector<float> frame_db;
+    frame_db.reserve(n_frames);
+    for (size_t f = 0; f < n_frames; ++f) {
+        double sq = 0.0;
+        const size_t base = f * kFrame;
+        for (size_t j = 0; j < kFrame; ++j) {
+            const double v = static_cast<double>(audio_16k[base + j]);
+            sq += v * v;
+        }
+        const double rms = std::sqrt(sq / static_cast<double>(kFrame));
+        frame_db.push_back(static_cast<float>(20.0 * std::log10(std::max(rms, 1e-6))));
+    }
+    std::sort(frame_db.begin(), frame_db.end());
+    const float p10 = frame_db[static_cast<size_t>(frame_db.size() * 0.10)];
+    const float p90 = frame_db[std::min(frame_db.size() - 1, static_cast<size_t>(frame_db.size() * 0.90))];
+    return std::clamp(p90 - p10, 0.0f, 60.0f);
+}
+
+bool matches_wake_phrase_stt(const std::string & model_name, const std::string & transcript) {
+    if (transcript.empty()) return false;
+    std::string norm;
+    norm.reserve(transcript.size() + 2);
+    norm.push_back(' ');
+    for (unsigned char c : transcript) {
+        if (std::isalnum(c)) norm.push_back(static_cast<char>(std::tolower(c)));
+        else if (!norm.empty() && norm.back() != ' ') norm.push_back(' ');
+    }
+    if (norm.back() != ' ') norm.push_back(' ');
+
+    const std::string ml = to_lower_ascii(model_name);
+    if (ml.find("jarvis") != std::string::npos) {
+        static const char * const kJarvisVariants[] = {
+            "jarvis", "jarv", "jar this", "jar of", "jervis", "charvis",
+            "darvis", "garvis", "hey jar", "hitch our", "our bus", "jar bus",
+        };
+        for (const char * v : kJarvisVariants) {
+            if (norm.find(v) != std::string::npos) return true;
+        }
+        return false;
+    }
+
+    // Generic fallback for any custom wake-word model (e.g. "okay_nabu", "hey_mycroft", "alexa")
+    std::string tok;
+    for (size_t i = 0; i <= ml.size(); ++i) {
+        const char c = (i < ml.size()) ? ml[i] : '_';
+        if (c == '_' || c == '-' || c == ' ') {
+            if (tok.size() >= 4 && tok != "okay" && norm.find(tok) != std::string::npos) {
+                return true;
+            }
+            tok.clear();
+        } else {
+            tok.push_back(c);
+        }
+    }
+    return false;
+}
+
+struct WakeVerifyResult {
+    bool        accepted       = true;
+    std::string reason         = "pass";
+    std::string speaker        = "unknown";
+    float       speaker_cos    = 0.0f;
+    float       self_cos       = 0.0f;
+    std::string stt_text;
+    float       stt_logprob    = 0.0f;
+    double      ms             = 0.0;
+    bool        verified_owner = false;
+};
+
 struct VoiceEntry {
     std::string               name;
     std::string               description;
@@ -341,9 +430,24 @@ struct ServerState {
     llama_voice::WakeWordConfig        wake_cfg;
     std::string                        wake_flag_file;
     std::string                        wake_log_dir;
+    bool                               wake_verify          = false;
+    float                              wake_strong_thresh   = 0.62f;
+    float                              wake_owner_min_cos   = 0.36f;
+    float                              wake_block_min_cos   = 0.48f;
+    std::vector<std::string>           wake_block_speakers;
+    std::string                        wake_playback_flag_file;
+    float                              wake_playback_floor  = 0.60f;
     mutable std::mutex                 wake_flag_mu;
-    mutable int64_t                    wake_flag_last_ms = 0;
-    mutable float                      wake_flag_cached  = 0.0f;
+    mutable int64_t                    wake_flag_last_ms     = 0;
+    mutable float                      wake_flag_cached      = 0.0f;
+    mutable int64_t                    wake_playback_last_ms = 0;
+    mutable bool                       wake_playback_cached  = false;
+    mutable std::mutex                 last_wake_mu;
+    int64_t                            last_wake_ms             = 0;
+    float                              last_wake_peak           = 0.0f;
+    bool                               last_wake_verified_owner = false;
+    std::string                        last_wake_speaker;
+    float                              last_wake_speaker_cos    = 0.0f;
     std::mutex                         wake_log_mu;
     llama_voice::ReverbLoadOptions     load_opts;
     void *                             gpu_backend = nullptr;
@@ -422,27 +526,195 @@ struct ServerState {
         return nullptr;
     }
 
-    float read_wake_dynamic_floor() const {
-        if (wake_flag_file.empty()) return 0.0f;
-        const int64_t now = now_ms();
-        std::lock_guard<std::mutex> lk(wake_flag_mu);
-        if (now - wake_flag_last_ms < 1000) return wake_flag_cached;
-        wake_flag_last_ms = now;
-        wake_flag_cached  = 0.0f;
-        std::ifstream f(wake_flag_file);
-        if (f) {
-            std::string s;
-            std::getline(f, s);
-            char * endp = nullptr;
-            const float v = std::strtof(s.c_str(), &endp);
-            if (endp != s.c_str() && v > 0.0f && v <= 1.0f) {
-                wake_flag_cached = v;
-            }
+    bool is_blocked_speaker_name(const std::string & name) const {
+        const std::string nl = to_lower_ascii(name);
+        if (nl.rfind("_self", 0) == 0 ||
+            (nl.size() >= 5 && nl.compare(nl.size() - 5, 5, "_self") == 0)) {
+            return true;
         }
-        return wake_flag_cached;
+        for (const auto & b : wake_block_speakers) {
+            if (to_lower_ascii(b) == nl) return true;
+        }
+        return false;
     }
 
-    void log_wake_detection(const llama_voice::WakeWordDetection & det) {
+    bool is_playback_active() const {
+        if (wake_playback_flag_file.empty()) return false;
+        const int64_t now = now_ms();
+        std::lock_guard<std::mutex> lk(wake_flag_mu);
+        if (now - wake_playback_last_ms < 100) return wake_playback_cached;
+        wake_playback_last_ms = now;
+        wake_playback_cached  = false;
+        std::error_code ec;
+        if (std::filesystem::exists(wake_playback_flag_file, ec) && !ec) {
+            const auto ftime = std::filesystem::last_write_time(wake_playback_flag_file, ec);
+            if (!ec) {
+                const auto age = std::filesystem::file_time_type::clock::now() - ftime;
+                if (age < std::chrono::seconds(300)) {
+                    wake_playback_cached = true;
+                }
+            }
+        }
+        return wake_playback_cached;
+    }
+
+    float read_wake_dynamic_floor() const {
+        float tv_floor = 0.0f;
+        if (!wake_flag_file.empty()) {
+            const int64_t now = now_ms();
+            std::lock_guard<std::mutex> lk(wake_flag_mu);
+            if (now - wake_flag_last_ms >= 1000) {
+                wake_flag_last_ms = now;
+                wake_flag_cached  = 0.0f;
+                std::ifstream f(wake_flag_file);
+                if (f) {
+                    std::string s;
+                    std::getline(f, s);
+                    char * endp = nullptr;
+                    const float v = std::strtof(s.c_str(), &endp);
+                    if (endp != s.c_str() && v > 0.0f && v <= 1.0f) {
+                        wake_flag_cached = v;
+                    }
+                }
+            }
+            tv_floor = wake_flag_cached;
+        }
+        const float pb_floor = is_playback_active() ? wake_playback_floor : 0.0f;
+        return std::max(tv_floor, pb_floor);
+    }
+
+    void record_wake_state(float peak, bool verified_owner, const std::string & spk, float spk_cos) {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        last_wake_ms             = now_ms();
+        last_wake_peak           = peak;
+        last_wake_verified_owner = verified_owner;
+        last_wake_speaker        = spk;
+        last_wake_speaker_cos    = spk_cos;
+    }
+
+    bool get_recent_wake_state(double window_s, float & out_peak, bool & out_verified_owner) const {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        if (last_wake_ms <= 0) return false;
+        const double age_s = static_cast<double>(now_ms() - last_wake_ms) / 1000.0;
+        if (age_s < -1.0 || age_s > window_s) return false;
+        out_peak           = last_wake_peak;
+        out_verified_owner = last_wake_verified_owner;
+        return true;
+    }
+
+    WakeVerifyResult verify_wake_stage2(
+        const llama_voice::WakeWordDetection & det,
+        std::span<const int16_t>               recent_pcm16,
+        bool                                   playback_on) {
+        const auto t0 = std::chrono::steady_clock::now();
+        WakeVerifyResult out;
+
+        std::vector<float> audio_f32(recent_pcm16.size());
+        for (size_t i = 0; i < recent_pcm16.size(); ++i) {
+            audio_f32[i] = static_cast<float>(recent_pcm16[i]) / 32768.0f;
+        }
+
+        // Stage 2A: Speaker-ID verification (WeSpeaker ResNet34, ~12-18 ms)
+        bool has_household_profiles = false;
+        std::string best_owner_name;
+        float       best_owner_cos = -1.0f;
+        std::string best_self_name;
+        float       best_self_cos  = -1.0f;
+        if (has_enrolled_speakers() && audio_f32.size() >= 6400) {
+            auto q = llama_voice::SpeakerIdModel::prepare_speech_clip(
+                audio_f32, 16000, has_vad() ? &vad : nullptr, vad_threshold, 0.35);
+            std::span<const float> clip = !q.active_16k.empty()
+                ? std::span<const float>(q.active_16k)
+                : std::span<const float>(audio_f32);
+            std::vector<float> emb;
+            {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                std::string err;
+                if (ensure_speaker_id_loaded_locked(&err)) {
+                    auto er = speaker_id.embed(clip, 16000);
+                    emb = std::move(er.embedding);
+                    last_activity_ms.store(now_ms());
+                }
+                for (const auto & p : speaker_id.profiles()) {
+                    const bool blocked = is_blocked_speaker_name(p.name);
+                    if (!blocked) has_household_profiles = true;
+                    if (emb.empty()) continue;
+                    const float c_sim = llama_voice::SpeakerIdModel::cosine_similarity(emb, p.centroid);
+                    float max_ex = c_sim;
+                    for (const auto & ex : p.exemplars) {
+                        max_ex = std::max(max_ex, llama_voice::SpeakerIdModel::cosine_similarity(emb, ex));
+                    }
+                    const float s = 0.65f * c_sim + 0.35f * max_ex;
+                    if (blocked) {
+                        if (s > best_self_cos) { best_self_cos = s; best_self_name = p.name; }
+                    } else {
+                        if (s > best_owner_cos) { best_owner_cos = s; best_owner_name = p.name; }
+                    }
+                }
+            }
+        }
+        out.speaker     = best_owner_name.empty() ? "unknown" : best_owner_name;
+        out.speaker_cos = std::max(0.0f, best_owner_cos);
+        out.self_cos    = std::max(0.0f, best_self_cos);
+
+        auto finish = [&](bool accepted, std::string reason, bool verified_owner) {
+            out.accepted       = accepted;
+            out.reason         = std::move(reason);
+            out.verified_owner = verified_owner;
+            out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return out;
+        };
+
+        // Hard self-voice block (ALWAYS enforced, even on high wake probability!)
+        if (!best_self_name.empty() && best_self_cos >= wake_block_min_cos && best_self_cos > best_owner_cos + 0.08f) {
+            return finish(false, "self_voice:" + best_self_name, false);
+        }
+
+        const bool owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
+
+        // Strong Stage-1 wake passes immediately (when not during active external playback)
+        if (det.probability >= wake_strong_thresh && !playback_on) {
+            return finish(true, owner_ok ? "strong+owner" : "strong", owner_ok);
+        }
+
+        // Weak wake or playback barge-in: enrolled household speaker passes immediately
+        if (owner_ok) {
+            return finish(true, playback_on ? "playback+owner" : "owner", true);
+        }
+
+        // During external speaker playback, reject non-owner wakes to prevent echo/self loops
+        if (playback_on) {
+            return finish(false, "playback_non_owner", false);
+        }
+
+        // Weak wake from an unknown speaker (guest OR phone/TV false wake):
+        // require Stage-2 phonetic wake confirmation from Moonshine STT (~35-50 ms).
+        if (has_stt() && audio_f32.size() >= 6400) {
+            try {
+                auto mres = transcribe_locked(audio_f32, 16000, /*max_tokens=*/16);
+                out.stt_text    = mres.text;
+                out.stt_logprob = mres.avg_logprob;
+                if (matches_wake_phrase_stt(det.model, mres.text) && mres.avg_logprob >= -1.15f) {
+                    return finish(true, "stt_confirm", false);
+                }
+                return finish(false, "stt_mismatch", false);
+            } catch (...) {
+                // Fail open only if no household profiles exist; otherwise reject uncertain non-owner wake
+                if (!has_household_profiles) return finish(true, "stt_error_open", false);
+                return finish(false, "stt_error_non_owner", false);
+            }
+        }
+
+        if (has_household_profiles) {
+            return finish(false, "non_owner", false);
+        }
+        return finish(true, "unverified", false);
+    }
+
+    void log_wake_detection(
+        const llama_voice::WakeWordDetection & det,
+        std::span<const int16_t>               recent_pcm16 = {},
+        const WakeVerifyResult *               ver          = nullptr) {
         if (wake_log_dir.empty()) return;
         std::error_code ec;
         std::filesystem::create_directories(wake_log_dir, ec);
@@ -451,14 +723,42 @@ struct ServerState {
         llama_voice::platform::local_time(now_t, lt);
         char tbuf[64] = {};
         std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S", &lt);
-        char line[320];
-        std::snprintf(line, sizeof(line),
-                      "{\"time\":\"%s\",\"model\":\"%s\",\"peak\":%.4f,\"detected\":true,\"filtered\":%s}\n",
-                      tbuf, json_escape(det.model).c_str(), det.probability,
-                      det.from_filtered ? "true" : "false");
+        char fts[32] = {};
+        std::strftime(fts, sizeof(fts), "%Y%m%d-%H%M%S", &lt);
+
+        const bool accepted = (ver == nullptr) ? true : ver->accepted;
+        std::string clip_name;
+        if (!recent_pcm16.empty()) {
+            char cbuf[128];
+            std::snprintf(cbuf, sizeof(cbuf), "%s_%s_%.2f_%s.wav",
+                          fts, det.model.c_str(), det.probability, accepted ? "hit" : "rej");
+            clip_name = cbuf;
+            (void) llama_voice::io::write_wav_pcm16(
+                (std::filesystem::path(wake_log_dir) / clip_name).string(), recent_pcm16, 16000);
+        }
+
+        std::ostringstream ls;
+        ls << "{\"time\":\"" << tbuf
+           << "\",\"model\":\"" << json_escape(det.model)
+           << "\",\"peak\":" << det.probability
+           << ",\"detected\":" << (accepted ? "true" : "false")
+           << ",\"filtered\":" << (det.from_filtered ? "true" : "false");
+        if (ver != nullptr) {
+            ls << ",\"reason\":\"" << json_escape(ver->reason)
+               << "\",\"speaker\":\"" << json_escape(ver->speaker)
+               << "\",\"owner_cos\":" << ver->speaker_cos
+               << ",\"self_cos\":" << ver->self_cos;
+            if (!ver->stt_text.empty()) {
+                ls << ",\"wake_stt\":\"" << json_escape(ver->stt_text) << "\"";
+            }
+        }
+        if (!clip_name.empty()) {
+            ls << ",\"clip\":\"" << json_escape(clip_name) << "\"";
+        }
+        ls << "}\n";
         std::lock_guard<std::mutex> lk(wake_log_mu);
         std::ofstream ofs(std::filesystem::path(wake_log_dir) / "events.jsonl", std::ios::app);
-        if (ofs) ofs << line;
+        if (ofs) ofs << ls.str();
     }
 
     bool use_kokoro_for(const std::string & voice_name, const std::string & model_name = "") const {
@@ -684,7 +984,7 @@ struct ServerState {
         return wr;
     }
 
-    llama_voice::MoonshineResult transcribe_locked(std::span<const float> audio, uint32_t sample_rate) {
+    llama_voice::MoonshineResult transcribe_locked(std::span<const float> audio, uint32_t sample_rate, int max_tokens = 0) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_stt_loaded_locked(&err)) {
@@ -705,7 +1005,7 @@ struct ServerState {
             res.total_ms  = wr.total_ms;
             return res;
         }
-        auto res = stt.transcribe(audio, sample_rate);
+        auto res = stt.transcribe(audio, sample_rate, max_tokens);
         last_activity_ms.store(now_ms());
         return res;
     }
@@ -884,8 +1184,10 @@ struct ServerState {
     bool identify_utterance_speaker_locked(
         std::span<const float>      audio,
         uint32_t                    sample_rate,
-        llama_voice::SpeakerMatch & out_match) {
+        llama_voice::SpeakerMatch & out_match,
+        bool *                      out_blocked = nullptr) {
         out_match = {"unknown", 0.0f, 0.0f, {}, -1.0f};
+        if (out_blocked) *out_blocked = false;
         if (!has_enrolled_speakers() || audio.empty()) return false;
         auto q = llama_voice::SpeakerIdModel::prepare_speech_clip(
             audio, sample_rate, has_vad() ? &vad : nullptr, vad_threshold, 0.45);
@@ -896,8 +1198,48 @@ struct ServerState {
         if (!ensure_speaker_id_loaded_locked(&err)) return false;
         auto er = speaker_id.embed(clip, clip_sr);
         last_activity_ms.store(now_ms());
-        out_match = speaker_id.identify(er.embedding, 0.38f, 0.06f);
-        return out_match.name != "unknown";
+
+        std::string best_owner, runner_owner, best_self;
+        float best_owner_s = -1.0f, runner_owner_s = -1.0f, best_self_s = -1.0f;
+        size_t owner_count = 0;
+        for (const auto & p : speaker_id.profiles()) {
+            const float c_sim = llama_voice::SpeakerIdModel::cosine_similarity(er.embedding, p.centroid);
+            float max_ex = c_sim;
+            for (const auto & ex : p.exemplars) {
+                max_ex = std::max(max_ex, llama_voice::SpeakerIdModel::cosine_similarity(er.embedding, ex));
+            }
+            const float s = 0.65f * c_sim + 0.35f * max_ex;
+            if (is_blocked_speaker_name(p.name)) {
+                if (s > best_self_s) { best_self_s = s; best_self = p.name; }
+            } else {
+                ++owner_count;
+                if (s > best_owner_s) {
+                    runner_owner   = best_owner;
+                    runner_owner_s = best_owner_s;
+                    best_owner     = p.name;
+                    best_owner_s   = s;
+                } else if (s > runner_owner_s) {
+                    runner_owner   = p.name;
+                    runner_owner_s = s;
+                }
+            }
+        }
+        if (!best_self.empty() && best_self_s >= wake_block_min_cos && best_self_s > best_owner_s + 0.08f) {
+            if (out_blocked) *out_blocked = true;
+            out_match.name  = best_self;
+            out_match.score = best_self_s;
+            return false;
+        }
+        out_match.score           = std::max(0.0f, best_owner_s);
+        out_match.runner_up       = runner_owner;
+        out_match.runner_up_score = runner_owner_s;
+        out_match.margin          = (runner_owner_s > -0.5f) ? (best_owner_s - runner_owner_s) : 1.0f;
+        if (!best_owner.empty() && best_owner_s >= 0.38f && (owner_count < 2 || out_match.margin >= 0.06f)) {
+            out_match.name = best_owner;
+            return true;
+        }
+        out_match.name = "unknown";
+        return false;
     }
 
     bool remove_speaker_locked(const std::string & name) {
@@ -2280,6 +2622,85 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return;
     }
 
+    if (method == "POST" && path == "/v1/wake/verify") {
+        if (!state.has_wake()) {
+            const std::string e = "{\"error\":{\"message\":\"Wake word model not configured (pass --wake <openwakeword.gguf>)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> samples;
+        uint32_t sr = 16000;
+        if (!extract_audio_payload(samples, sr)) {
+            const std::string e = "{\"error\":{\"message\":\"invalid WAV or PCM16 payload\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> resampled;
+        std::span<const float> s16k = samples;
+        if (sr != 16000 && sr > 0 && !samples.empty()) {
+            resampled = llama_voice::dsp::resample_sinc(samples, sr, 16000);
+            s16k = resampled;
+        }
+        std::vector<int16_t> pcm16(s16k.size());
+        for (size_t i = 0; i < s16k.size(); ++i) {
+            pcm16[i] = static_cast<int16_t>(std::lround(std::clamp(s16k[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        std::string req_model;
+        if (const size_t mp = query.find("model="); mp != std::string::npos) {
+            size_t end = query.find('&', mp + 6);
+            req_model = query.substr(mp + 6, end == std::string::npos ? std::string::npos : (end - (mp + 6)));
+        }
+        if (req_model.empty() && !state.wake.models().empty()) req_model = state.wake.models().front().name;
+        const bool sim_playback = (query.find("playback=1") != std::string::npos);
+
+        // Append 0.5 s silence tail so finite WAV clips flush openWakeWord's trailing mel/embedding windows
+        // (matching live streaming where frames continue arriving after the wake word).
+        std::vector<int16_t> scan_pcm = pcm16;
+        scan_pcm.resize(scan_pcm.size() + 8000, 0);
+        llama_voice::WakeWordSession sess(state.wake, {req_model}, state.wake_cfg);
+        const float floor_v = sim_playback ? state.wake_playback_floor : 0.0f;
+        std::vector<llama_voice::WakeWordDetection> hits;
+        std::vector<int16_t> hit_window;
+        for (size_t off = 0; off < scan_pcm.size(); off += 1280) {
+            const size_t n = std::min<size_t>(1280, scan_pcm.size() - off);
+            auto h = sess.process(std::span<const int16_t>(scan_pcm.data() + off, n), floor_v);
+            if (!h.empty() && hits.empty()) {
+                hits = std::move(h);
+                hit_window = sess.recent_audio_16k(40000);
+            }
+        }
+        const float peak = sess.peak_score(req_model);
+        const bool stage1_hit = !hits.empty();
+        WakeVerifyResult ver;
+        if (stage1_hit) {
+            ver = state.verify_wake_stage2(hits.front(), hit_window.empty() ? std::span<const int16_t>(pcm16) : std::span<const int16_t>(hit_window), sim_playback);
+        } else {
+            ver.accepted = false;
+            ver.reason   = "stage1_below_threshold";
+        }
+        std::ostringstream js;
+        js << "{\"model\":\"" << json_escape(req_model)
+           << "\",\"peak\":" << peak
+           << ",\"stage1_hit\":" << (stage1_hit ? "true" : "false")
+           << ",\"hit_prob\":" << (stage1_hit ? hits.front().probability : 0.0f)
+           << ",\"filtered\":" << (stage1_hit && hits.front().from_filtered ? "true" : "false")
+           << ",\"accepted\":" << (ver.accepted ? "true" : "false")
+           << ",\"reason\":\"" << json_escape(ver.reason)
+           << "\",\"verified_owner\":" << (ver.verified_owner ? "true" : "false")
+           << ",\"speaker\":\"" << json_escape(ver.speaker)
+           << "\",\"owner_cos\":" << ver.speaker_cos
+           << ",\"self_cos\":" << ver.self_cos
+           << ",\"stt_text\":\"" << json_escape(ver.stt_text)
+           << "\",\"stt_logprob\":" << ver.stt_logprob
+           << ",\"verify_ms\":" << ver.ms << "}";
+        const std::string s = js.str();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
     if (method == "POST" && path == "/v1/audio/transcriptions") {
         if (!state.has_stt()) {
             const std::string e = "{\"error\":{\"message\":\"STT model not configured (pass --stt <moonshine.gguf>)\"}}";
@@ -3009,18 +3430,46 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                     feed_span = pcm16k;
                 }
+                const bool playback_on = state.is_playback_active();
                 const float floor_v = state.read_wake_dynamic_floor();
                 const auto hits = wake_sess->process(feed_span, floor_v);
                 bool write_ok = true;
                 for (const auto & h : hits) {
+                    auto recent_pcm = wake_sess->recent_audio_16k(40000); // last 2.5 s @ 16 kHz
+                    WakeVerifyResult ver;
+                    if (state.wake_verify) {
+                        ver = state.verify_wake_stage2(h, recent_pcm, playback_on);
+                        state.log_wake_detection(h, recent_pcm, &ver);
+                        if (!ver.accepted) {
+                            std::fprintf(stderr,
+                                         "[Wyoming Wake] REJECTED %s prob=%.3f (filtered=%d, floor=%.2f, pb=%d, reason=%s, spk=%s:%.2f, self=%.2f, stt=%s, %.1f ms)\n",
+                                         h.model.c_str(), h.probability, h.from_filtered ? 1 : 0,
+                                         floor_v, playback_on ? 1 : 0, ver.reason.c_str(),
+                                         ver.speaker.c_str(), ver.speaker_cos, ver.self_cos,
+                                         ver.stt_text.empty() ? "-" : ver.stt_text.c_str(), ver.ms);
+                            continue;
+                        }
+                        state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos);
+                    } else {
+                        state.log_wake_detection(h, recent_pcm, nullptr);
+                        state.record_wake_state(h.probability, false, "unknown", 0.0f);
+                    }
                     wake_detected = true;
-                    state.log_wake_detection(h);
                     char djson[256];
                     std::snprintf(djson, sizeof(djson), "{\"name\":\"%s\",\"timestamp\":%lld}",
                                   json_escape(h.model).c_str(), static_cast<long long>(h.timestamp_ms));
-                    std::fprintf(stderr, "[Wyoming Wake] DETECTED %s prob=%.3f (filtered=%d, floor=%.2f, ts=%lld ms)\n",
-                                 h.model.c_str(), h.probability, h.from_filtered ? 1 : 0,
-                                 floor_v, static_cast<long long>(h.timestamp_ms));
+                    if (state.wake_verify) {
+                        std::fprintf(stderr,
+                                     "[Wyoming Wake] DETECTED %s prob=%.3f (filtered=%d, floor=%.2f, pb=%d, stage2=%s, spk=%s:%.2f, self=%.2f, %.1f ms, ts=%lld ms)\n",
+                                     h.model.c_str(), h.probability, h.from_filtered ? 1 : 0,
+                                     floor_v, playback_on ? 1 : 0, ver.reason.c_str(),
+                                     ver.speaker.c_str(), ver.speaker_cos, ver.self_cos, ver.ms,
+                                     static_cast<long long>(h.timestamp_ms));
+                    } else {
+                        std::fprintf(stderr, "[Wyoming Wake] DETECTED %s prob=%.3f (filtered=%d, floor=%.2f, ts=%lld ms)\n",
+                                     h.model.c_str(), h.probability, h.from_filtered ? 1 : 0,
+                                     floor_v, static_cast<long long>(h.timestamp_ms));
+                    }
                     if (!wyoming_write_event(fd, "detection", djson)) {
                         write_ok = false;
                         break;
@@ -3127,28 +3576,64 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     res = state.transcribe_locked(asr_samples, asr_rate);
                 }
                 transcript = state.transcript_rules.normalize(res.text);
-                std::string gate_note;
-                if (state.chatter_gate && !transcript.empty()) {
-                    auto [kept, note] = state.chatter_gate->check(transcript, &state.transcript_rules);
-                    transcript = std::move(kept);
-                    gate_note  = std::move(note);
-                }
+                float rms_dbfs = -96.0f;
+                const float snr_db = compute_audio_snr_db(asr_samples, rms_dbfs);
+
                 std::string spk_note;
+                bool speaker_blocked = false;
+                bool utt_owner_match = false;
                 if (state.has_enrolled_speakers() && !transcript.empty() && !asr_samples.empty()) {
                     llama_voice::SpeakerMatch sm;
-                    if (state.identify_utterance_speaker_locked(asr_samples, asr_rate, sm)) {
+                    if (state.identify_utterance_speaker_locked(asr_samples, asr_rate, sm, &speaker_blocked)) {
+                        utt_owner_match = true;
                         char sbuf[128];
                         std::snprintf(sbuf, sizeof(sbuf), "spk=%s(%.2f)", sm.name.c_str(), sm.score);
                         spk_note = sbuf;
-                        if (state.speaker_tag_transcript) {
-                            transcript = "[" + sm.name + "] " + transcript;
-                        }
+                    } else if (speaker_blocked) {
+                        char sbuf[128];
+                        std::snprintf(sbuf, sizeof(sbuf), "spk=BLOCKED:%s(%.2f)", sm.name.c_str(), sm.score);
+                        spk_note = sbuf;
                     }
                 }
+
+                std::string gate_note;
+                if (state.chatter_gate && !transcript.empty()) {
+                    llama_voice::ChatterGateContext gctx;
+                    float w_peak = 0.0f;
+                    bool  w_owner = false;
+                    if (state.get_recent_wake_state(15.0, w_peak, w_owner)) {
+                        gctx.has_wake_context    = true;
+                        gctx.wake_peak           = w_peak;
+                        gctx.wake_verified_owner = w_owner || utt_owner_match;
+                    } else if (utt_owner_match) {
+                        gctx.has_wake_context    = true;
+                        gctx.wake_verified_owner = true;
+                    }
+                    gctx.speaker_blocked    = speaker_blocked;
+                    gctx.asr_has_confidence = !state.stt_is_whisper && !res.tokens.empty();
+                    gctx.asr_avg_logprob    = res.avg_logprob;
+                    gctx.audio_snr_db       = snr_db;
+
+                    auto [kept, note] = state.chatter_gate->check(transcript, &state.transcript_rules, gctx);
+                    transcript = std::move(kept);
+                    gate_note  = std::move(note);
+                } else if (speaker_blocked) {
+                    transcript.clear();
+                    gate_note = "self-voice blocked";
+                }
+
+                if (!transcript.empty() && utt_owner_match && state.speaker_tag_transcript && !spk_note.empty()) {
+                    const size_t eq = spk_note.find('=');
+                    const size_t lp = spk_note.find('(');
+                    if (eq != std::string::npos && lp != std::string::npos && lp > eq + 1) {
+                        transcript = "[" + spk_note.substr(eq + 1, lp - eq - 1) + "] " + transcript;
+                    }
+                }
+
                 const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count();
                 const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
-                std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f, %s%.0f ms%s%s%s%s) -> %s\n",
-                             res.audio_s, total_ms, res.total_ms, rtf,
+                std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f lp=%.2f snr=%.1fdB, %s%.0f ms%s%s%s%s) -> %s\n",
+                             res.audio_s, total_ms, res.total_ms, rtf, res.avg_logprob, snr_db,
                              used_stream ? "stream " : (used_filter ? "filter+" : "raw "),
                              filter_ms,
                              gate_note.empty() ? "" : ", ",
@@ -3237,7 +3722,14 @@ void print_usage(const char * prog) {
         "  --wake-trigger-level <int> Consecutive frames above threshold to fire (default: 1)\n"
         "  --wake-refractory-s <f>    Refractory period in seconds after trigger (default: 2.0)\n"
         "  --wake-flag-file <path>    Optional dynamic threshold floor file (checked every 1s)\n"
-        "  --wake-log-dir <dir>       Optional directory to append events.jsonl wake detections\n"
+        "  --wake-playback-flag-file <p> Optional flag file present during external TTS playback (100ms check)\n"
+        "  --wake-playback-floor <f>  Wake threshold floor while playback flag is active (default: 0.60)\n"
+        "  --wake-verify              Enable Stage-2 multi-factor wake verification (WeSpeaker + Moonshine)\n"
+        "  --wake-strong-threshold <f> Stage-1 prob above which Stage-2 skips phonetic check (default: 0.62)\n"
+        "  --wake-owner-min-cos <f>   WeSpeaker cosine threshold for owner verification (default: 0.36)\n"
+        "  --wake-block-speaker <nm>  Speaker profile name to hard-block as self/TTS voice (repeatable)\n"
+        "  --wake-block-min-cos <f>   WeSpeaker cosine threshold to hard-block self voice (default: 0.48)\n"
+        "  --wake-log-dir <dir>       Optional directory to append events.jsonl + WAV wake clips\n"
         "  --no-wake-room-filter      Disable dual-path RoomNoiseFilter on wake-word stream\n"
         "  --voice <[name=]path>      Load a .json or .voice Reverb speaker profile (repeatable)\n"
         "  --voices-dir <dir>         Auto-load all *.json and *.voice profiles in directory\n"
@@ -3296,6 +3788,13 @@ int main(int argc, char ** argv) {
     llama_voice::WakeWordConfig wake_cfg;
     std::string wake_flag_file;
     std::string wake_log_dir;
+    bool        wake_verify        = false;
+    float       wake_strong_thresh = 0.62f;
+    float       wake_owner_min_cos = 0.36f;
+    float       wake_block_min_cos = 0.48f;
+    std::vector<std::string> wake_block_speakers;
+    std::string wake_playback_flag_file;
+    float       wake_playback_floor = 0.60f;
     std::string speaker_id_path;
     std::string speaker_dir;
     bool        speaker_tag_transcript = false;
@@ -3356,6 +3855,13 @@ int main(int argc, char ** argv) {
         else if (a == "--wake-trigger-level" && i + 1 < argc) wake_cfg.trigger_level = std::max(1, std::atoi(argv[++i]));
         else if (a == "--wake-refractory-s" && i + 1 < argc) wake_cfg.refractory_seconds = std::strtof(argv[++i], nullptr);
         else if (a == "--wake-flag-file" && i + 1 < argc) wake_flag_file = argv[++i];
+        else if (a == "--wake-playback-flag-file" && i + 1 < argc) wake_playback_flag_file = argv[++i];
+        else if (a == "--wake-playback-floor" && i + 1 < argc) wake_playback_floor = std::strtof(argv[++i], nullptr);
+        else if (a == "--wake-verify") wake_verify = true;
+        else if (a == "--wake-strong-threshold" && i + 1 < argc) wake_strong_thresh = std::strtof(argv[++i], nullptr);
+        else if (a == "--wake-owner-min-cos" && i + 1 < argc) wake_owner_min_cos = std::strtof(argv[++i], nullptr);
+        else if (a == "--wake-block-speaker" && i + 1 < argc) wake_block_speakers.push_back(argv[++i]);
+        else if (a == "--wake-block-min-cos" && i + 1 < argc) wake_block_min_cos = std::strtof(argv[++i], nullptr);
         else if (a == "--wake-log-dir" && i + 1 < argc) wake_log_dir = argv[++i];
         else if (a == "--no-wake-room-filter") wake_cfg.enable_room_filter = false;
         else if (a == "--voice" && i + 1 < argc) voice_specs.push_back(argv[++i]);
@@ -3446,8 +3952,15 @@ int main(int argc, char ** argv) {
     state.audio_filter_blend = audio_filter_blend;
     state.wake_path          = wake_path;
     state.wake_cfg       = wake_cfg;
-    state.wake_flag_file = wake_flag_file;
-    state.wake_log_dir   = wake_log_dir;
+    state.wake_flag_file          = wake_flag_file;
+    state.wake_log_dir            = wake_log_dir;
+    state.wake_verify             = wake_verify;
+    state.wake_strong_thresh      = wake_strong_thresh;
+    state.wake_owner_min_cos      = wake_owner_min_cos;
+    state.wake_block_min_cos      = wake_block_min_cos;
+    state.wake_block_speakers     = wake_block_speakers;
+    state.wake_playback_flag_file = wake_playback_flag_file;
+    state.wake_playback_floor     = wake_playback_floor;
     state.load_opts      = lopts;
     state.llm_cfg        = llm_cfg;
     state.idle_sleep_s   = idle_sleep_s;
@@ -3541,6 +4054,7 @@ int main(int argc, char ** argv) {
             cg.argv              = split_cmdline(chatter_gate_cmd);
             cg.drop_below        = chatter_drop_below;
             cg.open_below        = chatter_open_below;
+            cg.strong_wake_peak  = wake_strong_thresh;
             cg.wake_events_path  = wake_events_path;
             state.chatter_gate   = std::make_unique<llama_voice::ChatterGate>(std::move(cg));
             (void) state.chatter_gate->start();

@@ -76,6 +76,16 @@ private:
     std::vector<std::regex>     pass_keywords_;
 };
 
+struct ChatterGateContext {
+    bool  has_wake_context    = false; // True when caller supplies live wake metadata
+    float wake_peak           = 0.0f;  // Latest wake probability (0 if unknown / follow-up)
+    bool  wake_verified_owner = false; // True if Speaker-ID matched an enrolled household speaker on the wake
+    bool  speaker_blocked     = false; // True if Speaker-ID matched a blocked self/TTS voice on the utterance
+    bool  asr_has_confidence  = false; // True when ASR confidence score is populated
+    float asr_avg_logprob     = 0.0f;  // Mean token log-probability (closer to 0 = higher confidence)
+    float audio_snr_db        = 20.0f; // Estimated waveform SNR (P90 - P10 dB)
+};
+
 // Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:
 //   stdin:  {"text":"..."}\n
 //   stdout: {"decision":"ignore|respond","respond":0.05,"open":0.02,"ms":4.2}\n
@@ -84,14 +94,17 @@ public:
     struct Config {
         std::string              native_model_path; // Optional native C++20 Sidechat GGUF (zero Python!)
         SidechatAgent            agent;
-        int                      cpu_threads      = 4;
+        int                      cpu_threads              = 4;
         std::vector<std::string> argv;              // Optional external JSONL worker fallback
-        float                    drop_below       = 0.15f;
-        float                    open_below       = 0.15f;
-        int                      timeout_ms       = 500;
+        float                    drop_below               = 0.15f;
+        float                    open_below               = 0.15f;
+        float                    weak_wake_drop_below     = 0.35f; // Stricter bar on weak unverified wakes
+        float                    weak_wake_min_logprob    = -0.95f; // Drop garbled low-conf ASR on weak unverified wakes
+        size_t                   max_keyword_bypass_words = 10;    // Never keyword-bypass long monologues
+        int                      timeout_ms               = 500;
         std::string              wake_events_path;
-        float                    strong_wake_peak = 0.60f;
-        double                   wake_window_s    = 15.0;
+        float                    strong_wake_peak         = 0.62f;
+        double                   wake_window_s            = 15.0;
     };
 
     explicit ChatterGate(Config cfg);
@@ -106,7 +119,8 @@ public:
     // Returns (kept_text_or_empty, short_log_note). Always fails open to input text on any error/timeout.
     std::pair<std::string, std::string> check(
         const std::string &             text,
-        const TranscriptPostProcessor * rules = nullptr);
+        const TranscriptPostProcessor * rules = nullptr,
+        const ChatterGateContext &      ctx   = {});
 
 private:
     bool spawn_locked();

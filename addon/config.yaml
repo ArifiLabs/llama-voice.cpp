@@ -1,5 +1,5 @@
 name: llama-voice.cpp Unified Voice AI
-version: "0.4.0"
+version: "0.4.1"
 slug: llama_voice_cpp
 description: Local-first pure C++20 Wyoming TTS (Kokoro 54 voices), Whisper STT, openWakeWord, Silero VAD v5 & Speaker ID Web Console
 url: https://github.com/ArifiLabs/llama-voice.cpp

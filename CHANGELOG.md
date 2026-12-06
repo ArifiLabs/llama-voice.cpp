@@ -2,6 +2,17 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## v0.4.1 — 2026-12-06
+
+**Stage-2 Multi-Factor Wake Verification, Self-Voice Loop Prevention & Context-Aware ChatterGate (`L-027`)**
+
+- **Stage-2 Multi-Factor Wake Gate (`--wake-verify`, `POST /v1/wake/verify`):** Pairs `openWakeWord` Stage-1 rolling 16 kHz audio (`WakeWordSession::recent_audio_16k()`) with sub-27 ms multi-factor verification:
+  - **Self-Voice Hard-Block (`--wake-block-speaker <name>`, `--wake-block-min-cos` + automatic `*_self` profile suffix matching):** Rejects assistant TTS self-wakes even at `0.999` Stage-1 probability (`25.4 ms`).
+  - **Enrolled Owner Verification (`--wake-owner-min-cos`):** Lets enrolled household speakers wake and barge in cleanly during active speaker playback (`--wake-playback-flag-file`, `--wake-playback-floor`) while rejecting non-owner/TV false wakes (`25.6–26.9 ms`).
+  - **Phonetic STT Fallback:** Weak unverified wakes (`< --wake-strong-threshold`) run bounded Moonshine phonetic confirmation before firing.
+- **Moonshine Token Confidence + Context-Aware `ChatterGate`:** Computes GPU-side `avg_logprob` / `avg_prob` on `MoonshineResult` (4-byte readback via `ggml_soft_max` + `ggml_get_rows`), passes live wake & waveform SNR metadata (`ChatterGateContext`) into Sidechat `ChatterGate`, drops garbled low-confidence hallucinations on weak unverified wakes (`weak_wake_min_logprob`), and bounds keyword bypass (`<= 10` words) so long TV monologues never slip through.
+- **Auto-Detect Newest Local `ggml` Release & C++20 Portability:** `CMakeLists.txt` automatically discovers the newest timestamped staged `libggml.so` locally (linked and verified on `arifi-v122-rc1-e8ccb73167`, `20/20` `ctest` PASS) while building cleanly from public `ArifiLabs/llama.cpp` `ggml` source everywhere else; fixed `std::filesystem::file_time_type::clock::now()` for AppleClang/MSVC/GCC parity.
+
 ## v0.4.0 — 2026-12-06
 
 **12-Engine Complete Local Voice Platform: Native `Silero VAD v5`, Guided Biometric Voice ID Training & Embedded Web Voice Console, Zero-Python Hugging Face Model Downloader (`--download`), `Kokoro-82M` Romance G2P & Streaming, O(1) Streaming Denoiser, Per-Engine Lazy GPU Wake & Universal Packaging (Docker, CUDA, Home Assistant Add-on, Homebrew, Scoop)**
