@@ -984,23 +984,69 @@ bool has_speech_chars(const std::string & s) {
     return false;
 }
 
-std::string build_wyoming_info_json(const ServerState & state) {
+enum WyomingRoleMask : uint32_t {
+    kWyoReverb = 1u << 0,
+    kWyoKale   = 1u << 1,
+    kWyoStt    = 1u << 2,
+    kWyoWake   = 1u << 3,
+    kWyoAll    = kWyoReverb | kWyoKale | kWyoStt | kWyoWake,
+};
+
+struct WyomingBindSpec {
+    std::string role_name;
+    std::string host = "127.0.0.1";
+    int         port = 0;
+    uint32_t    mask = kWyoAll;
+};
+
+bool parse_wyoming_bind(const std::string & spec, WyomingBindSpec & out) {
+    // Format: role=host:port or role=port (role in {all, tts, reverb, kale, stt, asr, wake})
+    const size_t eq = spec.find('=');
+    if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) return false;
+    std::string role = spec.substr(0, eq);
+    for (char & c : role) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::string addr = spec.substr(eq + 1);
+    const size_t colon = addr.rfind(':');
+    if (colon != std::string::npos) {
+        out.host = addr.substr(0, colon);
+        out.port = std::atoi(addr.substr(colon + 1).c_str());
+    } else {
+        out.host = "127.0.0.1";
+        out.port = std::atoi(addr.c_str());
+    }
+    if (out.host.empty() || out.port <= 0) return false;
+    out.role_name = role;
+    if (role == "all")         out.mask = kWyoAll;
+    else if (role == "tts")    out.mask = kWyoReverb | kWyoKale;
+    else if (role == "reverb") out.mask = kWyoReverb;
+    else if (role == "kale")   out.mask = kWyoKale;
+    else if (role == "stt" || role == "asr") out.mask = kWyoStt;
+    else if (role == "wake")   out.mask = kWyoWake;
+    else return false;
+    return true;
+}
+
+std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mask = kWyoAll) {
     std::ostringstream js;
     js << "{";
     bool need_comma = false;
-    if (state.has_tts()) {
+    const bool show_reverb = ((role_mask & kWyoReverb) != 0) && state.has_reverb();
+    const bool show_kale   = ((role_mask & kWyoKale)   != 0) && state.has_kale();
+    if (show_reverb || show_kale) {
         js << "\"tts\":[{\"name\":\"llama-voice.cpp\",\"description\":\"Native C++20/ggml-vulkan & CPU Unified TTS (Reverb-TTS + Kale-Nano)\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
            << "\"installed\":true,\"version\":\"0.1.0\",\"supports_synthesize_streaming\":true,\"voices\":[";
         bool first = true;
-        for (const auto & [k, v] : state.voices) {
-            if (!first) js << ",";
-            first = false;
-            js << "{\"name\":\"" << json_escape(k) << "\",\"description\":\"" << json_escape(v.description)
-               << "\",\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
-               << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(v.profile.language) << "\",\"en-us\",\"en-gb\"]}";
+        if (show_reverb) {
+            for (const auto & [k, v] : state.voices) {
+                if (!first) js << ",";
+                first = false;
+                js << "{\"name\":\"" << json_escape(k) << "\",\"description\":\"" << json_escape(v.description)
+                   << "\",\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
+                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(v.profile.language) << "\",\"en-us\",\"en-gb\"]}";
+            }
         }
-        if (state.has_kale() && state.kale.is_loaded()) {
+        if (show_kale && state.kale.is_loaded()) {
             for (const auto & kv : state.kale.voices()) {
                 if (!first) js << ",";
                 first = false;
@@ -1012,7 +1058,7 @@ std::string build_wyoming_info_json(const ServerState & state) {
         js << "]}]";
         need_comma = true;
     }
-    if (state.has_stt()) {
+    if (((role_mask & kWyoStt) != 0) && state.has_stt()) {
         if (need_comma) js << ",";
         js << "\"asr\":[{\"name\":\"llama-voice.cpp-stt\",\"description\":\"Native C++20/ggml-vulkan Moonshine Streaming STT\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
@@ -1022,7 +1068,7 @@ std::string build_wyoming_info_json(const ServerState & state) {
            << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"en\"]}]}]";
         need_comma = true;
     }
-    if (state.has_wake()) {
+    if (((role_mask & kWyoWake) != 0) && state.has_wake()) {
         if (need_comma) js << ",";
         js << "\"wake\":[{\"name\":\"llama-voice.cpp-wake\",\"description\":\"Native C++20 openWakeWord GGUF Engine\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
@@ -1043,13 +1089,17 @@ std::string build_wyoming_info_json(const ServerState & state) {
     return js.str();
 }
 
-void handle_wyoming_client(SocketHandle fd, ServerState & state) {
+void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_mask = kWyoAll) {
     const uint32_t rate  = 24000;
     const size_t chunk_b = 4096;
     const std::vector<uint8_t> gap_bytes(static_cast<size_t>(rate / 10) * 2, 0);
 
     bool                         audio_started = false;
-    std::string                  voice_name    = state.default_voice;
+    const std::string            port_def_voice =
+        ((role_mask & kWyoKale) != 0 && (role_mask & kWyoReverb) == 0 && state.has_kale() && !state.kale.voices().empty())
+            ? state.kale.voices()[0].name
+            : state.default_voice;
+    std::string                  voice_name    = port_def_voice;
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
@@ -1097,7 +1147,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state) {
 
     auto speak_clause = [&](const std::string & text) -> bool {
         if (!state.has_tts() || !has_speech_chars(text)) return true;
-        if (state.use_kale_for(voice_name)) {
+        const bool force_kale = ((role_mask & kWyoKale) != 0) && ((role_mask & kWyoReverb) == 0);
+        if (force_kale || state.use_kale_for(voice_name)) {
             llama_voice::KaleSynthOptions kopts;
             kopts.voice = voice_name.empty() ? "kenzie" : voice_name;
             auto kres = state.synthesize_kale_locked(text, kopts);
@@ -1120,7 +1171,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state) {
     WyomingEvent ev;
     while (!g_stop.load() && wyoming_read_event(fd, ev)) {
         if (ev.type == "describe") {
-            const std::string info = build_wyoming_info_json(state);
+            const std::string info = build_wyoming_info_json(state, role_mask);
             if (!wyoming_write_event(fd, "info", info)) break;
         } else if (ev.type == "transcribe") {
             release_asr_filter();
@@ -1282,7 +1333,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state) {
             std::string text, req_voice;
             (void) json_get_string(ev.data_json, "text", text);
             (void) json_get_string(ev.data_json, "name", req_voice);
-            voice_name    = req_voice.empty() ? state.default_voice : req_voice;
+            voice_name    = req_voice.empty() ? port_def_voice : req_voice;
             audio_started = false;
             const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, false);
             bool ok = true;
@@ -1301,7 +1352,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state) {
         } else if (ev.type == "synthesize-start") {
             std::string req_voice;
             (void) json_get_string(ev.data_json, "name", req_voice);
-            voice_name    = req_voice.empty() ? state.default_voice : req_voice;
+            voice_name    = req_voice.empty() ? port_def_voice : req_voice;
             audio_started = false;
             wyo_tts.on_start();
         } else if (ev.type == "synthesize-chunk" && wyo_tts.is_streaming()) {
@@ -1361,6 +1412,7 @@ void print_usage(const char * prog) {
         "  --http-port <port>         OpenAI HTTP port, 0 to disable (default: 18208)\n"
         "  --wyoming-host <ip>        Wyoming TCP bind host (default: 127.0.0.1)\n"
         "  --wyoming-port <port>      Wyoming TCP port, 0 to disable (default: 18207)\n"
+        "  --wyoming-bind <role=addr> Repeatable role-scoped Wyoming listener (role=all|tts|reverb|kale|stt|wake, addr=host:port)\n"
         "  --steps <int>              Default Reverb diffusion steps (default: 8)\n"
         "  --speed <float>            Default Reverb speed (default: 1.04)\n"
         "  --no-fx                    Disable StudioFxChain by default\n"
@@ -1412,6 +1464,8 @@ int main(int argc, char ** argv) {
     int         http_port    = 18208;
     std::string wyoming_host = "127.0.0.1";
     int         wyoming_port = 18207;
+    bool        wyoming_port_set = false;
+    std::vector<WyomingBindSpec> wyoming_binds;
 
     llama_voice::ReverbLoadOptions lopts;
     llama_voice::SynthesisOptions  def_sopts;
@@ -1447,7 +1501,15 @@ int main(int argc, char ** argv) {
         else if (a == "--http-host" && i + 1 < argc) http_host = argv[++i];
         else if (a == "--http-port" && i + 1 < argc) http_port = std::atoi(argv[++i]);
         else if (a == "--wyoming-host" && i + 1 < argc) wyoming_host = argv[++i];
-        else if (a == "--wyoming-port" && i + 1 < argc) wyoming_port = std::atoi(argv[++i]);
+        else if (a == "--wyoming-port" && i + 1 < argc) { wyoming_port = std::atoi(argv[++i]); wyoming_port_set = true; }
+        else if (a == "--wyoming-bind" && i + 1 < argc) {
+            WyomingBindSpec bs;
+            if (!parse_wyoming_bind(argv[++i], bs)) {
+                std::fprintf(stderr, "Invalid --wyoming-bind spec (expected role=host:port): %s\n", argv[i]);
+                return EXIT_FAILURE;
+            }
+            wyoming_binds.push_back(std::move(bs));
+        }
         else if (a == "--steps" && i + 1 < argc) def_sopts.sampler.steps = std::atoi(argv[++i]);
         else if (a == "--speed" && i + 1 < argc) def_sopts.sampler.speed = std::strtof(argv[++i], nullptr);
         else if (a == "--no-fx") def_sopts.studio_fx = false;
@@ -1676,16 +1738,32 @@ int main(int argc, char ** argv) {
         bname.c_str(), want_reverb ? 1 : 0, want_kale ? 1 : 0, want_stt ? 1 : 0, want_omni ? 1 : 0, want_wake ? 1 : 0,
         load_ms, warm_ms, total_voices, state.default_voice.c_str(), max_rss_mb());
 
-    SocketHandle http_fd    = (http_port > 0) ? create_listen_socket(http_host, http_port) : kInvalidSocket;
-    SocketHandle wyoming_fd = (wyoming_port > 0) ? create_listen_socket(wyoming_host, wyoming_port) : kInvalidSocket;
+    if (wyoming_binds.empty() && wyoming_port > 0) {
+        wyoming_binds.push_back({"all", wyoming_host, wyoming_port, kWyoAll});
+    } else if (!wyoming_binds.empty() && wyoming_port_set && wyoming_port > 0) {
+        wyoming_binds.push_back({"all", wyoming_host, wyoming_port, kWyoAll});
+    }
+
+    SocketHandle http_fd = (http_port > 0) ? create_listen_socket(http_host, http_port) : kInvalidSocket;
     if (http_port > 0 && http_fd == kInvalidSocket) {
         std::fprintf(stderr, "Failed to bind HTTP on %s:%d\n", http_host.c_str(), http_port);
         return EXIT_FAILURE;
     }
-    if (wyoming_port > 0 && wyoming_fd == kInvalidSocket) {
-        std::fprintf(stderr, "Failed to bind Wyoming on %s:%d\n", wyoming_host.c_str(), wyoming_port);
-        if (http_fd != kInvalidSocket) close_socket(http_fd);
-        return EXIT_FAILURE;
+
+    struct BoundWyoming {
+        WyomingBindSpec spec;
+        SocketHandle    fd = kInvalidSocket;
+    };
+    std::vector<BoundWyoming> wyo_socks;
+    for (const auto & bs : wyoming_binds) {
+        SocketHandle sfd = create_listen_socket(bs.host, bs.port);
+        if (sfd == kInvalidSocket) {
+            std::fprintf(stderr, "Failed to bind Wyoming (%s) on %s:%d\n", bs.role_name.c_str(), bs.host.c_str(), bs.port);
+            if (http_fd != kInvalidSocket) close_socket(http_fd);
+            for (const auto & bw : wyo_socks) close_socket(bw.fd);
+            return EXIT_FAILURE;
+        }
+        wyo_socks.push_back({bs, sfd});
     }
 
     std::vector<std::thread> listeners;
@@ -1700,13 +1778,16 @@ int main(int argc, char ** argv) {
             }
         });
     }
-    if (wyoming_fd != kInvalidSocket) {
-        std::fprintf(stderr, "  Wyoming TCP listening on tcp://%s:%d\n", wyoming_host.c_str(), wyoming_port);
-        listeners.emplace_back([&]() {
+    for (const auto & bw : wyo_socks) {
+        std::fprintf(stderr, "  Wyoming TCP [%s] listening on tcp://%s:%d\n",
+                     bw.spec.role_name.c_str(), bw.spec.host.c_str(), bw.spec.port);
+        const SocketHandle lfd = bw.fd;
+        const uint32_t rmask   = bw.spec.mask;
+        listeners.emplace_back([&state, lfd, rmask]() {
             while (!g_stop.load()) {
-                SocketHandle cfd = ::accept(wyoming_fd, nullptr, nullptr);
+                SocketHandle cfd = ::accept(lfd, nullptr, nullptr);
                 if (cfd != kInvalidSocket) {
-                    std::thread(handle_wyoming_client, cfd, std::ref(state)).detach();
+                    std::thread(handle_wyoming_client, cfd, std::ref(state), rmask).detach();
                 }
             }
         });
@@ -1724,7 +1805,7 @@ int main(int argc, char ** argv) {
         if (th.joinable()) th.join();
     }
     if (http_fd != kInvalidSocket) close_socket(http_fd);
-    if (wyoming_fd != kInvalidSocket) close_socket(wyoming_fd);
+    for (const auto & bw : wyo_socks) close_socket(bw.fd);
     std::fprintf(stderr, "llama-voice-server stopped cleanly.\n");
     return EXIT_SUCCESS;
 }
