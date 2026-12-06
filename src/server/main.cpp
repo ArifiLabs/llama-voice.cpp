@@ -11,6 +11,7 @@
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/websocket.hpp"
+#include "llama_voice/whisper_stt.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -286,6 +287,10 @@ struct ServerState {
     llama_voice::ReverbPipeline        pipeline;
     llama_voice::KaleTtsModel          kale;
     llama_voice::MoonshineSttModel                  stt;
+    llama_voice::WhisperSttModel                    whisper_stt;
+    bool                                            stt_is_whisper = false;
+    std::string                                     stt_lang       = "en";
+    bool                                            stt_translate  = false;
     llama_voice::OmniAudioEncoder                   omni;
     llama_voice::VoiceIsolatorModel                 voice_isolator;
     llama_voice::WakeWordEngine                     wake;
@@ -329,6 +334,7 @@ struct ServerState {
     void * shared_gpu_backend() const noexcept {
         if (pipeline.is_loaded()) return pipeline.acoustic_model().raw_backend();
         if (stt.is_loaded()) return stt.raw_backend();
+        if (whisper_stt.is_loaded()) return whisper_stt.raw_backend();
         return nullptr;
     }
 
@@ -413,14 +419,24 @@ struct ServerState {
             if (!kale.load(kale_path, kopts, err)) return false;
             reloaded = true;
         }
-        if (has_stt() && !stt.is_loaded()) {
-            llama_voice::MoonshineLoadOptions mopts;
-            mopts.use_vulkan     = load_opts.use_vulkan;
-            mopts.gpu_device     = load_opts.gpu_device;
-            mopts.cpu_threads    = load_opts.cpu_threads;
-            mopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
-            if (!stt.load(stt_path, mopts, err)) return false;
-            reloaded = true;
+        if (has_stt()) {
+            if (stt_is_whisper && !whisper_stt.is_loaded()) {
+                llama_voice::WhisperLoadOptions wopts;
+                wopts.use_vulkan     = load_opts.use_vulkan;
+                wopts.gpu_device     = load_opts.gpu_device;
+                wopts.cpu_threads    = load_opts.cpu_threads;
+                wopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
+                if (!whisper_stt.load(stt_path, wopts, err)) return false;
+                reloaded = true;
+            } else if (!stt_is_whisper && !stt.is_loaded()) {
+                llama_voice::MoonshineLoadOptions mopts;
+                mopts.use_vulkan     = load_opts.use_vulkan;
+                mopts.gpu_device     = load_opts.gpu_device;
+                mopts.cpu_threads    = load_opts.cpu_threads;
+                mopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
+                if (!stt.load(stt_path, mopts, err)) return false;
+                reloaded = true;
+            }
         }
         if (has_isolator() && !voice_isolator.is_loaded()) {
             llama_voice::VoiceIsolatorLoadOptions iopts;
@@ -485,12 +501,28 @@ struct ServerState {
         if (!ensure_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload STT after idle sleep: " + err);
         }
+        if (stt_is_whisper) {
+            llama_voice::WhisperTranscribeOptions wopts;
+            wopts.language  = stt_lang;
+            wopts.translate = stt_translate;
+            auto wr = whisper_stt.transcribe(audio, sample_rate, wopts);
+            last_activity_ms.store(now_ms());
+            llama_voice::MoonshineResult res;
+            res.text      = std::move(wr.text);
+            res.tokens    = std::move(wr.tokens);
+            res.audio_s   = wr.audio_s;
+            res.encode_ms = wr.mel_ms + wr.encode_ms;
+            res.decode_ms = wr.decode_ms;
+            res.total_ms  = wr.total_ms;
+            return res;
+        }
         auto res = stt.transcribe(audio, sample_rate);
         last_activity_ms.store(now_ms());
         return res;
     }
 
     bool stt_stream_acquire() {
+        if (stt_is_whisper) return false;
         bool expected = false;
         if (!stt_stream_busy.compare_exchange_strong(expected, true)) return false;
         std::lock_guard<std::mutex> lk(synth_mu);
@@ -574,12 +606,13 @@ struct ServerState {
         if (idle_ms < static_cast<int64_t>(idle_sleep_s) * 1000LL) return;
         std::lock_guard<std::mutex> lk(synth_mu);
         if (stt_stream_busy.load() || iso_stream_busy.load()) return;
-        if ((pipeline.is_loaded() || stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded()) &&
+        if ((pipeline.is_loaded() || stt.is_loaded() || whisper_stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded()) &&
             (now_ms() - last_activity_ms.load()) >= static_cast<int64_t>(idle_sleep_s) * 1000LL) {
             // Unload shared-backend borrowers BEFORE owners (pipeline / stt)
             voice_isolator.unload();
             omni.unload();
             stt.unload();
+            whisper_stt.unload();
             pipeline.unload();
             std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights (idle-sleep; CPU wake/kale/sidechat remain hot)\n", idle_sleep_s);
         }
@@ -2009,7 +2042,9 @@ void print_usage(const char * prog) {
         "[--kale <kale-nano.gguf>] [--stt <moonshine.gguf>] [--omni <mmproj-lfm3.gguf>] [--wake <openwakeword.gguf>] [options]\n"
         "Options:\n"
         "  --kale <kale-nano.gguf>    Enable Kale-TTS Nano CPU fast-path (10 built-in voices)\n"
-        "  --stt <moonshine.gguf>     Enable OpenAI /v1/audio/transcriptions + Wyoming ASR\n"
+        "  --stt <gguf>               Enable OpenAI /v1/audio/transcriptions + Wyoming ASR (Moonshine or Whisper GGUF)\n"
+        "  --stt-lang <code>          Default language ISO code for Whisper multilingual STT (default: en)\n"
+        "  --stt-translate            Translate speech to English when using multilingual Whisper STT\n"
         "  --omni <mmproj.gguf>       Enable LFM3-Omni /v1/audio/embeddings audio encoder\n"
         "  --wake <openwakeword.gguf> Enable native C++20 openWakeWord Wyoming wake-word server\n"
         "  --wake-threshold <float>   Raw wake-word probability threshold (default: 0.50)\n"
@@ -2068,6 +2103,8 @@ int main(int argc, char ** argv) {
     std::string dac_path;
     std::string kale_path;
     std::string stt_path;
+    std::string stt_lang      = "en";
+    bool        stt_translate = false;
     std::string omni_path;
     std::string wake_path;
     llama_voice::WakeWordConfig wake_cfg;
@@ -2103,7 +2140,9 @@ int main(int argc, char ** argv) {
         if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
-        else if (a == "--stt" && i + 1 < argc) stt_path = argv[++i];
+        else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
+        else if (a == "--stt-lang" && i + 1 < argc) stt_lang = argv[++i];
+        else if (a == "--stt-translate") stt_translate = true;
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
         else if (a == "--wake-threshold" && i + 1 < argc) wake_cfg.threshold = std::strtof(argv[++i], nullptr);
@@ -2180,7 +2219,10 @@ int main(int argc, char ** argv) {
     state.reverb_path    = reverb_path;
     state.dac_path       = dac_path;
     state.kale_path      = kale_path;
-    state.stt_path       = stt_path;
+    state.stt_path           = stt_path;
+    state.stt_is_whisper     = want_stt && llama_voice::WhisperSttModel::is_whisper_gguf(stt_path);
+    state.stt_lang           = stt_lang;
+    state.stt_translate      = stt_translate;
     state.omni_path          = omni_path;
     state.isolator_path      = audio_filter_model;
     state.audio_filter_blend = audio_filter_blend;
@@ -2205,14 +2247,26 @@ int main(int argc, char ** argv) {
         }
     }
     if (want_stt) {
-        llama_voice::MoonshineLoadOptions mopts;
-        mopts.use_vulkan     = lopts.use_vulkan;
-        mopts.gpu_device     = lopts.gpu_device;
-        mopts.cpu_threads    = lopts.cpu_threads;
-        mopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
-        if (!state.stt.load(stt_path, mopts, &err)) {
-            std::fprintf(stderr, "Failed to load STT model: %s\n", err.c_str());
-            return EXIT_FAILURE;
+        if (state.stt_is_whisper) {
+            llama_voice::WhisperLoadOptions wopts;
+            wopts.use_vulkan     = lopts.use_vulkan;
+            wopts.gpu_device     = lopts.gpu_device;
+            wopts.cpu_threads    = lopts.cpu_threads;
+            wopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
+            if (!state.whisper_stt.load(stt_path, wopts, &err)) {
+                std::fprintf(stderr, "Failed to load Whisper STT model: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+        } else {
+            llama_voice::MoonshineLoadOptions mopts;
+            mopts.use_vulkan     = lopts.use_vulkan;
+            mopts.gpu_device     = lopts.gpu_device;
+            mopts.cpu_threads    = lopts.cpu_threads;
+            mopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
+            if (!state.stt.load(stt_path, mopts, &err)) {
+                std::fprintf(stderr, "Failed to load STT model: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
         }
         if (!transcript_rules_path.empty()) {
             if (!state.transcript_rules.load_json(transcript_rules_path, &err)) {
@@ -2381,7 +2435,7 @@ int main(int argc, char ** argv) {
     const double load_ms = std::chrono::duration<double, std::milli>(t_warm0 - t_load0).count();
     const double warm_ms = std::chrono::duration<double, std::milli>(t_ready - t_warm0).count();
     const std::string bname = want_reverb ? state.pipeline.acoustic_model().backend_name()
-                                          : (want_stt ? state.stt.backend_name()
+                                          : (want_stt ? (state.stt_is_whisper ? state.whisper_stt.backend_name() : state.stt.backend_name())
                                                       : (want_omni ? state.omni.backend_name() : "CPU"));
     const size_t total_voices = state.voices.size() + (want_kale ? state.kale.voices().size() : 0);
     std::fprintf(stderr,

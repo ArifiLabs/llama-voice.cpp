@@ -8,6 +8,7 @@
 #include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/wav_io.hpp"
+#include "llama_voice/whisper_stt.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -26,7 +27,7 @@ void print_usage(const char * prog) {
         "  Reverb TTS: %s --reverb <reverb.gguf> --dac <higgs-dac.gguf> --voice <profile.json|.voice> --text <str|-> [options]\n"
         "  Clone:      %s --clone-encoder <higgs-enc.gguf> --clone-wav <ref.wav> [--clone-text <str> | --stt <moonshine.gguf>] --out <speaker.voice> [options]\n"
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
-        "  STT:        %s --stt <moonshine.gguf> --in <audio.wav> [options]\n"
+        "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [options]\n"
         "  Denoise:    %s --denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
@@ -39,7 +40,9 @@ void print_usage(const char * prog) {
         "  --save-voice <path>      Optional path to save cloned .voice during one-shot clone-and-speak\n"
         "  --lang <code>            Language code for voice cloning (default: en)\n"
         "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
-        "  --stt <moonshine.gguf>   Moonshine Streaming GGUF for speech-to-text\n"
+        "  --stt <gguf>             Moonshine Streaming or Whisper GGUF (auto-detected) for speech-to-text\n"
+        "  --whisper <whisper.gguf> Alias for --stt with OpenAI Whisper GGUF (99 languages)\n"
+        "  --translate              Translate speech to English (Whisper multilingual models)\n"
         "  --denoise <realtime.gguf> Native C++20/ggml Inworld Voice Isolator denoiser GGUF\n"
         "  --blend <float>          STFT phase-preserving blend strength for --denoise (default: 1.0)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
@@ -88,6 +91,7 @@ int main(int argc, char ** argv) {
     std::string clone_text;
     std::string save_voice_path;
     std::string lang = "en";
+    bool        stt_translate = false;
     std::string text;
     std::string out_path;
 
@@ -103,7 +107,8 @@ int main(int argc, char ** argv) {
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
-        else if (a == "--stt" && i + 1 < argc) stt_path = argv[++i];
+        else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
+        else if (a == "--translate") stt_translate = true;
         else if (a == "--denoise" && i + 1 < argc) denoise_path = argv[++i];
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
@@ -263,7 +268,7 @@ int main(int argc, char ** argv) {
         return EXIT_SUCCESS;
     }
 
-    // 1. STT mode (--stt + --in, unless used to auto-transcribe --clone-wav)
+    // 1. STT mode (--stt / --whisper + --in, auto-detects Whisper vs Moonshine)
     if (!stt_path.empty() && clone_enc_path.empty()) {
         if (in_wav_path.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
         std::vector<float> audio;
@@ -272,12 +277,40 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
             return EXIT_FAILURE;
         }
+        std::string err;
+        if (llama_voice::WhisperSttModel::is_whisper_gguf(stt_path)) {
+            llama_voice::WhisperSttModel whisper;
+            llama_voice::WhisperLoadOptions wopts;
+            wopts.use_vulkan  = lopts.use_vulkan;
+            wopts.gpu_device  = lopts.gpu_device;
+            wopts.cpu_threads = lopts.cpu_threads;
+            if (!whisper.load(stt_path, wopts, &err)) {
+                std::fprintf(stderr, "Error loading Whisper STT: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            llama_voice::WhisperTranscribeOptions topts;
+            topts.language  = lang;
+            topts.translate = stt_translate;
+            if (warmup) (void) whisper.transcribe(audio, sr, topts);
+            auto res = whisper.transcribe(audio, sr, topts);
+            const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
+            if (json_stats) {
+                std::printf("{\"engine\":\"whisper\",\"backend\":\"%s\",\"audio_s\":%.4f,\"mel_ms\":%.2f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"tokens\":%zu,\"peak_rss_mb\":%.1f,\"text\":\"%s\"}\n",
+                            whisper.backend_name().c_str(), res.audio_s, res.mel_ms, res.encode_ms, res.decode_ms, res.total_ms, rtf,
+                            res.tokens.size(), max_rss_mb(), res.text.c_str());
+            } else {
+                std::printf("%s\n", res.text.c_str());
+                std::fprintf(stderr, "[Whisper %s] audio=%.2fs | mel=%.1fms enc=%.1fms dec=%.1fms (%zu tok) | TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
+                             whisper.backend_name().c_str(), res.audio_s, res.mel_ms, res.encode_ms, res.decode_ms, res.tokens.size(),
+                             res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
+            }
+            return EXIT_SUCCESS;
+        }
         llama_voice::MoonshineSttModel stt;
         llama_voice::MoonshineLoadOptions mopts;
         mopts.use_vulkan  = lopts.use_vulkan;
         mopts.gpu_device  = lopts.gpu_device;
         mopts.cpu_threads = lopts.cpu_threads;
-        std::string err;
         if (!stt.load(stt_path, mopts, &err)) {
             std::fprintf(stderr, "Error loading STT: %s\n", err.c_str());
             return EXIT_FAILURE;
@@ -286,7 +319,7 @@ int main(int argc, char ** argv) {
         auto res = stt.transcribe(audio, sr);
         const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
         if (json_stats) {
-            std::printf("{\"backend\":\"%s\",\"audio_s\":%.4f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"tokens\":%zu,\"peak_rss_mb\":%.1f,\"text\":\"%s\"}\n",
+            std::printf("{\"engine\":\"moonshine\",\"backend\":\"%s\",\"audio_s\":%.4f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"tokens\":%zu,\"peak_rss_mb\":%.1f,\"text\":\"%s\"}\n",
                         stt.backend_name().c_str(), res.audio_s, res.encode_ms, res.decode_ms, res.total_ms, rtf,
                         res.tokens.size(), max_rss_mb(), res.text.c_str());
         } else {

@@ -1,0 +1,95 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace llama_voice {
+
+struct WhisperConfig {
+    uint32_t sample_rate     = 16000;
+    uint32_t n_mels          = 80;
+    uint32_t n_vocab         = 51865;
+    uint32_t n_audio_ctx     = 1500;
+    uint32_t n_audio_state   = 384;
+    uint32_t n_audio_head    = 6;
+    uint32_t n_audio_layer   = 4;
+    uint32_t n_audio_ffn     = 1536;
+    uint32_t n_text_ctx      = 448;
+    uint32_t n_text_state    = 384;
+    uint32_t n_text_head     = 6;
+    uint32_t n_text_layer    = 4;
+    uint32_t n_text_ffn      = 1536;
+    bool     is_multilingual = true;
+    int32_t  sot_id          = 50258;
+    int32_t  eot_id          = 50257;
+    int32_t  transcribe_id   = 50359;
+    int32_t  translate_id    = 50358;
+    int32_t  notimestamps_id = 50363;
+    int32_t  nospeech_id     = 50362;
+    int32_t  ts_begin_id     = 50364;
+    std::unordered_map<std::string, int32_t> lang_to_id;
+};
+
+struct WhisperLoadOptions {
+    bool   use_vulkan     = true;
+    int    gpu_device     = 0;
+    int    cpu_threads    = 8;
+    void * shared_backend = nullptr;
+};
+
+struct WhisperTranscribeOptions {
+    std::string language   = "en";  // ISO-639-1 code (99 languages for multilingual models)
+    bool        translate  = false; // Translate speech to English
+    int         max_tokens = 224;   // Max generated text tokens per 30s window
+};
+
+struct WhisperResult {
+    std::string          text;
+    std::vector<int32_t> tokens;
+    double               audio_s   = 0.0;
+    double               mel_ms    = 0.0;
+    double               encode_ms = 0.0;
+    double               decode_ms = 0.0;
+    double               total_ms  = 0.0;
+};
+
+// Pure C++20/ggml OpenAI Whisper STT engine (tiny / base / small / medium / large-v3 / large-v3-turbo,
+// 80 or 128 mels, 99 languages) running natively on shared Vulkan0 or CPU with zero Python.
+class WhisperSttModel {
+public:
+    WhisperSttModel();
+    ~WhisperSttModel();
+    WhisperSttModel(const WhisperSttModel &) = delete;
+    WhisperSttModel & operator=(const WhisperSttModel &) = delete;
+    WhisperSttModel(WhisperSttModel &&) noexcept;
+    WhisperSttModel & operator=(WhisperSttModel &&) noexcept;
+
+    // Fast GGUF metadata check: returns true if file has general.architecture == "whisper".
+    static bool is_whisper_gguf(const std::string & gguf_path);
+
+    bool load(const std::string & gguf_path, WhisperLoadOptions opts = {}, std::string * err = nullptr);
+    void unload();
+    bool is_loaded() const noexcept;
+
+    const WhisperConfig & config() const noexcept;
+    const std::string &   backend_name() const noexcept;
+    void *                raw_backend() const noexcept;
+
+    // Transcribe mono float32 audio (automatically resampled to 16 kHz; handles >30s via 30s windows).
+    WhisperResult transcribe(
+        std::span<const float> audio,
+        uint32_t               sample_rate = 16000,
+        WhisperTranscribeOptions opts      = {});
+
+    std::string decode_tokens(std::span<const int32_t> tokens) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace llama_voice
