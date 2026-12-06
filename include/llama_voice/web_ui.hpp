@@ -1,0 +1,782 @@
+#pragma once
+
+#include <string>
+
+namespace llama_voice {
+
+// Zero-dependency single-file Web Voice Console embedded into llama-voice-server (GET /).
+// Split into <14 KB string chunks to remain strictly compliant with MSVC C2026 limits.
+inline const std::string & embedded_web_ui_html() {
+    static const std::string html = []() {
+        std::string s;
+        s.reserve(32000);
+        s += R"LVUI(<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>llama-voice.cpp — Local Voice Console</title>
+<style>
+:root{--bg:#07070a;--card:#111218;--card2:#171822;--bdr:#242636;--txt:#eceef4;--mut:#8f95ab;--acc:#ff7a00;--acc2:#ff9a3c;--ok:#7cd97c;--warn:#f5b942;--err:#f26464;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;--sans:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font-family:var(--sans);font-size:14px;line-height:1.45;min-height:100vh}
+header{position:sticky;top:0;z-index:10;background:rgba(7,7,10,.9);backdrop-filter:blur(10px);border-bottom:1px solid var(--bdr);padding:12px 20px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:16px;letter-spacing:-.02em}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
+.dot.sleep{background:var(--warn);box-shadow:0 0 10px var(--warn)}
+.brand span.ver{font-family:var(--mono);font-size:11px;color:var(--acc);background:rgba(255,122,0,.12);border:1px solid rgba(255,122,0,.35);padding:2px 7px;border-radius:99px}
+.pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.pill{font-family:var(--mono);font-size:11px;color:var(--mut);background:var(--card);border:1px solid var(--bdr);padding:4px 9px;border-radius:99px}
+.pill b{color:var(--txt);font-weight:600}
+.pill.ok{border-color:rgba(124,217,124,.35);color:var(--ok)}
+.pill.acc{border-color:rgba(255,122,0,.4);color:var(--acc2)}
+main{max-width:1180px;margin:0 auto;padding:18px 20px 48px}
+nav.tabs{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:18px;border-bottom:1px solid var(--bdr);padding-bottom:12px}
+.tab{background:var(--card);color:var(--mut);border:1px solid var(--bdr);padding:9px 15px;border-radius:10px;cursor:pointer;font-weight:600;font-size:13px;transition:.15s}
+.tab:hover{color:var(--txt);border-color:#3a3d54}
+.tab.active{background:rgba(255,122,0,.14);color:var(--acc2);border-color:var(--acc)}
+section.pane{display:none}
+section.pane.active{display:block}
+.grid2{display:grid;grid-template-columns:1.35fr 1fr;gap:16px}
+@media(max-width:860px){.grid2{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--bdr);border-radius:14px;padding:18px}
+.card h2{margin:0 0 6px;font-size:16px;letter-spacing:-.01em}
+.sub{color:var(--mut);font-size:12.5px;margin:0 0 14px}
+label{display:block;font-size:12px;color:var(--mut);margin:10px 0 4px}
+input[type=text],input[type=number],select,textarea{width:100%;background:var(--bg);color:var(--txt);border:1px solid var(--bdr);border-radius:9px;padding:9px 11px;font-family:inherit;font-size:13.5px;outline:none}
+input:focus,select:focus,textarea:focus{border-color:var(--acc)}
+textarea{min-height:92px;resize:vertical}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.row>*{flex:1}
+.row>.fit{flex:0 0 auto}
+button.btn{background:var(--acc);color:#09090b;border:none;padding:9px 16px;border-radius:9px;font-weight:700;font-size:13px;cursor:pointer;transition:.15s}
+button.btn:hover{background:var(--acc2)}
+button.btn:disabled{opacity:.45;cursor:not-allowed}
+button.sec{background:var(--card2);color:var(--txt);border:1px solid var(--bdr);padding:8px 13px;border-radius:9px;font-weight:600;font-size:12.5px;cursor:pointer}
+button.sec:hover{border-color:#444862}
+button.danger{background:rgba(242,100,100,.14);color:var(--err);border:1px solid rgba(242,100,100,.35);padding:6px 10px;border-radius:8px;font-size:12px;font-weight:600;cursor:pointer}
+.steps{display:flex;gap:6px;margin:14px 0}
+.st{flex:1;height:6px;border-radius:99px;background:var(--bdr);transition:.25s}
+.st.done{background:var(--ok)}
+.st.cur{background:var(--acc)}
+.prompt-box{background:var(--bg);border:1px solid var(--bdr);border-radius:12px;padding:16px;margin:12px 0;text-align:center}
+.prompt-meta{font-family:var(--mono);font-size:11px;color:var(--acc2);text-transform:uppercase;letter-spacing:.05em}
+.prompt-style{font-size:12px;color:var(--mut);margin:4px 0 10px}
+.prompt-text{font-size:19px;font-weight:600;color:#fff;line-height:1.35;margin:6px 0}
+.mic-wrap{display:flex;flex-direction:column;align-items:center;gap:10px;margin:16px 0}
+.mic-ring{width:96px;height:96px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle,rgba(255,122,0,.18),transparent 70%);border:2px solid var(--bdr);transition:.12s}
+.mic-ring.rec{border-color:var(--acc);box-shadow:0 0 28px rgba(255,122,0,.45)}
+.mic-btn{width:68px;height:68px;border-radius:50%;border:none;background:var(--acc);color:#09090b;font-weight:800;font-size:12px;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.mic-btn.rec{background:var(--err);color:#fff}
+.meter{width:100%;max-width:340px;height:8px;border-radius:99px;background:var(--bg);border:1px solid var(--bdr);overflow:hidden}
+.meter-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--ok),var(--acc),var(--err));transition:width .06s}
+.fb{border-radius:10px;padding:11px 13px;font-size:12.5px;margin-top:10px;border:1px solid var(--bdr);background:var(--card2);display:none}
+.fb.show{display:block}
+.fb.ok{border-color:rgba(124,217,124,.45);background:rgba(124,217,124,.09);color:#d7f7d7}
+.fb.warn{border-color:rgba(245,185,66,.45);background:rgba(245,185,66,.09);color:#fce3aa}
+.fb.err{border-color:rgba(242,100,100,.45);background:rgba(242,100,100,.09);color:#ffd2d2}
+.spk-list{display:flex;flex-direction:column;gap:10px;margin-top:10px}
+.spk-item{background:var(--bg);border:1px solid var(--bdr);border-radius:11px;padding:12px;display:flex;align-items:center;justify-content:space-between;gap:10px}
+.spk-name{font-weight:700;font-size:14px}
+.spk-meta{font-family:var(--mono);font-size:11.5px;color:var(--mut)}
+.chat-log{background:var(--bg);border:1px solid var(--bdr);border-radius:12px;padding:14px;height:330px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;margin-bottom:12px}
+.msg{max-width:84%;padding:10px 13px;border-radius:12px;font-size:13.5px}
+.msg.user{align-self:flex-end;background:rgba(255,122,0,.15);border:1px solid rgba(255,122,0,.35)}
+.msg.asst{align-self:flex-start;background:var(--card2);border:1px solid var(--bdr)}
+.msg.sys{align-self:center;font-family:var(--mono);font-size:11px;color:var(--mut);background:transparent;padding:2px 6px}
+.badge{display:inline-block;font-family:var(--mono);font-size:10.5px;padding:2px 7px;border-radius:99px;background:rgba(124,217,124,.15);color:var(--ok);border:1px solid rgba(124,217,124,.35);margin-right:6px}
+.mono-out{background:var(--bg);border:1px solid var(--bdr);border-radius:10px;padding:12px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;min-height:120px;max-height:360px;overflow:auto}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.chip{background:var(--bg);color:var(--mut);border:1px solid var(--bdr);border-radius:99px;padding:4px 10px;font-size:11.5px;cursor:pointer}
+.chip.on{color:var(--acc2);border-color:var(--acc);background:rgba(255,122,0,.12)}
+audio{width:100%;margin-top:10px}
+.note{font-size:11.5px;color:var(--mut);margin-top:10px}
+</style>
+</head>
+)LVUI";
+
+        s += R"LVUI(<body>
+<header>
+  <div class="brand">
+    <div id="hDot" class="dot"></div>
+    <span>llama-voice.cpp</span>
+    <span class="ver">v0.4.0</span>
+  </div>
+  <div class="pills" id="healthPills">
+    <span class="pill">Connecting...</span>
+  </div>
+</header>
+
+<main>
+  <nav class="tabs">
+    <button class="tab active" data-tab="enroll">Voice ID Training</button>
+    <button class="tab" data-tab="live">Live Voice Chat</button>
+    <button class="tab" data-tab="tts">TTS Studio</button>
+    <button class="tab" data-tab="stt">Transcribe &amp; Diarize</button>
+  </nav>
+
+  <!-- TAB 1: GUIDED VOICE ENROLLMENT WIZARD -->
+  <section id="tab-enroll" class="pane active">
+    <div class="grid2">
+      <div class="card">
+        <h2>Guided Voice ID Enrollment</h2>
+        <p class="sub">Train a personal voiceprint in 5 short guided prompts (~20 seconds) with Silero VAD quality gating, outlier rejection, and a live verification test.</p>
+
+        <div class="row">
+          <div>
+            <label for="enrollName">Person's Name</label>
+            <input id="enrollName" type="text" placeholder="e.g. Angelo, Sarah, Guest">
+          </div>
+          <div class="fit" style="padding-top:24px">
+            <button class="sec" id="btnResetWizard">Restart Wizard</button>
+          </div>
+        </div>
+
+        <div class="steps" id="stepBars">
+          <div class="st cur"></div><div class="st"></div><div class="st"></div>
+          <div class="st"></div><div class="st"></div><div class="st"></div>
+        </div>
+
+        <div class="prompt-box">
+          <div class="prompt-meta" id="pMeta">STEP 1 OF 5</div>
+          <div class="prompt-style" id="pStyle">Loading guided voice prompts...</div>
+          <div class="prompt-text" id="pText">Enter a name above and press Record to speak the prompt.</div>
+        </div>
+
+        <div class="mic-wrap">
+          <div class="mic-ring" id="enrollRing">
+            <button class="mic-btn" id="btnEnrollRec">REC</button>
+          </div>
+          <div class="meter"><div class="meter-fill" id="enrollMeter"></div></div>
+          <div class="row" style="justify-content:center;width:100%">
+            <span id="enrollTimer" class="pill">Ready — click REC, speak, click STOP</span>
+            <label class="sec fit" style="margin:0;cursor:pointer">
+              Upload WAV
+              <input id="enrollFile" type="file" accept="audio/*" style="display:none">
+            </label>
+          </div>
+        </div>
+
+        <div id="enrollFeedback" class="fb"></div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">Enrolled People</h2>
+          <button class="sec fit" id="btnQuickVerify">Quick Voice Test</button>
+        </div>
+        <p class="sub">Automatically recognized during Live Voice Chat, HTTP transcription, and Home Assistant Wyoming ASR.</p>
+        <div id="spkList" class="spk-list"><div class="note">Loading profiles...</div></div>
+        <div id="verifyBox" class="fb"></div>
+        <p class="note">Privacy: zero raw audio is saved to disk. Only compact ~5 KB Wespeaker mathematical voiceprint embeddings are stored when <code>--speaker-dir</code> is configured.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: LIVE REALTIME VOICE CHAT -->
+  <section id="tab-live" class="pane">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">Full-Duplex Voice Chat (<code>/v1/realtime</code>)</h2>
+          <p class="sub" style="margin:2px 0 0">Native neural Silero VAD v5 barge-in + speaker identification + streaming TTS playback.</p>
+        </div>
+        <div class="row fit">
+          <button class="btn fit" id="btnWsToggle">Connect &amp; Start Mic</button>
+          <button class="sec fit" id="btnWsCancel" disabled>Barge-In / Stop Audio</button>
+        </div>
+      </div>
+
+      <div class="row" style="margin-bottom:12px">
+        <div>
+          <label>Assistant Voice</label>
+          <select id="liveVoice"></select>
+        </div>
+        <div>
+          <label>Silence Commit (ms)</label>
+          <input id="liveSilence" type="number" value="650" min="250" max="2500" step="50">
+        </div>
+        <div>
+          <label>VAD Sensitivity (0.1–0.9)</label>
+          <input id="liveThresh" type="number" value="0.45" min="0.1" max="0.9" step="0.05">
+        </div>
+      </div>
+
+      <div id="chatLog" class="chat-log">
+        <div class="msg sys">Click "Connect &amp; Start Mic" to open a live full-duplex session, or type a message below.</div>
+      </div>
+
+      <div class="row">
+        <input id="liveText" type="text" placeholder="Type a prompt to speak/chat over WebSocket...">
+        <button class="btn fit" id="btnLiveSend">Send</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: TTS STUDIO -->
+  <section id="tab-tts" class="pane">
+    <div class="card">
+      <h2>TTS Voice Studio</h2>
+      <p class="sub">Test Reverb-TTS, Kokoro-82M (54 voices across 9 languages), and Kale-Nano directly on your local GPU/CPU.</p>
+
+      <div class="chips" id="engChips">
+        <span class="chip on" data-eng="all">All Engines</span>
+        <span class="chip" data-eng="reverb-tts">Reverb-TTS</span>
+        <span class="chip" data-eng="kokoro-82m">Kokoro-82M</span>
+        <span class="chip" data-eng="kale-nano">Kale-Nano</span>
+      </div>
+
+      <div class="row">
+        <div>
+          <label>Voice</label>
+          <select id="ttsVoice"></select>
+        </div>
+        <div>
+          <label>Format</label>
+          <select id="ttsFmt">
+            <option value="wav">WAV (PCM16)</option>
+            <option value="flac">FLAC (Lossless)</option>
+            <option value="opus">Opus (Ogg)</option>
+          </select>
+        </div>
+        <div>
+          <label>Speed (<span id="ttsSpeedVal">1.00</span>x)</label>
+          <input id="ttsSpeed" type="range" min="0.7" max="1.4" step="0.05" value="1.0" style="width:100%">
+        </div>
+      </div>
+
+      <label>Text to Synthesize</label>
+      <textarea id="ttsText">Welcome to llama-voice.cpp. Everything you hear is running locally on your own GPU with zero Python dependencies.</textarea>
+      <div class="chips">
+        <span class="chip" data-preset="en">EN Sample</span>
+        <span class="chip" data-preset="fr">FR (ff_siwis)</span>
+        <span class="chip" data-preset="es">ES (ef_dora)</span>
+        <span class="chip" data-preset="it">IT (if_sara)</span>
+        <span class="chip" data-preset="pt">PT-BR (pf_dora)</span>
+      </div>
+
+      <div class="row" style="margin-top:12px">
+        <button class="btn fit" id="btnSynth">Synthesize Speech</button>
+        <span id="ttsStats" class="pill">Idle</span>
+      </div>
+      <audio id="ttsAudio" controls></audio>
+    </div>
+  </section>
+
+  <!-- TAB 4: TRANSCRIBE & DIARIZE -->
+  <section id="tab-stt" class="pane">
+    <div class="card">
+      <h2>Transcribe &amp; Speaker Diarize</h2>
+      <p class="sub">Upload WAV/FLAC/MP3/Opus or record from your mic for Whisper / Moonshine STT with optional multi-speaker diarization.</p>
+
+      <div class="row">
+        <div>
+          <label>Audio File</label>
+          <input id="sttFile" type="file" accept="audio/*">
+        </div>
+        <div>
+          <label>Output Format</label>
+          <select id="sttFmt">
+            <option value="json">JSON (+ Speaker ID)</option>
+            <option value="verbose_json">Verbose JSON (Timestamps)</option>
+            <option value="srt">SRT Subtitles</option>
+            <option value="vtt">WebVTT Subtitles</option>
+            <option value="text">Plain Text</option>
+          </select>
+        </div>
+        <div>
+          <label>Language (Whisper)</label>
+          <input id="sttLang" type="text" value="en" placeholder="en, fr, es...">
+        </div>
+      </div>
+
+      <div class="row" style="margin:12px 0">
+        <label class="fit" style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer">
+          <input id="sttDiar" type="checkbox"> Enable Multi-Speaker Diarization
+        </label>
+        <button class="btn fit" id="btnSttRun">Transcribe File</button>
+        <button class="sec fit" id="btnSttRec">Record Mic &amp; Transcribe</button>
+        <span id="sttStats" class="pill">Ready</span>
+      </div>
+
+      <div id="sttOut" class="mono-out">Transcription output will appear here...</div>
+    </div>
+  </section>
+</main>
+)LVUI";
+
+        s += R"LVUI(<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  let healthData = null, speakerData = null, engFilter = 'all';
+  let enrollStep = 0; // 0..4 = guided prompts, 5 = live test
+
+  // Tabs
+  document.querySelectorAll('.tab').forEach(btn => btn.onclick = () => {
+    document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    $('tab-' + btn.dataset.tab).classList.add('active');
+  });
+
+  // Encode mono Float32Array @ srcRate -> 16 kHz PCM16 WAV Blob
+  function encodeWav16k(chunks, srcRate) {
+    let total = 0;
+    for (const c of chunks) total += c.length;
+    const merged = new Float32Array(total);
+    let off = 0;
+    for (const c of chunks) { merged.set(c, off); off += c.length; }
+    const dstLen = Math.max(1, Math.round(total * 16000 / srcRate));
+    const pcm = new Int16Array(dstLen);
+    for (let i = 0; i < dstLen; i++) {
+      const p = i * srcRate / 16000;
+      const i0 = Math.min(total - 1, Math.floor(p));
+      const i1 = Math.min(total - 1, i0 + 1);
+      const fr = p - i0;
+      const v = Math.max(-1, Math.min(1, merged[i0] * (1 - fr) + merged[i1] * fr));
+      pcm[i] = v < 0 ? v * 32768 : v * 32767;
+    }
+    const buf = new ArrayBuffer(44 + pcm.byteLength);
+    const dv = new DataView(buf);
+    const wStr = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+    wStr(0, 'RIFF'); dv.setUint32(4, 36 + pcm.byteLength, true); wStr(8, 'WAVE');
+    wStr(12, 'fmt '); dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+    dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+    wStr(36, 'data'); dv.setUint32(40, pcm.byteLength, true);
+    new Int16Array(buf, 44).set(pcm);
+    return new Blob([buf], { type: 'audio/wav' });
+  }
+
+  // Reusable mic recorder returning a 16 kHz WAV Blob
+  function createMicRecorder(onLevel) {
+    let ctx, stream, src, proc, chunks = [], t0 = 0;
+    return {
+      active: false,
+      async start() {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+        ctx = new (window.AudioContext || window.webkitAudioContext)();
+        src = ctx.createMediaStreamSource(stream);
+        proc = ctx.createScriptProcessor(2048, 1, 1);
+        chunks = [];
+        t0 = performance.now();
+        proc.onaudioprocess = e => {
+          const d = e.inputBuffer.getChannelData(0);
+          chunks.push(new Float32Array(d));
+          let s = 0;
+          for (let i = 0; i < d.length; i++) s += d[i] * d[i];
+          const rms = Math.sqrt(s / d.length);
+          if (onLevel) onLevel(Math.min(1, rms * 5.5), (performance.now() - t0) / 1000);
+        };
+        src.connect(proc); proc.connect(ctx.destination);
+        this.active = true;
+      },
+      async stop() {
+        this.active = false;
+        const sr = ctx ? ctx.sampleRate : 16000;
+        if (proc) proc.disconnect();
+        if (src) src.disconnect();
+        if (stream) stream.getTracks().forEach(t => t.stop());
+        if (ctx) await ctx.close();
+        return encodeWav16k(chunks, sr);
+      }
+    };
+  }
+
+  // Health & voice list polling
+  async function refreshHealth() {
+    try {
+      const h = await (await fetch('/health')).json();
+      healthData = h;
+      $('hDot').className = 'dot' + (h.gpu_sleeping ? ' sleep' : '');
+      const engs = (h.loaded_engines || []).join(', ') || 'sleeping';
+      $('healthPills').innerHTML = [
+        `<span class="pill acc"><b>${h.backend}</b>${h.gpu_sleeping ? ' (sleeping)' : ''}</span>`,
+        h.vad_enabled ? `<span class="pill ok">Silero VAD v5</span>` : `<span class="pill">RMS VAD</span>`,
+        `<span class="pill">Voices <b>${(h.voices || []).length}</b></span>`,
+        `<span class="pill">People <b>${(h.enrolled_speakers || []).length}</b></span>`,
+        `<span class="pill">RSS <b>${Math.round(h.peak_rss_mb || 0)} MB</b></span>`,
+        `<span class="pill">Hot: <b>${engs}</b></span>`
+      ].join('');
+      populateVoices(h.voices || [], h.default_voice);
+    } catch (e) {
+      $('healthPills').innerHTML = `<span class="pill">Offline</span>`;
+    }
+  }
+
+  function populateVoices(voices, defVoice) {
+    const selT = $('ttsVoice'), selL = $('liveVoice');
+    const prevT = selT.value, prevL = selL.value;
+    const filtered = voices.filter(v => engFilter === 'all' || v.engine === engFilter);
+    const makeOpts = list => list.map(v => `<option value="${v.name}">${v.name} — ${v.engine}${v.language ? ' (' + v.language + ')' : ''}</option>`).join('');
+    selT.innerHTML = makeOpts(filtered);
+    if (prevT && filtered.some(v => v.name === prevT)) selT.value = prevT;
+    else if (defVoice && filtered.some(v => v.name === defVoice)) selT.value = defVoice;
+    if (!selL.options.length || selL.options.length !== voices.length) {
+      selL.innerHTML = makeOpts(voices);
+      if (prevL && voices.some(v => v.name === prevL)) selL.value = prevL;
+      else if (defVoice) selL.value = defVoice;
+    }
+  }
+
+  // Guided Enrollment UI
+  function renderWizard() {
+    const prompts = (speakerData && speakerData.prompts) || [];
+    const bars = $('stepBars').children;
+    for (let i = 0; i < bars.length; i++) {
+      bars[i].className = 'st' + (i < enrollStep ? ' done' : (i === enrollStep ? ' cur' : ''));
+    }
+    if (enrollStep < prompts.length) {
+      const p = prompts[enrollStep];
+      $('pMeta').textContent = `STEP ${p.step} OF ${prompts.length} — ${p.title}`;
+      $('pStyle').textContent = p.style;
+      $('pText').textContent = `"${p.text}"`;
+    } else {
+      $('pMeta').textContent = `STEP 6 — LIVE VERIFICATION TEST`;
+      $('pStyle').textContent = `Speak any natural sentence to confirm the system recognizes your voice!`;
+      $('pText').textContent = `"Hey, check my schedule for tomorrow and turn on the studio lights."`;
+    }
+  }
+
+  async function refreshSpeakers() {
+    try {
+      speakerData = await (await fetch('/v1/audio/speakers')).json();
+      renderWizard();
+      const list = speakerData.speakers || [];
+      if (!speakerData.speaker_id_enabled) {
+        $('spkList').innerHTML = `<div class="fb show warn">Speaker ID is not enabled on this server. Launch with <code>--speaker-id models/wespeaker-resnet34-f16.gguf</code>.</div>`;
+        return;
+      }
+      if (!list.length) {
+        $('spkList').innerHTML = `<div class="note">No voices enrolled yet. Complete the 5 guided prompts on the left to add your first person!</div>`;
+        return;
+      }
+      $('spkList').innerHTML = list.map(s => `
+        <div class="spk-item">
+          <div>
+            <div class="spk-name">${s.name}</div>
+            <div class="spk-meta">${s.samples} takes · consistency ${Math.round((s.mean_consistency || 1) * 100)}% · thresh ${(s.threshold || 0.42).toFixed(2)}</div>
+          </div>
+          <div class="row fit">
+            <button class="sec fit" onclick="window._addSamples('${s.name.replace(/'/g, "\\'")}')">+ Train</button>
+            <button class="danger fit" onclick="window._delSpeaker('${s.name.replace(/'/g, "\\'")}')">Remove</button>
+          </div>
+        </div>
+      `).join('');
+    } catch (e) {}
+  }
+
+  window._addSamples = name => {
+    $('enrollName').value = name;
+    enrollStep = 0;
+    renderWizard();
+    showFb($('enrollFeedback'), 'ok', `Adding extra calibration samples to ${name} (keeping existing voiceprint).`);
+  };
+  window._delSpeaker = async name => {
+    await fetch('/v1/audio/speakers?name=' + encodeURIComponent(name), { method: 'DELETE' });
+    refreshSpeakers(); refreshHealth();
+  };
+
+  function showFb(el, cls, html) {
+    el.className = 'fb show ' + cls;
+    el.innerHTML = html;
+  }
+
+  async function submitEnrollBlob(blob, forceVerify) {
+    const isTest = forceVerify || enrollStep >= 5;
+    if (isTest) {
+      const r = await (await fetch('/v1/audio/speakers/verify', { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: blob })).json();
+      const target = forceVerify ? $('verifyBox') : $('enrollFeedback');
+      if (r.matched) {
+        const runner = r.runner_up ? ` · runner-up ${r.runner_up} (${Math.round(r.runner_up_score * 100)}%)` : '';
+        showFb(target, 'ok', `<b>Recognized: ${r.speaker}</b> — confidence <b>${Math.round(r.score * 100)}%</b> · margin +${Math.round(r.margin * 100)}%${runner} (${r.infer_ms.toFixed(1)} ms)`);
+      } else {
+        showFb(target, 'warn', `<b>Not recognized</b> — ${r.tip || 'Below confidence threshold'} (best ${Math.round((r.score || 0) * 100)}%)`);
+      }
+      return;
+    }
+    const name = $('enrollName').value.trim();
+    if (!name) {
+      showFb($('enrollFeedback'), 'warn', 'Please enter the person\'s name above before recording.');
+      return;
+    }
+    const reset = (enrollStep === 0 && !(speakerData.speakers || []).some(s => s.name === name)) ? '1' : '0';
+    const r = await (await fetch(`/v1/audio/speakers/enroll-step?name=${encodeURIComponent(name)}&reset=${reset}`, {
+      method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: blob
+    })).json();
+    if (r.accepted) {
+      showFb($('enrollFeedback'), 'ok', `<b>Captured ${r.samples_collected}/5 ✓</b> · speech ${r.speech_s.toFixed(2)}s · ${r.rms_dbfs.toFixed(1)} dBFS · consistency ${Math.round(r.consistency * 100)}% (${r.infer_ms.toFixed(1)} ms)<br>${r.tip}`);
+      enrollStep = Math.min(5, enrollStep + 1);
+      renderWizard();
+      refreshSpeakers(); refreshHealth();
+    } else {
+      showFb($('enrollFeedback'), 'warn', `<b>Retake needed</b> · speech ${(r.speech_s || 0).toFixed(2)}s · ${(r.rms_dbfs || -96).toFixed(1)} dBFS<br>${r.tip || (r.error && r.error.message) || 'Please try again.'}`);
+    }
+  }
+
+  let quickVerifyMode = false;
+  const enrollMic = createMicRecorder((lvl, sec) => {
+    $('enrollMeter').style.width = Math.round(lvl * 100) + '%';
+    $('enrollTimer').textContent = `Recording ${sec.toFixed(1)}s — click STOP when done`;
+  });
+
+  async function toggleEnrollRec(verifyMode) {
+    if (!enrollMic.active) {
+      if (!verifyMode && enrollStep < 5 && !$('enrollName').value.trim()) {
+        showFb($('enrollFeedback'), 'warn', 'Enter a name first, then press REC.');
+        return;
+      }
+      quickVerifyMode = !!verifyMode;
+      try {
+        await enrollMic.start();
+        $('enrollRing').classList.add('rec');
+        $('btnEnrollRec').classList.add('rec');
+        $('btnEnrollRec').textContent = 'STOP';
+      } catch (e) {
+        showFb($('enrollFeedback'), 'err', 'Microphone access blocked by browser (use http://127.0.0.1 or Upload WAV button): ' + e.message);
+      }
+    } else {
+      $('enrollRing').classList.remove('rec');
+      $('btnEnrollRec').classList.remove('rec');
+      $('btnEnrollRec').textContent = 'REC';
+      $('enrollMeter').style.width = '0%';
+      $('enrollTimer').textContent = 'Analyzing voiceprint...';
+      const wav = await enrollMic.stop();
+      await submitEnrollBlob(wav, quickVerifyMode);
+      $('enrollTimer').textContent = 'Ready — click REC, speak, click STOP';
+    }
+  }
+
+  $('btnEnrollRec').onclick = () => toggleEnrollRec(false);
+  $('btnQuickVerify').onclick = () => {
+    if (!enrollMic.active) showFb($('verifyBox'), 'ok', 'Speak now, then click STOP on the big red button to verify!');
+    toggleEnrollRec(true);
+  };
+  $('btnResetWizard').onclick = () => { enrollStep = 0; renderWizard(); $('enrollFeedback').className = 'fb'; };
+  $('enrollFile').onchange = async e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    await submitEnrollBlob(f, false);
+    e.target.value = '';
+  };
+
+  // TAB 2: LIVE REALTIME VOICE CHAT (/v1/realtime WS)
+  let ws = null, liveCtx = null, liveStream = null, liveProc = null, playCtx = null, playNext = 0;
+  let activeSources = [], curAsstEl = null;
+
+  function addChat(cls, html) {
+    const d = document.createElement('div');
+    d.className = 'msg ' + cls;
+    d.innerHTML = html;
+    $('chatLog').appendChild(d);
+    $('chatLog').scrollTop = $('chatLog').scrollHeight;
+    return d;
+  }
+
+  function stopPlayback() {
+    activeSources.forEach(s => { try { s.stop(); } catch (e) {} });
+    activeSources = [];
+    if (playCtx) playNext = playCtx.currentTime;
+  }
+
+  function queuePcm24kBase64(b64) {
+    if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const s16 = new Int16Array(bytes.buffer);
+    const ab = playCtx.createBuffer(1, s16.length, 24000);
+    const ch = ab.getChannelData(0);
+    for (let i = 0; i < s16.length; i++) ch[i] = s16[i] / 32768;
+    const src = playCtx.createBufferSource();
+    src.buffer = ab;
+    src.connect(playCtx.destination);
+    const startAt = Math.max(playCtx.currentTime + 0.015, playNext);
+    src.start(startAt);
+    playNext = startAt + ab.duration;
+    activeSources.push(src);
+    src.onended = () => { activeSources = activeSources.filter(x => x !== src); };
+  }
+
+  async function stopLive() {
+    if (liveProc) { liveProc.disconnect(); liveProc = null; }
+    if (liveStream) { liveStream.getTracks().forEach(t => t.stop()); liveStream = null; }
+    if (liveCtx) { await liveCtx.close(); liveCtx = null; }
+    if (ws) { ws.close(); ws = null; }
+    stopPlayback();
+    $('btnWsToggle').textContent = 'Connect & Start Mic';
+    $('btnWsCancel').disabled = true;
+  }
+
+  $('btnWsToggle').onclick = async () => {
+    if (ws) { await stopLive(); addChat('sys', 'Disconnected.'); return; }
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/v1/realtime`);
+    $('btnWsToggle').textContent = 'Disconnect';
+    $('btnWsCancel').disabled = false;
+    ws.onopen = async () => {
+      ws.send(JSON.stringify({
+        type: 'session.update',
+        voice: $('liveVoice').value,
+        input_sample_rate: 16000,
+        turn_detection: {
+          type: 'server_vad',
+          threshold: parseFloat($('liveThresh').value) || 0.45,
+          silence_duration_ms: parseInt($('liveSilence').value, 10) || 650,
+          create_response: true
+        }
+      }));
+      addChat('sys', 'Connected to /v1/realtime with server VAD & barge-in.');
+      try {
+        liveStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+        liveCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = liveCtx.createMediaStreamSource(liveStream);
+        liveProc = liveCtx.createScriptProcessor(2048, 1, 1);
+        liveProc.onaudioprocess = e => {
+          if (!ws || ws.readyState !== 1) return;
+          const inp = e.inputBuffer.getChannelData(0);
+          const sr = liveCtx.sampleRate;
+          const outLen = Math.max(1, Math.round(inp.length * 16000 / sr));
+          const pcm = new Int16Array(outLen);
+          for (let i = 0; i < outLen; i++) {
+            const p = i * sr / 16000;
+            const i0 = Math.min(inp.length - 1, Math.floor(p));
+            const v = Math.max(-1, Math.min(1, inp[i0]));
+            pcm[i] = v < 0 ? v * 32768 : v * 32767;
+          }
+          const u8 = new Uint8Array(pcm.buffer);
+          let bin = '';
+          for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+          ws.send(JSON.stringify({ type: 'input_audio_buffer.append', audio: btoa(bin) }));
+        };
+        src.connect(liveProc); liveProc.connect(liveCtx.destination);
+      } catch (err) {
+        addChat('sys', 'Mic unavailable (' + err.message + ') — text chat still works below.');
+      }
+    };
+    ws.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'input_audio_buffer.speech_started') {
+        stopPlayback();
+      } else if (m.type === 'conversation.item.input_audio_transcription.completed') {
+        const spk = (m.speaker && m.speaker !== 'unknown') ? `<span class="badge">${m.speaker} · ${Math.round((m.speaker_score || 0) * 100)}%</span>` : '';
+        addChat('user', spk + (m.transcript || '<em>(empty)</em>'));
+      } else if (m.type === 'response.created') {
+        curAsstEl = addChat('asst', '');
+      } else if (m.type === 'response.audio_transcript.delta') {
+        if (!curAsstEl) curAsstEl = addChat('asst', '');
+        curAsstEl.textContent += m.delta || '';
+        $('chatLog').scrollTop = $('chatLog').scrollHeight;
+      } else if (m.type === 'response.audio.delta' && m.delta) {
+        queuePcm24kBase64(m.delta);
+      } else if (m.type === 'response.cancelled') {
+        stopPlayback();
+        addChat('sys', 'Barge-in: assistant interrupted.');
+      } else if (m.type === 'response.done') {
+        curAsstEl = null;
+      } else if (m.type === 'error') {
+        addChat('sys', 'Error: ' + (m.error && m.error.message));
+      }
+    };
+    ws.onclose = () => stopLive();
+  };
+  $('btnWsCancel').onclick = () => { stopPlayback(); if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'response.cancel' })); };
+  $('btnLiveSend').onclick = () => {
+    const t = $('liveText').value.trim();
+    if (!t || !ws || ws.readyState !== 1) return;
+    addChat('user', t);
+    ws.send(JSON.stringify({ type: 'conversation.item.create', text: t }));
+    ws.send(JSON.stringify({ type: 'response.create', voice: $('liveVoice').value }));
+    $('liveText').value = '';
+  };
+
+  // TAB 3: TTS STUDIO
+  document.querySelectorAll('#engChips .chip').forEach(c => c.onclick = () => {
+    document.querySelectorAll('#engChips .chip').forEach(x => x.classList.remove('on'));
+    c.classList.add('on'); engFilter = c.dataset.eng;
+    if (healthData) populateVoices(healthData.voices || [], healthData.default_voice);
+  });
+  const presets = {
+    en: ['', 'Welcome to llama-voice.cpp. Zero Python, native Vulkan GPU inference, and instant studio voices.'],
+    fr: ['ff_siwis', 'Bonjour, les tests en français fonctionnent normalement avec notre nouveau moteur local.'],
+    es: ['ef_dora', 'Hola, buenos días. Todas las pruebas en español funcionan perfectamente en tu computadora.'],
+    it: ['if_sara', 'Ciao a tutti! Questo è un test vocale completamente locale senza connessione internet.'],
+    pt: ['pf_dora', 'Olá, bom dia! A síntese de voz em português está funcionando localmente na sua GPU.']
+  };
+  document.querySelectorAll('[data-preset]').forEach(c => c.onclick = () => {
+    const [v, txt] = presets[c.dataset.preset];
+    $('ttsText').value = txt;
+    if (v && healthData && healthData.voices.some(x => x.name === v)) {
+      engFilter = 'all';
+      populateVoices(healthData.voices, v);
+      $('ttsVoice').value = v;
+    }
+  });
+  $('ttsSpeed').oninput = e => { $('ttsSpeedVal').textContent = parseFloat(e.target.value).toFixed(2); };
+  $('btnSynth').onclick = async () => {
+    const btn = $('btnSynth'); btn.disabled = true; $('ttsStats').textContent = 'Synthesizing...';
+    try {
+      const t0 = performance.now();
+      const resp = await fetch('/v1/audio/speech', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          input: $('ttsText').value,
+          voice: $('ttsVoice').value,
+          response_format: $('ttsFmt').value,
+          speed: parseFloat($('ttsSpeed').value)
+        })
+      });
+      if (!resp.ok) throw new Error(await resp.text());
+      const blob = await resp.blob();
+      $('ttsAudio').src = URL.createObjectURL(blob);
+      $('ttsAudio').play().catch(() => {});
+      const eng = resp.headers.get('X-Engine') || 'tts';
+      const ms = resp.headers.get('X-Synth-Ms') || resp.headers.get('X-Synthesis-Ms') || (performance.now() - t0).toFixed(0);
+      const sec = resp.headers.get('X-Audio-Seconds') || '?';
+      const rtf = resp.headers.get('X-RTF') || '?';
+      $('ttsStats').textContent = `${eng} · ${sec}s audio in ${ms} ms (RTF ${rtf})`;
+      refreshHealth();
+    } catch (e) { $('ttsStats').textContent = 'Error: ' + e.message; }
+    btn.disabled = false;
+  };
+
+  // TAB 4: TRANSCRIBE & DIARIZE
+  async function runStt(blob) {
+    $('sttStats').textContent = 'Transcribing...';
+    const fmt = $('sttFmt').value, lang = $('sttLang').value.trim(), diar = $('sttDiar').checked ? '1' : '0';
+    const q = `response_format=${encodeURIComponent(fmt)}&language=${encodeURIComponent(lang)}&diarize=${diar}`;
+    try {
+      const resp = await fetch('/v1/audio/transcriptions?' + q, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: blob });
+      const txt = await resp.text();
+      const ms = resp.headers.get('X-Transcribe-Ms') || '?';
+      const spk = resp.headers.get('X-Speaker');
+      $('sttStats').textContent = `Done in ${ms} ms${spk ? ' · Speaker: ' + spk : ''}`;
+      try { $('sttOut').textContent = JSON.stringify(JSON.parse(txt), null, 2); } catch { $('sttOut').textContent = txt; }
+      refreshHealth();
+    } catch (e) { $('sttStats').textContent = 'Error: ' + e.message; }
+  }
+  $('btnSttRun').onclick = () => { const f = $('sttFile').files[0]; if (f) runStt(f); };
+  const sttMic = createMicRecorder((_, sec) => { $('sttStats').textContent = `Recording ${sec.toFixed(1)}s...`; });
+  $('btnSttRec').onclick = async () => {
+    if (!sttMic.active) {
+      await sttMic.start(); $('btnSttRec').textContent = 'Stop & Transcribe';
+    } else {
+      $('btnSttRec').textContent = 'Record Mic & Transcribe';
+      const wav = await sttMic.stop();
+      await runStt(wav);
+    }
+  };
+
+  refreshHealth(); refreshSpeakers();
+  setInterval(refreshHealth, 4000);
+})();
+</script>
+</body>
+</html>
+)LVUI";
+        return s;
+    }();
+    return html;
+}
+
+} // namespace llama_voice

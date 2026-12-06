@@ -17,6 +17,7 @@
 #include "llama_voice/whisper_stt.hpp"
 #include "llama_voice/silero_vad.hpp"
 #include "llama_voice/speaker_id.hpp"
+#include "llama_voice/web_ui.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -1845,6 +1846,14 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         if (r <= 0) break;
         body.append(buf, static_cast<size_t>(r));
+    }
+
+    if (method == "GET" && (path == "/" || path == "/ui" || path == "/index.html")) {
+        const std::string & html = llama_voice::embedded_web_ui_html();
+        send_http_response(fd, 200, "OK", "text/html; charset=utf-8", html.data(), html.size(),
+                           "Cache-Control: no-cache\r\n");
+        close_socket(fd);
+        return;
     }
 
     if (method == "GET" && (path == "/health" || path == "/v1/audio/voices")) {
@@ -3767,7 +3776,7 @@ int main(int argc, char ** argv) {
 
     std::vector<std::thread> listeners;
     if (http_fd != kInvalidSocket) {
-        std::fprintf(stderr, "  OpenAI HTTP listening on http://%s:%d/v1/audio/speech (WS: ws://%s:%d/v1/realtime)\n",
+        std::fprintf(stderr, "  Web Voice Console: http://%s:%d/  (OpenAI HTTP + WS ws://%s:%d/v1/realtime)\n",
                      http_host.c_str(), http_port, http_host.c_str(), http_port);
         listeners.emplace_back([&]() {
             while (!g_stop.load()) {
