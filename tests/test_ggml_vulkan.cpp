@@ -187,6 +187,11 @@ int main() {
     }
 #elif defined(LLAMA_VOICE_USE_METAL)
     vk = ggml_backend_metal_init();
+    if (vk && !ggml_backend_metal_supports_family(vk, 7)) {
+        std::printf("SKIP: test_ggml_vulkan (Metal device lacks Apple7/simdgroup_matrix — paravirtual VM)\n");
+        ggml_backend_free(vk);
+        vk = nullptr;
+    }
     if (vk) {
         std::printf("Metal0: %s\n", ggml_backend_name(vk));
     }

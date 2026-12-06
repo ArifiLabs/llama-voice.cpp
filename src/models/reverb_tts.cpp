@@ -568,7 +568,9 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
 #endif
 #ifdef LLAMA_VOICE_USE_METAL
     if (!impl_->backend && opts.use_vulkan) {
-        impl_->backend = ggml_backend_metal_init();
+        ggml_backend_t mtl = ggml_backend_metal_init();
+        if (mtl && ggml_backend_metal_supports_family(mtl, 7)) impl_->backend = mtl;
+        else if (mtl) ggml_backend_free(mtl);
     }
 #endif
     if (!impl_->backend) {

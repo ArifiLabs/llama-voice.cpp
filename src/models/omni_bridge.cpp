@@ -348,8 +348,13 @@ bool OmniAudioEncoder::load(const std::string & mmproj_gguf_path, OmniLoadOption
 #endif
 #ifdef LLAMA_VOICE_USE_METAL
             if (!impl_->backend && opts.use_vulkan) {
-                impl_->backend = ggml_backend_metal_init();
-                if (impl_->backend) impl_->owns_backend = true;
+                ggml_backend_t mtl = ggml_backend_metal_init();
+                if (mtl && ggml_backend_metal_supports_family(mtl, 7)) {
+                    impl_->backend      = mtl;
+                    impl_->owns_backend = true;
+                } else if (mtl) {
+                    ggml_backend_free(mtl);
+                }
             }
 #endif
             if (!impl_->backend) {
