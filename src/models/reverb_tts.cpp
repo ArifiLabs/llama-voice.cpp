@@ -133,8 +133,9 @@ struct ReverbTtsModel::Impl {
     BpeTokenizer      tokenizer;
     std::string       backend_name_str;
 
-    ggml_backend_t        backend     = nullptr;
-    ggml_context *        ctx_weights = nullptr;
+    ggml_backend_t        backend      = nullptr;
+    bool                  owns_backend = true;
+    ggml_context *        ctx_weights  = nullptr;
     ggml_backend_buffer_t buf_weights = nullptr;
     ggml_gallocr_t        allocr      = nullptr;
 
@@ -226,8 +227,11 @@ struct ReverbTtsModel::Impl {
             ctx_weights = nullptr;
         }
         if (backend) {
-            ggml_backend_free(backend);
-            backend = nullptr;
+            if (owns_backend) {
+                ggml_backend_free(backend);
+            }
+            backend      = nullptr;
+            owns_backend = true;
         }
         layers.clear();
     }
@@ -552,30 +556,51 @@ const BpeTokenizer & ReverbTtsModel::tokenizer() const noexcept { return impl_->
 const std::string & ReverbTtsModel::backend_name() const noexcept { return impl_->backend_name_str; }
 void * ReverbTtsModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
 
-bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts, std::string * err) {
-    impl_->reset();
-
+void * create_shared_gpu_backend(bool use_gpu, int gpu_device, int cpu_threads, std::string * name_out) {
+    ggml_backend_t b = nullptr;
 #ifdef LLAMA_VOICE_USE_VULKAN
-    if (opts.use_vulkan) {
+    if (use_gpu) {
         try {
-            if (ggml_backend_vk_reg() && ggml_backend_vk_get_device_count() > opts.gpu_device) {
-                impl_->backend = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
+            if (ggml_backend_vk_reg() && ggml_backend_vk_get_device_count() > gpu_device) {
+                b = ggml_backend_vk_init(static_cast<size_t>(gpu_device));
             }
         } catch (...) {
-            impl_->backend = nullptr;
+            b = nullptr;
         }
     }
 #endif
 #ifdef LLAMA_VOICE_USE_METAL
-    if (!impl_->backend && opts.use_vulkan) {
+    if (!b && use_gpu) {
         ggml_backend_t mtl = ggml_backend_metal_init();
-        if (mtl && ggml_backend_metal_supports_family(mtl, 7)) impl_->backend = mtl;
+        if (mtl && ggml_backend_metal_supports_family(mtl, 7)) b = mtl;
         else if (mtl) ggml_backend_free(mtl);
     }
 #endif
-    if (!impl_->backend) {
-        impl_->backend = ggml_backend_cpu_init();
-        ggml_backend_cpu_set_n_threads(impl_->backend, opts.cpu_threads);
+    if (!b) {
+        b = ggml_backend_cpu_init();
+        if (b) ggml_backend_cpu_set_n_threads(b, cpu_threads);
+    }
+    if (b && name_out) {
+        *name_out = ggml_backend_name(b);
+    }
+    return static_cast<void *>(b);
+}
+
+void free_shared_gpu_backend(void * backend) {
+    if (backend) {
+        ggml_backend_free(static_cast<ggml_backend_t>(backend));
+    }
+}
+
+bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts, std::string * err) {
+    impl_->reset();
+
+    if (opts.shared_backend) {
+        impl_->backend      = static_cast<ggml_backend_t>(opts.shared_backend);
+        impl_->owns_backend = false;
+    } else {
+        impl_->backend      = static_cast<ggml_backend_t>(create_shared_gpu_backend(opts.use_vulkan, opts.gpu_device, opts.cpu_threads));
+        impl_->owns_backend = true;
     }
     if (!impl_->backend) {
         if (err) *err = "Failed to initialize ggml backend for ReverbTtsModel";

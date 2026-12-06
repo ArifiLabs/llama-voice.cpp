@@ -43,10 +43,16 @@ struct ReverbSamplerConfig {
 };
 
 struct ReverbLoadOptions {
-    bool use_vulkan  = true;
-    int  gpu_device  = 0;
-    int  cpu_threads = 8;
+    bool   use_vulkan     = true;
+    int    gpu_device     = 0;
+    int    cpu_threads    = 8;
+    void * shared_backend = nullptr; // optional non-owning ggml_backend_t shared across server engines
 };
+
+// Lifecycle helpers for one shared Vulkan/Metal/CPU ggml_backend_t owned by ServerState
+// so individual GPU engines can lazy-load and idle-sleep independently without dangling pointers.
+void * create_shared_gpu_backend(bool use_gpu, int gpu_device, int cpu_threads, std::string * name_out = nullptr);
+void   free_shared_gpu_backend(void * backend);
 
 struct ReverbGenStats {
     double tokenize_ms   = 0.0;

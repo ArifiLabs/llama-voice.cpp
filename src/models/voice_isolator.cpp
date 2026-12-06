@@ -469,9 +469,11 @@ struct VoiceIsolatorModel::Impl {
     ggml_tensor *                dec_head_b1_all = nullptr; // [512, 1, 46] F32
     std::vector<BandHeadHost>    dec_heads;           // [46]
 
-    // Precomputed 16k -> 48k polyphase Hann-sinc upsampling kernel (exact match to HiggsCodecEncoder::resample_sinc)
-    int                 up3_width = 7;
-    std::vector<double> up3_kernel; // [3, 2*up3_width + 1]
+    // Precomputed 16k -> 48k & 48k -> 16k polyphase Hann-sinc kernels (exact match to HiggsCodecEncoder::resample_sinc)
+    int                 up3_width   = 7;
+    std::vector<double> up3_kernel;   // [3, 2*up3_width + 1]
+    int                 down3_width = 19;
+    std::vector<double> down3_kernel; // [2*down3_width + 3]
 
     // Persistent host scratch buffers (zero mmap/munmap page-fault churn!)
     std::vector<uint8_t>     ctx_buf;
@@ -495,11 +497,20 @@ struct VoiceIsolatorModel::Impl {
     std::vector<float>           s_spec_re;      // [T_done, n_bins]
     std::vector<float>           s_spec_im;      // [T_done, n_bins]
     std::vector<float>           s_dec1_bt;      // [T_done, B, W] (frame-major so appending T_new is O(1)!)
+    // Incremental Stage-2 decoder + iSTFT overlap-add + 48k->16k downsample state (keeps EOS latency O(1)!)
+    int                          s_dec2_frames_done = 0;
+    std::vector<float>           s_ola_out;      // padded 48 kHz overlap-add numerator
+    std::vector<float>           s_ola_wsum;     // padded 48 kHz overlap-add window^2 denominator
+    size_t                       s_clean48_done  = 0;
+    std::vector<float>           s_clean48;      // finalized 48 kHz clean samples
+    size_t                       s_down3_done_16k = 0;
+    std::vector<int16_t>         s_clean16_pcm;  // finalized 16 kHz clean PCM16 samples
     double                       s_accum_resamp_ms   = 0.0;
     double                       s_accum_stft_ms     = 0.0;
     double                       s_accum_backbone_ms = 0.0;
     double                       s_accum_mamba_ms    = 0.0;
     double                       s_accum_dec1_ms     = 0.0;
+    double                       s_accum_dec2_ms     = 0.0;
 
     ~Impl() { reset(); }
 
@@ -525,6 +536,26 @@ struct VoiceIsolatorModel::Impl {
                 const double win  = c * c;
                 const double sinc = (std::abs(t) < 1e-12) ? 1.0 : (std::sin(kPi * t) / (kPi * t));
                 kp[j] = sinc * win * scale;
+            }
+        }
+        // Mirror 48k -> 16k decimation kernel (orig=3, newf=1 — bit-exact to HiggsCodecEncoder::resample_sinc!)
+        {
+            constexpr int    d_orig      = 3;
+            constexpr int    d_newf      = 1;
+            const double     d_base_freq = static_cast<double>(d_newf) * rolloff;
+            down3_width                  = static_cast<int>(std::ceil(static_cast<double>(lpf_width) * d_orig / d_base_freq)); // 19
+            const int        d_klen      = 2 * down3_width + d_orig; // 41
+            const double     d_scale     = d_base_freq / static_cast<double>(d_orig);
+            down3_kernel.assign(static_cast<size_t>(d_klen), 0.0);
+            for (int j = 0; j < d_klen; ++j) {
+                const double idx = static_cast<double>(-down3_width + j) / static_cast<double>(d_orig);
+                double t = idx * d_base_freq;
+                if (t < -lpf_width) t = -lpf_width;
+                if (t >  lpf_width) t =  lpf_width;
+                const double c    = std::cos(t * kPi / (2.0 * static_cast<double>(lpf_width)));
+                const double win  = c * c;
+                const double sinc = (std::abs(t) < 1e-12) ? 1.0 : (std::sin(kPi * t) / (kPi * t));
+                down3_kernel[static_cast<size_t>(j)] = sinc * win * d_scale;
             }
         }
     }
@@ -1167,6 +1198,151 @@ struct VoiceIsolatorModel::Impl {
         const auto ts3 = std::chrono::steady_clock::now();
         s_accum_dec1_ms += std::chrono::duration<double, std::milli>(ts3 - ts2).count();
         s_frames_done = t0_idx + T_new;
+
+        // Immediately run causal Stage-2 decoder + iSTFT + 48k->16k downsample for all frames whose lookahead is ready!
+        const int la = c.causal ? c.lookahead_frames : 0;
+        const int ready_dec2 = std::max(0, s_frames_done - la);
+        if (ready_dec2 > s_dec2_frames_done) {
+            decode_stream_frames_until(ready_dec2, s_frames_done, /*flush_tail=*/false);
+        }
+    }
+
+    // Incrementally run Stage-2 band heads + 2048-pt iFFT overlap-add + 48k->16k polyphase downsample
+    // for frames [s_dec2_frames_done .. target_t), keeping EOS CPU work strictly O(final_chunk)!
+    void decode_stream_frames_until(int target_t, int T_clamp, bool flush_tail) {
+        const auto td0 = std::chrono::steady_clock::now();
+        const auto & c = cfg;
+        const int n_fft  = c.n_fft;
+        const int hop    = c.hop_length;
+        const int pad    = n_fft / 2;
+        const int n_bins = n_fft / 2 + 1;
+        const int B      = static_cast<int>(c.band_edges.size());
+        const int W      = c.width;
+        const int la     = c.causal ? c.lookahead_frames : 0;
+        const float bound = c.correction_bound;
+
+        const int t_start = s_dec2_frames_done;
+        const int n_new   = target_t - t_start;
+        if (n_new > 0) {
+            std::vector<float> delta_re(static_cast<size_t>(n_new) * n_bins, 0.0f);
+            std::vector<float> delta_im(static_cast<size_t>(n_new) * n_bins, 0.0f);
+
+            const int nw = std::max(1, std::min(cpu_threads, B));
+            auto dec_worker = [&](int tid) {
+                for (int b = tid; b < B; b += nw) {
+                    const auto [s_bin, e_bin] = c.band_edges[static_cast<size_t>(b)];
+                    const int Wb = e_bin - s_bin;
+                    const auto & hd = dec_heads[static_cast<size_t>(b)];
+
+                    for (int dt = 0; dt < n_new; ++dt) {
+                        const int t     = t_start + dt;
+                        const int t_src = std::min(t + la, T_clamp - 1);
+                        const float * hrow = s_dec1_bt.data() + (static_cast<size_t>(t_src) * B + b) * W;
+                        const float * sre  = s_spec_re.data() + static_cast<size_t>(t) * n_bins + s_bin;
+                        const float * sim  = s_spec_im.data() + static_cast<size_t>(t) * n_bins + s_bin;
+                        float *       dre  = delta_re.data() + static_cast<size_t>(dt) * n_bins + s_bin;
+                        float *       dim  = delta_im.data() + static_cast<size_t>(dt) * n_bins + s_bin;
+
+                        for (int k = 0; k < Wb; ++k) {
+                            float raw4[4];
+                            for (int j = 0; j < 4; ++j) {
+                                const int row_i = k * 4 + j;
+                                const float * wrow = hd.fc2_w.data() + static_cast<size_t>(row_i) * W;
+                                float acc = hd.fc2_b[static_cast<size_t>(row_i)];
+                                for (int w = 0; w < W; ++w) acc += wrow[w] * hrow[w];
+                                raw4[j] = acc;
+                            }
+                            const float mr = 2.0f * std::tanh(raw4[0]);
+                            const float mi = 2.0f * std::tanh(raw4[1]);
+                            const float rr = std::tanh(raw4[2]);
+                            const float ri = std::tanh(raw4[3]);
+                            const float rn = std::max(1.0f, std::sqrt(rr * rr + ri * ri));
+                            const float mag = std::sqrt(sre[k] * sre[k] + sim[k] * sim[k]);
+                            const float res_r = (rr / rn) * (bound * mag);
+                            const float res_i = (ri / rn) * (bound * mag);
+                            dre[k] = (sre[k] * mr - sim[k] * mi) + res_r;
+                            dim[k] = (sre[k] * mi + sim[k] * mr) + res_i;
+                        }
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            for (int th = 1; th < nw; ++th) pool.emplace_back(dec_worker, th);
+            dec_worker(0);
+            for (auto & th : pool) th.join();
+
+            const size_t need_ola = static_cast<size_t>(target_t - 1) * hop + static_cast<size_t>(n_fft);
+            if (s_ola_out.size() < need_ola) {
+                s_ola_out.resize(need_ola, 0.0f);
+                s_ola_wsum.resize(need_ola, 0.0f);
+            }
+            std::vector<float> re(static_cast<size_t>(n_fft));
+            std::vector<float> im(static_cast<size_t>(n_fft));
+            for (int dt = 0; dt < n_new; ++dt) {
+                const int t = t_start + dt;
+                const float * dre = delta_re.data() + static_cast<size_t>(dt) * n_bins;
+                const float * dim = delta_im.data() + static_cast<size_t>(dt) * n_bins;
+                re[0] = dre[0]; im[0] = 0.0f;
+                re[n_fft / 2] = dre[n_fft / 2]; im[n_fft / 2] = 0.0f;
+                for (int k = 1; k < n_fft / 2; ++k) {
+                    re[static_cast<size_t>(k)]         = dre[k];
+                    im[static_cast<size_t>(k)]         = dim[k];
+                    re[static_cast<size_t>(n_fft - k)] = dre[k];
+                    im[static_cast<size_t>(n_fft - k)] = -dim[k];
+                }
+                fft.transform(re.data(), im.data(), true);
+                const size_t base = static_cast<size_t>(t) * hop;
+                for (int n = 0; n < n_fft; ++n) {
+                    const float wv = fft.hann[static_cast<size_t>(n)];
+                    s_ola_out[base + n]  += re[static_cast<size_t>(n)] * wv;
+                    s_ola_wsum[base + n] += wv * wv;
+                }
+            }
+            s_dec2_frames_done = target_t;
+        }
+
+        // Finalize clean 48 kHz samples whose overlap-add windows are 100% complete
+        const size_t N48 = s_wav48.size();
+        const size_t ready_48 = flush_tail
+            ? N48
+            : std::min<size_t>(N48, static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(s_dec2_frames_done) * hop - pad)));
+        if (ready_48 > s_clean48_done) {
+            s_clean48.resize(ready_48);
+            for (size_t i = s_clean48_done; i < ready_48; ++i) {
+                const size_t pidx = static_cast<size_t>(pad) + i;
+                const float ws = (pidx < s_ola_wsum.size()) ? s_ola_wsum[pidx] : 0.0f;
+                const float d  = (ws > 1e-8f) ? (s_ola_out[pidx] / ws) : 0.0f;
+                s_clean48[i] = s_wav48[i] + d;
+            }
+            s_clean48_done = ready_48;
+        }
+
+        // Incrementally downsample finalized clean48 -> 16 kHz PCM16 (bit-exact to resample_sinc 48k->16k!)
+        const size_t total_16k = s_raw_pcm16.size();
+        const int    d_klen    = 2 * down3_width + 3;
+        size_t target_16k = 0;
+        if (flush_tail) {
+            target_16k = total_16k;
+        } else if (s_clean48_done > static_cast<size_t>(down3_width + 3)) {
+            target_16k = std::min(total_16k, (s_clean48_done - static_cast<size_t>(down3_width + 3)) / 3);
+        }
+        if (target_16k > s_down3_done_16k) {
+            s_clean16_pcm.resize(target_16k);
+            const int64_t in_len = static_cast<int64_t>(s_clean48_done);
+            for (size_t i = s_down3_done_16k; i < target_16k; ++i) {
+                const int64_t base_in = static_cast<int64_t>(i) * 3 - down3_width;
+                const int j_lo = static_cast<int>(std::max<int64_t>(0, -base_in));
+                const int j_hi = static_cast<int>(std::min<int64_t>(d_klen, in_len - base_in));
+                double acc = 0.0;
+                for (int j = j_lo; j < j_hi; ++j) {
+                    acc += down3_kernel[static_cast<size_t>(j)] * static_cast<double>(s_clean48[static_cast<size_t>(base_in + j)]);
+                }
+                const float clamped = std::max(-1.0f, std::min(1.0f, static_cast<float>(acc)));
+                s_clean16_pcm[i] = static_cast<int16_t>(std::lround(clamped * 32767.0f));
+            }
+            s_down3_done_16k = target_16k;
+        }
+        s_accum_dec2_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
     }
 
     // Incrementally upsample s_in16_f32[s_resamp_done_16k .. target_16k) -> s_wav48 (bit-exact to resample_sinc!)
@@ -1834,11 +2010,19 @@ void VoiceIsolatorModel::stream_reset() {
     impl_->s_spec_re.clear();
     impl_->s_spec_im.clear();
     impl_->s_dec1_bt.clear();
+    impl_->s_dec2_frames_done  = 0;
+    impl_->s_ola_out.clear();
+    impl_->s_ola_wsum.clear();
+    impl_->s_clean48_done      = 0;
+    impl_->s_clean48.clear();
+    impl_->s_down3_done_16k    = 0;
+    impl_->s_clean16_pcm.clear();
     impl_->s_accum_resamp_ms   = 0.0;
     impl_->s_accum_stft_ms     = 0.0;
     impl_->s_accum_backbone_ms = 0.0;
     impl_->s_accum_mamba_ms    = 0.0;
     impl_->s_accum_dec1_ms     = 0.0;
+    impl_->s_accum_dec2_ms     = 0.0;
 }
 
 void VoiceIsolatorModel::stream_push_pcm16(std::span<const int16_t> pcm16_16k) {
@@ -1911,43 +2095,29 @@ std::vector<int16_t> VoiceIsolatorModel::stream_finish_pcm16(
         }
     }
 
-    // 2. Process final remaining tail frames (typically 1..25 frames -> ~60-140 ms EOS!)
+    // 2. Process final remaining tail frames (typically 1..16 frames -> O(1) EOS regardless of clip length!)
     const double bb_before    = impl_->s_accum_backbone_ms;
     const double mamba_before = impl_->s_accum_mamba_ms;
     const double stft_before  = impl_->s_accum_stft_ms;
     const double dec1_before  = impl_->s_accum_dec1_ms;
+    const double dec2_before  = impl_->s_accum_dec2_ms;
 
     const int T_total = (N_pad - n_fft) / hop + 1;
     if (T_total > impl_->s_frames_done) {
         impl_->process_stream_frames(T_total - impl_->s_frames_done);
     }
 
-    // 3. Decoder stage 2 + iSTFT + residual add
-    const auto td0 = std::chrono::steady_clock::now();
-    std::vector<float> clean48 = impl_->decode_stage2_and_istft(
-        impl_->s_dec1_bt.data(), /*frame_major=*/true,
-        impl_->s_spec_re.data(), impl_->s_spec_im.data(),
-        impl_->s_wav48.data(), N, T_total);
+    // 3. Flush ONLY the final tail frames of Stage-2 decoder + iSTFT + 48k->16k downsample!
+    impl_->decode_stream_frames_until(T_total, T_total, /*flush_tail=*/true);
     const auto td1 = std::chrono::steady_clock::now();
-
-    // 4. Downsample 48 kHz -> 16 kHz + PCM16 + optional STFT blend
-    std::vector<float> clean16 = HiggsCodecEncoder::resample_sinc(clean48, c.sample_rate, 16000, false);
-    if (clean16.size() != impl_->s_raw_pcm16.size()) {
-        clean16.resize(impl_->s_raw_pcm16.size(), 0.0f);
-    }
-    std::vector<int16_t> clean_pcm(clean16.size());
-    for (size_t i = 0; i < clean16.size(); ++i) {
-        const float clamped = std::max(-1.0f, std::min(1.0f, clean16[i]));
-        clean_pcm[i] = static_cast<int16_t>(std::lround(clamped * 32767.0f));
-    }
 
     std::vector<int16_t> result;
     if (blend_strength <= 0.0f) {
         result = impl_->s_raw_pcm16;
     } else if (blend_strength >= 1.0f) {
-        result = std::move(clean_pcm);
+        result = std::move(impl_->s_clean16_pcm);
     } else {
-        result = dsp::phase_preserving_stft_blend(impl_->s_raw_pcm16, clean_pcm, blend_strength);
+        result = dsp::phase_preserving_stft_blend(impl_->s_raw_pcm16, impl_->s_clean16_pcm, blend_strength);
     }
     const auto t_end = std::chrono::steady_clock::now();
 
@@ -1956,7 +2126,7 @@ std::vector<int16_t> VoiceIsolatorModel::stream_finish_pcm16(
         stats->backbone_ms = impl_->s_accum_backbone_ms - bb_before;
         stats->mamba_ms    = impl_->s_accum_mamba_ms - mamba_before;
         stats->decode_ms   = (impl_->s_accum_dec1_ms - dec1_before) +
-                             std::chrono::duration<double, std::milli>(td1 - td0).count();
+                             (impl_->s_accum_dec2_ms - dec2_before);
         stats->resample_ms = std::chrono::duration<double, std::milli>(t_end - td1).count();
         stats->total_ms    = std::chrono::duration<double, std::milli>(t_end - t0).count();
         stats->audio_s     = static_cast<double>(impl_->s_raw_pcm16.size()) / 16000.0;

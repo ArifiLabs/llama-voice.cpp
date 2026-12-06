@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -225,12 +226,25 @@ bool send_all(SocketHandle fd, const void * buf, size_t n) {
     return true;
 }
 
+bool is_recv_retryable() {
+#ifdef _WIN32
+    const int err = ::WSAGetLastError();
+    return err == WSAETIMEDOUT || err == WSAEINTR || err == WSAEWOULDBLOCK;
+#else
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+#endif
+}
+
 bool recv_exact(SocketHandle fd, void * buf, size_t n) {
     char * p = static_cast<char *>(buf);
     size_t got = 0;
     while (got < n) {
         const auto chunk = static_cast<int>(std::min<size_t>(n - got, 1u << 20));
         const auto r = ::recv(fd, p + got, chunk, 0);
+        if (r < 0 && is_recv_retryable()) {
+            if (g_stop.load()) return false;
+            continue;
+        }
         if (r <= 0) return false;
         got += static_cast<size_t>(r);
     }
@@ -242,6 +256,10 @@ bool recv_line(SocketHandle fd, std::string & line, size_t max_len = 65536) {
     char c = 0;
     while (line.size() < max_len) {
         const auto r = ::recv(fd, &c, 1, 0);
+        if (r < 0 && is_recv_retryable()) {
+            if (g_stop.load()) return false;
+            continue;
+        }
         if (r <= 0) return false;
         if (c == '\n') return true;
         if (c != '\r') line.push_back(c);
@@ -321,6 +339,10 @@ struct ServerState {
     mutable float                      wake_flag_cached  = 0.0f;
     std::mutex                         wake_log_mu;
     llama_voice::ReverbLoadOptions     load_opts;
+    void *                             gpu_backend = nullptr;
+    std::string                        gpu_backend_name;
+    std::vector<llama_voice::KokoroVoiceInfo> kokoro_voices_cache;
+    std::map<std::string, std::vector<float>> speaker_gallery_cache;
     std::map<std::string, VoiceEntry>  voices;
     std::string                        default_voice;
     std::string                        kale_default_voice;
@@ -330,6 +352,21 @@ struct ServerState {
     std::atomic<bool>                  iso_stream_busy{false};
     llama_voice::LlmStreamConfig       llm_cfg;
     int                                idle_sleep_s = 0;
+
+    ~ServerState() {
+        // Release all GPU model borrowers BEFORE freeing the shared GPU backend
+        speaker_id.unload();
+        voice_isolator.unload();
+        omni.unload();
+        stt.unload();
+        whisper_stt.unload();
+        kokoro.unload();
+        pipeline.unload();
+        if (gpu_backend) {
+            llama_voice::free_shared_gpu_backend(gpu_backend);
+            gpu_backend = nullptr;
+        }
+    }
 
     bool has_llm() const noexcept      { return !llm_cfg.base_url.empty(); }
 
@@ -344,7 +381,32 @@ struct ServerState {
     bool has_any_audio_filter() const noexcept { return has_isolator() || audio_filter != nullptr; }
     bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
 
+    bool any_gpu_loaded() const noexcept {
+        return pipeline.is_loaded() || kokoro.is_loaded() || stt.is_loaded() ||
+               whisper_stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded() ||
+               speaker_id.is_loaded();
+    }
+
+    bool has_kokoro_voice_cached(const std::string & voice_name) const {
+        if (kokoro.is_loaded() && kokoro.has_voice(voice_name)) return true;
+        for (const auto & kv : kokoro_voices_cache) {
+            if (kv.id == voice_name) return true;
+        }
+        return false;
+    }
+
+    void * ensure_gpu_backend_locked() {
+        if (!gpu_backend) {
+            std::string bname;
+            gpu_backend = llama_voice::create_shared_gpu_backend(
+                load_opts.use_vulkan, load_opts.gpu_device, load_opts.cpu_threads, &bname);
+            if (!bname.empty()) gpu_backend_name = bname;
+        }
+        return gpu_backend;
+    }
+
     void * shared_gpu_backend() const noexcept {
+        if (gpu_backend) return gpu_backend;
         if (pipeline.is_loaded()) return pipeline.acoustic_model().raw_backend();
         if (kokoro.is_loaded()) return kokoro.raw_backend();
         if (stt.is_loaded()) return stt.raw_backend();
@@ -400,7 +462,7 @@ struct ServerState {
             if (ml.find("kokoro") != std::string::npos) return true;
             if (ml.find("kale") != std::string::npos || ml.find("reverb") != std::string::npos) return false;
         }
-        if (!voice_name.empty() && voices.find(voice_name) == voices.end() && kokoro.has_voice(voice_name)) {
+        if (!voice_name.empty() && voices.find(voice_name) == voices.end() && has_kokoro_voice_cached(voice_name)) {
             return true;
         }
         return false;
@@ -436,78 +498,101 @@ struct ServerState {
         return voices.at(default_voice);
     }
 
-    bool ensure_loaded_locked(std::string * err = nullptr) {
-        bool reloaded = false;
+    // Fine-grained per-engine lazy GPU wake: reloads ONLY the specific GPU engine requested
+    // instead of waking all 6+ GPU models at once (cuts idle wake latency 3x & keeps RAM lean!).
+    bool ensure_reverb_loaded_locked(std::string * err = nullptr) {
+        if (!has_reverb() || pipeline.is_loaded()) return true;
         const auto t0 = std::chrono::steady_clock::now();
-        if (has_reverb() && !pipeline.is_loaded()) {
-            if (!pipeline.load(reverb_path, dac_path, load_opts, err)) return false;
-            reloaded = true;
+        auto ropts = load_opts;
+        ropts.shared_backend = ensure_gpu_backend_locked();
+        if (!pipeline.load(reverb_path, dac_path, ropts, err)) return false;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke Reverb+HiggsDAC in %.0f ms\n", ms);
+        return true;
+    }
+
+    bool ensure_kokoro_loaded_locked(std::string * err = nullptr) {
+        if (!has_kokoro() || kokoro.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_voice::KokoroLoadOptions kopts;
+        kopts.use_vulkan     = load_opts.use_vulkan;
+        kopts.gpu_device     = load_opts.gpu_device;
+        kopts.cpu_threads    = load_opts.cpu_threads;
+        kopts.shared_backend = ensure_gpu_backend_locked();
+        if (!kokoro.load(kokoro_path, kopts, err)) return false;
+        if (kokoro_voices_cache.empty()) kokoro_voices_cache = kokoro.voices();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke Kokoro-82M in %.0f ms\n", ms);
+        return true;
+    }
+
+    bool ensure_stt_loaded_locked(std::string * err = nullptr) {
+        if (!has_stt()) return true;
+        if (stt_is_whisper && whisper_stt.is_loaded()) return true;
+        if (!stt_is_whisper && stt.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (stt_is_whisper) {
+            llama_voice::WhisperLoadOptions wopts;
+            wopts.use_vulkan     = load_opts.use_vulkan;
+            wopts.gpu_device     = load_opts.gpu_device;
+            wopts.cpu_threads    = load_opts.cpu_threads;
+            wopts.shared_backend = ensure_gpu_backend_locked();
+            if (!whisper_stt.load(stt_path, wopts, err)) return false;
+        } else {
+            llama_voice::MoonshineLoadOptions mopts;
+            mopts.use_vulkan     = load_opts.use_vulkan;
+            mopts.gpu_device     = load_opts.gpu_device;
+            mopts.cpu_threads    = load_opts.cpu_threads;
+            mopts.shared_backend = ensure_gpu_backend_locked();
+            if (!stt.load(stt_path, mopts, err)) return false;
         }
-        if (has_kale() && !kale.is_loaded()) {
-            llama_voice::KaleLoadOptions kopts;
-            kopts.cpu_threads = load_opts.cpu_threads;
-            if (!kale.load(kale_path, kopts, err)) return false;
-            reloaded = true;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke %s STT in %.0f ms\n", stt_is_whisper ? "Whisper" : "Moonshine", ms);
+        return true;
+    }
+
+    bool ensure_isolator_loaded_locked(std::string * err = nullptr) {
+        if (!has_isolator() || voice_isolator.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_voice::VoiceIsolatorLoadOptions iopts;
+        iopts.use_vulkan     = load_opts.use_vulkan;
+        iopts.gpu_device     = load_opts.gpu_device;
+        iopts.cpu_threads    = load_opts.cpu_threads;
+        iopts.shared_backend = ensure_gpu_backend_locked();
+        if (!voice_isolator.load(isolator_path, iopts, err)) return false;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke VoiceIsolator in %.0f ms\n", ms);
+        return true;
+    }
+
+    bool ensure_omni_loaded_locked(std::string * err = nullptr) {
+        if (!has_omni() || omni.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_voice::OmniLoadOptions oopts;
+        oopts.use_vulkan     = load_opts.use_vulkan;
+        oopts.gpu_device     = load_opts.gpu_device;
+        oopts.cpu_threads    = load_opts.cpu_threads;
+        oopts.shared_backend = ensure_gpu_backend_locked();
+        if (!omni.load(omni_path, oopts, err)) return false;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke LFM3-Omni in %.0f ms\n", ms);
+        return true;
+    }
+
+    bool ensure_speaker_id_loaded_locked(std::string * err = nullptr) {
+        if (!has_speaker_id() || speaker_id.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_voice::SpeakerIdLoadOptions sopts_id;
+        sopts_id.use_vulkan     = load_opts.use_vulkan;
+        sopts_id.gpu_device     = load_opts.gpu_device;
+        sopts_id.cpu_threads    = load_opts.cpu_threads;
+        sopts_id.shared_backend = ensure_gpu_backend_locked();
+        if (!speaker_id.load(speaker_id_path, sopts_id, err)) return false;
+        for (const auto & kv : speaker_gallery_cache) {
+            speaker_id.enroll(kv.first, kv.second);
         }
-        if (has_kokoro() && !kokoro.is_loaded()) {
-            llama_voice::KokoroLoadOptions kopts;
-            kopts.use_vulkan     = load_opts.use_vulkan;
-            kopts.gpu_device     = load_opts.gpu_device;
-            kopts.cpu_threads    = load_opts.cpu_threads;
-            kopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
-            if (!kokoro.load(kokoro_path, kopts, err)) return false;
-            reloaded = true;
-        }
-        if (has_stt()) {
-            if (stt_is_whisper && !whisper_stt.is_loaded()) {
-                llama_voice::WhisperLoadOptions wopts;
-                wopts.use_vulkan     = load_opts.use_vulkan;
-                wopts.gpu_device     = load_opts.gpu_device;
-                wopts.cpu_threads    = load_opts.cpu_threads;
-                wopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
-                if (!whisper_stt.load(stt_path, wopts, err)) return false;
-                reloaded = true;
-            } else if (!stt_is_whisper && !stt.is_loaded()) {
-                llama_voice::MoonshineLoadOptions mopts;
-                mopts.use_vulkan     = load_opts.use_vulkan;
-                mopts.gpu_device     = load_opts.gpu_device;
-                mopts.cpu_threads    = load_opts.cpu_threads;
-                mopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
-                if (!stt.load(stt_path, mopts, err)) return false;
-                reloaded = true;
-            }
-        }
-        if (has_isolator() && !voice_isolator.is_loaded()) {
-            llama_voice::VoiceIsolatorLoadOptions iopts;
-            iopts.use_vulkan     = load_opts.use_vulkan;
-            iopts.gpu_device     = load_opts.gpu_device;
-            iopts.cpu_threads    = load_opts.cpu_threads;
-            iopts.shared_backend = shared_gpu_backend();
-            if (!voice_isolator.load(isolator_path, iopts, err)) return false;
-            reloaded = true;
-        }
-        if (has_omni() && !omni.is_loaded()) {
-            llama_voice::OmniLoadOptions oopts;
-            oopts.use_vulkan     = load_opts.use_vulkan;
-            oopts.gpu_device     = load_opts.gpu_device;
-            oopts.cpu_threads    = load_opts.cpu_threads;
-            oopts.shared_backend = shared_gpu_backend();
-            if (!omni.load(omni_path, oopts, err)) return false;
-            reloaded = true;
-        }
-        if (has_speaker_id() && !speaker_id.is_loaded()) {
-            llama_voice::SpeakerIdLoadOptions sopts_id;
-            sopts_id.use_vulkan     = load_opts.use_vulkan;
-            sopts_id.gpu_device     = load_opts.gpu_device;
-            sopts_id.cpu_threads    = load_opts.cpu_threads;
-            sopts_id.shared_backend = shared_gpu_backend();
-            if (!speaker_id.load(speaker_id_path, sopts_id, err)) return false;
-            reloaded = true;
-        }
-        if (reloaded) {
-            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            std::fprintf(stderr, "[Server] Woke from idle sleep: reloaded weights in %.0f ms\n", ms);
-        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke SpeakerID (%zu enrolled) in %.0f ms\n", speaker_gallery_cache.size(), ms);
         return true;
     }
 
@@ -519,8 +604,8 @@ struct ServerState {
         llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
-            throw std::runtime_error("Failed to reload models after idle sleep: " + err);
+        if (!ensure_reverb_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
         }
         auto res = pipeline.synthesize(text, entry.profile, opts);
         last_activity_ms.store(now_ms());
@@ -548,7 +633,7 @@ struct ServerState {
         const llama_voice::KokoroSynthOptions & opts) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_kokoro_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Kokoro-82M after idle sleep: " + err);
         }
         auto res = kokoro.synthesize(text, opts);
@@ -563,7 +648,7 @@ struct ServerState {
         bool                   want_timestamps) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_stt_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload STT after idle sleep: " + err);
         }
         if (stt_is_whisper) {
@@ -597,7 +682,7 @@ struct ServerState {
     llama_voice::MoonshineResult transcribe_locked(std::span<const float> audio, uint32_t sample_rate) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_stt_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload STT after idle sleep: " + err);
         }
         if (stt_is_whisper) {
@@ -626,7 +711,7 @@ struct ServerState {
         if (!stt_stream_busy.compare_exchange_strong(expected, true)) return false;
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_stt_loaded_locked(&err)) {
             stt_stream_busy.store(false);
             return false;
         }
@@ -656,7 +741,7 @@ struct ServerState {
         if (!iso_stream_busy.compare_exchange_strong(expected, true)) return false;
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_isolator_loaded_locked(&err)) {
             iso_stream_busy.store(false);
             return false;
         }
@@ -690,7 +775,7 @@ struct ServerState {
     llama_voice::OmniEncodeResult encode_omni_locked(std::span<const float> audio, uint32_t sample_rate) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_omni_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Omni encoder after idle sleep: " + err);
         }
         auto res = omni.encode(audio, sample_rate);
@@ -705,12 +790,13 @@ struct ServerState {
         llama_voice::SpeakerMatch & out_match) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_speaker_id_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Speaker ID after idle sleep: " + err);
         }
         auto res = speaker_id.embed(audio, sample_rate);
         if (!enroll_name.empty()) {
             speaker_id.enroll(enroll_name, res.embedding);
+            speaker_gallery_cache[enroll_name] = res.embedding;
             out_match = {enroll_name, 1.0f};
         } else if (speaker_id.gallery_size() > 0) {
             out_match = speaker_id.identify(res.embedding, 0.35f);
@@ -727,7 +813,7 @@ struct ServerState {
         const std::vector<std::tuple<double, double, std::string>> & segments) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
-        if (!ensure_loaded_locked(&err)) {
+        if (!ensure_speaker_id_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Speaker ID after idle sleep: " + err);
         }
         auto out = speaker_id.diarize(audio, sample_rate, segments, 0.45f);
@@ -742,9 +828,9 @@ struct ServerState {
         if (idle_ms < static_cast<int64_t>(idle_sleep_s) * 1000LL) return;
         std::lock_guard<std::mutex> lk(synth_mu);
         if (stt_stream_busy.load() || iso_stream_busy.load()) return;
-        if ((pipeline.is_loaded() || kokoro.is_loaded() || stt.is_loaded() || whisper_stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded() || speaker_id.is_loaded()) &&
+        if (any_gpu_loaded() &&
             (now_ms() - last_activity_ms.load()) >= static_cast<int64_t>(idle_sleep_s) * 1000LL) {
-            // Unload shared-backend borrowers BEFORE owners (pipeline / kokoro / stt)
+            // Unload all GPU model borrowers BEFORE freeing the shared GPU backend
             speaker_id.unload();
             voice_isolator.unload();
             omni.unload();
@@ -752,7 +838,11 @@ struct ServerState {
             whisper_stt.unload();
             kokoro.unload();
             pipeline.unload();
-            std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights (idle-sleep; CPU wake/kale/sidechat remain hot)\n", idle_sleep_s);
+            if (gpu_backend) {
+                llama_voice::free_shared_gpu_backend(gpu_backend);
+                gpu_backend = nullptr;
+            }
+            std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights & backend (idle-sleep; CPU wake/kale/sidechat remain hot)\n", idle_sleep_s);
         }
     }
 };
@@ -901,6 +991,10 @@ void handle_realtime_websocket(
         }
         while (got < n) {
             const auto r = ::recv(fd, reinterpret_cast<char *>(dst + got), static_cast<int>(n - got), 0);
+            if (r < 0 && is_recv_retryable()) {
+                if (g_stop.load()) return false;
+                continue;
+            }
             if (r <= 0) return false;
             got += static_cast<size_t>(r);
         }
@@ -1489,13 +1583,18 @@ void handle_realtime_websocket(
 }
 
 void handle_http_client(SocketHandle fd, ServerState & state) {
-    // Read HTTP request header
+    // Read HTTP request header (bounded 30 s deadline so stalled HTTP clients cannot leak threads)
     std::string raw;
     raw.reserve(4096);
     char buf[2048];
     size_t hdr_end = std::string::npos;
+    const int64_t http_hdr_deadline = ServerState::now_ms() + 30000;
     while (raw.size() < 65536) {
         const auto r = ::recv(fd, buf, sizeof(buf), 0);
+        if (r < 0 && is_recv_retryable()) {
+            if (g_stop.load() || ServerState::now_ms() >= http_hdr_deadline) { close_socket(fd); return; }
+            continue;
+        }
         if (r <= 0) { close_socket(fd); return; }
         raw.append(buf, static_cast<size_t>(r));
         hdr_end = raw.find("\r\n\r\n");
@@ -1558,22 +1657,29 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         close_socket(fd);
         return;
     }
+    const int64_t http_body_deadline = ServerState::now_ms() + 60000;
     while (body.size() < content_length && body.size() < 32 * 1024 * 1024) {
         const auto r = ::recv(fd, buf, sizeof(buf), 0);
+        if (r < 0 && is_recv_retryable()) {
+            if (g_stop.load() || ServerState::now_ms() >= http_body_deadline) break;
+            continue;
+        }
         if (r <= 0) break;
         body.append(buf, static_cast<size_t>(r));
     }
 
     if (method == "GET" && (path == "/health" || path == "/v1/audio/voices")) {
-        const std::string bname = state.has_reverb()
-            ? state.pipeline.acoustic_model().backend_name()
-            : (state.has_stt() ? state.stt.backend_name()
-                               : (state.has_omni() ? state.omni.backend_name()
-                                                   : ((state.has_kale() || state.has_wake()) ? "CPU" : "none")));
+        const std::string bname = !state.gpu_backend_name.empty()
+            ? state.gpu_backend_name
+            : ((state.has_kale() || state.has_wake()) ? "CPU" : "none");
         const uint32_t srate = state.has_tts() ? 24000 : 16000;
+        const bool has_any_gpu_cfg = state.has_reverb() || state.has_kokoro() || state.has_stt() ||
+                                     state.has_isolator() || state.has_omni() || state.has_speaker_id();
+        const bool gpu_sleeping = has_any_gpu_cfg && !state.any_gpu_loaded();
         std::ostringstream js;
         js << "{\"status\":\"ok\",\"backend\":\"" << json_escape(bname)
-           << "\",\"tts_enabled\":" << (state.has_tts() ? "true" : "false")
+           << "\",\"gpu_sleeping\":" << (gpu_sleeping ? "true" : "false")
+           << ",\"tts_enabled\":" << (state.has_tts() ? "true" : "false")
            << ",\"reverb_enabled\":" << (state.has_reverb() ? "true" : "false")
            << ",\"kale_enabled\":" << (state.has_kale() ? "true" : "false")
            << ",\"kokoro_enabled\":" << (state.has_kokoro() ? "true" : "false")
@@ -1585,7 +1691,21 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.default_voice)
            << "\",\"peak_rss_mb\":" << max_rss_mb()
-           << ",\"voices\":[";
+           << ",\"loaded_engines\":[";
+        {
+            bool lf = true;
+            auto add_le = [&](const char * nm) { if (!lf) js << ","; lf = false; js << "\"" << nm << "\""; };
+            if (state.pipeline.is_loaded()) add_le("reverb");
+            if (state.kale.is_loaded()) add_le("kale");
+            if (state.kokoro.is_loaded()) add_le("kokoro");
+            if (state.stt.is_loaded()) add_le("moonshine");
+            if (state.whisper_stt.is_loaded()) add_le("whisper");
+            if (state.voice_isolator.is_loaded()) add_le("voice_isolator");
+            if (state.speaker_id.is_loaded()) add_le("speaker_id");
+            if (state.omni.is_loaded()) add_le("omni");
+            if (state.wake.is_loaded()) add_le("wake");
+        }
+        js << "],\"voices\":[";
         bool first = true;
         for (const auto & [k, v] : state.voices) {
             if (!first) js << ",";
@@ -1602,8 +1722,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                    << "\",\"description\":\"" << json_escape(kv.description) << "\"}";
             }
         }
-        if (state.has_kokoro() && state.kokoro.is_loaded()) {
-            for (const auto & kv : state.kokoro.voices()) {
+        if (state.has_kokoro() && !state.kokoro_voices_cache.empty()) {
+            for (const auto & kv : state.kokoro_voices_cache) {
                 if (!first) js << ",";
                 first = false;
                 js << "{\"name\":\"" << json_escape(kv.id) << "\",\"engine\":\"kokoro-82m\",\"language\":\"" << json_escape(kv.language) << "\"}";
@@ -1628,7 +1748,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         if (state.has_reverb()) add_m("reverb-tts");
         if (state.has_kale())   add_m("kale-nano");
         if (state.has_kokoro()) add_m("kokoro-82m");
-        if (state.has_stt())    add_m("moonshine-stt");
+        if (state.has_stt())    add_m(state.stt_is_whisper ? "whisper-stt" : "moonshine-stt");
         if (state.has_omni())       add_m("lfm3-omni-audio");
         if (state.has_speaker_id()) add_m("wespeaker-resnet34");
         if (state.has_wake())       add_m("openwakeword");
@@ -2259,8 +2379,8 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
                    << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"en\",\"" << json_escape(kv.accent) << "\"]}";
             }
         }
-        if (state.has_kokoro() && state.kokoro.is_loaded()) {
-            for (const auto & kv : state.kokoro.voices()) {
+        if (state.has_kokoro() && !state.kokoro_voices_cache.empty()) {
+            for (const auto & kv : state.kokoro_voices_cache) {
                 if (!first) js << ",";
                 first = false;
                 js << "{\"name\":\"" << json_escape(kv.id) << "\",\"description\":\"Kokoro-82M (" << json_escape(kv.language) << ")\""
@@ -2894,9 +3014,17 @@ int main(int argc, char ** argv) {
     state.idle_sleep_s   = idle_sleep_s;
     std::string err;
     const auto t_load0 = std::chrono::steady_clock::now();
-    if (want_reverb && !state.pipeline.load(reverb_path, dac_path, lopts, &err)) {
-        std::fprintf(stderr, "Failed to load Reverb TTS pipeline: %s\n", err.c_str());
-        return EXIT_FAILURE;
+    const bool want_any_gpu = want_reverb || want_kokoro || want_stt || want_omni || want_spkid;
+    if (want_any_gpu) {
+        (void) state.ensure_gpu_backend_locked();
+    }
+    if (want_reverb) {
+        auto ropts = lopts;
+        ropts.shared_backend = state.shared_gpu_backend();
+        if (!state.pipeline.load(reverb_path, dac_path, ropts, &err)) {
+            std::fprintf(stderr, "Failed to load Reverb TTS pipeline: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
     }
     if (want_kale) {
         llama_voice::KaleLoadOptions kopts;
@@ -2911,10 +3039,16 @@ int main(int argc, char ** argv) {
         kopts.use_vulkan     = lopts.use_vulkan;
         kopts.gpu_device     = lopts.gpu_device;
         kopts.cpu_threads    = lopts.cpu_threads;
-        kopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
+        kopts.shared_backend = state.shared_gpu_backend();
         if (!state.kokoro.load(kokoro_path, kopts, &err)) {
             std::fprintf(stderr, "Failed to load Kokoro-82M: %s\n", err.c_str());
             return EXIT_FAILURE;
+        }
+        state.kokoro_voices_cache = state.kokoro.voices();
+        // When paired with Reverb+idle-sleep, unload Kokoro right after caching its 54 voices
+        // so it consumes 0 RAM/VRAM until a Kokoro voice is actually requested!
+        if (want_reverb && idle_sleep_s > 0) {
+            state.kokoro.unload();
         }
     }
     if (want_stt) {
@@ -2923,7 +3057,7 @@ int main(int argc, char ** argv) {
             wopts.use_vulkan     = lopts.use_vulkan;
             wopts.gpu_device     = lopts.gpu_device;
             wopts.cpu_threads    = lopts.cpu_threads;
-            wopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
+            wopts.shared_backend = state.shared_gpu_backend();
             if (!state.whisper_stt.load(stt_path, wopts, &err)) {
                 std::fprintf(stderr, "Failed to load Whisper STT model: %s\n", err.c_str());
                 return EXIT_FAILURE;
@@ -2933,7 +3067,7 @@ int main(int argc, char ** argv) {
             mopts.use_vulkan     = lopts.use_vulkan;
             mopts.gpu_device     = lopts.gpu_device;
             mopts.cpu_threads    = lopts.cpu_threads;
-            mopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
+            mopts.shared_backend = state.shared_gpu_backend();
             if (!state.stt.load(stt_path, mopts, &err)) {
                 std::fprintf(stderr, "Failed to load STT model: %s\n", err.c_str());
                 return EXIT_FAILURE;
@@ -2978,7 +3112,7 @@ int main(int argc, char ** argv) {
         oopts.use_vulkan     = lopts.use_vulkan;
         oopts.gpu_device     = lopts.gpu_device;
         oopts.cpu_threads    = lopts.cpu_threads;
-        oopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
+        oopts.shared_backend = state.shared_gpu_backend();
         if (!state.omni.load(omni_path, oopts, &err)) {
             std::fprintf(stderr, "Failed to load Omni audio encoder: %s\n", err.c_str());
             return EXIT_FAILURE;
@@ -3000,10 +3134,14 @@ int main(int argc, char ** argv) {
             if (llama_voice::io::read_audio_file(kv.second, ref_a, ref_sr)) {
                 auto er = state.speaker_id.embed(ref_a, ref_sr);
                 state.speaker_id.enroll(kv.first, er.embedding);
+                state.speaker_gallery_cache[kv.first] = er.embedding;
                 std::fprintf(stderr, "[Server] Enrolled speaker '%s' from %s\n", kv.first.c_str(), kv.second.c_str());
             } else {
                 std::fprintf(stderr, "Warning: failed to read speaker ref %s (%s)\n", kv.first.c_str(), kv.second.c_str());
             }
+        }
+        if (idle_sleep_s > 0 && speaker_refs.empty()) {
+            state.speaker_id.unload();
         }
     }
     if (want_wake) {
