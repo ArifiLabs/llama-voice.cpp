@@ -7,6 +7,7 @@
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/voice_isolator.hpp"
+#include "llama_voice/dpdfnet.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/wav_io.hpp"
@@ -33,7 +34,7 @@ void print_usage(const char * prog) {
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
-        "  Denoise:    %s --denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0]\n"
+        "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
@@ -56,8 +57,9 @@ void print_usage(const char * prog) {
         "  --stt <gguf>             Moonshine Streaming or Whisper GGUF (auto-detected) for speech-to-text\n"
         "  --whisper <whisper.gguf> Alias for --stt with OpenAI Whisper GGUF (99 languages)\n"
         "  --translate              Translate speech to English (Whisper multilingual models)\n"
-        "  --denoise <realtime.gguf> Native C++20/ggml Inworld Voice Isolator denoiser GGUF\n"
-        "  --blend <float>          STFT phase-preserving blend strength for --denoise (default: 1.0)\n"
+        "  --denoise <gguf>         Speech enhancer GGUF (auto-detects Ceva-IP DPDFNet 8/16/48 kHz CPU or Inworld Voice Isolator)\n"
+        "  --blend <float>          Blend strength for --denoise (default: 1.0 = full clean)\n"
+        "  --attn-limit-db <float>  Optional STFT attenuation limit in dB for DPDFNet (e.g. 12.0; default: unlimited)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
         "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
         "  --speaker-id <gguf>      Native C++20/ggml Wespeaker ResNet34-LM speaker embedding & diarization\n"
@@ -98,6 +100,7 @@ int main(int argc, char ** argv) {
     std::string stt_path;
     std::string denoise_path;
     float       denoise_blend    = 1.0f;
+    float       denoise_attn_db  = -1.0f;
     std::string omni_path;
     std::string wake_path;
     std::string wake_word;
@@ -147,6 +150,7 @@ int main(int argc, char ** argv) {
         else if (a == "--vtt") { response_fmt = "vtt"; stt_timestamps = true; }
         else if (a == "--denoise" && i + 1 < argc) denoise_path = argv[++i];
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
+        else if (a == "--attn-limit-db" && i + 1 < argc) denoise_attn_db = std::strtof(argv[++i], nullptr);
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
         else if (a == "--speaker-id" && i + 1 < argc) speaker_id_path = argv[++i];
@@ -248,12 +252,57 @@ int main(int argc, char ** argv) {
         text = ss.str();
     }
 
-    // 0a. Native Voice Isolator Denoise mode (--denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav>)
+    // 0a. Native Speech Denoiser mode (--denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav>)
     if (!denoise_path.empty()) {
         if (in_wav_path.empty() || out_path.empty()) {
             std::fprintf(stderr, "Error: --denoise requires --in <noisy.wav> and --out <clean.wav>\n");
             return EXIT_FAILURE;
         }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+
+        if (llama_voice::DpdfNetModel::is_dpdfnet_gguf(denoise_path)) {
+            llama_voice::DpdfNetModel dp;
+            std::string err;
+            if (!dp.load(denoise_path, &err)) {
+                std::fprintf(stderr, "Error loading DPDFNet GGUF: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            llama_voice::DpdfNetStats st;
+            float eff_attn_db = denoise_attn_db;
+            if (eff_attn_db < 0.0f && denoise_blend < 0.999f) {
+                const float alpha = std::clamp(1.0f - denoise_blend, 1e-4f, 1.0f);
+                eff_attn_db = -20.0f * std::log10(alpha);
+            }
+            auto clean_f = dp.denoise(audio, static_cast<int>(sr), eff_attn_db, &st);
+            std::vector<int16_t> clean_pcm(clean_f.size());
+            for (size_t i = 0; i < clean_f.size(); ++i) {
+                clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(clean_f[i], -1.0f, 1.0f) * 32767.0f));
+            }
+            if (!llama_voice::io::write_audio_file(out_path, clean_pcm, sr)) {
+                std::fprintf(stderr, "Error writing audio file: %s\n", out_path.c_str());
+                return EXIT_FAILURE;
+            }
+            const double rtf = (st.total_ms / 1000.0) / (st.audio_s > 1e-6 ? st.audio_s : 1e-6);
+            if (json_stats) {
+                std::printf("{\"engine\":\"dpdfnet\",\"profile\":\"%s\",\"backend\":\"%s\",\"quant\":\"%s\",\"in_sr\":%u,\"model_sr\":%d,\"dprnn_blocks\":%d,\"audio_s\":%.4f,\"stft_ms\":%.2f,\"infer_ms\":%.2f,\"istft_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.5f,\"vram_mb\":0,\"peak_rss_mb\":%.1f}\n",
+                            dp.config().profile.c_str(), dp.backend_name().c_str(), dp.config().quant.c_str(),
+                            sr, dp.config().sample_rate, dp.config().dprnn_blocks,
+                            st.audio_s, st.stft_ms, st.infer_ms, st.istft_ms, st.total_ms, rtf, max_rss_mb());
+            } else {
+                std::fprintf(stderr, "[DPDFNet] backend=%s profile=%s sr=%u->%dHz dprnn=%d quant=%s audio=%.2fs -> %s in %.2f ms (RTF=%.4f, %.1fx RT, stft=%.1fms infer=%.1fms istft=%.1fms, vram=0MB, rss=%.1fMB)\n",
+                             dp.backend_name().c_str(), dp.config().profile.c_str(), sr, dp.config().sample_rate,
+                             dp.config().dprnn_blocks, dp.config().quant.c_str(),
+                             st.audio_s, out_path.c_str(), st.total_ms, rtf, 1.0 / std::max(1e-6, rtf),
+                             st.stft_ms, st.infer_ms, st.istft_ms, max_rss_mb());
+            }
+            return EXIT_SUCCESS;
+        }
+
         llama_voice::VoiceIsolatorModel iso;
         llama_voice::VoiceIsolatorLoadOptions iopts;
         iopts.use_vulkan  = lopts.use_vulkan;
@@ -262,12 +311,6 @@ int main(int argc, char ** argv) {
         std::string err;
         if (!iso.load(denoise_path, iopts, &err)) {
             std::fprintf(stderr, "Error loading VoiceIsolator GGUF: %s\n", err.c_str());
-            return EXIT_FAILURE;
-        }
-        std::vector<float> audio;
-        uint32_t sr = 0;
-        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
-            std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_path.c_str());
             return EXIT_FAILURE;
         }
         std::vector<int16_t> in_pcm(audio.size());

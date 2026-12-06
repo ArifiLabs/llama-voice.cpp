@@ -160,6 +160,7 @@ add_library(llama_voice_models STATIC
     src/models/speaker_id.cpp
     src/models/kokoro_tts.cpp
     src/models/silero_vad.cpp
+    src/models/dpdfnet.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -366,4 +367,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_silero_vad COMMAND test_silero_vad WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_dpdfnet tests/test_dpdfnet.cpp)
+    target_link_libraries(test_dpdfnet PRIVATE llama_voice_models)
+    target_compile_options(test_dpdfnet PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_dpdfnet COMMAND test_dpdfnet WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

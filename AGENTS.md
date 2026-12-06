@@ -10,6 +10,7 @@ Local-first, pure C++20 + `ggml-vulkan` unified voice/audio AI inference engine 
 3. **Four Non-Negotiable Pillars:** **Performance** (native `ggml-vulkan` + AVX2/AVX-512 CPU fast-paths), **Quality** (strict numerical/audio parity), **Broad Model & Voice Compatibility** (100% voice-agnostic, model-agnostic — any speaker/voice clone, any supported TTS/STT/codec/omni architecture), and **Smallest Footprint** (lean C++20 binary, zero Python/PyTorch/ffmpeg in the hot path, `mmap` weights, stripped decoder-only synthesis bundles, shared scratch buffers, idle-sleep VRAM release). Python is strictly for offline model conversion (`tools/convert-*.py`) and verification harnesses.
 4. **Isolated test safety:** Benchmark and verify servers on isolated test ports (`:18100+`) first; never disturb running local voice services without explicit approval.
 5. **Parallel builds:** Use `sccache` and parallel CMake/Ninja builds (`-j$(nproc)`).
+6. **Upstream currency & frontier radar:** Regularly check upstream source repositories and companion engines (e.g., `ArifiLabs/llama.cpp`, `ggml-org/ggml`, `Ceva-IP/DPDFNet`, `hexgrad/Kokoro`, `snakers4/silero-vad`, `usefulsensors/moonshine`, `wenet-e2e/wespeaker`, `dscripka/openWakeWord`, `openai/whisper`, and community optimization repos) for new algorithmic tricks, quantization/fusion techniques, checkpoints, and features — even when we rewrite everything natively in C++20/ggml, evaluate and adopt every verified win.
 
 ## Build Environment
 

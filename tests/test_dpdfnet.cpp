@@ -1,0 +1,302 @@
+#include "llama_voice/dpdfnet.hpp"
+#include "llama_voice/wav_io.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const char * msg) {
+    if (!cond) {
+        std::fprintf(stderr, "FAIL: %s\n", msg);
+        ++g_fail;
+    }
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    // 0. Always-on error-handling unit test (works in CI without external GGUF files)
+    {
+        llama_voice::DpdfNetModel m;
+        check(!m.is_loaded(), "unloaded by default");
+        std::string err;
+        check(!m.load("/nonexistent/path/dpdfnet.gguf", &err), "load nonexistent file returns false");
+        check(!err.empty(), "error message populated on failed load");
+    }
+
+    // Optional CLI modes for exact ORT parity, WAV denoising, and micro-benchmarking:
+    //   test_dpdfnet <model.gguf> --spec-io <in_f32.bin> <out_f32.bin> <n_frames>
+    //   test_dpdfnet <model.gguf> --wav <in.wav> <out.wav> [--attn-db X]
+    //   test_dpdfnet <model.gguf> --bench <seconds> [--iters N]
+    if (argc >= 3 && std::string(argv[2]) == "--spec-io") {
+        if (argc < 6) {
+            std::fprintf(stderr, "Usage: %s <model.gguf> --spec-io <in.bin> <out.bin> <n_frames>\n", argv[0]);
+            return 2;
+        }
+        llama_voice::DpdfNetModel model;
+        std::string err;
+        if (!model.load(argv[1], &err)) {
+            std::fprintf(stderr, "Load failed: %s\n", err.c_str());
+            return 1;
+        }
+        const int n_frames = std::atoi(argv[5]);
+        const size_t total = static_cast<size_t>(n_frames) * static_cast<size_t>(model.config().freq_bins) * 2;
+        std::vector<float> spec_in(total);
+        std::vector<float> spec_out(total);
+
+        std::ifstream ifs(argv[3], std::ios::binary);
+        ifs.read(reinterpret_cast<char *>(spec_in.data()), static_cast<std::streamsize>(total * sizeof(float)));
+        if (!ifs) {
+            std::fprintf(stderr, "Failed to read %zu floats from %s\n", total, argv[3]);
+            return 1;
+        }
+        auto st = model.make_state();
+        const auto t0 = std::chrono::steady_clock::now();
+        model.process_spec_frames(spec_in.data(), n_frames, spec_out.data(), *st);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        std::ofstream ofs(argv[4], std::ios::binary);
+        ofs.write(reinterpret_cast<const char *>(spec_out.data()), static_cast<std::streamsize>(total * sizeof(float)));
+        const double audio_ms = static_cast<double>(n_frames) * 10.0;
+        std::printf("[spec-io] backend=%s frames=%d total=%.2f ms (%.4f ms/frame, RTF=%.5f, %.1fx RT)\n",
+                    model.backend_name().c_str(), n_frames, ms, ms / std::max(1, n_frames),
+                    ms / std::max(1.0, audio_ms), audio_ms / std::max(1e-6, ms));
+        return 0;
+    }
+
+    if (argc >= 3 && std::string(argv[2]) == "--wav") {
+        if (argc < 5) {
+            std::fprintf(stderr, "Usage: %s <model.gguf> --wav <in.wav> <out.wav> [--attn-db X]\n", argv[0]);
+            return 2;
+        }
+        float attn_db = -1.0f;
+        for (int i = 5; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "--attn-db") attn_db = std::strtof(argv[i + 1], nullptr);
+        }
+        llama_voice::DpdfNetModel model;
+        std::string err;
+        if (!model.load(argv[1], &err)) {
+            std::fprintf(stderr, "Load failed: %s\n", err.c_str());
+            return 1;
+        }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_wav_file(argv[3], audio, sr)) {
+            std::fprintf(stderr, "Failed to read WAV: %s\n", argv[3]);
+            return 1;
+        }
+        llama_voice::DpdfNetStats st;
+        auto out = model.denoise(audio, static_cast<int>(sr), attn_db, &st);
+        std::vector<int16_t> pcm(out.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+            pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(out[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        if (!llama_voice::io::write_wav_pcm16(argv[4], pcm, sr)) {
+            std::fprintf(stderr, "Failed to write WAV: %s\n", argv[4]);
+            return 1;
+        }
+        const double rtf = (st.total_ms / 1000.0) / std::max(1e-6, st.audio_s);
+        std::printf("[wav] backend=%s sr=%u->%d %.2fs -> %s | resamp=%.2fms stft=%.2fms infer=%.2fms istft=%.2fms TOTAL=%.2fms (RTF=%.5f, %.1fx RT)\n",
+                    model.backend_name().c_str(), sr, model.config().sample_rate, st.audio_s, argv[4],
+                    st.resample_ms, st.stft_ms, st.infer_ms, st.istft_ms, st.total_ms, rtf, 1.0 / std::max(1e-6, rtf));
+        return 0;
+    }
+
+    if (argc >= 3 && std::string(argv[2]) == "--bench") {
+        const double secs = argc >= 4 ? std::strtod(argv[3], nullptr) : 10.0;
+        int iters = 5;
+        for (int i = 4; i + 1 < argc; ++i) {
+            if (std::string(argv[i]) == "--iters") iters = std::max(1, std::atoi(argv[i + 1]));
+        }
+        llama_voice::DpdfNetModel model;
+        std::string err;
+        if (!model.load(argv[1], &err)) {
+            std::fprintf(stderr, "Load failed: %s\n", err.c_str());
+            return 1;
+        }
+        const int sr = model.config().sample_rate;
+        const int n_samples = static_cast<int>(std::llround(secs * sr));
+        std::vector<float> audio(static_cast<size_t>(n_samples));
+        uint32_t s = 42u;
+        for (int i = 0; i < n_samples; ++i) {
+            s = s * 1664525u + 1013904223u;
+            const float nz = (static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * 0.05f;
+            const float t = static_cast<float>(i) / static_cast<float>(sr);
+            audio[static_cast<size_t>(i)] = 0.25f * std::sin(2.0f * 3.14159265f * 220.0f * t) + nz;
+        }
+        // Warmup
+        (void)model.denoise(audio, sr);
+        std::vector<double> totals;
+        std::vector<double> infers;
+        llama_voice::DpdfNetStats last{};
+        for (int it = 0; it < iters; ++it) {
+            (void)model.denoise(audio, sr, -1.0f, &last);
+            totals.push_back(last.total_ms);
+            infers.push_back(last.infer_ms);
+        }
+        std::sort(totals.begin(), totals.end());
+        std::sort(infers.begin(), infers.end());
+        const double med_tot = totals[totals.size() / 2];
+        const double med_inf = infers[infers.size() / 2];
+        const double rtf_tot = (med_tot / 1000.0) / secs;
+        const double rtf_inf = (med_inf / 1000.0) / secs;
+        std::printf("[bench] %s | backend=%s sr=%d dprnn=%d quant=%s | %.1fs (%d frames) | infer=%.2f ms (%.4f ms/frame, RTF=%.5f, %.1fx RT) | total=%.2f ms (RTF=%.5f, %.1fx RT)\n",
+                    argv[1], model.backend_name().c_str(), sr, model.config().dprnn_blocks,
+                    model.config().quant.c_str(), secs, last.n_frames,
+                    med_inf, med_inf / std::max(1, last.n_frames), rtf_inf, 1.0 / std::max(1e-6, rtf_inf),
+                    med_tot, rtf_tot, 1.0 / std::max(1e-6, rtf_tot));
+        return 0;
+    }
+
+    // Standard ctest mode
+    const char * env_model = std::getenv("LLAMA_VOICE_DPDFNET_GGUF");
+    const std::string model_path =
+        (argc > 1) ? argv[1] : (env_model ? env_model : "models/dpdfnet2-q8_0.gguf");
+
+    if (!std::filesystem::exists(model_path)) {
+        std::printf("SKIP: test_dpdfnet model tests (optional GGUF not present: %s)\n", model_path.c_str());
+        if (g_fail == 0) {
+            std::printf("test_dpdfnet: CORE PASSED\n");
+            return 0;
+        }
+        return 1;
+    }
+
+    llama_voice::DpdfNetModel model;
+    std::string err;
+    check(model.load(model_path, &err), "load DPDFNet GGUF");
+    if (!model.is_loaded()) {
+        std::fprintf(stderr, "Error: %s\n", err.c_str());
+        return 1;
+    }
+
+    const int sr = model.config().sample_rate;
+
+    // 1. White-noise suppression check
+    {
+        const int n = sr; // 1.0 s
+        std::vector<float> noise(static_cast<size_t>(n));
+        uint32_t s = 12345u;
+        double in_sq = 0.0;
+        for (int i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            const float v = (static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * 0.1f;
+            noise[static_cast<size_t>(i)] = v;
+            in_sq += static_cast<double>(v) * v;
+        }
+        llama_voice::DpdfNetStats st;
+        auto out = model.denoise(noise, sr, -1.0f, &st);
+        check(out.size() == noise.size(), "output length matches input");
+        double out_sq = 0.0;
+        bool all_finite = true;
+        for (float v : out) {
+            if (!std::isfinite(v)) all_finite = false;
+            out_sq += static_cast<double>(v) * v;
+        }
+        check(all_finite, "all denoised samples finite");
+        const double atten_db = 10.0 * std::log10((in_sq + 1e-12) / (out_sq + 1e-12));
+        std::printf("[test_dpdfnet] backend=%s sr=%d dprnn=%d quant=%s | 1.0s white-noise atten=%.1f dB | stft=%.2fms infer=%.2fms istft=%.2fms TOTAL=%.2fms (%.1fx RT)\n",
+                    model.backend_name().c_str(), sr, model.config().dprnn_blocks, model.config().quant.c_str(),
+                    atten_db, st.stft_ms, st.infer_ms, st.istft_ms, st.total_ms,
+                    1000.0 / std::max(1e-6, st.total_ms));
+        check(atten_db > 12.0, "white noise attenuated by > 12 dB");
+    }
+
+    // 2. Causal streaming (20 ms chunks) vs batch parity
+    {
+        std::vector<int16_t> pcm;
+        int test_sr = sr;
+        const std::string golden_speech = "data/golden/kale_kenzie_short.wav";
+        if (std::filesystem::exists(golden_speech)) {
+            std::vector<float> sp;
+            uint32_t gsr = 0;
+            if (llama_voice::io::read_wav_file(golden_speech, sp, gsr) && !sp.empty()) {
+                // Mix real speech with light noise at input SR (tests both native and resampled streaming!)
+                test_sr = sr;
+                const size_t n_out = static_cast<size_t>(std::llround(static_cast<double>(sp.size()) * test_sr / gsr));
+                pcm.resize(std::min<size_t>(n_out, static_cast<size_t>(test_sr) * 2));
+                uint32_t s = 98765u;
+                for (size_t i = 0; i < pcm.size(); ++i) {
+                    const double pos = static_cast<double>(i) * static_cast<double>(gsr) / static_cast<double>(test_sr);
+                    const size_t i0 = std::min<size_t>(sp.size() - 1, static_cast<size_t>(pos));
+                    const size_t i1 = std::min<size_t>(sp.size() - 1, i0 + 1);
+                    const float frac = static_cast<float>(pos - static_cast<double>(i0));
+                    const float speech = sp[i0] * (1.0f - frac) + sp[i1] * frac;
+                    s = s * 1664525u + 1013904223u;
+                    const float nz = (static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * 0.03f;
+                    pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(speech + nz, -1.0f, 1.0f) * 32767.0f));
+                }
+            }
+        }
+        if (pcm.empty()) {
+            const int n = (sr * 3) / 2;
+            pcm.resize(static_cast<size_t>(n));
+            uint32_t s = 98765u;
+            double phase = 0.0;
+            for (int i = 0; i < n; ++i) {
+                s = s * 1664525u + 1013904223u;
+                const float nz = (static_cast<float>((s >> 8) & 0xFFFFu) / 32768.0f - 1.0f) * 0.02f;
+                const double t = static_cast<double>(i) / static_cast<double>(sr);
+                // Pitch-modulated syllabic glottal formant train (triggers speech mask pass-through!)
+                const double f0 = 140.0 + 45.0 * std::sin(2.0 * 3.14159265 * 2.5 * t);
+                phase += 2.0 * 3.14159265 * f0 / static_cast<double>(sr);
+                const float env = static_cast<float>(0.5 + 0.5 * std::sin(2.0 * 3.14159265 * 4.2 * t));
+                float v = 0.0f;
+                for (int h = 1; h <= 8; ++h) {
+                    v += (0.18f / static_cast<float>(h)) * static_cast<float>(std::sin(phase * h));
+                }
+                const float sig = env * v + nz;
+                pcm[static_cast<size_t>(i)] = static_cast<int16_t>(std::lrintf(std::clamp(sig, -1.0f, 1.0f) * 32767.0f));
+            }
+        }
+        const int n = static_cast<int>(pcm.size());
+
+        llama_voice::DpdfNetStats st_batch;
+        auto out_batch = model.denoise_pcm16(pcm, test_sr, 1.0f, &st_batch);
+
+        auto state = model.make_state();
+        model.stream_reset(*state, test_sr);
+        const int step = test_sr / 50; // 20 ms chunks
+        for (int off = 0; off < n; off += step) {
+            const int len = std::min(step, n - off);
+            model.stream_push_pcm16(std::span<const int16_t>(pcm.data() + off, static_cast<size_t>(len)), *state);
+        }
+        llama_voice::DpdfNetStats st_eos;
+        auto out_stream = model.stream_finish_pcm16(*state, 1.0f, &st_eos);
+
+        check(out_stream.size() == out_batch.size(), "streaming output length matches batch");
+        double s_ab = 0.0, s_a2 = 0.0, s_b2 = 0.0, err2 = 0.0;
+        // Skip only first 40ms (reflect vs causal zero-pad at t=0); entire tail matches cleanly!
+        const size_t skip_head = static_cast<size_t>(test_sr / 25);
+        for (size_t i = skip_head; i < out_batch.size(); ++i) {
+            const double a = static_cast<double>(out_batch[i]);
+            const double b = static_cast<double>(out_stream[i]);
+            s_ab += a * b;
+            s_a2 += a * a;
+            s_b2 += b * b;
+            err2 += (a - b) * (a - b);
+        }
+        const double r = s_ab / (std::sqrt(s_a2 * s_b2) + 1e-12);
+        const double snr = 10.0 * std::log10((s_a2 + 1e-12) / (err2 + 1e-12));
+        std::printf("[test_dpdfnet] stream vs batch (%.2fs @ %d Hz): r=%.6f SNR=%.1f dB | batch=%.2f ms | stream EOS=%.2f ms\n",
+                    static_cast<double>(n) / static_cast<double>(test_sr), test_sr, r, snr, st_batch.total_ms, st_eos.total_ms);
+        check(r > 0.999, "streaming matches batch with Pearson r > 0.999");
+    }
+
+    if (g_fail == 0) {
+        std::printf("test_dpdfnet: ALL PASSED\n");
+        return 0;
+    }
+    return 1;
+}

@@ -9,6 +9,7 @@
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/vad.hpp"
 #include "llama_voice/voice_isolator.hpp"
+#include "llama_voice/dpdfnet.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/llm_client.hpp"
@@ -409,6 +410,9 @@ struct ServerState {
     llama_voice::SpeakerIdModel                     speaker_id;
     llama_voice::SileroVadModel                     vad;
     llama_voice::VoiceIsolatorModel                 voice_isolator;
+    llama_voice::DpdfNetModel                       dpdfnet;
+    llama_voice::DpdfNetModel::StatePtr             dpdfnet_stream_state;
+    bool                                            isolator_is_dpdfnet = false;
     llama_voice::WakeWordEngine                     wake;
     std::unique_ptr<llama_voice::StreamingAudioFilter> audio_filter;
     llama_voice::TranscriptPostProcessor            transcript_rules;
@@ -467,6 +471,8 @@ struct ServerState {
         // Release all GPU model borrowers BEFORE freeing the shared GPU backend
         speaker_id.unload();
         voice_isolator.unload();
+        dpdfnet_stream_state.reset();
+        dpdfnet.unload();
         omni.unload();
         stt.unload();
         whisper_stt.unload();
@@ -860,7 +866,15 @@ struct ServerState {
     }
 
     bool ensure_isolator_loaded_locked(std::string * err = nullptr) {
-        if (!has_isolator() || voice_isolator.is_loaded()) return true;
+        if (!has_isolator()) return true;
+        if (isolator_is_dpdfnet) {
+            // Pure-CPU 0-VRAM DPDFNet stays hot 24/7; never touches or wakes the GPU!
+            if (dpdfnet.is_loaded()) return true;
+            if (!dpdfnet.load(isolator_path, err)) return false;
+            dpdfnet_stream_state = dpdfnet.make_state();
+            return true;
+        }
+        if (voice_isolator.is_loaded()) return true;
         const auto t0 = std::chrono::steady_clock::now();
         llama_voice::VoiceIsolatorLoadOptions iopts;
         iopts.use_vulkan     = load_opts.use_vulkan;
@@ -1050,13 +1064,23 @@ struct ServerState {
             iso_stream_busy.store(false);
             return false;
         }
-        voice_isolator.stream_reset();
+        if (isolator_is_dpdfnet) {
+            if (!dpdfnet_stream_state) dpdfnet_stream_state = dpdfnet.make_state();
+            dpdfnet.stream_reset(*dpdfnet_stream_state, 16000);
+        } else {
+            voice_isolator.stream_reset();
+        }
         return true;
     }
 
     void iso_stream_push_locked(std::span<const int16_t> pcm16_16k) {
         std::lock_guard<std::mutex> lk(synth_mu);
-        if (voice_isolator.is_loaded()) {
+        if (isolator_is_dpdfnet) {
+            if (dpdfnet.is_loaded() && dpdfnet_stream_state) {
+                dpdfnet.stream_push_pcm16(pcm16_16k, *dpdfnet_stream_state);
+                last_activity_ms.store(now_ms());
+            }
+        } else if (voice_isolator.is_loaded()) {
             voice_isolator.stream_push_pcm16(pcm16_16k);
             last_activity_ms.store(now_ms());
         }
@@ -1065,7 +1089,18 @@ struct ServerState {
     std::vector<int16_t> iso_stream_finish_locked(llama_voice::VoiceIsolatorStats * stats = nullptr) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::vector<int16_t> out;
-        if (voice_isolator.is_loaded()) {
+        if (isolator_is_dpdfnet) {
+            if (dpdfnet.is_loaded() && dpdfnet_stream_state) {
+                llama_voice::DpdfNetStats dp_st{};
+                out = dpdfnet.stream_finish_pcm16(*dpdfnet_stream_state, audio_filter_blend, &dp_st);
+                if (stats) {
+                    stats->audio_s     = dp_st.audio_s;
+                    stats->backbone_ms = dp_st.infer_ms;
+                    stats->total_ms    = dp_st.total_ms;
+                }
+                last_activity_ms.store(now_ms());
+            }
+        } else if (voice_isolator.is_loaded()) {
             out = voice_isolator.stream_finish_pcm16(audio_filter_blend, stats);
             last_activity_ms.store(now_ms());
         }
@@ -1293,7 +1328,7 @@ struct ServerState {
                 llama_voice::free_shared_gpu_backend(gpu_backend);
                 gpu_backend = nullptr;
             }
-            std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights & backend (idle-sleep; CPU wake/kale/sidechat remain hot)\n", idle_sleep_s);
+            std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights & backend (idle-sleep; CPU wake/kale/sidechat/vad/dpdfnet remain hot)\n", idle_sleep_s);
         }
     }
 };
@@ -2201,10 +2236,11 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
     if (method == "GET" && (path == "/health" || path == "/v1/audio/voices")) {
         const std::string bname = !state.gpu_backend_name.empty()
             ? state.gpu_backend_name
-            : ((state.has_kale() || state.has_wake()) ? "CPU" : "none");
+            : ((state.has_kale() || state.has_wake() || state.dpdfnet.is_loaded()) ? "CPU" : "none");
         const uint32_t srate = state.has_tts() ? 24000 : 16000;
         const bool has_any_gpu_cfg = state.has_reverb() || state.has_kokoro() || state.has_stt() ||
-                                     state.has_isolator() || state.has_omni() || state.has_speaker_id();
+                                     (state.has_isolator() && !state.isolator_is_dpdfnet) ||
+                                     state.has_omni() || state.has_speaker_id();
         const bool gpu_sleeping = has_any_gpu_cfg && !state.any_gpu_loaded();
         std::ostringstream js;
         js << "{\"status\":\"ok\",\"backend\":\"" << json_escape(bname)
@@ -2217,6 +2253,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"omni_enabled\":" << (state.has_omni() ? "true" : "false")
            << ",\"speaker_id_enabled\":" << (state.has_speaker_id() ? "true" : "false")
            << ",\"vad_enabled\":" << (state.has_vad() ? "true" : "false")
+           << ",\"denoise_enabled\":" << (state.has_isolator() ? "true" : "false")
            << ",\"vad_threshold\":" << state.vad_threshold
            << ",\"wake_enabled\":" << (state.has_wake() ? "true" : "false")
            << ",\"llm_bridge_enabled\":" << (state.has_llm() ? "true" : "false")
@@ -2245,6 +2282,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.stt.is_loaded()) add_le("moonshine");
             if (state.whisper_stt.is_loaded()) add_le("whisper");
             if (state.voice_isolator.is_loaded()) add_le("voice_isolator");
+            if (state.dpdfnet.is_loaded()) add_le("dpdfnet");
             if (state.speaker_id.is_loaded()) add_le("speaker_id");
             if (state.omni.is_loaded()) add_le("omni");
             if (state.wake.is_loaded()) add_le("wake");
@@ -2350,6 +2388,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         std::ostringstream js;
         js << "{\"speaker_id_enabled\":" << (state.has_speaker_id() ? "true" : "false")
            << ",\"vad_enabled\":" << (state.has_vad() ? "true" : "false")
+           << ",\"denoise_enabled\":" << (state.has_isolator() ? "true" : "false")
            << ",\"persistent\":" << (!state.speaker_dir.empty() ? "true" : "false")
            << ",\"prompts\":[";
         for (size_t i = 0; i < prompts.size(); ++i) {
@@ -2697,6 +2736,107 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"verify_ms\":" << ver.ms << "}";
         const std::string s = js.str();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/audio/denoise") {
+        if (!state.has_isolator()) {
+            const std::string e = "{\"error\":{\"message\":\"Audio denoiser not configured (pass --audio-filter-model <dpdfnet_or_isolator.gguf>)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> samples;
+        uint32_t sr = 16000;
+        if (!extract_audio_payload(samples, sr)) {
+            const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        auto get_param = [&](const std::string & key) -> std::string {
+            const std::string qk = key + "=";
+            const size_t qp = query.find(qk);
+            if (qp != std::string::npos) {
+                size_t qe = query.find('&', qp + qk.size());
+                return query.substr(qp + qk.size(), qe == std::string::npos ? std::string::npos : qe - (qp + qk.size()));
+            }
+            const std::string needle = "name=\"" + key + "\"";
+            const size_t mp = body.find(needle);
+            if (mp != std::string::npos) {
+                const size_t hs = body.find("\r\n\r\n", mp);
+                if (hs != std::string::npos) {
+                    const size_t vs = hs + 4;
+                    const size_t ve = body.find("\r\n--", vs);
+                    if (ve != std::string::npos) {
+                        std::string v = body.substr(vs, ve - vs);
+                        while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+                        return v;
+                    }
+                }
+            }
+            return {};
+        };
+        const std::string req_fmt = get_param("response_format");
+        const std::string out_fmt = req_fmt.empty() ? "wav" : req_fmt;
+        const std::string req_blend = get_param("blend");
+        const float blend = req_blend.empty() ? 1.0f : std::clamp(std::strtof(req_blend.c_str(), nullptr), 0.0f, 1.0f);
+        const std::string req_attn = get_param("attn_limit_db");
+        const float attn_db = req_attn.empty() ? -1.0f : std::strtof(req_attn.c_str(), nullptr);
+
+        std::vector<int16_t> clean_pcm;
+        double infer_ms = 0.0;
+        const double audio_s = static_cast<double>(samples.size()) / static_cast<double>(std::max<uint32_t>(1, sr));
+        if (state.isolator_is_dpdfnet) {
+            // Pure-CPU DPDFNet uses isolated per-request State (zero GPU lock, full concurrency, preserves native 48 kHz!)
+            llama_voice::DpdfNetStats dst{};
+            float eff_attn_db = attn_db;
+            if (eff_attn_db < 0.0f && blend < 0.999f) {
+                const float alpha = std::clamp(1.0f - blend, 1e-4f, 1.0f);
+                eff_attn_db = -20.0f * std::log10(alpha);
+            }
+            auto clean_f = state.dpdfnet.denoise(samples, static_cast<int>(sr), eff_attn_db, &dst);
+            clean_pcm.resize(clean_f.size());
+            for (size_t i = 0; i < clean_f.size(); ++i) {
+                clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(clean_f[i], -1.0f, 1.0f) * 32767.0f));
+            }
+            infer_ms = dst.total_ms;
+        } else {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            std::string err;
+            if (!state.ensure_isolator_loaded_locked(&err)) {
+                const std::string e = "{\"error\":{\"message\":\"failed to load voice_isolator: " + json_escape(err) + "\"}}";
+                send_http_response(fd, 500, "Internal Server Error", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            std::vector<int16_t> in_pcm(samples.size());
+            for (size_t i = 0; i < samples.size(); ++i) {
+                in_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(samples[i], -1.0f, 1.0f) * 32767.0f));
+            }
+            llama_voice::VoiceIsolatorStats ist{};
+            clean_pcm = state.voice_isolator.isolate_pcm16(in_pcm, static_cast<int>(sr), blend, &ist);
+            infer_ms = ist.total_ms;
+            state.last_activity_ms.store(ServerState::now_ms());
+        }
+
+        const auto afmt = llama_voice::io::parse_audio_format(out_fmt);
+        const auto use_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
+        std::vector<uint8_t> encoded;
+        std::string enc_err;
+        if (!llama_voice::io::encode_audio_pcm16(use_fmt, clean_pcm, sr, encoded, &enc_err)) {
+            const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const char * mime = llama_voice::io::audio_format_mime(use_fmt);
+        std::fprintf(stderr, "[HTTP] /v1/audio/denoise engine=%s sr=%u fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                     state.isolator_is_dpdfnet ? "dpdfnet" : "voice_isolator",
+                     sr, out_fmt.c_str(), audio_s, infer_ms,
+                     (infer_ms / 1000.0) / std::max(1e-6, audio_s));
+        send_http_response(fd, 200, "OK", mime, reinterpret_cast<const char *>(encoded.data()), encoded.size());
         close_socket(fd);
         return;
     }
@@ -3743,7 +3883,7 @@ void print_usage(const char * prog) {
         "  --steps <int>              Default Reverb diffusion steps (default: 8)\n"
         "  --speed <float>            Default Reverb speed (default: 1.04)\n"
         "  --no-fx                    Disable StudioFxChain by default\n"
-        "  --audio-filter-model <gguf> Native C++20/ggml streaming denoiser (Inworld realtime.gguf, zero subprocess!)\n"
+        "  --audio-filter-model <gguf> Native C++20 denoiser (auto-detects Ceva-IP DPDFNet 0-VRAM CPU or Inworld Voice Isolator)\n"
         "  --audio-filter-cmd <cmd>   Optional legacy subprocess 16kHz PCM denoiser/isolator worker command\n"
         "  --audio-filter-blend <f>   STFT phase-preserving blend strength 0..1 (default: 0.35)\n"
         "  --transcript-rules <json>  Optional post-STT regex replacement & pass-keyword rules JSON\n"
@@ -3928,7 +4068,7 @@ int main(int argc, char ** argv) {
     const bool want_omni   = !omni_path.empty();
     const bool want_spkid  = !speaker_id_path.empty();
     const bool want_wake   = !wake_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake) {
+    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -3948,8 +4088,9 @@ int main(int argc, char ** argv) {
     state.speaker_tag_transcript = speaker_tag_transcript;
     state.vad_path           = vad_path;
     state.vad_threshold      = vad_threshold;
-    state.isolator_path      = audio_filter_model;
-    state.audio_filter_blend = audio_filter_blend;
+    state.isolator_path       = audio_filter_model;
+    state.isolator_is_dpdfnet = !audio_filter_model.empty() && llama_voice::DpdfNetModel::is_dpdfnet_gguf(audio_filter_model);
+    state.audio_filter_blend  = audio_filter_blend;
     state.wake_path          = wake_path;
     state.wake_cfg       = wake_cfg;
     state.wake_flag_file          = wake_flag_file;
@@ -3966,7 +4107,8 @@ int main(int argc, char ** argv) {
     state.idle_sleep_s   = idle_sleep_s;
     std::string err;
     const auto t_load0 = std::chrono::steady_clock::now();
-    const bool want_any_gpu = want_reverb || want_kokoro || want_stt || want_omni || want_spkid;
+    const bool want_any_gpu = want_reverb || want_kokoro || want_stt || want_omni || want_spkid ||
+                              (!audio_filter_model.empty() && audio_filter_blend > 0.0f && !state.isolator_is_dpdfnet);
     if (want_any_gpu) {
         (void) state.ensure_gpu_backend_locked();
     }
@@ -4031,17 +4173,7 @@ int main(int argc, char ** argv) {
                 return EXIT_FAILURE;
             }
         }
-        if (!audio_filter_model.empty() && audio_filter_blend > 0.0f) {
-            llama_voice::VoiceIsolatorLoadOptions iopts;
-            iopts.use_vulkan     = lopts.use_vulkan;
-            iopts.gpu_device     = lopts.gpu_device;
-            iopts.cpu_threads    = lopts.cpu_threads;
-            iopts.shared_backend = state.shared_gpu_backend();
-            if (!state.voice_isolator.load(audio_filter_model, iopts, &err)) {
-                std::fprintf(stderr, "Failed to load native VoiceIsolator GGUF: %s\n", err.c_str());
-                return EXIT_FAILURE;
-            }
-        } else if (!audio_filter_cmd.empty() && audio_filter_blend > 0.0f) {
+        if (!audio_filter_cmd.empty() && audio_filter_model.empty() && audio_filter_blend > 0.0f) {
             state.audio_filter = std::make_unique<llama_voice::StreamingAudioFilter>(
                 split_cmdline(audio_filter_cmd), audio_filter_blend);
             (void) state.audio_filter->start();
@@ -4058,6 +4190,28 @@ int main(int argc, char ** argv) {
             cg.wake_events_path  = wake_events_path;
             state.chatter_gate   = std::make_unique<llama_voice::ChatterGate>(std::move(cg));
             (void) state.chatter_gate->start();
+        }
+    }
+    if (!audio_filter_model.empty() && audio_filter_blend > 0.0f) {
+        if (state.isolator_is_dpdfnet) {
+            if (!state.dpdfnet.load(audio_filter_model, &err)) {
+                std::fprintf(stderr, "Failed to load native DPDFNet GGUF: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            state.dpdfnet_stream_state = state.dpdfnet.make_state();
+            std::fprintf(stderr, "[Server] Loaded DPDFNet (%s, %s, %dHz, dprnn=%d, 0 MB VRAM)\n",
+                         state.dpdfnet.config().profile.c_str(), state.dpdfnet.backend_name().c_str(),
+                         state.dpdfnet.config().sample_rate, state.dpdfnet.config().dprnn_blocks);
+        } else {
+            llama_voice::VoiceIsolatorLoadOptions iopts;
+            iopts.use_vulkan     = lopts.use_vulkan;
+            iopts.gpu_device     = lopts.gpu_device;
+            iopts.cpu_threads    = lopts.cpu_threads;
+            iopts.shared_backend = state.shared_gpu_backend();
+            if (!state.voice_isolator.load(audio_filter_model, iopts, &err)) {
+                std::fprintf(stderr, "Failed to load native VoiceIsolator GGUF: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
         }
     }
     if (want_omni) {
