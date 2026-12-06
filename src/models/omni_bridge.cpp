@@ -9,6 +9,9 @@
 #ifdef LLAMA_VOICE_USE_VULKAN
 #include <ggml-vulkan.h>
 #endif
+#ifdef LLAMA_VOICE_USE_METAL
+#include <ggml-metal.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -341,6 +344,12 @@ bool OmniAudioEncoder::load(const std::string & mmproj_gguf_path, OmniLoadOption
                 } catch (...) {
                     impl_->backend = nullptr;
                 }
+            }
+#endif
+#ifdef LLAMA_VOICE_USE_METAL
+            if (!impl_->backend && opts.use_vulkan) {
+                impl_->backend = ggml_backend_metal_init();
+                if (impl_->backend) impl_->owns_backend = true;
             }
 #endif
             if (!impl_->backend) {

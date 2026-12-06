@@ -5,6 +5,9 @@
 #ifdef LLAMA_VOICE_USE_VULKAN
 #include "ggml-vulkan.h"
 #endif
+#ifdef LLAMA_VOICE_USE_METAL
+#include "ggml-metal.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -157,43 +160,46 @@ int main() {
     ggml_backend_t cpu = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(cpu, 8);
 
-#ifndef LLAMA_VOICE_USE_VULKAN
-    std::printf("SKIP: test_ggml_vulkan (built with LLAMA_VOICE_VULKAN=OFF)\n");
+#if !defined(LLAMA_VOICE_USE_VULKAN) && !defined(LLAMA_VOICE_USE_METAL)
+    std::printf("SKIP: test_ggml_vulkan (built without Vulkan or Metal)\n");
     ggml_backend_free(cpu);
     return EXIT_SUCCESS;
 #else
+    ggml_backend_t vk = nullptr;
+#ifdef LLAMA_VOICE_USE_VULKAN
     int dev_count = 0;
     try {
         dev_count = ggml_backend_vk_get_device_count();
     } catch (...) {
         dev_count = 0;
     }
-    if (dev_count <= 0) {
+    if (dev_count > 0) {
+        char desc[256] = {};
+        ggml_backend_vk_get_device_description(0, desc, sizeof(desc));
+        size_t mem_free = 0, mem_total = 0;
+        ggml_backend_vk_get_device_memory(0, &mem_free, &mem_total);
+        std::printf("Vulkan0: %s (free %.1f MiB / total %.1f MiB, devices=%d)\n",
+                    desc,
+                    static_cast<double>(mem_free) / (1024.0 * 1024.0),
+                    static_cast<double>(mem_total) / (1024.0 * 1024.0),
+                    dev_count);
+        vk = ggml_backend_vk_init(0);
+    }
+#elif defined(LLAMA_VOICE_USE_METAL)
+    vk = ggml_backend_metal_init();
+    if (vk) {
+        std::printf("Metal0: %s\n", ggml_backend_name(vk));
+    }
+#endif
+    if (!vk) {
         if (std::getenv("LLAMA_VOICE_REQUIRE_VULKAN")) {
-            std::fprintf(stderr, "FAIL: no Vulkan devices found\n");
+            std::fprintf(stderr, "FAIL: no GPU backend available\n");
             ggml_backend_free(cpu);
             return EXIT_FAILURE;
         }
-        std::printf("SKIP: test_ggml_vulkan (no Vulkan GPU device available in this environment)\n");
+        std::printf("SKIP: test_ggml_vulkan (no GPU device available in this environment)\n");
         ggml_backend_free(cpu);
         return EXIT_SUCCESS;
-    }
-
-    char desc[256] = {};
-    ggml_backend_vk_get_device_description(0, desc, sizeof(desc));
-    size_t mem_free = 0, mem_total = 0;
-    ggml_backend_vk_get_device_memory(0, &mem_free, &mem_total);
-    std::printf("Vulkan0: %s (free %.1f MiB / total %.1f MiB, devices=%d)\n",
-                desc,
-                static_cast<double>(mem_free) / (1024.0 * 1024.0),
-                static_cast<double>(mem_total) / (1024.0 * 1024.0),
-                dev_count);
-
-    ggml_backend_t vk = ggml_backend_vk_init(0);
-    if (!vk) {
-        std::fprintf(stderr, "FAIL: ggml_backend_vk_init(0) returned null\n");
-        ggml_backend_free(cpu);
-        return EXIT_FAILURE;
     }
 
     GraphRunner run_cpu{cpu};

@@ -6,11 +6,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-option(LLAMA_VOICE_VULKAN "Enable ggml-vulkan GPU acceleration" ON)
+if(APPLE)
+    option(LLAMA_VOICE_VULKAN "Enable ggml-vulkan GPU acceleration" OFF)
+    option(LLAMA_VOICE_METAL  "Enable ggml-metal GPU acceleration on macOS" ON)
+else()
+    option(LLAMA_VOICE_VULKAN "Enable ggml-vulkan GPU acceleration" ON)
+    option(LLAMA_VOICE_METAL  "Enable ggml-metal GPU acceleration on macOS" OFF)
+endif()
 option(LLAMA_VOICE_BUILD_TESTS "Build unit tests" ON)
 option(LLAMA_VOICE_BUILD_BENCH "Build latency/RTF benchmarks" ON)
 option(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE "Build ggml from source via add_subdirectory instead of linking prebuilt libraries" OFF)
-option(LLAMA_VOICE_PORTABLE_RELEASE "Use portable x86-64-v3 + $ORIGIN RPATH for redistributable release binaries" OFF)
+option(LLAMA_VOICE_PORTABLE_RELEASE "Use portable ISA + relative RPATH for redistributable release binaries" OFF)
 
 # Locate ggml source/headers and optional prebuilt ArifiLabs staged libraries
 set(_DEFAULT_GGML_DIR "")
@@ -39,12 +45,20 @@ endif()
 add_library(llama_voice_ggml INTERFACE)
 
 if(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE OR NOT LLAMA_VOICE_GGML_LIB_DIR OR NOT EXISTS "${LLAMA_VOICE_GGML_LIB_DIR}/libggml.so")
-    message(STATUS "llama-voice: building ggml from source at ${LLAMA_VOICE_GGML_DIR} (VULKAN=${LLAMA_VOICE_VULKAN})")
+    message(STATUS "llama-voice: building ggml from source at ${LLAMA_VOICE_GGML_DIR} (VULKAN=${LLAMA_VOICE_VULKAN}, METAL=${LLAMA_VOICE_METAL})")
     set(GGML_VULKAN ${LLAMA_VOICE_VULKAN} CACHE BOOL "" FORCE)
+    set(GGML_METAL  ${LLAMA_VOICE_METAL}  CACHE BOOL "" FORCE)
+    if(LLAMA_VOICE_METAL)
+        set(GGML_METAL_EMBED_LIBRARY ON CACHE BOOL "" FORCE)
+    endif()
     if(LLAMA_VOICE_PORTABLE_RELEASE)
         set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
         set(CMAKE_BUILD_WITH_INSTALL_RPATH ON)
-        set(CMAKE_INSTALL_RPATH "$ORIGIN")
+        if(APPLE)
+            set(CMAKE_INSTALL_RPATH "@executable_path")
+        else()
+            set(CMAKE_INSTALL_RPATH "$ORIGIN")
+        endif()
         set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
         set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     else()
@@ -56,6 +70,9 @@ if(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE OR NOT LLAMA_VOICE_GGML_LIB_DIR OR NOT EXI
     target_link_libraries(llama_voice_ggml INTERFACE ggml)
     if(LLAMA_VOICE_VULKAN)
         target_compile_definitions(llama_voice_ggml INTERFACE LLAMA_VOICE_USE_VULKAN=1)
+    endif()
+    if(LLAMA_VOICE_METAL)
+        target_compile_definitions(llama_voice_ggml INTERFACE LLAMA_VOICE_USE_METAL=1)
     endif()
 else()
     message(STATUS "llama-voice: linking prebuilt ggml from ${LLAMA_VOICE_GGML_LIB_DIR} (headers: ${LLAMA_VOICE_GGML_DIR}/include)")
@@ -105,7 +122,7 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(llama_voice_dsp PUBLIC ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(llama_voice_dsp PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -ffast-math>
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3 -ffast-math>
     $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
 )
 
@@ -135,15 +152,22 @@ target_link_libraries(llama_voice_models PUBLIC
     llama_voice_ggml
     llama_voice_dsp
 )
-if(LLAMA_VOICE_PORTABLE_RELEASE)
-    target_compile_options(llama_voice_models PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -march=x86-64-v3>
-        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
-    )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    if(LLAMA_VOICE_PORTABLE_RELEASE)
+        target_compile_options(llama_voice_models PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3 -march=x86-64-v3>
+            $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+        )
+    else()
+        target_compile_options(llama_voice_models PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3 -march=native>
+            $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+        )
+    endif()
 else()
     target_compile_options(llama_voice_models PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -march=native>
-        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
 endif()
 
@@ -154,7 +178,7 @@ if(WIN32)
     target_link_libraries(llama-voice-cli PRIVATE psapi)
 endif()
 target_compile_options(llama-voice-cli PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
     $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
 )
 
@@ -164,7 +188,7 @@ if(WIN32)
     target_link_libraries(llama-voice-server PRIVATE ws2_32 psapi)
 endif()
 target_compile_options(llama-voice-server PRIVATE
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
     $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
 )
 

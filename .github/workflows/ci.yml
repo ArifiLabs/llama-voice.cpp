@@ -51,8 +51,8 @@ jobs:
           ./build/llama-voice-cli --help
           ./build/llama-voice-server --help
 
-  windows-x64-msvc:
-    name: Windows x64 (MSVC 2022)
+  windows-x64-vulkan:
+    name: Windows x64 (MSVC 2022 + Vulkan)
     runs-on: windows-latest
     steps:
       - name: Checkout llama-voice.cpp
@@ -66,13 +66,24 @@ jobs:
           sparse-checkout: ggml
           sparse-checkout-cone-mode: true
 
-      - name: Configure (MSVC x64)
+      - name: Install LunarG Vulkan SDK
+        shell: pwsh
+        run: |
+          $V = (Invoke-RestMethod -Uri "https://vulkan.lunarg.com/sdk/latest/windows.txt").Trim()
+          Write-Host "Installing LunarG Vulkan SDK $V"
+          $installer = "$env:RUNNER_TEMP\VulkanSDK-Installer.exe"
+          curl.exe -sSL -o $installer "https://sdk.lunarg.com/sdk/download/$V/windows/vulkansdk-windows-X64-$V.exe"
+          & $installer --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\$V"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\$V\Bin"
+
+      - name: Configure (MSVC x64 + Vulkan)
         shell: pwsh
         run: |
           cmake -B build -A x64 `
             -DLLAMA_VOICE_GGML_DIR="$PWD/third_party/llama.cpp/ggml" `
             -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON `
-            -DLLAMA_VOICE_VULKAN=OFF `
+            -DLLAMA_VOICE_VULKAN=ON `
             -DBUILD_SHARED_LIBS=OFF
 
       - name: Build
@@ -88,3 +99,40 @@ jobs:
         run: |
           .\build\Release\llama-voice-cli.exe --help
           .\build\Release\llama-voice-server.exe --help
+
+  macos-arm64-metal:
+    name: macOS Apple Silicon (arm64 + Metal)
+    runs-on: macos-14
+    steps:
+      - name: Checkout llama-voice.cpp
+        uses: actions/checkout@v4
+
+      - name: Checkout ggml source (ArifiLabs/llama.cpp)
+        uses: actions/checkout@v4
+        with:
+          repository: ArifiLabs/llama.cpp
+          path: third_party/llama.cpp
+          sparse-checkout: ggml
+          sparse-checkout-cone-mode: true
+
+      - name: Configure (Apple Silicon Metal + Static)
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLAMA_VOICE_GGML_DIR="${PWD}/third_party/llama.cpp/ggml" \
+            -DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON \
+            -DLLAMA_VOICE_VULKAN=OFF \
+            -DLLAMA_VOICE_METAL=ON \
+            -DLLAMA_VOICE_PORTABLE_RELEASE=ON \
+            -DBUILD_SHARED_LIBS=OFF
+
+      - name: Build
+        run: cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+      - name: Run unit tests (ctest)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify CLI & Server binaries
+        run: |
+          ./build/llama-voice-cli --help
+          ./build/llama-voice-server --help

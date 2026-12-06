@@ -8,6 +8,9 @@
 #ifdef LLAMA_VOICE_USE_VULKAN
 #include "ggml-vulkan.h"
 #endif
+#ifdef LLAMA_VOICE_USE_METAL
+#include "ggml-metal.h"
+#endif
 
 #include <array>
 #include <chrono>
@@ -200,6 +203,11 @@ bool HiggsDacDecoder::load(const std::string & gguf_path, HiggsDacLoadOptions op
             } catch (...) {
                 impl_->backend = nullptr;
             }
+        }
+#endif
+#ifdef LLAMA_VOICE_USE_METAL
+        if (!impl_->backend && opts.use_vulkan) {
+            impl_->backend = ggml_backend_metal_init();
         }
 #endif
         if (!impl_->backend) {
