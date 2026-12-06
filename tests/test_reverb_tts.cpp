@@ -1,3 +1,4 @@
+#include "llama_voice/platform.hpp"
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/wav_io.hpp"
 
@@ -8,7 +9,6 @@
 #include <cstring>
 #include <fstream>
 #include <string>
-#include <sys/resource.h>
 #include <vector>
 
 namespace {
@@ -56,9 +56,7 @@ bool load_npy(const std::string & path, std::vector<T> & out, std::vector<size_t
 }
 
 double max_rss_mb() {
-    rusage ru{};
-    getrusage(RUSAGE_SELF, &ru);
-    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+    return llama_voice::platform::peak_rss_mb();
 }
 
 } // namespace

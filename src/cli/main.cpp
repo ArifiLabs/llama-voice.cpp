@@ -1,17 +1,20 @@
 #include "llama_voice/kale_tts.hpp"
 #include "llama_voice/moonshine_stt.hpp"
 #include "llama_voice/omni_bridge.hpp"
+#include "llama_voice/platform.hpp"
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/studio_fx.hpp"
+#include "llama_voice/wakeword.hpp"
 #include "llama_voice/wav_io.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <string>
-#include <sys/resource.h>
 
 namespace {
 
@@ -22,13 +25,18 @@ void print_usage(const char * prog) {
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine.gguf> --in <audio.wav> [options]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
+        "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "Options:\n"
         "  --text <str|->           Text to synthesize ('-' reads stdin)\n"
         "  --out <path>             Output WAV (TTS) or optional raw float32 embeddings (Omni)\n"
         "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
         "  --stt <moonshine.gguf>   Moonshine Streaming GGUF for speech-to-text\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
-        "  --in <audio.wav>         Input WAV file for STT or Omni encoding\n"
+        "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
+        "  --word <name>            Wake word model to scan (default: all models in bundle)\n"
+        "  --threshold <float>      Wake-word detection threshold (default: 0.50)\n"
+        "  --room-filter            Enable RoomNoiseFilter dual-path for wake-word scanning\n"
+        "  --in <audio.wav>         Input WAV file for STT, Omni, or Wake Word\n"
         "  --steps <int>            Reverb diffusion steps (default: 8)\n"
         "  --speed <float>          Speech speed factor (default: 1.04 Reverb / 1.0 Kale)\n"
         "  --seed <int>             Random seed (default: 42)\n"
@@ -41,13 +49,11 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: 8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog);
+        prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
-    rusage ru{};
-    getrusage(RUSAGE_SELF, &ru);
-    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+    return llama_voice::platform::peak_rss_mb();
 }
 
 } // namespace
@@ -59,6 +65,10 @@ int main(int argc, char ** argv) {
     std::string voice_path;
     std::string stt_path;
     std::string omni_path;
+    std::string wake_path;
+    std::string wake_word;
+    float       wake_thresh      = 0.5f;
+    bool        wake_room_filter = false;
     std::string in_wav_path;
     std::string text;
     std::string out_path;
@@ -77,6 +87,10 @@ int main(int argc, char ** argv) {
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
         else if (a == "--stt" && i + 1 < argc) stt_path = argv[++i];
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
+        else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
+        else if (a == "--word" && i + 1 < argc) wake_word = argv[++i];
+        else if (a == "--threshold" && i + 1 < argc) wake_thresh = std::strtof(argv[++i], nullptr);
+        else if (a == "--room-filter") wake_room_filter = true;
         else if (a == "--in" && i + 1 < argc) in_wav_path = argv[++i];
         else if (a == "--text" && i + 1 < argc) text = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
@@ -104,6 +118,85 @@ int main(int argc, char ** argv) {
         std::ostringstream ss;
         ss << std::cin.rdbuf();
         text = ss.str();
+    }
+
+    // 0. Wake-Word mode (--wake [--in <audio.wav>])
+    if (!wake_path.empty()) {
+        llama_voice::WakeWordEngine eng;
+        std::string err;
+        if (!eng.load(wake_path, &err)) {
+            std::fprintf(stderr, "Error loading openWakeWord GGUF: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        if (in_wav_path.empty()) {
+            std::printf("Loaded %s (%zu wake words):", wake_path.c_str(), eng.models().size());
+            for (const auto & m : eng.models()) std::printf(" %s", m.name.c_str());
+            std::printf("\n");
+            return EXIT_SUCCESS;
+        }
+        std::vector<float> f32;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_wav_file(in_wav_path, f32, sr)) {
+            std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::vector<int16_t> pcm;
+        if (sr == 16000) {
+            pcm.resize(f32.size());
+            for (size_t i = 0; i < f32.size(); ++i) {
+                pcm[i] = static_cast<int16_t>(std::lround(std::clamp(f32[i], -1.0f, 1.0f) * 32767.0f));
+            }
+        } else {
+            const size_t out_n = std::max<size_t>(1, static_cast<size_t>((static_cast<uint64_t>(f32.size()) * 16000ULL) / std::max<uint32_t>(1, sr)));
+            pcm.resize(out_n);
+            for (size_t i = 0; i < out_n; ++i) {
+                const double pos = (static_cast<double>(i) * static_cast<double>(sr)) / 16000.0;
+                const size_t i0 = std::min(f32.size() - 1, static_cast<size_t>(pos));
+                const size_t i1 = std::min(f32.size() - 1, i0 + 1);
+                const double frac = pos - static_cast<double>(i0);
+                const float s = static_cast<float>(f32[i0] * (1.0 - frac) + f32[i1] * frac);
+                pcm[i] = static_cast<int16_t>(std::lround(std::clamp(s, -1.0f, 1.0f) * 32767.0f));
+            }
+        }
+        std::vector<std::string> targets;
+        if (!wake_word.empty()) {
+            targets.push_back(wake_word);
+        } else {
+            for (const auto & m : eng.models()) targets.push_back(m.name);
+        }
+        llama_voice::WakeWordConfig wcfg;
+        wcfg.threshold          = wake_thresh;
+        wcfg.filtered_threshold = std::min(wake_thresh, 0.40f);
+        wcfg.enable_room_filter = wake_room_filter;
+        llama_voice::WakeWordSession sess(eng, targets, wcfg);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<llama_voice::WakeWordDetection> all_hits;
+        for (size_t off = 0; off < pcm.size(); off += 1280) {
+            const size_t n = std::min<size_t>(1280, pcm.size() - off);
+            auto hits = sess.process(std::span<const int16_t>(pcm.data() + off, n));
+            all_hits.insert(all_hits.end(), hits.begin(), hits.end());
+        }
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const double audio_s  = static_cast<double>(pcm.size()) / 16000.0;
+        const double rtf      = (total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+
+        if (json_stats) {
+            std::printf("{\"engine\":\"openwakeword\",\"audio_s\":%.4f,\"total_ms\":%.2f,\"rtf\":%.5f,\"hits\":%zu,\"peak_rss_mb\":%.1f,\"peaks\":{",
+                        audio_s, total_ms, rtf, all_hits.size(), max_rss_mb());
+            for (size_t i = 0; i < targets.size(); ++i) {
+                std::printf("%s\"%s\":%.6f", i ? "," : "", targets[i].c_str(), sess.peak_score(targets[i]));
+            }
+            std::printf("}}\n");
+        } else {
+            std::printf("[Wake CPU] audio=%.2fs in %.2f ms (%.1fx RT, hits=%zu, peak_rss=%.1fMB)\n",
+                        audio_s, total_ms, 1.0 / rtf, all_hits.size(), max_rss_mb());
+            for (const auto & nm : targets) {
+                std::printf("  %-14s peak=%.6f%s\n", nm.c_str(), sess.peak_score(nm),
+                            sess.peak_score(nm) > wake_thresh ? "  [DETECTED]" : "");
+            }
+        }
+        return EXIT_SUCCESS;
     }
 
     // 1. STT mode (--stt + --in)

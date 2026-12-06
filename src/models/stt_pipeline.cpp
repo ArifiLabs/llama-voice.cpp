@@ -7,13 +7,16 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
 #include <fstream>
+#include <sstream>
+
+#ifndef _WIN32
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
-#include <sstream>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 namespace llama_voice {
 
@@ -40,6 +43,20 @@ std::string json_escape_str(const std::string & s) {
     return out;
 }
 
+#ifdef _WIN32
+bool spawn_piped_process(const std::vector<std::string> &, int & out_pid, int & out_fd_in, int & out_fd_out) {
+    out_pid = -1; out_fd_in = -1; out_fd_out = -1;
+    std::fprintf(stderr, "[STT Pipeline] External POSIX pipe workers are not supported on Windows; failing open.\n");
+    return false;
+}
+void kill_piped_process(int & pid, int & fd_in, int & fd_out) {
+    pid = -1; fd_in = -1; fd_out = -1;
+}
+bool process_alive(int) { return false; }
+bool poll_write_all(int, const void *, size_t, int) { return false; }
+bool poll_read_all(int, void *, size_t, int) { return false; }
+bool poll_read_line(int, std::string &, int) { return false; }
+#else
 bool spawn_piped_process(const std::vector<std::string> & argv, int & out_pid, int & out_fd_in, int & out_fd_out) {
     if (argv.empty()) return false;
     int p_in[2]  = {-1, -1};
@@ -164,6 +181,7 @@ bool poll_read_line(int fd, std::string & line, int timeout_ms) {
     }
     return false;
 }
+#endif // !_WIN32
 
 // Lightweight JSON helpers for rules & JSONL responses
 bool mini_parse_string(const std::string & s, size_t & pos, std::string & out) {

@@ -85,6 +85,8 @@ else()
 endif()
 
 # Phase 1: Native Studio DSP & Audio Core (zero external dependencies)
+find_package(Threads REQUIRED)
+
 add_library(llama_voice_dsp STATIC
     src/dsp/studio_fx.cpp
     src/dsp/stft_blend.cpp
@@ -95,6 +97,7 @@ target_include_directories(llama_voice_dsp PUBLIC
 )
 target_compile_options(llama_voice_dsp PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -ffast-math>
+    $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
 )
 
 # Phase 1 & 2: Neural Voice Models (ggml + ggml-vulkan)
@@ -108,6 +111,7 @@ add_library(llama_voice_models STATIC
     src/models/stt_pipeline.cpp
     src/models/kale_tts.cpp
     src/models/omni_bridge.cpp
+    src/models/wakeword.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -119,24 +123,34 @@ target_link_libraries(llama_voice_models PUBLIC
 if(LLAMA_VOICE_PORTABLE_RELEASE)
     target_compile_options(llama_voice_models PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -march=x86-64-v3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
 else()
     target_compile_options(llama_voice_models PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -march=native>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
 endif()
 
 # Native C++20 CLI and Unified OpenAI + Wyoming Server
 add_executable(llama-voice-cli src/cli/main.cpp)
 target_link_libraries(llama-voice-cli PRIVATE llama_voice_models)
+if(WIN32)
+    target_link_libraries(llama-voice-cli PRIVATE psapi)
+endif()
 target_compile_options(llama-voice-cli PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
 )
 
 add_executable(llama-voice-server src/server/main.cpp)
-target_link_libraries(llama-voice-server PRIVATE llama_voice_models pthread)
+target_link_libraries(llama-voice-server PRIVATE llama_voice_models Threads::Threads)
+if(WIN32)
+    target_link_libraries(llama-voice-server PRIVATE ws2_32 psapi)
+endif()
 target_compile_options(llama-voice-server PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+    $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
 )
 
 if(LLAMA_VOICE_BUILD_TESTS)
@@ -174,8 +188,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
 
     add_executable(test_reverb_tts tests/test_reverb_tts.cpp)
     target_link_libraries(test_reverb_tts PRIVATE llama_voice_models)
+    if(WIN32)
+        target_link_libraries(test_reverb_tts PRIVATE psapi)
+    endif()
     target_compile_options(test_reverb_tts PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_reverb_tts COMMAND test_reverb_tts)
 
@@ -183,20 +201,37 @@ if(LLAMA_VOICE_BUILD_TESTS)
     target_link_libraries(test_moonshine_stt PRIVATE llama_voice_models)
     target_compile_options(test_moonshine_stt PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_moonshine_stt COMMAND test_moonshine_stt)
 
     add_executable(test_kale_tts tests/test_kale_tts.cpp)
     target_link_libraries(test_kale_tts PRIVATE llama_voice_models)
+    if(WIN32)
+        target_link_libraries(test_kale_tts PRIVATE psapi)
+    endif()
     target_compile_options(test_kale_tts PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_kale_tts COMMAND test_kale_tts WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
     add_executable(test_omni_bridge tests/test_omni_bridge.cpp)
     target_link_libraries(test_omni_bridge PRIVATE llama_voice_models)
+    if(WIN32)
+        target_link_libraries(test_omni_bridge PRIVATE psapi)
+    endif()
     target_compile_options(test_omni_bridge PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_omni_bridge COMMAND test_omni_bridge WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_wakeword tests/test_wakeword.cpp)
+    target_link_libraries(test_wakeword PRIVATE llama_voice_models)
+    target_compile_options(test_wakeword PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_wakeword COMMAND test_wakeword WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

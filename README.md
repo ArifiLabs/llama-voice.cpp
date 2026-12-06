@@ -7,7 +7,7 @@
   <img src="https://img.shields.io/badge/Binary-711%20KB%20C%2B%2B20-10b981" alt="711 KB C++20" />
   <img src="https://img.shields.io/badge/Backend-Portable%20Vulkan%20%2B%20AVX--512-0ea5e9" alt="Portable Vulkan + AVX-512" />
   <img src="https://img.shields.io/badge/Protocols-OpenAI%20HTTP%20%7C%20HA%20Wyoming-8b5cf6" alt="OpenAI HTTP + Home Assistant Wyoming" />
-  <img src="https://img.shields.io/badge/Parity-0.00%25%20WER%20%C2%B7%208%2F8%20ctest-22c55e" alt="0.00% WER Parity" />
+  <img src="https://img.shields.io/badge/Parity-0.00%25%20WER%20%C2%B7%2011%2F11%20ctest-22c55e" alt="0.00% WER Parity" />
 </p>
 
 ---
@@ -23,6 +23,8 @@ Running a private local voice assistant (Home Assistant, a Jarvis-style home set
 - **Instant Smart-Home Replies (`Kale-TTS Nano` on CPU AVX-512)** → **`40.0–44.3 ms`** end-to-end (`89–99× RT`, **`5.39×` faster** than Python + ORT + Node.js), **`0.02 ms`** built-in C++ G2P frontend, **`0` VRAM**, **`22.6 MiB`** self-contained GGUF (10 US/UK voices + CMUdict + neural `KG2P`), **`cos = 1.000000`** across all 8 stages, **`0.00%` WER**.
 - **Private Streaming Ears (`Moonshine STT` on `Vulkan0`)** → **`113–409 ms`** (`30–36× RT`), **`1.12×–1.48×` faster** than reference `libtranscribe.so` with **`6/6` exact character-for-character transcript matches (`0.00%` WER diff)** + built-in Hann-windowed sinc resampler & adaptive VAD.
 - **Multimodal Audio Bridge (`LFM3-Omni` on `Vulkan0`)** → **`15.0 ms` GPU encode (`278–282× RT`)**, loading only **`117 MiB`** directly from stock `483 MiB` `mmproj` GGUFs (**`-75.8%` footprint**), **`cos = 0.999862`** vs CPU.
+- **Always-On Wake Word (`openWakeWord` on CPU AVX-512 / AVX2)** → **`50× RT`** (`1.6 ms` per `80 ms` frame = `< 2%` of 1 CPU core, **`3.4×` faster than TFLite**), **`0` VRAM**, **`39 MB` standalone RAM**, **`4.71 MiB`** single GGUF bundle (melspectrogram + speech embedding + all 5 built-in wake words), **`≤ 9e-6` exact parity** vs `pyopen_wakeword`, built-in dual-path `RoomNoiseFilter`, dynamic threshold flag file & Wyoming `Detect`/`Detection` protocol.
+- **Low-TTFA Clause Streaming & Native Audio Pipeline** → **`40–42 ms` TTFA** on HTTP chunked PCM (`/v1/audio/speech` with `"stream": true`) and Wyoming streaming, native C++20 radix-2 STFT phase-preserving denoiser blend, external JSON regex transcript rules, and fail-open chatter-gate bridge.
 - **Polite Shared-GPU Neighbor (`--idle-sleep-s`)** → Evicts GPU voice buffers back to **`0` VRAM** when quiet (while keeping `/health` `200 OK`) so sibling `llama.cpp` never fights your voice assistant for memory.
 
 <p align="center">
@@ -53,7 +55,8 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 | **Studio Voice Cloning & Briefings** *(Jarvis persona, narration)* | **`Reverb-TTS`** (24L Qwen3) + **`HiggsDAC`** (`Q8_0` + `F16`) | **Portable Vulkan** *(or CPU)* | **`612 ms`** (`6.8–8.3× RT`) · **`65 dB` SNR** | Clone any speaker from a short clean clip with studio broadcast polish — `2.5×` faster & `7×` smaller RAM than PyTorch. |
 | **Always-On Private Ears** *(wake-word follow-up, dictation)* | **`Moonshine Streaming STT`** + Sinc Resampler + Adaptive VAD | **Portable Vulkan** *(or CPU)* | **`113–409 ms`** (`30–36× RT`) · **`6/6` exact** | Turns any 48/24/16 kHz mic stream into text `1.12–1.48×` faster than `libtranscribe.so` with zero Python wrapper. |
 | **Speech-Native Multimodal LLMs** *(tone & audio understanding)* | **`LFM3-Omni` Audio Encoder** (`117 MiB` selective loader) | **Portable Vulkan** *(or CPU)* | **`15.0 ms` GPU** (`278–282× RT`) | Streams 2048-dim audio tokens straight from stock `mmproj` GGUFs while skipping `366 MiB` of unused vision weights. |
-| **Drop-In Assistant Protocols** *(Home Assistant, OpenWebUI, apps)* | **OpenAI HTTP** (`/v1/audio/*`) + **Home Assistant Wyoming TCP** | Single `711 KB` process | **`0.7 ms`** native Studio DSP | One daemon replaces 3–4 containers and speaks both Wyoming and OpenAI out of the box. |
+| **Always-On Wake Word** *(hands-free trigger)* | **`openWakeWord`** (`4.71 MiB` single GGUF, 5 models) + `RoomNoiseFilter` | **CPU SIMD** (`0` VRAM) | **`50× RT`** (`1.6 ms/chunk`) · **`≤ 9e-6` exact** | Replaces Python + TFLite containers at `39 MB` RAM and `3.4×` faster speed while keeping the GPU 100% idle. |
+| **Drop-In Assistant Protocols** *(Home Assistant, OpenWebUI, apps)* | **OpenAI HTTP** (`/v1/audio/*`) + **Home Assistant Wyoming TCP** | Single C++20 process | **`0.7 ms`** native Studio DSP | One daemon replaces 4–5 containers and speaks Wyoming TTS/ASR/Wake + OpenAI out of the box. |
 
 ---
 
@@ -170,9 +173,21 @@ curl -s http://127.0.0.1:8090/v1/audio/transcriptions -H "Content-Type: audio/wa
 curl -s http://127.0.0.1:8090/v1/audio/embeddings     -H "Content-Type: audio/wav" --data-binary @mic.wav
 ```
 
+### 5. Always-On Wake Word (`openWakeWord` · `50× RT` · `0` VRAM · `39 MB` RAM)
+```bash
+# One-time offline conversion (packs melspectrogram + speech_embedding + all 5 wake words into 4.71 MiB)
+python3 tools/convert_openwakeword_to_gguf.py --models-dir /path/to/openwakeword/models --out models/openwakeword.gguf
+
+# Scan a WAV clip via CLI (50x RT on 1 CPU thread, zero TFLite/Python)
+./build/llama-voice-cli --wake models/openwakeword.gguf --in clip.wav
+
+# Or run standalone / unified Home Assistant Wyoming wake-word server
+./build/llama-voice-server --wake models/openwakeword.gguf --wyoming-port 10400 --http-port 0
+```
+
 ---
 
-## Building from Source (Linux x64 · Vulkan + AVX-512)
+## Building from Source (Linux x64 & Windows x64 · Vulkan + AVX2/AVX-512)
 
 ```bash
 git clone https://github.com/ArifiLabs/llama-voice.cpp.git
@@ -181,11 +196,11 @@ cd llama-voice.cpp
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_VOICE_VULKAN=ON
 cmake --build build -j$(nproc)
 
-# Run all 8 native parity, DSP, vocoder, TTS, STT, Omni & E2E suites
+# Run all 11 native parity, DSP, STFT, streaming, vocoder, TTS, STT, Omni & Wake-Word suites
 ctest --test-dir build --output-on-failure
 ```
 
-*(Prebuilt Linux x64 Vulkan binaries are published on the [Releases page](https://github.com/ArifiLabs/llama-voice.cpp/releases). Windows x64 Vulkan builds are scheduled next.)*
+*(Prebuilt Linux x64 Vulkan binaries are published on the [Releases page](https://github.com/ArifiLabs/llama-voice.cpp/releases). Cross-platform Winsock2/MSVC portability is built into `main` ahead of the next tagged release.)*
 
 ---
 

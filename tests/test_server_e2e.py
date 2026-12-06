@@ -35,6 +35,7 @@ from wyoming.tts import (
     SynthesizeStopped,
     SynthesizeVoice,
 )
+from wyoming.wake import Detect, NotDetected
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = Path(os.environ.get("LLAMA_VOICE_DATA_DIR", str(ROOT / "models")))
@@ -42,6 +43,7 @@ SERVER_BIN = ROOT / "build" / "llama-voice-server"
 REVERB_GGUF = ROOT / "models" / "reverb-tts-q8_0.gguf"
 DAC_GGUF = ROOT / "models" / "higgs-dac-decoder-f16.gguf"
 KALE_GGUF = ROOT / "models" / "kale-nano.gguf"
+WAKE_GGUF = ROOT / "models" / "openwakeword.gguf"
 STT_GGUF = Path(os.environ.get("LLAMA_VOICE_STT_MODEL", str(DATA_DIR / "stt" / "moonshine" / "model.gguf")))
 OMNI_GGUF = Path(os.environ.get("LLAMA_VOICE_OMNI_MODEL", str(DATA_DIR / "llm" / "lfm3" / "mmproj-LFM3-Omni-2B-Q8_0.gguf")))
 VOICE_JSON = Path(os.environ.get("LLAMA_VOICE_TEST_VOICE", str(DATA_DIR / "reverb-tts" / "models" / "reverb-tts" / "voices" / "en_male_narrator_1.json")))
@@ -93,12 +95,15 @@ def http_transcribe(wav_bytes: bytes) -> tuple[str, float, float]:
     return data["text"], (time.perf_counter() - t0) * 1000.0, hdr_ms
 
 
-def test_http() -> dict:
-    # 1. /v1/models verifies all 4 unified models
+def test_http(has_wake: bool) -> dict:
+    # 1. /v1/models verifies all active unified models
     with urllib.request.urlopen(f"http://127.0.0.1:{HTTP_PORT}/v1/models", timeout=5) as r:
         models = json.loads(r.read().decode("utf-8"))
         ids = {m["id"] for m in models["data"]}
-        assert ids == {"reverb-tts", "kale-nano", "moonshine-stt", "lfm3-omni-audio"}, f"Unexpected models: {ids}"
+        expected_ids = {"reverb-tts", "kale-nano", "moonshine-stt", "lfm3-omni-audio"}
+        if has_wake:
+            expected_ids.add("openwakeword")
+        assert ids == expected_ids, f"Unexpected models: {ids}"
 
     # 2. POST /v1/audio/speech (Reverb-TTS WAV)
     payload = json.dumps(
@@ -198,8 +203,8 @@ def test_http() -> dict:
     }
 
 
-async def test_wyoming() -> dict:
-    # 1. Describe -> Info (verifies both Reverb + Kale voices AND Moonshine ASR)
+async def test_wyoming(has_wake: bool) -> dict:
+    # 1. Describe -> Info (verifies Reverb + Kale voices, Moonshine ASR, and optional openWakeWord)
     async with AsyncTcpClient("127.0.0.1", WYOMING_PORT) as client:
         await client.write_event(Describe().event())
         ev = await client.read_event()
@@ -209,6 +214,10 @@ async def test_wyoming() -> dict:
         assert "narrator_fast" in vnames and "jack" in vnames and "kenzie" in vnames, f"Missing voices: {vnames}"
         assert len(info.asr) == 1 and len(info.asr[0].models) >= 1
         assert info.tts[0].supports_synthesize_streaming is True
+        wake_models = []
+        if has_wake:
+            assert len(info.wake) == 1 and len(info.wake[0].models) >= 1
+            wake_models = [m.name for m in info.wake[0].models]
 
     async def wyoming_tts_oneshot(voice: str, text: str) -> tuple[bytes, float, float]:
         async with AsyncTcpClient("127.0.0.1", WYOMING_PORT) as client:
@@ -290,6 +299,20 @@ async def test_wyoming() -> dict:
             f"Wyoming ASR transcript mismatch: {tr!r}"
         )
 
+    # 5. Optional Wyoming Wake-Word silence verification (Detect -> AudioStart -> AudioChunk -> NotDetected)
+    wake_checked = False
+    if has_wake and wake_models:
+        async with AsyncTcpClient("127.0.0.1", WYOMING_PORT) as client:
+            await client.write_event(Detect(names=[wake_models[0]]).event())
+            await client.write_event(AudioStart(rate=16000, width=2, channels=1).event())
+            sil = b"\x00" * (16000 * 2)
+            for off in range(0, len(sil), 2560):
+                await client.write_event(AudioChunk(audio=sil[off : off + 2560], rate=16000, width=2, channels=1).event())
+            await client.write_event(AudioStop().event())
+            ev = await client.read_event()
+            assert ev is not None and NotDetected.is_type(ev.type), f"Expected NotDetected on silence, got {ev}"
+            wake_checked = True
+
     return {
         "wyoming_voice_count": len(vnames),
         "wyoming_reverb_ms": round(rev_tot, 1),
@@ -300,38 +323,43 @@ async def test_wyoming() -> dict:
         "wyoming_stream_audio_s": round(dur2, 2),
         "wyoming_asr_ms": round(asr_ms, 1),
         "wyoming_asr_text": tr,
+        "wyoming_wake_checked": wake_checked,
     }
 
 
 def main() -> int:
+    has_wake = WAKE_GGUF.exists()
+    cmd = [
+        str(SERVER_BIN),
+        "--reverb",
+        str(REVERB_GGUF),
+        "--dac",
+        str(DAC_GGUF),
+        "--kale",
+        str(KALE_GGUF),
+        "--stt",
+        str(STT_GGUF),
+        "--omni",
+        str(OMNI_GGUF),
+        "--voice",
+        f"narrator={VOICE_JSON}",
+        "--http-port",
+        str(HTTP_PORT),
+        "--wyoming-port",
+        str(WYOMING_PORT),
+    ]
+    if has_wake:
+        cmd.extend(["--wake", str(WAKE_GGUF)])
     proc = subprocess.Popen(
-        [
-            str(SERVER_BIN),
-            "--reverb",
-            str(REVERB_GGUF),
-            "--dac",
-            str(DAC_GGUF),
-            "--kale",
-            str(KALE_GGUF),
-            "--stt",
-            str(STT_GGUF),
-            "--omni",
-            str(OMNI_GGUF),
-            "--voice",
-            f"narrator={VOICE_JSON}",
-            "--http-port",
-            str(HTTP_PORT),
-            "--wyoming-port",
-            str(WYOMING_PORT),
-        ],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
     )
     try:
         health = wait_health(40.0)
-        http_res = test_http()
-        wyo_res = asyncio.run(test_wyoming())
+        http_res = test_http(has_wake)
+        wyo_res = asyncio.run(test_wyoming(has_wake))
         health_after = wait_health(5.0)
         print(
             json.dumps(
@@ -342,6 +370,7 @@ def main() -> int:
                         "kale": health["kale_enabled"],
                         "stt": health["stt_enabled"],
                         "omni": health["omni_enabled"],
+                        "wake": health.get("wake_enabled", False),
                         "voices_count": len(health["voices"]),
                         "peak_rss_mb": round(health["peak_rss_mb"], 1),
                     },
@@ -352,7 +381,8 @@ def main() -> int:
                 indent=2,
             )
         )
-        print("PASS: test_server_e2e (Unified 4-engine OpenAI HTTP + Wyoming TCP verified)")
+        n_eng = 5 if has_wake else 4
+        print(f"PASS: test_server_e2e (Unified {n_eng}-engine OpenAI HTTP + Wyoming TCP verified)")
         return 0
     finally:
         proc.send_signal(signal.SIGTERM)

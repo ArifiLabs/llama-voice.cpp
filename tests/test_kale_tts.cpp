@@ -1,7 +1,6 @@
 #include "llama_voice/kale_tts.hpp"
+#include "llama_voice/platform.hpp"
 #include "llama_voice/wav_io.hpp"
-
-#include <sys/resource.h>
 
 #include <cmath>
 #include <cstdint>
@@ -84,9 +83,7 @@ double snr_db(const float * a, const float * b, size_t n) {
 }
 
 double peak_rss_mb() {
-    rusage ru{};
-    getrusage(RUSAGE_SELF, &ru);
-    return static_cast<double>(ru.ru_maxrss) / 1024.0;
+    return llama_voice::platform::peak_rss_mb();
 }
 
 } // namespace
