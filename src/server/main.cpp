@@ -1,4 +1,5 @@
 #include "llama_voice/kale_tts.hpp"
+#include "llama_voice/kokoro_tts.hpp"
 #include "llama_voice/moonshine_stt.hpp"
 #include "llama_voice/omni_bridge.hpp"
 #include "llama_voice/platform.hpp"
@@ -289,6 +290,7 @@ struct VoiceEntry {
 struct ServerState {
     llama_voice::ReverbPipeline        pipeline;
     llama_voice::KaleTtsModel          kale;
+    llama_voice::KokoroTtsModel        kokoro;
     llama_voice::MoonshineSttModel                  stt;
     llama_voice::WhisperSttModel                    whisper_stt;
     bool                                            stt_is_whisper = false;
@@ -304,6 +306,7 @@ struct ServerState {
     std::string                        reverb_path;
     std::string                        dac_path;
     std::string                        kale_path;
+    std::string                        kokoro_path;
     std::string                        stt_path;
     std::string                        omni_path;
     std::string                        speaker_id_path;
@@ -332,7 +335,8 @@ struct ServerState {
 
     bool has_reverb() const noexcept   { return !reverb_path.empty() && !dac_path.empty() && !voices.empty(); }
     bool has_kale() const noexcept     { return !kale_path.empty(); }
-    bool has_tts() const noexcept      { return has_reverb() || has_kale(); }
+    bool has_kokoro() const noexcept   { return !kokoro_path.empty(); }
+    bool has_tts() const noexcept      { return has_reverb() || has_kale() || has_kokoro(); }
     bool has_stt() const noexcept      { return !stt_path.empty(); }
     bool has_omni() const noexcept     { return !omni_path.empty(); }
     bool has_speaker_id() const noexcept { return !speaker_id_path.empty(); }
@@ -342,6 +346,7 @@ struct ServerState {
 
     void * shared_gpu_backend() const noexcept {
         if (pipeline.is_loaded()) return pipeline.acoustic_model().raw_backend();
+        if (kokoro.is_loaded()) return kokoro.raw_backend();
         if (stt.is_loaded()) return stt.raw_backend();
         if (whisper_stt.is_loaded()) return whisper_stt.raw_backend();
         return nullptr;
@@ -386,19 +391,35 @@ struct ServerState {
         if (ofs) ofs << line;
     }
 
+    bool use_kokoro_for(const std::string & voice_name, const std::string & model_name = "") const {
+        if (!has_kokoro()) return false;
+        if (!has_reverb() && !has_kale()) return true;
+        if (!model_name.empty()) {
+            std::string ml = model_name;
+            for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ml.find("kokoro") != std::string::npos) return true;
+            if (ml.find("kale") != std::string::npos || ml.find("reverb") != std::string::npos) return false;
+        }
+        if (!voice_name.empty() && voices.find(voice_name) == voices.end() && kokoro.has_voice(voice_name)) {
+            return true;
+        }
+        return false;
+    }
+
     bool use_kale_for(const std::string & voice_name, const std::string & model_name = "") const {
         if (!has_kale()) return false;
-        if (!has_reverb()) return true;
+        if (use_kokoro_for(voice_name, model_name)) return false;
+        if (!has_reverb() && !has_kokoro()) return true;
         if (!model_name.empty()) {
             std::string ml = model_name;
             for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (ml.find("kale") != std::string::npos) return true;
-            if (ml.find("reverb") != std::string::npos) return false;
+            if (ml.find("reverb") != std::string::npos || ml.find("kokoro") != std::string::npos) return false;
         }
         if (!voice_name.empty() && voices.find(voice_name) == voices.end() && kale.has_voice(voice_name)) {
             return true;
         }
-        return false;
+        return !has_reverb();
     }
 
     static int64_t now_ms() {
@@ -426,6 +447,15 @@ struct ServerState {
             llama_voice::KaleLoadOptions kopts;
             kopts.cpu_threads = load_opts.cpu_threads;
             if (!kale.load(kale_path, kopts, err)) return false;
+            reloaded = true;
+        }
+        if (has_kokoro() && !kokoro.is_loaded()) {
+            llama_voice::KokoroLoadOptions kopts;
+            kopts.use_vulkan     = load_opts.use_vulkan;
+            kopts.gpu_device     = load_opts.gpu_device;
+            kopts.cpu_threads    = load_opts.cpu_threads;
+            kopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
+            if (!kokoro.load(kokoro_path, kopts, err)) return false;
             reloaded = true;
         }
         if (has_stt()) {
@@ -511,6 +541,19 @@ struct ServerState {
         }
         // Kale-TTS is 100% CPU (0 VRAM): never wakes GPU models or resets GPU idle-sleep timer!
         return kale.synthesize(text, opts);
+    }
+
+    llama_voice::KokoroSynthResult synthesize_kokoro_locked(
+        const std::string & text,
+        const llama_voice::KokoroSynthOptions & opts) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to reload Kokoro-82M after idle sleep: " + err);
+        }
+        auto res = kokoro.synthesize(text, opts);
+        last_activity_ms.store(now_ms());
+        return res;
     }
 
     llama_voice::WhisperResult transcribe_detailed_locked(
@@ -699,14 +742,15 @@ struct ServerState {
         if (idle_ms < static_cast<int64_t>(idle_sleep_s) * 1000LL) return;
         std::lock_guard<std::mutex> lk(synth_mu);
         if (stt_stream_busy.load() || iso_stream_busy.load()) return;
-        if ((pipeline.is_loaded() || stt.is_loaded() || whisper_stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded() || speaker_id.is_loaded()) &&
+        if ((pipeline.is_loaded() || kokoro.is_loaded() || stt.is_loaded() || whisper_stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded() || speaker_id.is_loaded()) &&
             (now_ms() - last_activity_ms.load()) >= static_cast<int64_t>(idle_sleep_s) * 1000LL) {
-            // Unload shared-backend borrowers BEFORE owners (pipeline / stt)
+            // Unload shared-backend borrowers BEFORE owners (pipeline / kokoro / stt)
             speaker_id.unload();
             voice_isolator.unload();
             omni.unload();
             stt.unload();
             whisper_stt.unload();
+            kokoro.unload();
             pipeline.unload();
             std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights (idle-sleep; CPU wake/kale/sidechat remain hot)\n", idle_sleep_s);
         }
@@ -997,7 +1041,8 @@ void handle_realtime_websocket(
                 finish_guard(); return;
             }
 
-            const bool use_kale = state.use_kale_for(r_voice, r_model);
+            const bool use_kokoro = state.use_kokoro_for(r_voice, r_model);
+            const bool use_kale   = !use_kokoro && state.use_kale_for(r_voice, r_model);
             double total_ms = 0.0;
             double total_s  = 0.0;
             bool   ok       = true;
@@ -1020,7 +1065,16 @@ void handle_realtime_websocket(
             auto synth_one_clause = [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
                 PipelinedClauseAudio item;
                 item.index = ci;
-                if (use_kale) {
+                if (use_kokoro) {
+                    llama_voice::KokoroSynthOptions kopts;
+                    kopts.voice = r_voice.empty() ? "af_heart" : r_voice;
+                    if (speed_snap > 0.0f) kopts.speed = speed_snap;
+                    kopts.studio_fx = fx_snap;
+                    auto kres = state.synthesize_kokoro_locked(clause, kopts);
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+                    item.synth_ms = kres.total_ms;
+                    item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+                } else if (use_kale) {
                     llama_voice::KaleSynthOptions kopts;
                     kopts.voice = r_voice.empty() ? "kenzie" : r_voice;
                     if (speed_snap > 0.0f) kopts.speed = speed_snap;
@@ -1177,13 +1231,14 @@ void handle_realtime_websocket(
             (void) send_event("response.output_item.done",
                               "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
                               "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\"}");
+            const char * eng_nm = use_kokoro ? "kokoro-82m" : (use_kale ? "kale-nano" : "reverb-tts");
             std::ostringstream rf;
             rf << "\"response\":{\"id\":\"" << resp_id << "\",\"object\":\"realtime.response\",\"status\":\"completed\""
-               << ",\"engine\":\"" << (use_kale ? "kale-nano" : "reverb-tts") << "\""
+               << ",\"engine\":\"" << eng_nm << "\""
                << ",\"audio_s\":" << total_s << ",\"total_ms\":" << total_ms << "}";
             (void) send_event("response.done", rf.str());
             std::fprintf(stderr, "[WS] /v1/realtime TTS (%s engine=%s voice=%s llm=%d) audio=%.2fs in %.1f ms\n",
-                         session_id.c_str(), use_kale ? "kale-nano" : "reverb-tts", r_voice.c_str(),
+                         session_id.c_str(), eng_nm, r_voice.c_str(),
                          use_llm_bridge ? 1 : 0, total_s, total_ms);
             finish_guard();
         });
@@ -1521,6 +1576,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << "\",\"tts_enabled\":" << (state.has_tts() ? "true" : "false")
            << ",\"reverb_enabled\":" << (state.has_reverb() ? "true" : "false")
            << ",\"kale_enabled\":" << (state.has_kale() ? "true" : "false")
+           << ",\"kokoro_enabled\":" << (state.has_kokoro() ? "true" : "false")
            << ",\"stt_enabled\":" << (state.has_stt() ? "true" : "false")
            << ",\"omni_enabled\":" << (state.has_omni() ? "true" : "false")
            << ",\"speaker_id_enabled\":" << (state.has_speaker_id() ? "true" : "false")
@@ -1546,6 +1602,13 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                    << "\",\"description\":\"" << json_escape(kv.description) << "\"}";
             }
         }
+        if (state.has_kokoro() && state.kokoro.is_loaded()) {
+            for (const auto & kv : state.kokoro.voices()) {
+                if (!first) js << ",";
+                first = false;
+                js << "{\"name\":\"" << json_escape(kv.id) << "\",\"engine\":\"kokoro-82m\",\"language\":\"" << json_escape(kv.language) << "\"}";
+            }
+        }
         js << "]}";
         const std::string s = js.str();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
@@ -1564,6 +1627,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         };
         if (state.has_reverb()) add_m("reverb-tts");
         if (state.has_kale())   add_m("kale-nano");
+        if (state.has_kokoro()) add_m("kokoro-82m");
         if (state.has_stt())    add_m("moonshine-stt");
         if (state.has_omni())       add_m("lfm3-omni-audio");
         if (state.has_speaker_id()) add_m("wespeaker-resnet34");
@@ -1845,6 +1909,69 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             (void) send_all(fd, "0\r\n\r\n", 5);
         };
 
+        if (state.use_kokoro_for(voice_name, model_name)) {
+            llama_voice::KokoroSynthOptions kopts;
+            kopts.voice = voice_name.empty() ? "af_heart" : voice_name;
+            double dval = 0.0;
+            bool bval = false;
+            if (json_get_number(body, "speed", dval) && dval > 0.25 && dval < 4.0) kopts.speed = static_cast<float>(dval);
+            if (json_get_number(body, "seed", dval)) kopts.rng_seed = static_cast<uint64_t>(dval);
+            if (json_get_bool(body, "studio_fx", bval)) kopts.studio_fx = bval;
+            if (json_get_bool(body, "is_phonemes", bval)) kopts.is_phonemes = bval;
+            if (want_stream && resp_fmt == "pcm") {
+                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
+                if (send_chunked_pcm_header("kokoro-82m")) {
+                    const std::vector<int16_t> gap(2400, 0);
+                    double total_ms = 0.0, total_s = 0.0;
+                    (void) run_pipelined_clauses(
+                        clauses,
+                        [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
+                            PipelinedClauseAudio item;
+                            item.index = ci;
+                            auto kres = state.synthesize_kokoro_locked(clause, kopts);
+                            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+                            item.synth_ms = kres.total_ms;
+                            item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+                            return item;
+                        },
+                        [&](const PipelinedClauseAudio & item) -> bool {
+                            total_ms += item.synth_ms;
+                            total_s  += item.audio_s;
+                            if (item.index > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) return false;
+                            return send_http_chunk(item.pcm.data(), item.pcm.size() * sizeof(int16_t));
+                        });
+                    end_http_chunks();
+                    std::fprintf(stderr, "[HTTP] /v1/audio/speech (kokoro-82m stream) voice=%s audio=%.2fs in %.1f ms\n",
+                                 kopts.voice.c_str(), total_s, total_ms);
+                }
+                close_socket(fd);
+                return;
+            }
+            auto kres = state.synthesize_kokoro_locked(input_text, kopts);
+            std::vector<int16_t> pcm;
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
+            const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+            const double rtf     = (kres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+            char xhdr[256];
+            std::snprintf(xhdr, sizeof(xhdr),
+                          "X-Engine: kokoro-82m\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          kres.total_ms, audio_s, rtf);
+            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
+            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
+            std::vector<uint8_t> encoded;
+            std::string enc_err;
+            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, kres.sample_rate, encoded, &enc_err)) {
+                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            } else {
+                send_http_response(fd, 200, "OK", llama_voice::io::audio_format_mime(out_fmt), encoded.data(), encoded.size(), xhdr);
+            }
+            std::fprintf(stderr, "[HTTP] /v1/audio/speech (kokoro-82m) voice=%s fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         kopts.voice.c_str(), resp_fmt.c_str(), audio_s, kres.total_ms, rtf);
+            close_socket(fd);
+            return;
+        }
+
         if (state.use_kale_for(voice_name, model_name)) {
             llama_voice::KaleSynthOptions kopts;
             kopts.voice = voice_name.empty() ? "kenzie" : voice_name;
@@ -2108,7 +2235,8 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
     bool need_comma = false;
     const bool show_reverb = ((role_mask & kWyoReverb) != 0) && state.has_reverb();
     const bool show_kale   = ((role_mask & kWyoKale)   != 0) && state.has_kale();
-    if (show_reverb || show_kale) {
+    const bool show_kokoro = ((role_mask & (kWyoReverb | kWyoKale)) != 0) && state.has_kokoro();
+    if (show_reverb || show_kale || show_kokoro) {
         js << "\"tts\":[{\"name\":\"llama-voice.cpp\",\"description\":\"Native C++20/ggml-vulkan & CPU Unified TTS (Reverb-TTS + Kale-Nano)\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
            << "\"installed\":true,\"version\":\"0.1.0\",\"supports_synthesize_streaming\":true,\"voices\":[";
@@ -2129,6 +2257,15 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
                 js << "{\"name\":\"" << json_escape(kv.name) << "\",\"description\":\"" << json_escape(kv.description)
                    << "\",\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
                    << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"en\",\"" << json_escape(kv.accent) << "\"]}";
+            }
+        }
+        if (state.has_kokoro() && state.kokoro.is_loaded()) {
+            for (const auto & kv : state.kokoro.voices()) {
+                if (!first) js << ",";
+                first = false;
+                js << "{\"name\":\"" << json_escape(kv.id) << "\",\"description\":\"Kokoro-82M (" << json_escape(kv.language) << ")\""
+                   << ",\"attribution\":{\"name\":\"hexgrad/Kokoro-82M\",\"url\":\"https://huggingface.co/hexgrad/Kokoro-82M\"},"
+                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(kv.language) << "\"]}";
             }
         }
         js << "]}]";
@@ -2237,6 +2374,19 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         if (!state.has_tts() || !has_speech_chars(text)) return item;
         const bool force_kale = ((role_mask & kWyoKale) != 0) && ((role_mask & kWyoReverb) == 0);
         char lbuf[256];
+        if (!force_kale && state.use_kokoro_for(voice_name)) {
+            llama_voice::KokoroSynthOptions kopts;
+            kopts.voice = voice_name.empty() ? "af_heart" : voice_name;
+            auto kres = state.synthesize_kokoro_locked(text, kopts);
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+            item.synth_ms = kres.total_ms;
+            item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+            const double rtf = (kres.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
+            std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS kokoro-82m] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
+                          kopts.voice.c_str(), text.size(), item.audio_s, kres.total_ms, rtf);
+            item.log_line = lbuf;
+            return item;
+        }
         if (force_kale || state.use_kale_for(voice_name)) {
             llama_voice::KaleSynthOptions kopts;
             kopts.voice = voice_name.empty() ? "kenzie" : voice_name;
@@ -2590,6 +2740,7 @@ int main(int argc, char ** argv) {
     std::string reverb_path;
     std::string dac_path;
     std::string kale_path;
+    std::string kokoro_path;
     std::string stt_path;
     std::string stt_lang      = "en";
     bool        stt_translate = false;
@@ -2631,6 +2782,7 @@ int main(int argc, char ** argv) {
         if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
+        else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
         else if (a == "--stt-lang" && i + 1 < argc) stt_lang = argv[++i];
         else if (a == "--stt-translate") stt_translate = true;
@@ -2710,11 +2862,12 @@ int main(int argc, char ** argv) {
 
     const bool want_reverb = !reverb_path.empty() && !dac_path.empty() && (!voice_specs.empty() || !voices_dir.empty());
     const bool want_kale   = !kale_path.empty();
+    const bool want_kokoro = !kokoro_path.empty();
     const bool want_stt    = !stt_path.empty();
     const bool want_omni   = !omni_path.empty();
     const bool want_spkid  = !speaker_id_path.empty();
     const bool want_wake   = !wake_path.empty();
-    if (!want_reverb && !want_kale && !want_stt && !want_omni && !want_spkid && !want_wake) {
+    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -2723,6 +2876,7 @@ int main(int argc, char ** argv) {
     state.reverb_path    = reverb_path;
     state.dac_path       = dac_path;
     state.kale_path      = kale_path;
+    state.kokoro_path    = kokoro_path;
     state.stt_path           = stt_path;
     state.stt_is_whisper     = want_stt && llama_voice::WhisperSttModel::is_whisper_gguf(stt_path);
     state.stt_lang           = stt_lang;
@@ -2749,6 +2903,17 @@ int main(int argc, char ** argv) {
         kopts.cpu_threads = lopts.cpu_threads;
         if (!state.kale.load(kale_path, kopts, &err)) {
             std::fprintf(stderr, "Failed to load Kale-TTS Nano: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+    }
+    if (want_kokoro) {
+        llama_voice::KokoroLoadOptions kopts;
+        kopts.use_vulkan     = lopts.use_vulkan;
+        kopts.gpu_device     = lopts.gpu_device;
+        kopts.cpu_threads    = lopts.cpu_threads;
+        kopts.shared_backend = want_reverb ? state.pipeline.acoustic_model().raw_backend() : nullptr;
+        if (!state.kokoro.load(kokoro_path, kopts, &err)) {
+            std::fprintf(stderr, "Failed to load Kokoro-82M: %s\n", err.c_str());
             return EXIT_FAILURE;
         }
     }
@@ -2916,8 +3081,12 @@ int main(int argc, char ** argv) {
     if (state.default_voice.empty() && want_kale && !state.kale.voices().empty()) {
         state.default_voice = state.kale.voices()[0].name;
     }
+    if (state.default_voice.empty() && want_kokoro && !state.kokoro.voices().empty()) {
+        state.default_voice = state.kokoro.resolve_voice("af_heart");
+    }
     if (!default_voice_arg.empty() &&
-        (state.voices.count(default_voice_arg) || (want_kale && state.kale.has_voice(default_voice_arg)))) {
+        (state.voices.count(default_voice_arg) || (want_kale && state.kale.has_voice(default_voice_arg)) ||
+         (want_kokoro && state.kokoro.has_voice(default_voice_arg)))) {
         state.default_voice = default_voice_arg;
     }
     if (!kale_default_voice_arg.empty() && want_kale && state.kale.has_voice(kale_default_voice_arg)) {
@@ -2939,6 +3108,11 @@ int main(int argc, char ** argv) {
         llama_voice::KaleSynthOptions kopts;
         kopts.voice = "kenzie";
         (void) state.synthesize_kale_locked("Ready.", kopts);
+    }
+    if (want_kokoro) {
+        llama_voice::KokoroSynthOptions kopts;
+        kopts.voice = state.kokoro.resolve_voice("af_heart");
+        (void) state.synthesize_kokoro_locked("Ready.", kopts);
     }
     if (want_stt) {
         std::vector<float> z(24000, 0.0f);

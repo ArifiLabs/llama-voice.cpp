@@ -126,6 +126,7 @@ add_library(llama_voice_models STATIC
     src/models/voice_isolator.cpp
     src/models/whisper_stt.cpp
     src/models/speaker_id.cpp
+    src/models/kokoro_tts.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -309,4 +310,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_speaker_id COMMAND test_speaker_id WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_kokoro_tts tests/test_kokoro_tts.cpp)
+    target_link_libraries(test_kokoro_tts PRIVATE llama_voice_models)
+    target_compile_options(test_kokoro_tts PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_kokoro_tts COMMAND test_kokoro_tts WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

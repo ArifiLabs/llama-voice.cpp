@@ -1,5 +1,6 @@
 #include "llama_voice/higgs_encoder.hpp"
 #include "llama_voice/kale_tts.hpp"
+#include "llama_voice/kokoro_tts.hpp"
 #include "llama_voice/moonshine_stt.hpp"
 #include "llama_voice/omni_bridge.hpp"
 #include "llama_voice/platform.hpp"
@@ -29,6 +30,7 @@ void print_usage(const char * prog) {
         "  Reverb TTS: %s --reverb <reverb.gguf> --dac <higgs-dac.gguf> --voice <profile.json|.voice> --text <str|-> [options]\n"
         "  Clone:      %s --clone-encoder <higgs-enc.gguf> --clone-wav <ref.wav> [--clone-text <str> | --stt <moonshine.gguf>] --out <speaker.voice> [options]\n"
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
+        "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
@@ -43,6 +45,8 @@ void print_usage(const char * prog) {
         "  --save-voice <path>      Optional path to save cloned .voice during one-shot clone-and-speak\n"
         "  --lang <code>            Language code for voice cloning (default: en)\n"
         "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
+        "  --kokoro <kokoro.gguf>   Kokoro-82M Multilingual TTS GGUF (54 voices, Vulkan/Metal/CPU)\n"
+        "  --ipa                    Treat --text directly as Kokoro IPA phonemes (all 9 languages)\n"
         "  --stt <gguf>             Moonshine Streaming or Whisper GGUF (auto-detected) for speech-to-text\n"
         "  --whisper <whisper.gguf> Alias for --stt with OpenAI Whisper GGUF (99 languages)\n"
         "  --translate              Translate speech to English (Whisper multilingual models)\n"
@@ -69,7 +73,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: 8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -82,6 +86,8 @@ int main(int argc, char ** argv) {
     std::string reverb_path;
     std::string dac_path;
     std::string kale_path;
+    std::string kokoro_path;
+    bool        is_ipa = false;
     std::string voice_path;
     std::string stt_path;
     std::string denoise_path;
@@ -117,6 +123,8 @@ int main(int argc, char ** argv) {
         if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
+        else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
+        else if (a == "--ipa") is_ipa = true;
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
         else if (a == "--translate") stt_translate = true;
@@ -548,6 +556,51 @@ int main(int argc, char ** argv) {
                         out_path.c_str(), audio_s, res.sample_rate, ks.voice.c_str(), res.num_frames,
                         res.frontend_ms, res.bert_ms, res.pred_ms, res.dec_ms, res.vocoder_ms,
                         res.total_ms, rtf, 1.0 / rtf, max_rss_mb());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    // 3b. Kokoro-82M Multilingual TTS mode (--kokoro + --text)
+    if (!kokoro_path.empty()) {
+        if (text.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
+        if (out_path.empty()) out_path = "out.wav";
+        llama_voice::KokoroTtsModel kokoro;
+        llama_voice::KokoroLoadOptions kopts;
+        kopts.use_vulkan  = lopts.use_vulkan;
+        kopts.gpu_device  = lopts.gpu_device;
+        kopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!kokoro.load(kokoro_path, kopts, &err)) {
+            std::fprintf(stderr, "Error loading Kokoro-82M: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::KokoroSynthOptions ks;
+        ks.voice       = voice_path.empty() ? "af_heart" : voice_path;
+        ks.speed       = speed_set ? sopts.sampler.speed : 1.0f;
+        ks.rng_seed    = static_cast<uint64_t>(sopts.sampler.seed);
+        ks.is_phonemes = is_ipa;
+        ks.studio_fx   = false;
+        if (warmup) (void) kokoro.synthesize("Ready.", ks);
+        auto res = kokoro.synthesize(text, ks);
+        std::vector<int16_t> pcm;
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
+        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
+            std::fprintf(stderr, "Error writing audio file: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        const double audio_s = static_cast<double>(res.audio.size()) / res.sample_rate;
+        const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+        if (json_stats) {
+            std::printf("{\"engine\":\"kokoro-82m\",\"backend\":\"%s\",\"voice\":\"%s\",\"frames\":%d,\"audio_s\":%.4f,\"frontend_ms\":%.2f,\"bert_ms\":%.2f,\"pred_ms\":%.2f,\"dec_ms\":%.2f,\"istft_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+                        kokoro.backend_name().c_str(), ks.voice.c_str(), res.num_frames, audio_s,
+                        res.frontend_ms, res.bert_ms, res.pred_ms, res.dec_ms, res.istft_ms,
+                        res.total_ms, rtf, max_rss_mb(), out_path.c_str());
+        } else {
+            std::printf("Synthesized %s (%.2fs @ %uHz, engine=kokoro-82m, backend=%s, voice=%s, frames=%d)\n"
+                        "  fe=%.2fms  bert=%.1fms  pred=%.1fms  dec=%.1fms  istft=%.1fms  |  TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
+                        out_path.c_str(), audio_s, res.sample_rate, kokoro.backend_name().c_str(), ks.voice.c_str(), res.num_frames,
+                        res.frontend_ms, res.bert_ms, res.pred_ms, res.dec_ms, res.istft_ms,
+                        res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
         }
         return EXIT_SUCCESS;
     }
