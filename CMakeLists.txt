@@ -93,10 +93,17 @@ add_library(llama_voice_dsp STATIC
     src/dsp/studio_fx.cpp
     src/dsp/stft_blend.cpp
     src/dsp/vad.cpp
+    src/dsp/audio_codecs.cpp
 )
 target_include_directories(llama_voice_dsp PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_include_directories(llama_voice_dsp PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(llama_voice_dsp PUBLIC ${CMAKE_DL_LIBS})
+endif()
 target_compile_options(llama_voice_dsp PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3 -ffast-math>
     $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
@@ -277,6 +284,14 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_voice_isolator COMMAND test_voice_isolator WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_audio_codecs tests/test_audio_codecs.cpp)
+    target_link_libraries(test_audio_codecs PRIVATE llama_voice_dsp)
+    target_compile_options(test_audio_codecs PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_audio_codecs COMMAND test_audio_codecs)
 
     add_executable(test_whisper_stt tests/test_whisper_stt.cpp)
     target_link_libraries(test_whisper_stt PRIVATE llama_voice_models)

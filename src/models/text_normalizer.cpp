@@ -218,9 +218,14 @@ const UnitInfo * lookup_unit(const std::string & raw_unit, bool allow_single_let
         {"cm",  {"centimeter", "centimeters"}},
         {"km",  {"kilometer", "kilometers"}},
         {"kg",  {"kilogram", "kilograms"}},
-        {"mph", {"mile per hour", "miles per hour"}},
-        {"fps", {"frame per second", "frames per second"}},
-        {"t/s", {"token per second", "tokens per second"}},
+        {"mph",  {"mile per hour", "miles per hour"}},
+        {"km/h", {"kilometer per hour", "kilometers per hour"}},
+        {"m/s",  {"meter per second", "meters per second"}},
+        {"kbps", {"kilobit per second", "kilobits per second"}},
+        {"mbps", {"megabit per second", "megabits per second"}},
+        {"gbps", {"gigabit per second", "gigabits per second"}},
+        {"fps",  {"frame per second", "frames per second"}},
+        {"t/s",  {"token per second", "tokens per second"}},
     };
     auto it = kUnits.find(low);
     return (it != kUnits.end()) ? &it->second : nullptr;
@@ -352,8 +357,12 @@ std::string expand_token_en(const std::string & raw) {
     if (core == "AVX2") return pfx + "A V X two" + sfx;
     if (core == "RDNA3") return pfx + "R D N A three" + sfx;
     if (core == "Q8_0") return pfx + "Q eight zero" + sfx;
+    if (core == "Q5_0") return pfx + "Q five zero" + sfx;
+    if (core == "Q4_K_M") return pfx + "Q four K M" + sfx;
     if (core == "FP16" || core == "F16") return pfx + "F sixteen" + sfx;
     if (core == "FP32" || core == "F32") return pfx + "F thirty two" + sfx;
+    if (core == "x64") return pfx + "X sixty four" + sfx;
+    if (core == "arm64" || core == "ARM64") return pfx + "arm sixty four" + sfx;
 
     {
         static const std::unordered_map<std::string, std::string> kTechAcronyms = {
@@ -370,6 +379,10 @@ std::string expand_token_en(const std::string & raw) {
             {"DSP", "D S P"}, {"VAD", "V A D"}, {"DAC", "D A C"},
             {"PCM", "P C M"}, {"PCM16", "P C M sixteen"},
             {"WAV", "wave"}, {"WAVs", "waves"},
+            {"MP3", "M P three"}, {"MP3s", "M P threes"},
+            {"FLAC", "flack"}, {"SRT", "S R T"}, {"VTT", "V T T"},
+            {"JSON", "J son"}, {"WS", "web socket"},
+            {"TTFA", "time to first audio"}, {"EOS", "end of speech"},
             {"GGUF", "G G U F"}, {"GGUFs", "G G U Fs"},
             {"ONNX", "onyx"}, {"ggml", "G G M L"},
             {"AMD", "A M D"}, {"PC", "P C"}, {"PCs", "P Cs"},

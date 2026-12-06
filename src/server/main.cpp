@@ -9,6 +9,7 @@
 #include "llama_voice/vad.hpp"
 #include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/wakeword.hpp"
+#include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/websocket.hpp"
 #include "llama_voice/whisper_stt.hpp"
@@ -1268,7 +1269,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             }
         }
         sr = 16000;
-        if (llama_voice::io::decode_wav_bytes(audio_bytes, samples, sr)) return true;
+        if (llama_voice::io::decode_audio_bytes(audio_bytes, samples, sr)) return true;
         if (audio_bytes.size() >= 2 && (audio_bytes.size() % 2 == 0)) {
             const size_t n = audio_bytes.size() / 2;
             samples.resize(n);
@@ -1497,11 +1498,15 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             std::snprintf(xhdr, sizeof(xhdr),
                           "X-Engine: kale-nano\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
                           kres.total_ms, audio_s, rtf);
-            if (resp_fmt == "pcm") {
-                send_http_response(fd, 200, "OK", "audio/pcm", pcm.data(), pcm.size() * sizeof(int16_t), xhdr);
+            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
+            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
+            std::vector<uint8_t> encoded;
+            std::string enc_err;
+            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, kres.sample_rate, encoded, &enc_err)) {
+                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             } else {
-                auto wav = llama_voice::io::encode_wav_pcm16(pcm, kres.sample_rate);
-                send_http_response(fd, 200, "OK", "audio/wav", wav.data(), wav.size(), xhdr);
+                send_http_response(fd, 200, "OK", llama_voice::io::audio_format_mime(out_fmt), encoded.data(), encoded.size(), xhdr);
             }
             std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=kale-nano voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          kopts.voice.c_str(), input_text.size(), audio_s, kres.total_ms, rtf);
@@ -1566,12 +1571,15 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                       "X-Engine: reverb-tts\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
                       res.total_ms, audio_s, rtf);
 
-        if (resp_fmt == "pcm") {
-            send_http_response(fd, 200, "OK", "audio/pcm",
-                               res.audio_pcm16.data(), res.audio_pcm16.size() * sizeof(int16_t), xhdr);
+        const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
+        const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
+        std::vector<uint8_t> encoded;
+        std::string enc_err;
+        if (!llama_voice::io::encode_audio_pcm16(out_fmt, res.audio_pcm16, res.sample_rate, encoded, &enc_err)) {
+            const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
         } else {
-            auto wav = llama_voice::io::encode_wav_pcm16(res.audio_pcm16, res.sample_rate);
-            send_http_response(fd, 200, "OK", "audio/wav", wav.data(), wav.size(), xhdr);
+            send_http_response(fd, 200, "OK", llama_voice::io::audio_format_mime(out_fmt), encoded.data(), encoded.size(), xhdr);
         }
 
         std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=reverb-tts voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",

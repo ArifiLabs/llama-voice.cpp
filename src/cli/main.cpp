@@ -7,6 +7,7 @@
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/wakeword.hpp"
+#include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/whisper_stt.hpp"
 
@@ -174,8 +175,8 @@ int main(int argc, char ** argv) {
         }
         std::vector<float> audio;
         uint32_t sr = 0;
-        if (!llama_voice::io::read_wav_file(in_wav_path, audio, sr)) {
-            std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_path.c_str());
             return EXIT_FAILURE;
         }
         std::vector<int16_t> in_pcm(audio.size());
@@ -184,7 +185,7 @@ int main(int argc, char ** argv) {
         }
         llama_voice::VoiceIsolatorStats st;
         auto clean_pcm = iso.isolate_pcm16(in_pcm, static_cast<int>(sr), denoise_blend, &st);
-        if (!llama_voice::io::write_wav_pcm16(out_path, clean_pcm, sr)) {
+        if (!llama_voice::io::write_audio_file(out_path, clean_pcm, sr)) {
             std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
             return EXIT_FAILURE;
         }
@@ -211,7 +212,7 @@ int main(int argc, char ** argv) {
         }
         std::vector<float> f32;
         uint32_t sr = 0;
-        if (!llama_voice::io::read_wav_file(in_wav_path, f32, sr)) {
+        if (!llama_voice::io::read_audio_file(in_wav_path, f32, sr)) {
             std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
             return EXIT_FAILURE;
         }
@@ -279,8 +280,8 @@ int main(int argc, char ** argv) {
         if (in_wav_path.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
         std::vector<float> audio;
         uint32_t sr = 0;
-        if (!llama_voice::io::read_wav_file(in_wav_path, audio, sr)) {
-            std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_path.c_str());
             return EXIT_FAILURE;
         }
         std::string err;
@@ -349,8 +350,8 @@ int main(int argc, char ** argv) {
         if (in_wav_path.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
         std::vector<float> audio;
         uint32_t sr = 0;
-        if (!llama_voice::io::read_wav_file(in_wav_path, audio, sr)) {
-            std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_path.c_str());
             return EXIT_FAILURE;
         }
         llama_voice::OmniAudioEncoder omni;
@@ -411,7 +412,7 @@ int main(int argc, char ** argv) {
         auto res = kale.synthesize(text, ks);
         std::vector<int16_t> pcm;
         llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
-        if (!llama_voice::io::write_wav_pcm16(out_path, pcm, res.sample_rate)) {
+        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
             std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
             return EXIT_FAILURE;
         }
@@ -443,7 +444,7 @@ int main(int argc, char ** argv) {
         }
         std::vector<float> ref_audio;
         uint32_t ref_sr = 0;
-        if (!llama_voice::io::read_wav_file(clone_wav_path, ref_audio, ref_sr)) {
+        if (!llama_voice::io::read_audio_file(clone_wav_path, ref_audio, ref_sr)) {
             std::fprintf(stderr, "Error reading reference WAV: %s\n", clone_wav_path.c_str());
             return EXIT_FAILURE;
         }
@@ -536,7 +537,7 @@ int main(int argc, char ** argv) {
     }
 
     auto res = pipe.synthesize(text, voice, sopts);
-    if (!llama_voice::io::write_wav_pcm16(out_path, res.audio_pcm16, res.sample_rate)) {
+    if (!llama_voice::io::write_audio_file(out_path, res.audio_pcm16, res.sample_rate)) {
         std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
         return EXIT_FAILURE;
     }

@@ -25,6 +25,8 @@ int main() {
          "Radeon seven hundred eighty M I G P U runs C plus plus twenty and A V X five twelve in version zero point one point zero."},
         {"Turn off the living room TV and AC, and check the GPU VRAM.",
          "Turn off the living room T V and A C, and check the G P U V ram."},
+        {"Stream 128 kbps MP3 or FLAC on x64 and arm64 in Q5_0.",
+         "Stream one hundred twenty eight kilobits per second M P three or flack on X sixty four and arm sixty four in Q five zero."},
     };
 
     bool ok = true;
