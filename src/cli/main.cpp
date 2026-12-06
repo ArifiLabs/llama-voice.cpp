@@ -1,3 +1,4 @@
+#include "llama_voice/higgs_encoder.hpp"
 #include "llama_voice/kale_tts.hpp"
 #include "llama_voice/moonshine_stt.hpp"
 #include "llama_voice/omni_bridge.hpp"
@@ -22,13 +23,19 @@ void print_usage(const char * prog) {
     std::fprintf(stderr,
         "Usage:\n"
         "  Reverb TTS: %s --reverb <reverb.gguf> --dac <higgs-dac.gguf> --voice <profile.json|.voice> --text <str|-> [options]\n"
+        "  Clone:      %s --clone-encoder <higgs-enc.gguf> --clone-wav <ref.wav> [--clone-text <str> | --stt <moonshine.gguf>] --out <speaker.voice> [options]\n"
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine.gguf> --in <audio.wav> [options]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "Options:\n"
         "  --text <str|->           Text to synthesize ('-' reads stdin)\n"
-        "  --out <path>             Output WAV (TTS) or optional raw float32 embeddings (Omni)\n"
+        "  --out <path>             Output WAV (TTS), .voice (Clone), or raw float32 embeddings (Omni)\n"
+        "  --clone-encoder <gguf>   Higgs Audio V2 Codec Encoder GGUF for pure C++20 zero-Python voice cloning\n"
+        "  --clone-wav <ref.wav>    Reference speaker WAV (3-10s clean speech) to enroll or clone-and-speak\n"
+        "  --clone-text <str>       Exact transcript of --clone-wav (auto-transcribed via --stt if omitted)\n"
+        "  --save-voice <path>      Optional path to save cloned .voice during one-shot clone-and-speak\n"
+        "  --lang <code>            Language code for voice cloning (default: en)\n"
         "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
         "  --stt <moonshine.gguf>   Moonshine Streaming GGUF for speech-to-text\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
@@ -49,7 +56,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: 8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -70,6 +77,11 @@ int main(int argc, char ** argv) {
     float       wake_thresh      = 0.5f;
     bool        wake_room_filter = false;
     std::string in_wav_path;
+    std::string clone_enc_path;
+    std::string clone_wav_path;
+    std::string clone_text;
+    std::string save_voice_path;
+    std::string lang = "en";
     std::string text;
     std::string out_path;
 
@@ -92,6 +104,11 @@ int main(int argc, char ** argv) {
         else if (a == "--threshold" && i + 1 < argc) wake_thresh = std::strtof(argv[++i], nullptr);
         else if (a == "--room-filter") wake_room_filter = true;
         else if (a == "--in" && i + 1 < argc) in_wav_path = argv[++i];
+        else if (a == "--clone-encoder" && i + 1 < argc) clone_enc_path = argv[++i];
+        else if (a == "--clone-wav" && i + 1 < argc) clone_wav_path = argv[++i];
+        else if (a == "--clone-text" && i + 1 < argc) clone_text = argv[++i];
+        else if (a == "--save-voice" && i + 1 < argc) save_voice_path = argv[++i];
+        else if (a == "--lang" && i + 1 < argc) lang = argv[++i];
         else if (a == "--text" && i + 1 < argc) text = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (a == "--steps" && i + 1 < argc) sopts.sampler.steps = std::atoi(argv[++i]);
@@ -199,8 +216,8 @@ int main(int argc, char ** argv) {
         return EXIT_SUCCESS;
     }
 
-    // 1. STT mode (--stt + --in)
-    if (!stt_path.empty()) {
+    // 1. STT mode (--stt + --in, unless used to auto-transcribe --clone-wav)
+    if (!stt_path.empty() && clone_enc_path.empty()) {
         if (in_wav_path.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
         std::vector<float> audio;
         uint32_t sr = 0;
@@ -321,18 +338,95 @@ int main(int argc, char ** argv) {
         return EXIT_SUCCESS;
     }
 
-    // 4. Reverb-TTS mode
-    if (reverb_path.empty() || dac_path.empty() || voice_path.empty() || text.empty()) {
+    // 4. Native Voice Cloning (--clone-encoder + --clone-wav) & Reverb-TTS mode
+    llama_voice::VoiceProfile voice;
+    bool have_cloned_voice = false;
+    std::string err;
+
+    if (!clone_enc_path.empty() || !clone_wav_path.empty()) {
+        if (clone_enc_path.empty() || clone_wav_path.empty()) {
+            std::fprintf(stderr, "Error: --clone-encoder and --clone-wav must both be provided\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> ref_audio;
+        uint32_t ref_sr = 0;
+        if (!llama_voice::io::read_wav_file(clone_wav_path, ref_audio, ref_sr)) {
+            std::fprintf(stderr, "Error reading reference WAV: %s\n", clone_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        if (clone_text.empty()) {
+            if (stt_path.empty()) {
+                std::fprintf(stderr, "Error: provide --clone-text <transcript> or --stt <moonshine.gguf> to auto-transcribe\n");
+                return EXIT_FAILURE;
+            }
+            llama_voice::MoonshineSttModel stt_auto;
+            llama_voice::MoonshineLoadOptions sop;
+            sop.use_vulkan  = lopts.use_vulkan;
+            sop.gpu_device  = lopts.gpu_device;
+            sop.cpu_threads = lopts.cpu_threads;
+            if (!stt_auto.load(stt_path, sop, &err)) {
+                std::fprintf(stderr, "Error loading STT for auto-transcribe: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            clone_text = stt_auto.transcribe(ref_audio, ref_sr).text;
+            std::fprintf(stderr, "[Clone] Auto-transcribed reference WAV: \"%s\"\n", clone_text.c_str());
+        }
+
+        llama_voice::HiggsCodecEncoder enc;
+        llama_voice::HiggsEncoderLoadOptions eopts;
+        eopts.use_vulkan  = lopts.use_vulkan;
+        eopts.gpu_device  = lopts.gpu_device;
+        eopts.cpu_threads = lopts.cpu_threads;
+        if (!enc.load(clone_enc_path, eopts, &err)) {
+            std::fprintf(stderr, "Error loading Higgs encoder: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::HiggsEncodeStats estats;
+        voice = enc.enroll(ref_audio, static_cast<int>(ref_sr), clone_text, "cloned", lang, true, &estats);
+        have_cloned_voice = true;
+
+        const bool standalone_clone = reverb_path.empty();
+        const std::string voice_out = standalone_clone ? (out_path.empty() ? "cloned.voice" : out_path) : save_voice_path;
+        if (!voice_out.empty()) {
+            if (!voice.save_binary(voice_out, &err)) {
+                std::fprintf(stderr, "Error saving .voice profile: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+        }
+
+        if (standalone_clone) {
+            if (json_stats) {
+                std::printf("{\"engine\":\"higgs-encoder\",\"backend\":\"%s\",\"frames\":%d,\"speech_frames\":%d,"
+                            "\"resample_ms\":%.2f,\"semantic_ms\":%.2f,\"acoustic_ms\":%.2f,\"rvq_ms\":%.2f,"
+                            "\"total_ms\":%.2f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+                            enc.backend_name().c_str(), estats.n_frames, estats.speech_frames,
+                            estats.resample_ms, estats.semantic_ms, estats.acoustic_ms, estats.rvq_ms,
+                            estats.total_ms, max_rss_mb(), voice_out.c_str());
+            } else {
+                std::printf("Enrolled %s (%.2fs, frames=%d, speech_frames=%d, backend=%s)\n"
+                            "  resamp=%.1fms  sem=%.1fms  ac=%.1fms  rvq=%.1fms  |  TOTAL=%.1fms (peak_rss=%.1fMB)\n",
+                            voice_out.c_str(), static_cast<double>(estats.n_frames) / 25.0,
+                            estats.n_frames, estats.speech_frames, enc.backend_name().c_str(),
+                            estats.resample_ms, estats.semantic_ms, estats.acoustic_ms, estats.rvq_ms,
+                            estats.total_ms, max_rss_mb());
+            }
+            return EXIT_SUCCESS;
+        }
+        // Release encoder VRAM before loading Reverb + DAC for one-shot clone-and-speak
+        enc.unload();
+    }
+
+    if (reverb_path.empty() || dac_path.empty() || (!have_cloned_voice && voice_path.empty()) || text.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
     if (out_path.empty()) out_path = "out.wav";
 
-    llama_voice::VoiceProfile voice;
-    std::string err;
-    if (!voice.load_auto(voice_path, &err)) {
-        std::fprintf(stderr, "Error loading voice: %s\n", err.c_str());
-        return EXIT_FAILURE;
+    if (!have_cloned_voice) {
+        if (!voice.load_auto(voice_path, &err)) {
+            std::fprintf(stderr, "Error loading voice: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
     }
 
     llama_voice::ReverbPipeline pipe;
@@ -343,7 +437,9 @@ int main(int argc, char ** argv) {
 
     if (warmup) {
         llama_voice::SynthesisOptions w = sopts;
+        w.sampler.steps = 1;
         (void) pipe.synthesize("Ready.", voice, w);
+        (void) pipe.synthesize("The quick brown fox jumps over the lazy dog and settles quietly.", voice, w);
     }
 
     auto res = pipe.synthesize(text, voice, sopts);

@@ -1758,7 +1758,13 @@ int main(int argc, char ** argv) {
     // Warmup GPU shaders before opening sockets so first live request has zero lazy-compile latency
     const auto t_warm0 = std::chrono::steady_clock::now();
     if (want_reverb) {
-        (void) state.synthesize_locked("Ready.", state.voices.begin()->first);
+        // Warm both small (F < 64) and standard (F >= 64) FlashAttention tile buckets in 1-step passes
+        // so RADV compiles all masked/unmasked pipelines before the first live utterance.
+        llama_voice::SynthesisOptions wopts = state.voices.begin()->second.defaults;
+        wopts.sampler.steps = 1;
+        (void) state.synthesize_locked("Ready.", state.voices.begin()->first, &wopts);
+        (void) state.synthesize_locked("The quick brown fox jumps over the lazy dog and settles quietly.",
+                                       state.voices.begin()->first, &wopts);
     }
     if (want_kale) {
         llama_voice::KaleSynthOptions kopts;

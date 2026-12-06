@@ -106,6 +106,7 @@ add_library(llama_voice_models STATIC
     src/models/bpe_tokenizer.cpp
     src/models/voice_profile.cpp
     src/models/higgs_dac.cpp
+    src/models/higgs_encoder.cpp
     src/models/reverb_tts.cpp
     src/models/moonshine_stt.cpp
     src/models/stt_pipeline.cpp
@@ -246,4 +247,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_sidechat COMMAND test_sidechat WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_higgs_encoder tests/test_higgs_encoder.cpp)
+    target_link_libraries(test_higgs_encoder PRIVATE llama_voice_models)
+    target_compile_options(test_higgs_encoder PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_higgs_encoder COMMAND test_higgs_encoder WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

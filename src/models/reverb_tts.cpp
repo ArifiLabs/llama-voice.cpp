@@ -161,6 +161,13 @@ struct ReverbTtsModel::Impl {
         return !(env && std::strcmp(env, "0") == 0);
     }
 
+    static bool use_gpu_sampler() {
+        const char * env = std::getenv("GGML_ARIFI_REVERB_GPU_SAMPLER");
+        return !(env && std::strcmp(env, "0") == 0);
+    }
+
+    bool heads_compacted = false;
+
     ~Impl() { reset(); }
 
     void free_kv() {
@@ -334,8 +341,9 @@ struct ReverbTtsModel::Impl {
         ggml_tensor *        t_tok_idx  = nullptr;
         ggml_tensor *        t_pos      = nullptr;
         ggml_tensor *        t_mask     = nullptr;
-        ggml_tensor *        out_a      = nullptr; // cb01 or cb23 or cb47
+        ggml_tensor *        out_a      = nullptr; // cb01 or cb23 (argmax i32 when gpu_sampler) or cb47
         ggml_tensor *        out_b      = nullptr; // cb47 when HEAD_CB27
+        bool                 out_a_i32  = false;
         std::vector<int32_t> pos_data;
         std::vector<ggml_fp16_t> mask_data;
 
@@ -423,19 +431,35 @@ struct ReverbTtsModel::Impl {
 
         h = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), output_norm);
 
+        const bool gpu_sm = heads_compacted && use_gpu_sampler();
+        auto gpu_log_softmax = [&](ggml_tensor * hw, int n_cb_head) -> ggml_tensor * {
+            ggml_tensor * lg = ggml_mul_mat(ctx, hw, h); // [n_cb_head * mask, F]
+            ggml_tensor * sm = ggml_soft_max(ctx, ggml_reshape_2d(ctx, lg, cfg.audio_mask, static_cast<int64_t>(n_cb_head) * F));
+            return ggml_log(ctx, ggml_clamp(ctx, sm, 1e-30f, 1.0f));
+        };
+
         if (mode == HEAD_CB01) {
-            tg->out_a = ggml_mul_mat(ctx, audio_heads_cb01, h);
+            tg->out_a = gpu_sm ? gpu_log_softmax(audio_heads_cb01, 2)
+                               : ggml_mul_mat(ctx, audio_heads_cb01, h);
             ggml_set_output(tg->out_a);
             ggml_build_forward_expand(tg->gf, tg->out_a);
         } else if (mode == HEAD_CB27) {
-            tg->out_a = ggml_mul_mat(ctx, audio_heads_cb23, h);
-            tg->out_b = ggml_mul_mat(ctx, audio_heads_cb47, h);
+            if (gpu_sm) {
+                ggml_tensor * lg23 = ggml_mul_mat(ctx, audio_heads_cb23, h); // [2 * mask, F]
+                tg->out_a     = ggml_argmax(ctx, ggml_reshape_2d(ctx, lg23, cfg.audio_mask, static_cast<int64_t>(2) * F));
+                tg->out_a_i32 = true;
+                tg->out_b     = gpu_log_softmax(audio_heads_cb47, 4);
+            } else {
+                tg->out_a = ggml_mul_mat(ctx, audio_heads_cb23, h);
+                tg->out_b = ggml_mul_mat(ctx, audio_heads_cb47, h);
+            }
             ggml_set_output(tg->out_a);
             ggml_set_output(tg->out_b);
             ggml_build_forward_expand(tg->gf, tg->out_a);
             ggml_build_forward_expand(tg->gf, tg->out_b);
         } else {
-            tg->out_a = ggml_mul_mat(ctx, audio_heads_cb47, h);
+            tg->out_a = gpu_sm ? gpu_log_softmax(audio_heads_cb47, 4)
+                               : ggml_mul_mat(ctx, audio_heads_cb47, h);
             ggml_set_output(tg->out_a);
             ggml_build_forward_expand(tg->gf, tg->out_a);
         }
@@ -470,7 +494,8 @@ struct ReverbTtsModel::Impl {
         std::span<const int32_t> tokens_8xF,
         int                      F,
         std::vector<float> &     out_a_logits,
-        std::vector<float> *     out_b_logits = nullptr) {
+        std::vector<float> *     out_b_logits = nullptr,
+        std::vector<int32_t> *   out_a_argmax = nullptr) {
         const int n_cb   = static_cast<int>(cfg.n_codebooks);
         const int avocab = static_cast<int>(cfg.audio_vocab);
         std::vector<int32_t> idx(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
@@ -492,8 +517,13 @@ struct ReverbTtsModel::Impl {
             throw std::runtime_error("ReverbTtsModel: target graph_compute failed");
         }
 
-        out_a_logits.resize(static_cast<size_t>(ggml_nelements(tg.out_a)));
-        ggml_backend_tensor_get(tg.out_a, out_a_logits.data(), 0, out_a_logits.size() * sizeof(float));
+        if (tg.out_a_i32 && out_a_argmax) {
+            out_a_argmax->resize(static_cast<size_t>(ggml_nelements(tg.out_a)));
+            ggml_backend_tensor_get(tg.out_a, out_a_argmax->data(), 0, out_a_argmax->size() * sizeof(int32_t));
+        } else {
+            out_a_logits.resize(static_cast<size_t>(ggml_nelements(tg.out_a)));
+            ggml_backend_tensor_get(tg.out_a, out_a_logits.data(), 0, out_a_logits.size() * sizeof(float));
+        }
         if (out_b_logits && tg.out_b) {
             out_b_logits->resize(static_cast<size_t>(ggml_nelements(tg.out_b)));
             ggml_backend_tensor_get(tg.out_b, out_b_logits->data(), 0, out_b_logits->size() * sizeof(float));
@@ -568,6 +598,36 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         return false;
     }
 
+    // Compact active audio heads [0..mask-1] per codebook (strip unused mask row 1024 -> exact power-of-2 m=2048/4096)
+    impl_->heads_compacted = false;
+    auto head_cb_count = [&](const char * name) -> int {
+        if (std::strcmp(name, "audio_heads.cb01.weight") == 0) return 2;
+        if (std::strcmp(name, "audio_heads.cb23.weight") == 0) return 2;
+        if (std::strcmp(name, "audio_heads.cb47.weight") == 0) return 4;
+        return 0;
+    };
+    if (Impl::use_gpu_sampler() && impl_->cfg.audio_vocab > impl_->cfg.audio_mask) {
+        bool all_ok = true;
+        for (const char * hname : {"audio_heads.cb01.weight", "audio_heads.cb23.weight", "audio_heads.cb47.weight"}) {
+            ggml_tensor * ht = ggml_get_tensor(ctx_meta, hname);
+            const int ncb = head_cb_count(hname);
+            if (!ht || ht->ne[1] != static_cast<int64_t>(ncb) * impl_->cfg.audio_vocab) {
+                all_ok = false;
+                break;
+            }
+        }
+        if (all_ok) {
+            for (const char * hname : {"audio_heads.cb01.weight", "audio_heads.cb23.weight", "audio_heads.cb47.weight"}) {
+                ggml_tensor * ht = ggml_get_tensor(ctx_meta, hname);
+                const int ncb = head_cb_count(hname);
+                ht->ne[1] = static_cast<int64_t>(ncb) * impl_->cfg.audio_mask;
+                ht->nb[2] = ht->nb[1] * static_cast<size_t>(ht->ne[1]);
+                ht->nb[3] = ht->nb[2];
+            }
+            impl_->heads_compacted = true;
+        }
+    }
+
     impl_->buf_weights = ggml_backend_alloc_ctx_tensors(ctx_meta, impl_->backend);
     if (!impl_->buf_weights) {
         if (err) *err = "Failed to allocate Reverb weight buffer on " + impl_->backend_name_str;
@@ -588,12 +648,38 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
     const size_t data_offset = gguf_get_data_offset(gctx);
     const int64_t n_tensors  = gguf_get_n_tensors(gctx);
     std::vector<uint8_t> staging;
+    std::vector<uint8_t> compact;
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(gctx, i);
         ggml_tensor * t   = ggml_get_tensor(ctx_meta, name);
         if (!t) continue;
-        const size_t nbytes = ggml_nbytes(t);
         const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
+        const int ncb_head  = impl_->heads_compacted ? head_cb_count(name) : 0;
+        if (ncb_head > 0) {
+            const size_t row_bytes  = t->nb[1];
+            const size_t avocab     = impl_->cfg.audio_vocab;
+            const size_t mask       = impl_->cfg.audio_mask;
+            const size_t orig_bytes = static_cast<size_t>(ncb_head) * avocab * row_bytes;
+            staging.resize(orig_bytes);
+            fin.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(orig_bytes))) {
+                if (err) *err = std::string("Short read on Reverb tensor: ") + name;
+                gguf_free(gctx);
+                impl_->reset();
+                return false;
+            }
+            const size_t comp_bytes = static_cast<size_t>(ncb_head) * mask * row_bytes;
+            compact.resize(comp_bytes);
+            for (int c = 0; c < ncb_head; ++c) {
+                std::memcpy(
+                    compact.data() + static_cast<size_t>(c) * mask * row_bytes,
+                    staging.data() + static_cast<size_t>(c) * avocab * row_bytes,
+                    mask * row_bytes);
+            }
+            ggml_backend_tensor_set(t, compact.data(), 0, comp_bytes);
+            continue;
+        }
+        const size_t nbytes = ggml_nbytes(t);
         staging.resize(nbytes);
         fin.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nbytes))) {
@@ -658,7 +744,21 @@ std::vector<float> ReverbTtsModel::eval_cb01_log_probs(
     std::vector<float> logits;
     impl_->run_target_graph(*tg, tokens_8xF, n_frames, logits);
     std::vector<float> lp;
-    logits_to_log_probs(logits.data(), 2, n_frames, static_cast<int>(impl_->cfg.audio_vocab), static_cast<int>(impl_->cfg.audio_mask), lp);
+    if (impl_->heads_compacted && Impl::use_gpu_sampler()) {
+        // logits is already GPU log_softmax in [mask, 2 * n_frames] (frame-major: (f*2 + c)*mask)
+        const int mask = static_cast<int>(impl_->cfg.audio_mask);
+        lp.resize(static_cast<size_t>(2) * n_frames * mask);
+        for (int f = 0; f < n_frames; ++f) {
+            for (int c = 0; c < 2; ++c) {
+                std::memcpy(
+                    lp.data() + static_cast<size_t>(c * n_frames + f) * mask,
+                    logits.data() + static_cast<size_t>(f * 2 + c) * mask,
+                    static_cast<size_t>(mask) * sizeof(float));
+            }
+        }
+    } else {
+        logits_to_log_probs(logits.data(), 2, n_frames, static_cast<int>(impl_->cfg.audio_vocab), static_cast<int>(impl_->cfg.audio_mask), lp);
+    }
     return lp;
 }
 
@@ -695,6 +795,7 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
 
     double main_gpu_ms = 0.0;
     double sampler_ms  = 0.0;
+    const bool gpu_sm  = impl_->heads_compacted && Impl::use_gpu_sampler();
 
     {
         auto tg_main = impl_->build_target_graph(P, n_text, F, Impl::HEAD_CB01, false, 0.0f);
@@ -711,7 +812,9 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
             const auto ts1 = std::chrono::steady_clock::now();
             main_gpu_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
 
-            logits_to_log_probs(logits_01.data(), 2, F, avocab, mask, lp_01);
+            if (!gpu_sm) {
+                logits_to_log_probs(logits_01.data(), 2, F, avocab, mask, lp_01);
+            }
 
             // Compute argmax prediction + confidence for codebooks 0 & 1
             int left = 0;
@@ -720,7 +823,9 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
             for (int c = 0; c < 2; ++c) {
                 for (int f = 0; f < F; ++f) {
                     const int slot = c * F + f;
-                    const float * row = lp_01.data() + static_cast<size_t>(slot) * mask;
+                    const float * row = gpu_sm
+                        ? (logits_01.data() + static_cast<size_t>(f * 2 + c) * mask)
+                        : (lp_01.data() + static_cast<size_t>(slot) * mask);
                     float best_v = row[0];
                     int   best_i = 0;
                     for (int v = 1; v < mask; ++v) {
@@ -786,24 +891,33 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
     {
         auto tg_p1 = impl_->build_target_graph(P, n_text, F, Impl::HEAD_CB27, true, scfg.polish_bias);
         std::vector<float> logits_23, logits_47;
+        std::vector<int32_t> argmax_23;
         const auto tp0 = std::chrono::steady_clock::now();
-        impl_->run_target_graph(*tg_p1, tokens, F, logits_23, &logits_47);
+        impl_->run_target_graph(*tg_p1, tokens, F, logits_23, &logits_47, gpu_sm ? &argmax_23 : nullptr);
         const auto tp1 = std::chrono::steady_clock::now();
         polish_gpu_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
-        std::vector<float> lp_23;
-        logits_to_log_probs(logits_23.data(), 2, F, avocab, mask, lp_23);
-        logits_to_log_probs(logits_47.data(), 4, F, avocab, mask, first_lp_47);
-
-        for (int c = 0; c < 2; ++c) {
+        if (gpu_sm) {
             for (int f = 0; f < F; ++f) {
-                const float * row = lp_23.data() + static_cast<size_t>(c * F + f) * mask;
-                int best_i = 0;
-                float best_v = row[0];
-                for (int v = 1; v < mask; ++v) {
-                    if (row[v] > best_v) { best_v = row[v]; best_i = v; }
+                tokens[static_cast<size_t>(2) * F + f] = argmax_23[static_cast<size_t>(f) * 2 + 0];
+                tokens[static_cast<size_t>(3) * F + f] = argmax_23[static_cast<size_t>(f) * 2 + 1];
+            }
+            first_lp_47 = std::move(logits_47); // already GPU log_softmax [mask, 4 * F]
+        } else {
+            std::vector<float> lp_23;
+            logits_to_log_probs(logits_23.data(), 2, F, avocab, mask, lp_23);
+            logits_to_log_probs(logits_47.data(), 4, F, avocab, mask, first_lp_47);
+
+            for (int c = 0; c < 2; ++c) {
+                for (int f = 0; f < F; ++f) {
+                    const float * row = lp_23.data() + static_cast<size_t>(c * F + f) * mask;
+                    int best_i = 0;
+                    float best_v = row[0];
+                    for (int v = 1; v < mask; ++v) {
+                        if (row[v] > best_v) { best_v = row[v]; best_i = v; }
+                    }
+                    tokens[static_cast<size_t>(2 + c) * F + f] = best_i;
                 }
-                tokens[static_cast<size_t>(2 + c) * F + f] = best_i;
             }
         }
         const auto tp2 = std::chrono::steady_clock::now();
@@ -819,21 +933,38 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
         const auto tp1 = std::chrono::steady_clock::now();
         polish_gpu_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
-        std::vector<float> second_lp_47;
-        logits_to_log_probs(logits_47.data(), 4, F, avocab, mask, second_lp_47);
-
-        for (int c = 0; c < 4; ++c) {
+        if (gpu_sm) {
             for (int f = 0; f < F; ++f) {
-                const size_t base = static_cast<size_t>(c * F + f) * mask;
-                const float * s1  = first_lp_47.data() + base;
-                const float * s2  = second_lp_47.data() + base;
-                int   best_i = 0;
-                float best_v = -std::numeric_limits<float>::infinity();
-                for (int v = 0; v < mask; ++v) {
-                    const float g = s2[v] + scfg.polish_guidance * (s2[v] - s1[v]);
-                    if (g > best_v) { best_v = g; best_i = v; }
+                for (int c = 0; c < 4; ++c) {
+                    const size_t base = static_cast<size_t>(f * 4 + c) * mask;
+                    const float * s1  = first_lp_47.data() + base;
+                    const float * s2  = logits_47.data() + base;
+                    int   best_i = 0;
+                    float best_v = -std::numeric_limits<float>::infinity();
+                    for (int v = 0; v < mask; ++v) {
+                        const float g = s2[v] + scfg.polish_guidance * (s2[v] - s1[v]);
+                        if (g > best_v) { best_v = g; best_i = v; }
+                    }
+                    tokens[static_cast<size_t>(4 + c) * F + f] = best_i;
                 }
-                tokens[static_cast<size_t>(4 + c) * F + f] = best_i;
+            }
+        } else {
+            std::vector<float> second_lp_47;
+            logits_to_log_probs(logits_47.data(), 4, F, avocab, mask, second_lp_47);
+
+            for (int c = 0; c < 4; ++c) {
+                for (int f = 0; f < F; ++f) {
+                    const size_t base = static_cast<size_t>(c * F + f) * mask;
+                    const float * s1  = first_lp_47.data() + base;
+                    const float * s2  = second_lp_47.data() + base;
+                    int   best_i = 0;
+                    float best_v = -std::numeric_limits<float>::infinity();
+                    for (int v = 0; v < mask; ++v) {
+                        const float g = s2[v] + scfg.polish_guidance * (s2[v] - s1[v]);
+                        if (g > best_v) { best_v = g; best_i = v; }
+                    }
+                    tokens[static_cast<size_t>(4 + c) * F + f] = best_i;
+                }
             }
         }
         const auto tp2 = std::chrono::steady_clock::now();
