@@ -5,6 +5,7 @@
 #include "llama_voice/platform.hpp"
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/studio_fx.hpp"
+#include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/wav_io.hpp"
 
@@ -26,6 +27,7 @@ void print_usage(const char * prog) {
         "  Clone:      %s --clone-encoder <higgs-enc.gguf> --clone-wav <ref.wav> [--clone-text <str> | --stt <moonshine.gguf>] --out <speaker.voice> [options]\n"
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine.gguf> --in <audio.wav> [options]\n"
+        "  Denoise:    %s --denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "Options:\n"
@@ -38,6 +40,8 @@ void print_usage(const char * prog) {
         "  --lang <code>            Language code for voice cloning (default: en)\n"
         "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
         "  --stt <moonshine.gguf>   Moonshine Streaming GGUF for speech-to-text\n"
+        "  --denoise <realtime.gguf> Native C++20/ggml Inworld Voice Isolator denoiser GGUF\n"
+        "  --blend <float>          STFT phase-preserving blend strength for --denoise (default: 1.0)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
         "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
         "  --word <name>            Wake word model to scan (default: all models in bundle)\n"
@@ -56,7 +60,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: 8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -71,6 +75,8 @@ int main(int argc, char ** argv) {
     std::string kale_path;
     std::string voice_path;
     std::string stt_path;
+    std::string denoise_path;
+    float       denoise_blend    = 1.0f;
     std::string omni_path;
     std::string wake_path;
     std::string wake_word;
@@ -98,6 +104,8 @@ int main(int argc, char ** argv) {
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
         else if (a == "--stt" && i + 1 < argc) stt_path = argv[++i];
+        else if (a == "--denoise" && i + 1 < argc) denoise_path = argv[++i];
+        else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
         else if (a == "--word" && i + 1 < argc) wake_word = argv[++i];
@@ -135,6 +143,45 @@ int main(int argc, char ** argv) {
         std::ostringstream ss;
         ss << std::cin.rdbuf();
         text = ss.str();
+    }
+
+    // 0a. Native Voice Isolator Denoise mode (--denoise <realtime.gguf> --in <noisy.wav> --out <clean.wav>)
+    if (!denoise_path.empty()) {
+        if (in_wav_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "Error: --denoise requires --in <noisy.wav> and --out <clean.wav>\n");
+            return EXIT_FAILURE;
+        }
+        llama_voice::VoiceIsolatorModel iso;
+        llama_voice::VoiceIsolatorLoadOptions iopts;
+        iopts.use_vulkan  = lopts.use_vulkan;
+        iopts.gpu_device  = lopts.gpu_device;
+        iopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!iso.load(denoise_path, iopts, &err)) {
+            std::fprintf(stderr, "Error loading VoiceIsolator GGUF: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_wav_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading WAV: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::vector<int16_t> in_pcm(audio.size());
+        for (size_t i = 0; i < audio.size(); ++i) {
+            in_pcm[i] = static_cast<int16_t>(std::lround(std::clamp(audio[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        llama_voice::VoiceIsolatorStats st;
+        auto clean_pcm = iso.isolate_pcm16(in_pcm, static_cast<int>(sr), denoise_blend, &st);
+        if (!llama_voice::io::write_wav_pcm16(out_path, clean_pcm, sr)) {
+            std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        const double rtf = (st.total_ms / 1000.0) / (st.audio_s > 1e-6 ? st.audio_s : 1e-6);
+        std::fprintf(stderr, "[VoiceIsolator] backend=%s audio=%.2fs -> %s in %.1f ms (RTF=%.3f, bb=%.1fms mamba=%.1fms dec=%.1fms, blend=%.2f, rss=%.1fMB)\n",
+                     iso.backend_name().c_str(), st.audio_s, out_path.c_str(), st.total_ms, rtf,
+                     st.backbone_ms, st.mamba_ms, st.decode_ms, denoise_blend, max_rss_mb());
+        return EXIT_SUCCESS;
     }
 
     // 0. Wake-Word mode (--wake [--in <audio.wav>])

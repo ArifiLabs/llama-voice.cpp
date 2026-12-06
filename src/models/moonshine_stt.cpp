@@ -844,6 +844,7 @@ void MoonshineSttModel::unload() {
 
 const MoonshineConfig & MoonshineSttModel::config() const noexcept { return impl_->cfg; }
 const std::string & MoonshineSttModel::backend_name() const noexcept { return impl_->backend_name_str; }
+void * MoonshineSttModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
 
 bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions opts, std::string * err) {
     impl_->reset();

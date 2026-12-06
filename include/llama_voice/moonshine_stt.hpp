@@ -67,6 +67,7 @@ public:
 
     const MoonshineConfig & config() const noexcept;
     const std::string & backend_name() const noexcept;
+    void * raw_backend() const noexcept;
 
     // Transcribe mono float32 audio (automatically resampled if sample_rate != 16000).
     MoonshineResult transcribe(std::span<const float> audio, uint32_t sample_rate = 16000, int max_tokens = 0);

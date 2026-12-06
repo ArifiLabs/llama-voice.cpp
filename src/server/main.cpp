@@ -7,6 +7,7 @@
 #include "llama_voice/stt_pipeline.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/vad.hpp"
+#include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/websocket.hpp"
@@ -284,6 +285,7 @@ struct ServerState {
     llama_voice::KaleTtsModel          kale;
     llama_voice::MoonshineSttModel                  stt;
     llama_voice::OmniAudioEncoder                   omni;
+    llama_voice::VoiceIsolatorModel                 voice_isolator;
     llama_voice::WakeWordEngine                     wake;
     std::unique_ptr<llama_voice::StreamingAudioFilter> audio_filter;
     llama_voice::TranscriptPostProcessor            transcript_rules;
@@ -293,6 +295,8 @@ struct ServerState {
     std::string                        kale_path;
     std::string                        stt_path;
     std::string                        omni_path;
+    std::string                        isolator_path;
+    float                              audio_filter_blend = 0.35f;
     std::string                        wake_path;
     llama_voice::WakeWordConfig        wake_cfg;
     std::string                        wake_flag_file;
@@ -307,14 +311,23 @@ struct ServerState {
     std::mutex                         synth_mu;
     std::atomic<int64_t>               last_activity_ms{0};
     std::atomic<bool>                  stt_stream_busy{false};
+    std::atomic<bool>                  iso_stream_busy{false};
     int                                idle_sleep_s = 0;
 
-    bool has_reverb() const noexcept { return !reverb_path.empty() && !dac_path.empty() && !voices.empty(); }
-    bool has_kale() const noexcept   { return !kale_path.empty(); }
-    bool has_tts() const noexcept    { return has_reverb() || has_kale(); }
-    bool has_stt() const noexcept    { return !stt_path.empty(); }
-    bool has_omni() const noexcept   { return !omni_path.empty(); }
-    bool has_wake() const noexcept   { return !wake_path.empty() && wake.is_loaded(); }
+    bool has_reverb() const noexcept   { return !reverb_path.empty() && !dac_path.empty() && !voices.empty(); }
+    bool has_kale() const noexcept     { return !kale_path.empty(); }
+    bool has_tts() const noexcept      { return has_reverb() || has_kale(); }
+    bool has_stt() const noexcept      { return !stt_path.empty(); }
+    bool has_omni() const noexcept     { return !omni_path.empty(); }
+    bool has_isolator() const noexcept { return !isolator_path.empty() && audio_filter_blend > 0.0f; }
+    bool has_any_audio_filter() const noexcept { return has_isolator() || audio_filter != nullptr; }
+    bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
+
+    void * shared_gpu_backend() const noexcept {
+        if (pipeline.is_loaded()) return pipeline.acoustic_model().raw_backend();
+        if (stt.is_loaded()) return stt.raw_backend();
+        return nullptr;
+    }
 
     float read_wake_dynamic_floor() const {
         if (wake_flag_file.empty()) return 0.0f;
@@ -406,12 +419,21 @@ struct ServerState {
             if (!stt.load(stt_path, mopts, err)) return false;
             reloaded = true;
         }
+        if (has_isolator() && !voice_isolator.is_loaded()) {
+            llama_voice::VoiceIsolatorLoadOptions iopts;
+            iopts.use_vulkan     = load_opts.use_vulkan;
+            iopts.gpu_device     = load_opts.gpu_device;
+            iopts.cpu_threads    = load_opts.cpu_threads;
+            iopts.shared_backend = shared_gpu_backend();
+            if (!voice_isolator.load(isolator_path, iopts, err)) return false;
+            reloaded = true;
+        }
         if (has_omni() && !omni.is_loaded()) {
             llama_voice::OmniLoadOptions oopts;
             oopts.use_vulkan     = load_opts.use_vulkan;
             oopts.gpu_device     = load_opts.gpu_device;
             oopts.cpu_threads    = load_opts.cpu_threads;
-            oopts.shared_backend = has_reverb() ? pipeline.acoustic_model().raw_backend() : nullptr;
+            oopts.shared_backend = shared_gpu_backend();
             if (!omni.load(omni_path, oopts, err)) return false;
             reloaded = true;
         }
@@ -442,13 +464,16 @@ struct ServerState {
         const std::string & text,
         const llama_voice::KaleSynthOptions & opts) {
         std::lock_guard<std::mutex> lk(synth_mu);
-        std::string err;
-        if (!ensure_loaded_locked(&err)) {
-            throw std::runtime_error("Failed to reload Kale-Nano after idle sleep: " + err);
+        if (has_kale() && !kale.is_loaded()) {
+            llama_voice::KaleLoadOptions kopts;
+            kopts.cpu_threads = load_opts.cpu_threads;
+            std::string err;
+            if (!kale.load(kale_path, kopts, &err)) {
+                throw std::runtime_error("Failed to reload Kale-Nano: " + err);
+            }
         }
-        auto res = kale.synthesize(text, opts);
-        last_activity_ms.store(now_ms());
-        return res;
+        // Kale-TTS is 100% CPU (0 VRAM): never wakes GPU models or resets GPU idle-sleep timer!
+        return kale.synthesize(text, opts);
     }
 
     llama_voice::MoonshineResult transcribe_locked(std::span<const float> audio, uint32_t sample_rate) {
@@ -492,6 +517,42 @@ struct ServerState {
         stt_stream_busy.store(false);
     }
 
+    bool iso_stream_acquire() {
+        bool expected = false;
+        if (!iso_stream_busy.compare_exchange_strong(expected, true)) return false;
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_loaded_locked(&err)) {
+            iso_stream_busy.store(false);
+            return false;
+        }
+        voice_isolator.stream_reset();
+        return true;
+    }
+
+    void iso_stream_push_locked(std::span<const int16_t> pcm16_16k) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        if (voice_isolator.is_loaded()) {
+            voice_isolator.stream_push_pcm16(pcm16_16k);
+            last_activity_ms.store(now_ms());
+        }
+    }
+
+    std::vector<int16_t> iso_stream_finish_locked(llama_voice::VoiceIsolatorStats * stats = nullptr) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::vector<int16_t> out;
+        if (voice_isolator.is_loaded()) {
+            out = voice_isolator.stream_finish_pcm16(audio_filter_blend, stats);
+            last_activity_ms.store(now_ms());
+        }
+        iso_stream_busy.store(false);
+        return out;
+    }
+
+    void iso_stream_release() {
+        iso_stream_busy.store(false);
+    }
+
     llama_voice::OmniEncodeResult encode_omni_locked(std::span<const float> audio, uint32_t sample_rate) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
@@ -505,15 +566,19 @@ struct ServerState {
 
     void maybe_sleep_if_idle() {
         if (idle_sleep_s <= 0) return;
+        if (stt_stream_busy.load() || iso_stream_busy.load()) return;
         const int64_t idle_ms = now_ms() - last_activity_ms.load();
         if (idle_ms < static_cast<int64_t>(idle_sleep_s) * 1000LL) return;
         std::lock_guard<std::mutex> lk(synth_mu);
-        if ((pipeline.is_loaded() || stt.is_loaded() || omni.is_loaded()) &&
+        if (stt_stream_busy.load() || iso_stream_busy.load()) return;
+        if ((pipeline.is_loaded() || stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded()) &&
             (now_ms() - last_activity_ms.load()) >= static_cast<int64_t>(idle_sleep_s) * 1000LL) {
+            // Unload shared-backend borrowers BEFORE owners (pipeline / stt)
+            voice_isolator.unload();
             omni.unload();
             stt.unload();
             pipeline.unload();
-            std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights (idle-sleep)\n", idle_sleep_s);
+            std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights (idle-sleep; CPU wake/kale/sidechat remain hot)\n", idle_sleep_s);
         }
     }
 };
@@ -603,11 +668,16 @@ void handle_realtime_websocket(
     std::string last_user_text;
     std::vector<float> input_pcm;
     bool stt_streaming = false;
+    bool iso_streaming = false;
 
     auto release_stt_stream = [&]() {
         if (stt_streaming) {
             state.stt_stream_release();
             stt_streaming = false;
+        }
+        if (iso_streaming) {
+            state.iso_stream_release();
+            iso_streaming = false;
         }
     };
 
@@ -690,12 +760,21 @@ void handle_realtime_websocket(
                 for (size_t i = 0; i < n_samp; ++i) {
                     input_pcm[old_sz + i] = static_cast<float>(s16[i]) / 32768.0f;
                 }
-                if (state.has_stt() && !state.audio_filter && input_sr == 16000) {
-                    if (!stt_streaming && old_sz == 0) {
-                        stt_streaming = state.stt_stream_acquire();
-                    }
-                    if (stt_streaming) {
-                        state.stt_stream_push_locked(std::span<const float>(input_pcm.data() + old_sz, n_samp));
+                if (state.has_stt() && input_sr == 16000) {
+                    if (state.has_isolator()) {
+                        if (!iso_streaming && old_sz == 0) {
+                            iso_streaming = state.iso_stream_acquire();
+                        }
+                        if (iso_streaming) {
+                            state.iso_stream_push_locked(std::span<const int16_t>(s16, n_samp));
+                        }
+                    } else if (!state.audio_filter) {
+                        if (!stt_streaming && old_sz == 0) {
+                            stt_streaming = state.stt_stream_acquire();
+                        }
+                        if (stt_streaming) {
+                            state.stt_stream_push_locked(std::span<const float>(input_pcm.data() + old_sz, n_samp));
+                        }
                     }
                 }
             }
@@ -714,7 +793,19 @@ void handle_realtime_websocket(
             if (!send_event("input_audio_buffer.committed", "\"item_id\":\"" + item_id + "\"")) break;
 
             llama_voice::MoonshineResult res;
-            if (stt_streaming) {
+            if (iso_streaming) {
+                auto denoised = state.iso_stream_finish_locked();
+                iso_streaming = false;
+                if (!denoised.empty()) {
+                    input_pcm.resize(denoised.size());
+                    for (size_t i = 0; i < denoised.size(); ++i) {
+                        input_pcm[i] = static_cast<float>(denoised[i]) / 32768.0f;
+                    }
+                }
+                if (!input_pcm.empty()) {
+                    res = state.transcribe_locked(input_pcm, 16000);
+                }
+            } else if (stt_streaming) {
                 res = state.stt_stream_finish_locked();
                 stt_streaming = false;
             } else if (!input_pcm.empty()) {
@@ -1463,6 +1554,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
     bool                 asr_active     = false;
     bool                 filter_acq     = false;
+    bool                 iso_acq        = false;
     bool                 stt_stream_acq = false;
     uint32_t             asr_rate       = 16000;
     uint32_t             asr_width  = 2;
@@ -1482,6 +1574,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         if (filter_acq && state.audio_filter) {
             state.audio_filter->release();
             filter_acq = false;
+        }
+        if (iso_acq) {
+            state.iso_stream_release();
+            iso_acq = false;
         }
         if (stt_stream_acq) {
             state.stt_stream_release();
@@ -1620,7 +1716,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_ch    = json_get_number(ev.data_json, "channels", v) ? static_cast<uint32_t>(v) : 1;
             asr_samples.clear();
             asr_pcm16.clear();
-            if (state.has_stt() && !state.audio_filter && asr_rate == 16000) {
+            if (state.has_stt() && !state.has_any_audio_filter() && asr_rate == 16000) {
                 stt_stream_acq = state.stt_stream_acquire();
             }
         } else if (ev.type == "audio-chunk" && asr_active) {
@@ -1630,7 +1726,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const size_t base   = asr_samples.size();
                 asr_samples.resize(base + frames);
                 std::vector<int16_t> chunk_mono;
-                if (state.audio_filter && asr_rate == 16000) chunk_mono.resize(frames);
+                if (state.has_any_audio_filter() && asr_rate == 16000) chunk_mono.resize(frames);
                 for (size_t i = 0; i < frames; ++i) {
                     int32_t acc_i = 0;
                     for (uint32_t c = 0; c < asr_ch; ++c) acc_i += p16[i * asr_ch + c];
@@ -1639,12 +1735,22 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     if (!chunk_mono.empty()) chunk_mono[i] = mono16;
                 }
                 if (!chunk_mono.empty()) {
-                    if (asr_pcm16.empty() && !filter_acq) {
-                        filter_acq = state.audio_filter->acquire();
-                    }
-                    asr_pcm16.insert(asr_pcm16.end(), chunk_mono.begin(), chunk_mono.end());
-                    if (filter_acq && !state.audio_filter->feed(chunk_mono, asr_pcm16.size() * sizeof(int16_t))) {
-                        release_asr_filter();
+                    if (state.has_isolator()) {
+                        if (asr_pcm16.empty() && !iso_acq) {
+                            iso_acq = state.iso_stream_acquire();
+                        }
+                        asr_pcm16.insert(asr_pcm16.end(), chunk_mono.begin(), chunk_mono.end());
+                        if (iso_acq) {
+                            state.iso_stream_push_locked(chunk_mono);
+                        }
+                    } else if (state.audio_filter) {
+                        if (asr_pcm16.empty() && !filter_acq) {
+                            filter_acq = state.audio_filter->acquire();
+                        }
+                        asr_pcm16.insert(asr_pcm16.end(), chunk_mono.begin(), chunk_mono.end());
+                        if (filter_acq && !state.audio_filter->feed(chunk_mono, asr_pcm16.size() * sizeof(int16_t))) {
+                            release_asr_filter();
+                        }
                     }
                 } else if (stt_stream_acq && frames > 0) {
                     state.stt_stream_push_locked(std::span<const float>(asr_samples.data() + base, frames));
@@ -1664,7 +1770,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     used_stream    = true;
                     res            = state.stt_stream_finish_locked();
                 } else {
-                    if (filter_acq && state.audio_filter && !asr_pcm16.empty()) {
+                    if (iso_acq && !asr_pcm16.empty()) {
+                        llama_voice::VoiceIsolatorStats iso_st;
+                        auto blended = state.iso_stream_finish_locked(&iso_st);
+                        iso_acq = false;
+                        filter_ms = iso_st.total_ms;
+                        if (blended.size() == asr_pcm16.size()) {
+                            used_filter = true;
+                            asr_samples.resize(blended.size());
+                            for (size_t i = 0; i < blended.size(); ++i) {
+                                asr_samples[i] = static_cast<float>(blended[i]) / 32768.0f;
+                            }
+                            asr_rate = 16000;
+                        }
+                    } else if (filter_acq && state.audio_filter && !asr_pcm16.empty()) {
                         std::vector<int16_t> blended;
                         used_filter = state.audio_filter->finish(asr_pcm16, blended);
                         release_asr_filter();
@@ -1791,7 +1910,8 @@ void print_usage(const char * prog) {
         "  --steps <int>              Default Reverb diffusion steps (default: 8)\n"
         "  --speed <float>            Default Reverb speed (default: 1.04)\n"
         "  --no-fx                    Disable StudioFxChain by default\n"
-        "  --audio-filter-cmd <cmd>   Optional streaming 16kHz PCM denoiser/isolator worker command\n"
+        "  --audio-filter-model <gguf> Native C++20/ggml streaming denoiser (Inworld realtime.gguf, zero subprocess!)\n"
+        "  --audio-filter-cmd <cmd>   Optional legacy subprocess 16kHz PCM denoiser/isolator worker command\n"
         "  --audio-filter-blend <f>   STFT phase-preserving blend strength 0..1 (default: 0.35)\n"
         "  --transcript-rules <json>  Optional post-STT regex replacement & pass-keyword rules JSON\n"
         "  --chatter-gate-model <gguf> Optional native C++20 Sidechat GGUF chatter gate (zero Python!)\n"
@@ -1845,6 +1965,7 @@ int main(int argc, char ** argv) {
     llama_voice::ReverbLoadOptions lopts;
     llama_voice::SynthesisOptions  def_sopts;
     int                            idle_sleep_s = 0;
+    std::string                    audio_filter_model;
     std::string                    audio_filter_cmd;
     float                          audio_filter_blend = 0.35f;
     std::string                    transcript_rules_path;
@@ -1888,6 +2009,7 @@ int main(int argc, char ** argv) {
         else if (a == "--steps" && i + 1 < argc) def_sopts.sampler.steps = std::atoi(argv[++i]);
         else if (a == "--speed" && i + 1 < argc) def_sopts.sampler.speed = std::strtof(argv[++i], nullptr);
         else if (a == "--no-fx") def_sopts.studio_fx = false;
+        else if (a == "--audio-filter-model" && i + 1 < argc) audio_filter_model = argv[++i];
         else if (a == "--audio-filter-cmd" && i + 1 < argc) audio_filter_cmd = argv[++i];
         else if (a == "--audio-filter-blend" && i + 1 < argc) audio_filter_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--transcript-rules" && i + 1 < argc) transcript_rules_path = argv[++i];
@@ -1936,8 +2058,10 @@ int main(int argc, char ** argv) {
     state.dac_path       = dac_path;
     state.kale_path      = kale_path;
     state.stt_path       = stt_path;
-    state.omni_path      = omni_path;
-    state.wake_path      = wake_path;
+    state.omni_path          = omni_path;
+    state.isolator_path      = audio_filter_model;
+    state.audio_filter_blend = audio_filter_blend;
+    state.wake_path          = wake_path;
     state.wake_cfg       = wake_cfg;
     state.wake_flag_file = wake_flag_file;
     state.wake_log_dir   = wake_log_dir;
@@ -1973,7 +2097,17 @@ int main(int argc, char ** argv) {
                 return EXIT_FAILURE;
             }
         }
-        if (!audio_filter_cmd.empty() && audio_filter_blend > 0.0f) {
+        if (!audio_filter_model.empty() && audio_filter_blend > 0.0f) {
+            llama_voice::VoiceIsolatorLoadOptions iopts;
+            iopts.use_vulkan     = lopts.use_vulkan;
+            iopts.gpu_device     = lopts.gpu_device;
+            iopts.cpu_threads    = lopts.cpu_threads;
+            iopts.shared_backend = state.shared_gpu_backend();
+            if (!state.voice_isolator.load(audio_filter_model, iopts, &err)) {
+                std::fprintf(stderr, "Failed to load native VoiceIsolator GGUF: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+        } else if (!audio_filter_cmd.empty() && audio_filter_blend > 0.0f) {
             state.audio_filter = std::make_unique<llama_voice::StreamingAudioFilter>(
                 split_cmdline(audio_filter_cmd), audio_filter_blend);
             (void) state.audio_filter->start();
@@ -2101,7 +2235,12 @@ int main(int argc, char ** argv) {
     if (want_stt) {
         std::vector<float> z(24000, 0.0f);
         (void) state.transcribe_locked(z, 16000);
-        if (!state.audio_filter && state.stt_stream_acquire()) {
+        if (state.has_isolator() && state.iso_stream_acquire()) {
+            std::vector<int16_t> z16(4800, 0);
+            state.iso_stream_push_locked(std::span<const int16_t>(z16.data(), 3200));
+            state.iso_stream_push_locked(std::span<const int16_t>(z16.data() + 3200, 1600));
+            (void) state.iso_stream_finish_locked();
+        } else if (!state.has_any_audio_filter() && state.stt_stream_acquire()) {
             state.stt_stream_push_locked(std::span<const float>(z.data(), 12000));
             state.stt_stream_push_locked(std::span<const float>(z.data() + 12000, 12000));
             (void) state.stt_stream_finish_locked();
@@ -2120,8 +2259,8 @@ int main(int argc, char ** argv) {
                                                       : (want_omni ? state.omni.backend_name() : "CPU"));
     const size_t total_voices = state.voices.size() + (want_kale ? state.kale.voices().size() : 0);
     std::fprintf(stderr,
-        "llama-voice-server ready (backend=%s, reverb=%d, kale=%d, stt=%d, omni=%d, wake=%d, load=%.0fms, warmup=%.0fms, voices=%zu, default=%s, peak_rss=%.1fMB)\n",
-        bname.c_str(), want_reverb ? 1 : 0, want_kale ? 1 : 0, want_stt ? 1 : 0, want_omni ? 1 : 0, want_wake ? 1 : 0,
+        "llama-voice-server ready (backend=%s, reverb=%d, kale=%d, stt=%d, isolator=%d, omni=%d, wake=%d, load=%.0fms, warmup=%.0fms, voices=%zu, default=%s, peak_rss=%.1fMB)\n",
+        bname.c_str(), want_reverb ? 1 : 0, want_kale ? 1 : 0, want_stt ? 1 : 0, state.has_isolator() ? 1 : 0, want_omni ? 1 : 0, want_wake ? 1 : 0,
         load_ms, warm_ms, total_voices, state.default_voice.c_str(), max_rss_mb());
 
     if (wyoming_binds.empty() && wyoming_port > 0) {
