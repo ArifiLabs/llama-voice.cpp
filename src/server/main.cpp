@@ -9,6 +9,7 @@
 #include "llama_voice/vad.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/wav_io.hpp"
+#include "llama_voice/websocket.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -543,6 +544,313 @@ void send_http_response(
     }
 }
 
+// Pure C++20 RFC 6455 OpenAI Realtime WebSocket session (/v1/realtime)
+void handle_realtime_websocket(
+    SocketHandle        fd,
+    ServerState &       state,
+    const std::string & ws_key,
+    const std::string & query,
+    const std::string & preread) {
+    const std::string accept = llama_voice::ws::accept_key(ws_key);
+    std::ostringstream hs;
+    hs << "HTTP/1.1 101 Switching Protocols\r\n"
+       << "Upgrade: websocket\r\n"
+       << "Connection: Upgrade\r\n"
+       << "Sec-WebSocket-Accept: " << accept << "\r\n\r\n";
+    const std::string hs_str = hs.str();
+    if (!send_all(fd, hs_str.data(), hs_str.size())) {
+        close_socket(fd);
+        return;
+    }
+
+    size_t preread_off = 0;
+    auto recv_exact = [&](uint8_t * dst, size_t n) -> bool {
+        size_t got = 0;
+        if (preread_off < preread.size()) {
+            const size_t take = std::min(n, preread.size() - preread_off);
+            std::memcpy(dst, preread.data() + preread_off, take);
+            preread_off += take;
+            got += take;
+        }
+        while (got < n) {
+            const auto r = ::recv(fd, reinterpret_cast<char *>(dst + got), static_cast<int>(n - got), 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    auto send_fn = [&](const void * src, size_t n) -> bool {
+        return send_all(fd, src, n);
+    };
+
+    static std::atomic<uint64_t> g_sess_seq{1};
+    const uint64_t sid_num = g_sess_seq.fetch_add(1);
+    const std::string session_id = "sess_" + std::to_string(sid_num);
+    uint64_t ev_seq   = 1;
+    uint64_t item_seq = 1;
+    uint64_t resp_seq = 1;
+
+    std::string sess_voice = state.default_voice;
+    std::string sess_model;
+    if (const size_t mp = query.find("model="); mp != std::string::npos) {
+        size_t end = query.find('&', mp + 6);
+        sess_model = query.substr(mp + 6, end == std::string::npos ? std::string::npos : (end - (mp + 6)));
+    }
+    int   input_sr    = 24000; // OpenAI Realtime PCM16 default (also supports 16000)
+    float sess_speed  = 0.0f;  // 0 = engine default
+    bool  sess_fx     = true;
+    std::string sess_instructions;
+    std::string last_user_text;
+    std::vector<float> input_pcm;
+    bool stt_streaming = false;
+
+    auto release_stt_stream = [&]() {
+        if (stt_streaming) {
+            state.stt_stream_release();
+            stt_streaming = false;
+        }
+    };
+
+    auto make_session_json = [&]() -> std::string {
+        std::ostringstream js;
+        js << "{\"id\":\"" << session_id << "\",\"object\":\"realtime.session\""
+           << ",\"model\":\"" << json_escape(sess_model.empty() ? (state.has_reverb() ? "reverb-tts" : (state.has_kale() ? "kale-nano" : "moonshine-stt")) : sess_model) << "\""
+           << ",\"modalities\":[\"text\",\"audio\"]"
+           << ",\"voice\":\"" << json_escape(sess_voice) << "\""
+           << ",\"input_audio_format\":\"pcm16\",\"output_audio_format\":\"pcm16\""
+           << ",\"input_sample_rate\":" << input_sr << ",\"output_sample_rate\":24000"
+           << ",\"capabilities\":{\"stt\":" << (state.has_stt() ? "true" : "false")
+           << ",\"tts\":" << (state.has_tts() ? "true" : "false")
+           << ",\"reverb\":" << (state.has_reverb() ? "true" : "false")
+           << ",\"kale\":" << (state.has_kale() ? "true" : "false") << "}}";
+        return js.str();
+    };
+
+    auto send_event = [&](const std::string & type, const std::string & extra_fields = "") -> bool {
+        std::ostringstream js;
+        js << "{\"event_id\":\"evt_" << sid_num << "_" << (ev_seq++) << "\",\"type\":\"" << type << "\"";
+        if (!extra_fields.empty()) js << "," << extra_fields;
+        js << "}";
+        return llama_voice::ws::write_text(send_fn, js.str());
+    };
+
+    if (!send_event("session.created", "\"session\":" + make_session_json())) {
+        close_socket(fd);
+        return;
+    }
+    std::fprintf(stderr, "[WS] /v1/realtime connected (%s voice=%s model=%s)\n",
+                 session_id.c_str(), sess_voice.c_str(), sess_model.c_str());
+
+    llama_voice::ws::Opcode op = llama_voice::ws::Opcode::Text;
+    std::string payload;
+    while (!g_stop.load() && llama_voice::ws::read_message(recv_exact, send_fn, op, payload)) {
+        if (op == llama_voice::ws::Opcode::Close) {
+            (void) llama_voice::ws::write_frame(send_fn, llama_voice::ws::Opcode::Close, nullptr, 0);
+            break;
+        }
+        if (op != llama_voice::ws::Opcode::Text) {
+            continue;
+        }
+
+        std::string ev_type;
+        if (!json_get_string(payload, "type", ev_type)) {
+            (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"missing event type\"}");
+            continue;
+        }
+
+        if (ev_type == "session.update") {
+            std::string s;
+            double d = 0.0;
+            bool b = false;
+            if (json_get_string(payload, "voice", s) && !s.empty()) sess_voice = s;
+            if (json_get_string(payload, "model", s) && !s.empty()) sess_model = s;
+            if (json_get_string(payload, "instructions", s)) sess_instructions = s;
+            if (json_get_number(payload, "input_sample_rate", d) && (d == 16000.0 || d == 24000.0 || d == 8000.0 || d == 48000.0)) {
+                input_sr = static_cast<int>(d);
+            }
+            if (json_get_number(payload, "speed", d) && d > 0.25 && d < 4.0) {
+                sess_speed = static_cast<float>(d);
+            }
+            if (json_get_bool(payload, "studio_fx", b)) {
+                sess_fx = b;
+            }
+            if (!send_event("session.updated", "\"session\":" + make_session_json())) break;
+        } else if (ev_type == "input_audio_buffer.append") {
+            std::string b64;
+            if (!json_get_string(payload, "audio", b64)) {
+                (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"missing base64 audio\"}");
+                continue;
+            }
+            const auto bytes = llama_voice::ws::base64_decode(b64);
+            const size_t n_samp = bytes.size() / 2u;
+            if (n_samp > 0u) {
+                const size_t old_sz = input_pcm.size();
+                input_pcm.resize(old_sz + n_samp);
+                const auto * s16 = reinterpret_cast<const int16_t *>(bytes.data());
+                for (size_t i = 0; i < n_samp; ++i) {
+                    input_pcm[old_sz + i] = static_cast<float>(s16[i]) / 32768.0f;
+                }
+                if (state.has_stt() && !state.audio_filter && input_sr == 16000) {
+                    if (!stt_streaming && old_sz == 0) {
+                        stt_streaming = state.stt_stream_acquire();
+                    }
+                    if (stt_streaming) {
+                        state.stt_stream_push_locked(std::span<const float>(input_pcm.data() + old_sz, n_samp));
+                    }
+                }
+            }
+        } else if (ev_type == "input_audio_buffer.clear") {
+            input_pcm.clear();
+            release_stt_stream();
+            if (!send_event("input_audio_buffer.cleared")) break;
+        } else if (ev_type == "input_audio_buffer.commit") {
+            if (!state.has_stt()) {
+                input_pcm.clear();
+                release_stt_stream();
+                (void) send_event("error", "\"error\":{\"type\":\"server_error\",\"message\":\"STT not configured (pass --stt)\"}");
+                continue;
+            }
+            const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq++);
+            if (!send_event("input_audio_buffer.committed", "\"item_id\":\"" + item_id + "\"")) break;
+
+            llama_voice::MoonshineResult res;
+            if (stt_streaming) {
+                res = state.stt_stream_finish_locked();
+                stt_streaming = false;
+            } else if (!input_pcm.empty()) {
+                res = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
+            }
+            input_pcm.clear();
+            last_user_text = res.text;
+
+            std::ostringstream fields;
+            fields << "\"item_id\":\"" << item_id << "\",\"content_index\":0"
+                   << ",\"transcript\":\"" << json_escape(res.text) << "\""
+                   << ",\"audio_s\":" << res.audio_s
+                   << ",\"encode_ms\":" << res.encode_ms
+                   << ",\"decode_ms\":" << res.decode_ms
+                   << ",\"total_ms\":" << res.total_ms;
+            if (!send_event("conversation.item.input_audio_transcription.completed", fields.str())) break;
+            std::fprintf(stderr, "[WS] /v1/realtime STT (%s) audio=%.2fs in %.1f ms -> %s\n",
+                         session_id.c_str(), res.audio_s, res.total_ms, res.text.c_str());
+        } else if (ev_type == "conversation.item.create") {
+            std::string txt;
+            if (json_get_string(payload, "text", txt) && !txt.empty()) {
+                last_user_text = txt;
+            }
+            const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq++);
+            std::ostringstream fields;
+            fields << "\"item\":{\"id\":\"" << item_id << "\",\"object\":\"realtime.item\",\"type\":\"message\",\"role\":\"user\""
+                   << ",\"content\":[{\"type\":\"input_text\",\"text\":\"" << json_escape(last_user_text) << "\"}]}";
+            if (!send_event("conversation.item.created", fields.str())) break;
+        } else if (ev_type == "response.create") {
+            if (!state.has_tts()) {
+                (void) send_event("error", "\"error\":{\"type\":\"server_error\",\"message\":\"TTS not configured\"}");
+                continue;
+            }
+            std::string speak_text;
+            std::string r_voice = sess_voice;
+            std::string r_model = sess_model;
+            (void) json_get_string(payload, "voice", r_voice);
+            (void) json_get_string(payload, "model", r_model);
+            if (!json_get_string(payload, "text", speak_text) || speak_text.empty()) {
+                if (!json_get_string(payload, "instructions", speak_text) || speak_text.empty()) {
+                    speak_text = !last_user_text.empty() ? last_user_text : sess_instructions;
+                }
+            }
+            if (speak_text.empty()) {
+                (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no text to synthesize (pass text/instructions or create/commit an item first)\"}");
+                continue;
+            }
+
+            const std::string resp_id = "resp_" + std::to_string(sid_num) + "_" + std::to_string(resp_seq++);
+            const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq++);
+
+            if (!send_event("response.created",
+                            "\"response\":{\"id\":\"" + resp_id + "\",\"object\":\"realtime.response\",\"status\":\"in_progress\"}")) break;
+            if (!send_event("response.output_item.added",
+                            "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
+                            "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\"}")) break;
+            if (!send_event("response.audio_transcript.delta",
+                            "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0,"
+                            "\"delta\":\"" + json_escape(speak_text) + "\"")) break;
+            if (!send_event("response.audio_transcript.done",
+                            "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0,"
+                            "\"transcript\":\"" + json_escape(speak_text) + "\"")) break;
+
+            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(speak_text, {}, true);
+            const bool use_kale = state.use_kale_for(r_voice, r_model);
+            double total_ms = 0.0;
+            double total_s  = 0.0;
+            bool   ok       = true;
+
+            auto stream_pcm_deltas = [&](const int16_t * pcm, size_t n_samp) -> bool {
+                // Stream ~100 ms chunks (2400 samples = 4800 bytes at 24 kHz)
+                constexpr size_t kChunkSamp = 2400;
+                for (size_t off = 0; off < n_samp; off += kChunkSamp) {
+                    const size_t cnt = std::min(kChunkSamp, n_samp - off);
+                    const std::string b64 = llama_voice::ws::base64_encode(
+                        reinterpret_cast<const uint8_t *>(pcm + off), cnt * sizeof(int16_t));
+                    std::ostringstream df;
+                    df << "\"response_id\":\"" << resp_id << "\",\"item_id\":\"" << item_id
+                       << "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" << b64 << "\"";
+                    if (!send_event("response.audio.delta", df.str())) return false;
+                }
+                return true;
+            };
+
+            const std::vector<int16_t> gap(2400, 0);
+            for (size_t ci = 0; ci < clauses.size() && ok; ++ci) {
+                std::vector<int16_t> pcm;
+                if (use_kale) {
+                    llama_voice::KaleSynthOptions kopts;
+                    kopts.voice = r_voice.empty() ? "kenzie" : r_voice;
+                    if (sess_speed > 0.0f) kopts.speed = sess_speed;
+                    kopts.studio_fx = sess_fx;
+                    auto kres = state.synthesize_kale_locked(clauses[ci], kopts);
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
+                    total_ms += kres.total_ms;
+                    total_s  += static_cast<double>(kres.audio.size()) / kres.sample_rate;
+                } else {
+                    const auto & entry = state.resolve_voice(r_voice);
+                    llama_voice::SynthesisOptions opts = entry.defaults;
+                    if (sess_speed > 0.0f) opts.sampler.speed = sess_speed;
+                    opts.studio_fx = sess_fx;
+                    auto rres = state.synthesize_locked(clauses[ci], r_voice, &opts);
+                    pcm = std::move(rres.audio_pcm16);
+                    total_ms += rres.total_ms;
+                    total_s  += static_cast<double>(rres.audio_f32.size()) / rres.sample_rate;
+                }
+                if (ci > 0 && !stream_pcm_deltas(gap.data(), gap.size())) { ok = false; break; }
+                if (!stream_pcm_deltas(pcm.data(), pcm.size())) { ok = false; break; }
+            }
+            if (!ok) break;
+
+            if (!send_event("response.audio.done",
+                            "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id + "\",\"output_index\":0,\"content_index\":0")) break;
+            if (!send_event("response.output_item.done",
+                            "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
+                            "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\"}")) break;
+            std::ostringstream rf;
+            rf << "\"response\":{\"id\":\"" << resp_id << "\",\"object\":\"realtime.response\",\"status\":\"completed\""
+               << ",\"engine\":\"" << (use_kale ? "kale-nano" : "reverb-tts") << "\""
+               << ",\"audio_s\":" << total_s << ",\"total_ms\":" << total_ms << "}";
+            if (!send_event("response.done", rf.str())) break;
+            std::fprintf(stderr, "[WS] /v1/realtime TTS (%s engine=%s voice=%s) clauses=%zu audio=%.2fs in %.1f ms\n",
+                         session_id.c_str(), use_kale ? "kale-nano" : "reverb-tts", r_voice.c_str(),
+                         clauses.size(), total_s, total_ms);
+        } else if (ev_type == "response.cancel") {
+            if (!send_event("response.cancelled")) break;
+        } else {
+            (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unsupported event type: " + json_escape(ev_type) + "\"}");
+        }
+    }
+
+    release_stt_stream();
+    close_socket(fd);
+    std::fprintf(stderr, "[WS] /v1/realtime closed (%s)\n", session_id.c_str());
+}
+
 void handle_http_client(SocketHandle fd, ServerState & state) {
     // Read HTTP request header
     std::string raw;
@@ -574,10 +882,12 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         query = raw_path.substr(qpos + 1);
     }
 
-    // Parse Content-Length, Content-Type, Accept (allow up to 32 MB for audio uploads)
+    // Parse Content-Length, Content-Type, Accept, Upgrade, Sec-WebSocket-Key (allow up to 32 MB for audio uploads)
     size_t content_length = 0;
     std::string content_type;
     std::string accept_hdr;
+    std::string upgrade_hdr;
+    std::string ws_key_hdr;
     {
         std::istringstream hs(header);
         std::string hline;
@@ -592,8 +902,24 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 content_type = hline.substr(13);
             } else if (low.rfind("accept:", 0) == 0) {
                 accept_hdr = hline.substr(7);
+            } else if (low.rfind("upgrade:", 0) == 0) {
+                upgrade_hdr = low.substr(8);
+            } else if (low.rfind("sec-websocket-key:", 0) == 0) {
+                ws_key_hdr = hline.substr(18);
             }
         }
+    }
+
+    // OpenAI Realtime WebSocket upgrade (GET /v1/realtime)
+    if (method == "GET" && path == "/v1/realtime") {
+        if (upgrade_hdr.find("websocket") != std::string::npos && !ws_key_hdr.empty()) {
+            handle_realtime_websocket(fd, state, ws_key_hdr, query, body);
+            return;
+        }
+        const std::string e = "{\"error\":{\"message\":\"Expected WebSocket Upgrade header on /v1/realtime\"}}";
+        send_http_response(fd, 426, "Upgrade Required", "application/json", e.data(), e.size());
+        close_socket(fd);
+        return;
     }
     while (body.size() < content_length && body.size() < 32 * 1024 * 1024) {
         const auto r = ::recv(fd, buf, sizeof(buf), 0);
@@ -616,6 +942,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"stt_enabled\":" << (state.has_stt() ? "true" : "false")
            << ",\"omni_enabled\":" << (state.has_omni() ? "true" : "false")
            << ",\"wake_enabled\":" << (state.has_wake() ? "true" : "false")
+           << ",\"realtime_ws\":true"
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.default_voice)
            << "\",\"peak_rss_mb\":" << max_rss_mb()
@@ -1827,7 +2154,8 @@ int main(int argc, char ** argv) {
 
     std::vector<std::thread> listeners;
     if (http_fd != kInvalidSocket) {
-        std::fprintf(stderr, "  OpenAI HTTP listening on http://%s:%d/v1/audio/speech\n", http_host.c_str(), http_port);
+        std::fprintf(stderr, "  OpenAI HTTP listening on http://%s:%d/v1/audio/speech (WS: ws://%s:%d/v1/realtime)\n",
+                     http_host.c_str(), http_port, http_host.c_str(), http_port);
         listeners.emplace_back([&]() {
             while (!g_stop.load()) {
                 SocketHandle cfd = ::accept(http_fd, nullptr, nullptr);
