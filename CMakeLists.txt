@@ -112,6 +112,7 @@ add_library(llama_voice_models STATIC
     src/models/kale_tts.cpp
     src/models/omni_bridge.cpp
     src/models/wakeword.cpp
+    src/models/sidechat.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -234,4 +235,15 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_wakeword COMMAND test_wakeword WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_sidechat tests/test_sidechat.cpp)
+    target_link_libraries(test_sidechat PRIVATE llama_voice_models)
+    if(WIN32)
+        target_link_libraries(test_sidechat PRIVATE psapi)
+    endif()
+    target_compile_options(test_sidechat PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_sidechat COMMAND test_sidechat WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

@@ -507,11 +507,25 @@ bool ChatterGate::spawn_locked() {
 
 bool ChatterGate::start() {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!cfg_.native_model_path.empty()) {
+        auto m = std::make_unique<SidechatModel>();
+        std::string err;
+        if (m->load(cfg_.native_model_path, cfg_.cpu_threads, &err)) {
+            m->set_agent(cfg_.agent);
+            native_model_ = std::move(m);
+            std::fprintf(stderr, "[ChatterGate] native Sidechat GGUF ready (%s, agent=%s, drop if ignore & resp<%.2f & open<%.2f)\n",
+                         cfg_.native_model_path.c_str(), cfg_.agent.name.c_str(), cfg_.drop_below, cfg_.open_below);
+            return true;
+        }
+        std::fprintf(stderr, "[ChatterGate] failed to load native Sidechat GGUF (%s); failing open\n", err.c_str());
+        return false;
+    }
     return spawn_locked();
 }
 
 void ChatterGate::stop() {
     std::lock_guard<std::mutex> lk(mu_);
+    native_model_.reset();
     kill_locked();
 }
 
@@ -573,6 +587,10 @@ std::pair<std::string, std::string> ChatterGate::check(
         char buf[64];
         std::snprintf(buf, sizeof(buf), "ChatterGate: pass (strong wake %.2f)", wake_peak);
         return {text, buf};
+    }
+
+    if (native_model_ && native_model_->is_loaded()) {
+        return native_model_->gate_transcript(text, cfg_.drop_below, cfg_.open_below);
     }
 
     std::lock_guard<std::mutex> lk(mu_);

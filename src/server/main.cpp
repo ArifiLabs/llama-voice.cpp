@@ -1367,6 +1367,10 @@ void print_usage(const char * prog) {
         "  --audio-filter-cmd <cmd>   Optional streaming 16kHz PCM denoiser/isolator worker command\n"
         "  --audio-filter-blend <f>   STFT phase-preserving blend strength 0..1 (default: 0.35)\n"
         "  --transcript-rules <json>  Optional post-STT regex replacement & pass-keyword rules JSON\n"
+        "  --chatter-gate-model <gguf> Optional native C++20 Sidechat GGUF chatter gate (zero Python!)\n"
+        "  --chatter-agent-name <s>   Assistant name for Sidechat context (default: Assistant)\n"
+        "  --chatter-agent-aliases <s> Comma-separated aliases for Sidechat context\n"
+        "  --chatter-agent-role <s>   Short role description for Sidechat context\n"
         "  --chatter-gate-cmd <cmd>   Optional fail-open JSONL post-STT chatter gate worker command\n"
         "  --chatter-drop-below <f>   Chatter gate respond threshold (default: 0.15)\n"
         "  --chatter-open-below <f>   Chatter gate open threshold (default: 0.15)\n"
@@ -1415,6 +1419,8 @@ int main(int argc, char ** argv) {
     std::string                    audio_filter_cmd;
     float                          audio_filter_blend = 0.35f;
     std::string                    transcript_rules_path;
+    std::string                    chatter_gate_model;
+    llama_voice::SidechatAgent     chatter_agent;
     std::string                    chatter_gate_cmd;
     float                          chatter_drop_below = 0.15f;
     float                          chatter_open_below = 0.15f;
@@ -1448,6 +1454,20 @@ int main(int argc, char ** argv) {
         else if (a == "--audio-filter-cmd" && i + 1 < argc) audio_filter_cmd = argv[++i];
         else if (a == "--audio-filter-blend" && i + 1 < argc) audio_filter_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--transcript-rules" && i + 1 < argc) transcript_rules_path = argv[++i];
+        else if (a == "--chatter-gate-model" && i + 1 < argc) chatter_gate_model = argv[++i];
+        else if (a == "--chatter-agent-name" && i + 1 < argc) chatter_agent.name = argv[++i];
+        else if (a == "--chatter-agent-aliases" && i + 1 < argc) {
+            chatter_agent.aliases.clear();
+            std::stringstream ss(argv[++i]);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                size_t b = 0, e = item.size();
+                while (b < e && std::isspace(static_cast<unsigned char>(item[b]))) ++b;
+                while (e > b && std::isspace(static_cast<unsigned char>(item[e - 1]))) --e;
+                if (e > b) chatter_agent.aliases.push_back(item.substr(b, e - b));
+            }
+        }
+        else if (a == "--chatter-agent-role" && i + 1 < argc) chatter_agent.role = argv[++i];
         else if (a == "--chatter-gate-cmd" && i + 1 < argc) chatter_gate_cmd = argv[++i];
         else if (a == "--chatter-drop-below" && i + 1 < argc) chatter_drop_below = std::strtof(argv[++i], nullptr);
         else if (a == "--chatter-open-below" && i + 1 < argc) chatter_open_below = std::strtof(argv[++i], nullptr);
@@ -1521,13 +1541,16 @@ int main(int argc, char ** argv) {
                 split_cmdline(audio_filter_cmd), audio_filter_blend);
             (void) state.audio_filter->start();
         }
-        if (!chatter_gate_cmd.empty()) {
+        if (!chatter_gate_model.empty() || !chatter_gate_cmd.empty()) {
             llama_voice::ChatterGate::Config cg;
-            cg.argv             = split_cmdline(chatter_gate_cmd);
-            cg.drop_below       = chatter_drop_below;
-            cg.open_below       = chatter_open_below;
-            cg.wake_events_path = wake_events_path;
-            state.chatter_gate  = std::make_unique<llama_voice::ChatterGate>(std::move(cg));
+            cg.native_model_path = chatter_gate_model;
+            cg.agent             = chatter_agent;
+            cg.cpu_threads       = std::min(4, std::max(1, lopts.cpu_threads));
+            cg.argv              = split_cmdline(chatter_gate_cmd);
+            cg.drop_below        = chatter_drop_below;
+            cg.open_below        = chatter_open_below;
+            cg.wake_events_path  = wake_events_path;
+            state.chatter_gate   = std::make_unique<llama_voice::ChatterGate>(std::move(cg));
             (void) state.chatter_gate->start();
         }
     }

@@ -1,7 +1,10 @@
 #pragma once
 
+#include "llama_voice/sidechat.hpp"
+
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <regex>
 #include <span>
@@ -79,7 +82,10 @@ private:
 class ChatterGate {
 public:
     struct Config {
-        std::vector<std::string> argv;
+        std::string              native_model_path; // Optional native C++20 Sidechat GGUF (zero Python!)
+        SidechatAgent            agent;
+        int                      cpu_threads      = 4;
+        std::vector<std::string> argv;              // Optional external JSONL worker fallback
         float                    drop_below       = 0.15f;
         float                    open_below       = 0.15f;
         int                      timeout_ms       = 500;
@@ -107,9 +113,10 @@ private:
     void kill_locked();
     bool check_recent_strong_wake(float & out_peak) const;
 
-    Config     cfg_;
-    std::mutex mu_;
-    int        pid_    = -1;
+    Config                         cfg_;
+    std::unique_ptr<SidechatModel> native_model_;
+    std::mutex                     mu_;
+    int                            pid_    = -1;
     int        fd_in_  = -1;
     int        fd_out_ = -1;
     std::chrono::steady_clock::time_point next_retry_{};
