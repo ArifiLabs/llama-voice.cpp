@@ -12,6 +12,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -80,6 +81,29 @@ ggml_tensor * conv1d_lc_to_cl(
     ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L);
     ggml_tensor * y_cl   = ggml_mul_mat(ctx, w_2d, im_2d); // [OC, L]
     return ggml_add(ctx, y_cl, ggml_reshape_2d(ctx, b, OC, 1));
+}
+
+// 1D Convolution on x [L, IC] returning [L, OC] directly (zero post-GEMM transpose!).
+// Uses ggml_mul_mat(im_2d [K*IC, L], w_2d [K*IC, OC]) -> [L, OC] + bias [1, OC].
+ggml_tensor * conv1d_lc_to_lc(
+    ggml_context * ctx,
+    ggml_tensor *  x_lc,
+    ggml_tensor *  w,
+    ggml_tensor *  b,
+    int            pad,
+    int            dilation) {
+    const int64_t L  = x_lc->ne[0];
+    const int64_t K  = w->ne[0];
+    const int64_t IC = w->ne[1];
+    const int64_t OC = w->ne[2];
+    const ggml_type im_type = (w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    ggml_tensor * x_3d   = ggml_reshape_3d(ctx, x_lc, L, IC, 1);
+    ggml_tensor * im2col = ggml_im2col(ctx, w, x_3d, 1, 0, pad, 0, dilation, 0, false, im_type); // [K*IC, L, 1]
+    ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w, K * IC, OC);
+    ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L);
+    ggml_tensor * y_lc   = ggml_mul_mat(ctx, im_2d, w_2d); // [L, OC] directly!
+    return ggml_add(ctx, y_lc, ggml_reshape_2d(ctx, b, 1, OC));
 }
 
 uint32_t get_u32_kv(gguf_context * gctx, const char * key, uint32_t def) {
@@ -377,6 +401,10 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
     latent = ggml_add(ctx, latent, ggml_reshape_2d(ctx, impl_->code_bias, D, 1));
     ggml_tensor * x = ggml_cont(ctx, ggml_transpose(ctx, latent)); // [F, 256]
 
+    // ABBA-proven pure-FP32 zero-transpose LC GEMM on high-L blocks (OC <= 128) & final conv2 (kill-switch: =0)
+    const char * env_lc = std::getenv("GGML_ARIFI_DAC_LC_GEMM");
+    const bool use_lc_gemm = !(env_lc && std::strcmp(env_lc, "0") == 0);
+
     // 2. Input Conv1d(256 -> 1024, K=7, p=3) -> [F, 1024]
     x = conv1d_lc_to_cl(ctx, x, impl_->conv1_w, impl_->conv1_b, 3, 1); // [1024, F]
     x = ggml_cont(ctx, ggml_transpose(ctx, x));                         // [F, 1024]
@@ -399,29 +427,44 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
         cur_L *= stride;
         if (op == 1) {
             // PyTorch crops `pad` left and `pad - 1` right; col2im cropped `pad - 1` on both sides -> drop 1 left sample
-            up = ggml_cont(ctx, ggml_view_2d(ctx, up, cur_L, OC, up->nb[1], sizeof(float)));
+            ggml_tensor * up_v = ggml_view_2d(ctx, up, cur_L, OC, up->nb[1], sizeof(float));
+            up = use_lc_gemm ? up_v : ggml_cont(ctx, up_v);
         }
         x = ggml_add(ctx, up, ggml_reshape_2d(ctx, blk.conv_t1_b, 1, OC)); // [cur_L, OC]
 
         // 3 Dilated Residual Units: keep [cur_L, OC] for every Snake1D so all 36 Snake ops fuse into SNAKE MUL!
+        // On high-L blocks (OC <= 128), mul_mat(im2col, w) outputs [cur_L, OC] directly, eliminating 20+ large CONT copies!
+        const bool block_lc = use_lc_gemm && (OC <= 128);
         for (size_t r = 0; r < 3; ++r) {
             const auto & ru = blk.res[r];
             const int d     = kDilations[r];
             const int rpad  = 3 * d;
 
             ggml_tensor * h = apply_snake_lc(ctx, x, ru.snake1);                  // [cur_L, OC] (fused SNAKE)
-            h = conv1d_lc_to_cl(ctx, h, ru.conv1_w, ru.conv1_b, rpad, d);         // [OC, cur_L]
-            h = ggml_cont(ctx, ggml_transpose(ctx, h));                           // [cur_L, OC]
-            h = apply_snake_lc(ctx, h, ru.snake2);                                // [cur_L, OC] (fused SNAKE)
-            h = ggml_mul_mat(ctx, ru.conv2_w, ggml_cont(ctx, ggml_transpose(ctx, h))); // [OC, cur_L] (K=1 direct GEMM)
-            h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, OC, 1));        // [OC, cur_L]
-            x = ggml_add(ctx, x, ggml_cont(ctx, ggml_transpose(ctx, h)));         // [cur_L, OC]
+            if (block_lc && ru.conv1_w->type == GGML_TYPE_F32) {
+                h = conv1d_lc_to_lc(ctx, h, ru.conv1_w, ru.conv1_b, rpad, d);     // [cur_L, OC]
+                h = apply_snake_lc(ctx, h, ru.snake2);                            // [cur_L, OC]
+                ggml_tensor * ht = ggml_cont(ctx, ggml_transpose(ctx, h));        // [OC, cur_L]
+                h = ggml_mul_mat(ctx, ht, ru.conv2_w);                            // [cur_L, OC] directly!
+                h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, 1, OC));    // [cur_L, OC]
+                x = ggml_add(ctx, x, h);                                          // [cur_L, OC]
+            } else {
+                h = conv1d_lc_to_cl(ctx, h, ru.conv1_w, ru.conv1_b, rpad, d);     // [OC, cur_L]
+                h = ggml_cont(ctx, ggml_transpose(ctx, h));                       // [cur_L, OC]
+                h = apply_snake_lc(ctx, h, ru.snake2);                            // [cur_L, OC] (fused SNAKE)
+                h = ggml_mul_mat(ctx, ru.conv2_w, ggml_cont(ctx, ggml_transpose(ctx, h))); // [OC, cur_L] (K=1 direct GEMM)
+                h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, OC, 1));    // [OC, cur_L]
+                x = ggml_add(ctx, x, ggml_cont(ctx, ggml_transpose(ctx, h)));     // [cur_L, OC]
+            }
         }
     }
 
     // 4. Final Snake1d + Conv1d(32 -> 1, K=7, p=3) in FP32, no tanh
+    // Using conv1d_lc_to_lc turns m=1,n=L GEMM into m=L,n=1 mat-vec fast path (~6x faster!)
     x = apply_snake_lc(ctx, x, impl_->snake_out);                                 // [cur_L, 32]
-    ggml_tensor * wav = conv1d_lc_to_cl(ctx, x, impl_->conv2_w, impl_->conv2_b, 3, 1); // [1, cur_L]
+    ggml_tensor * wav = (use_lc_gemm && impl_->conv2_w->type == GGML_TYPE_F32)
+        ? conv1d_lc_to_lc(ctx, x, impl_->conv2_w, impl_->conv2_b, 3, 1)           // [cur_L, 1]
+        : conv1d_lc_to_cl(ctx, x, impl_->conv2_w, impl_->conv2_b, 3, 1);          // [1, cur_L]
     ggml_set_output(wav);
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);

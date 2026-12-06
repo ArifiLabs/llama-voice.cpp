@@ -15,11 +15,13 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -584,6 +586,83 @@ struct ServerState {
     }
 };
 
+// Producer-consumer pipelined clause streaming: synthesizes clause i+1 on the GPU/CPU
+// while the caller thread concurrently streams clause i over TCP/HTTP/WebSocket!
+// Cancels synthesis immediately if the client disconnects mid-stream.
+struct PipelinedClauseAudio {
+    size_t               index = 0;
+    std::vector<int16_t> pcm;
+    double               synth_ms = 0.0;
+    double               audio_s  = 0.0;
+    std::string          log_line;
+};
+
+template <typename SynthFn, typename SendFn>
+bool run_pipelined_clauses(
+    const std::vector<std::string> & clauses,
+    SynthFn &&                       synth_fn,
+    SendFn &&                        send_fn) {
+    if (clauses.empty()) return true;
+    if (clauses.size() == 1) {
+        auto item = synth_fn(0, clauses[0]);
+        if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
+        return send_fn(item);
+    }
+
+    std::mutex                        q_mu;
+    std::condition_variable           q_cv;
+    std::deque<PipelinedClauseAudio>  queue;
+    bool                              prod_done = false;
+    std::atomic<bool>                 cancelled{false};
+    constexpr size_t                  kMaxQueue = 2;
+
+    std::thread producer([&]() {
+        for (size_t i = 0; i < clauses.size() && !cancelled.load() && !g_stop.load(); ++i) {
+            PipelinedClauseAudio item;
+            try {
+                item = synth_fn(i, clauses[i]);
+            } catch (const std::exception & e) {
+                std::fprintf(stderr, "[Pipeline] clause %zu synth error: %s\n", i, e.what());
+                break;
+            }
+            if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&]() { return queue.size() < kMaxQueue || cancelled.load() || g_stop.load(); });
+            if (cancelled.load() || g_stop.load()) break;
+            queue.push_back(std::move(item));
+            lk.unlock();
+            q_cv.notify_one();
+        }
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            prod_done = true;
+        }
+        q_cv.notify_all();
+    });
+
+    bool ok = true;
+    while (true) {
+        PipelinedClauseAudio item;
+        {
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&]() { return !queue.empty() || prod_done; });
+            if (queue.empty()) break;
+            item = std::move(queue.front());
+            queue.pop_front();
+        }
+        q_cv.notify_one();
+        if (!send_fn(item)) {
+            ok = false;
+            cancelled.store(true);
+            q_cv.notify_all();
+            break;
+        }
+    }
+
+    if (producer.joinable()) producer.join();
+    return ok;
+}
+
 // ============================================================================
 // Protocol A: OpenAI-compatible HTTP Server (/v1/audio/speech, /health, /v1/models)
 // ============================================================================
@@ -892,30 +971,38 @@ void handle_realtime_websocket(
             };
 
             const std::vector<int16_t> gap(2400, 0);
-            for (size_t ci = 0; ci < clauses.size() && ok; ++ci) {
-                std::vector<int16_t> pcm;
-                if (use_kale) {
-                    llama_voice::KaleSynthOptions kopts;
-                    kopts.voice = r_voice.empty() ? "kenzie" : r_voice;
-                    if (sess_speed > 0.0f) kopts.speed = sess_speed;
-                    kopts.studio_fx = sess_fx;
-                    auto kres = state.synthesize_kale_locked(clauses[ci], kopts);
-                    llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
-                    total_ms += kres.total_ms;
-                    total_s  += static_cast<double>(kres.audio.size()) / kres.sample_rate;
-                } else {
-                    const auto & entry = state.resolve_voice(r_voice);
-                    llama_voice::SynthesisOptions opts = entry.defaults;
-                    if (sess_speed > 0.0f) opts.sampler.speed = sess_speed;
-                    opts.studio_fx = sess_fx;
-                    auto rres = state.synthesize_locked(clauses[ci], r_voice, &opts);
-                    pcm = std::move(rres.audio_pcm16);
-                    total_ms += rres.total_ms;
-                    total_s  += static_cast<double>(rres.audio_f32.size()) / rres.sample_rate;
-                }
-                if (ci > 0 && !stream_pcm_deltas(gap.data(), gap.size())) { ok = false; break; }
-                if (!stream_pcm_deltas(pcm.data(), pcm.size())) { ok = false; break; }
-            }
+            ok = run_pipelined_clauses(
+                clauses,
+                [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
+                    PipelinedClauseAudio item;
+                    item.index = ci;
+                    if (use_kale) {
+                        llama_voice::KaleSynthOptions kopts;
+                        kopts.voice = r_voice.empty() ? "kenzie" : r_voice;
+                        if (sess_speed > 0.0f) kopts.speed = sess_speed;
+                        kopts.studio_fx = sess_fx;
+                        auto kres = state.synthesize_kale_locked(clause, kopts);
+                        llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+                        item.synth_ms = kres.total_ms;
+                        item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+                    } else {
+                        const auto & entry = state.resolve_voice(r_voice);
+                        llama_voice::SynthesisOptions opts = entry.defaults;
+                        if (sess_speed > 0.0f) opts.sampler.speed = sess_speed;
+                        opts.studio_fx = sess_fx;
+                        auto rres = state.synthesize_locked(clause, r_voice, &opts);
+                        item.pcm      = std::move(rres.audio_pcm16);
+                        item.synth_ms = rres.total_ms;
+                        item.audio_s  = static_cast<double>(rres.audio_f32.size()) / rres.sample_rate;
+                    }
+                    return item;
+                },
+                [&](const PipelinedClauseAudio & item) -> bool {
+                    total_ms += item.synth_ms;
+                    total_s  += item.audio_s;
+                    if (item.index > 0 && !stream_pcm_deltas(gap.data(), gap.size())) return false;
+                    return stream_pcm_deltas(item.pcm.data(), item.pcm.size());
+                });
             if (!ok) break;
 
             if (!send_event("response.audio.done",
@@ -1264,15 +1351,23 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                     const std::vector<int16_t> gap(2400, 0);
                     double total_ms = 0.0;
                     double total_s  = 0.0;
-                    for (size_t ci = 0; ci < clauses.size(); ++ci) {
-                        auto kres = state.synthesize_kale_locked(clauses[ci], kopts);
-                        std::vector<int16_t> pcm;
-                        llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
-                        total_ms += kres.total_ms;
-                        total_s  += static_cast<double>(kres.audio.size()) / kres.sample_rate;
-                        if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
-                        if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) break;
-                    }
+                    (void) run_pipelined_clauses(
+                        clauses,
+                        [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
+                            PipelinedClauseAudio item;
+                            item.index = ci;
+                            auto kres = state.synthesize_kale_locked(clause, kopts);
+                            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+                            item.synth_ms = kres.total_ms;
+                            item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+                            return item;
+                        },
+                        [&](const PipelinedClauseAudio & item) -> bool {
+                            total_ms += item.synth_ms;
+                            total_s  += item.audio_s;
+                            if (item.index > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) return false;
+                            return send_http_chunk(item.pcm.data(), item.pcm.size() * sizeof(int16_t));
+                        });
                     end_http_chunks();
                     std::fprintf(stderr, "[HTTP stream] /v1/audio/speech engine=kale-nano voice=%s clauses=%zu audio=%.2fs in %.1f ms\n",
                                  kopts.voice.c_str(), clauses.size(), total_s, total_ms);
@@ -1324,13 +1419,23 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 const std::vector<int16_t> gap(2400, 0);
                 double total_ms = 0.0;
                 double total_s  = 0.0;
-                for (size_t ci = 0; ci < clauses.size(); ++ci) {
-                    auto res = state.synthesize_locked(clauses[ci], voice_name, &opts);
-                    total_ms += res.total_ms;
-                    total_s  += static_cast<double>(res.audio_f32.size()) / res.sample_rate;
-                    if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
-                    if (!send_http_chunk(res.audio_pcm16.data(), res.audio_pcm16.size() * sizeof(int16_t))) break;
-                }
+                (void) run_pipelined_clauses(
+                    clauses,
+                    [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
+                        PipelinedClauseAudio item;
+                        item.index    = ci;
+                        auto res      = state.synthesize_locked(clause, voice_name, &opts);
+                        item.pcm      = std::move(res.audio_pcm16);
+                        item.synth_ms = res.total_ms;
+                        item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
+                        return item;
+                    },
+                    [&](const PipelinedClauseAudio & item) -> bool {
+                        total_ms += item.synth_ms;
+                        total_s  += item.audio_s;
+                        if (item.index > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) return false;
+                        return send_http_chunk(item.pcm.data(), item.pcm.size() * sizeof(int16_t));
+                    });
                 end_http_chunks();
                 std::fprintf(stderr, "[HTTP stream] /v1/audio/speech engine=reverb-tts voice=%s clauses=%zu audio=%.2fs in %.1f ms\n",
                              entry.name.c_str(), clauses.size(), total_s, total_ms);
@@ -1605,27 +1710,49 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         return true;
     };
 
-    auto speak_clause = [&](const std::string & text) -> bool {
-        if (!state.has_tts() || !has_speech_chars(text)) return true;
+    auto synth_clause_pcm = [&](size_t ci, const std::string & text) -> PipelinedClauseAudio {
+        PipelinedClauseAudio item;
+        item.index = ci;
+        if (!state.has_tts() || !has_speech_chars(text)) return item;
         const bool force_kale = ((role_mask & kWyoKale) != 0) && ((role_mask & kWyoReverb) == 0);
+        char lbuf[256];
         if (force_kale || state.use_kale_for(voice_name)) {
             llama_voice::KaleSynthOptions kopts;
             kopts.voice = voice_name.empty() ? "kenzie" : voice_name;
             auto kres = state.synthesize_kale_locked(text, kopts);
-            std::vector<int16_t> pcm;
-            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
-            const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
-            const double rtf     = (kres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            std::fprintf(stderr, "[Wyoming TTS kale-nano] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                         kopts.voice.c_str(), text.size(), audio_s, kres.total_ms, rtf);
-            return send_pcm(pcm);
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+            item.synth_ms = kres.total_ms;
+            item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+            const double rtf = (kres.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
+            std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS kale-nano] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
+                          kopts.voice.c_str(), text.size(), item.audio_s, kres.total_ms, rtf);
+            item.log_line = lbuf;
+            return item;
         }
         auto res = state.synthesize_locked(text, voice_name);
-        const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
-        const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-        std::fprintf(stderr, "[Wyoming TTS reverb-tts] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                     voice_name.c_str(), text.size(), audio_s, res.total_ms, rtf);
-        return send_pcm(res.audio_pcm16);
+        item.pcm      = std::move(res.audio_pcm16);
+        item.synth_ms = res.total_ms;
+        item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
+        const double rtf = (res.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
+        std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
+                      voice_name.c_str(), text.size(), item.audio_s, res.total_ms, rtf);
+        item.log_line = lbuf;
+        return item;
+    };
+
+    auto speak_clause = [&](const std::string & text) -> bool {
+        auto item = synth_clause_pcm(0, text);
+        if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
+        return send_pcm(item.pcm);
+    };
+
+    auto speak_clauses_pipelined = [&](const std::vector<std::string> & clauses) -> bool {
+        return run_pipelined_clauses(
+            clauses,
+            synth_clause_pcm,
+            [&](const PipelinedClauseAudio & item) -> bool {
+                return send_pcm(item.pcm);
+            });
     };
 
     WyomingEvent ev;
@@ -1830,12 +1957,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             (void) json_get_string(ev.data_json, "name", req_voice);
             voice_name    = req_voice.empty() ? port_def_voice : req_voice;
             audio_started = false;
-            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, false);
-            bool ok = true;
-            for (const auto & clause : clauses) {
-                if (!speak_clause(clause)) { ok = false; break; }
-            }
-            if (!ok) break;
+            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, true);
+            if (!speak_clauses_pipelined(clauses)) break;
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
                 audio_started = false;
@@ -1860,11 +1983,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             }
         } else if (ev.type == "synthesize-stop" && wyo_tts.is_streaming()) {
             const auto rem_clauses = wyo_tts.on_stop();
-            bool ok = true;
-            for (const auto & clause : rem_clauses) {
-                if (!speak_clause(clause)) { ok = false; break; }
-            }
-            if (!ok) break;
+            if (!speak_clauses_pipelined(rem_clauses)) break;
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
                 audio_started = false;
