@@ -1,4 +1,6 @@
 #include "llama_voice/kokoro_tts.hpp"
+#include "llama_voice/romance_g2p.hpp"
+#include "llama_voice/stream_chunker.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/text_normalizer.hpp"
 
@@ -1774,6 +1776,9 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
 
 std::string KokoroTtsModel::text_to_ipa(const std::string & sentence, const std::string & lang) const {
     if (!impl_) return {};
+    if (g2p::is_romance_lang(lang)) {
+        return g2p::romance_sentence_to_ipa(sentence, lang);
+    }
     const std::string norm = TextNormalizer::normalize(sentence);
     if (lang == "en-gb" && !impl_->fe_gb.empty()) return impl_->fe_gb.sentence_to_ipa(norm);
     if (!impl_->fe_us.empty()) return impl_->fe_us.sentence_to_ipa(norm);
@@ -1915,7 +1920,10 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
     return res;
 }
 
-KokoroSynthResult KokoroTtsModel::synthesize(const std::string & text, const KokoroSynthOptions & opts) const {
+KokoroSynthResult KokoroTtsModel::synthesize_stream(
+    const std::string & text,
+    const KokoroSynthOptions & opts,
+    const std::function<bool(std::span<const float>, double)> & on_chunk) const {
     KokoroSynthResult total;
     total.sample_rate = impl_->sample_rate_val;
     if (!is_loaded() || text.empty()) return total;
@@ -1931,31 +1939,45 @@ KokoroSynthResult KokoroTtsModel::synthesize(const std::string & text, const Kok
     if (opts.is_phonemes) {
         chunks.push_back(text);
     } else {
-        chunks = split_sentences(text);
+        chunks = StreamChunker::split_for_synthesis(text, {}, /*low_ttfa_first=*/true);
+        if (chunks.empty()) chunks = split_sentences(text);
     }
     const size_t gap_samples = static_cast<size_t>(std::max(0.0f, opts.sentence_gap_s) * total.sample_rate);
+    const std::vector<float> gap(gap_samples, 0.0f);
 
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         const auto tf0 = std::chrono::steady_clock::now();
         const std::string ipa = opts.is_phonemes ? chunks[ci] : text_to_ipa(chunks[ci], vlang);
         const auto ids = ipa_to_ids(ipa);
         const auto tf1 = std::chrono::steady_clock::now();
-        total.frontend_ms += std::chrono::duration<double, std::milli>(tf1 - tf0).count();
+        const double fe_ms = std::chrono::duration<double, std::milli>(tf1 - tf0).count();
+        total.frontend_ms += fe_ms;
         if (ids.empty()) continue;
 
         auto sub = synthesize_ids(ids, opts, nullptr);
-        if (ci > 0 && !total.audio.empty() && gap_samples > 0) {
-            total.audio.insert(total.audio.end(), gap_samples, 0.0f);
-        }
-        total.audio.insert(total.audio.end(), sub.audio.begin(), sub.audio.end());
         total.bert_ms    += sub.bert_ms;
         total.pred_ms    += sub.pred_ms;
         total.dec_ms     += sub.dec_ms;
         total.istft_ms   += sub.istft_ms;
         total.num_frames += sub.num_frames;
+        if (on_chunk) {
+            if (ci > 0 && !gap.empty()) {
+                if (!on_chunk(gap, 0.0)) break;
+            }
+            if (!on_chunk(sub.audio, fe_ms + sub.total_ms)) break;
+        } else {
+            if (ci > 0 && !total.audio.empty() && !gap.empty()) {
+                total.audio.insert(total.audio.end(), gap.begin(), gap.end());
+            }
+            total.audio.insert(total.audio.end(), sub.audio.begin(), sub.audio.end());
+        }
     }
     total.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
     return total;
+}
+
+KokoroSynthResult KokoroTtsModel::synthesize(const std::string & text, const KokoroSynthOptions & opts) const {
+    return synthesize_stream(text, opts, nullptr);
 }
 
 } // namespace llama_voice

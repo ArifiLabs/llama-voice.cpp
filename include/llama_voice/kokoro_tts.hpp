@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -73,6 +74,13 @@ public:
 
     // Synthesize text (or raw IPA if opts.is_phonemes=true) into 24 kHz float32 audio.
     KokoroSynthResult synthesize(const std::string & text, const KokoroSynthOptions & opts = {}) const;
+
+    // Progressive clause-pipelined synthesis: splits text into natural clauses (low-TTFA first clause)
+    // and invokes `on_chunk(audio_f32, clause_ms)` as each clause finishes (return false to cancel).
+    KokoroSynthResult synthesize_stream(
+        const std::string & text,
+        const KokoroSynthOptions & opts,
+        const std::function<bool(std::span<const float>, double)> & on_chunk) const;
 
     // Synthesize a single utterance directly from Kokoro token IDs (without leading/trailing 0 pad).
     KokoroSynthResult synthesize_ids(

@@ -1,4 +1,5 @@
 #include "llama_voice/kokoro_tts.hpp"
+#include "llama_voice/romance_g2p.hpp"
 #include "llama_voice/whisper_stt.hpp"
 #include "llama_voice/wav_io.hpp"
 
@@ -49,6 +50,28 @@ int main(int argc, char ** argv) {
         else if (a == "--ref-wav" && i + 1 < argc) ref_wav = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_wav = argv[++i];
         else if (a == "--cpu") use_vulkan = false;
+    }
+
+    // 0. Always-on pure C++20 Romance G2P unit checks (zero models required, runs in CI)
+    {
+        const std::string fr = llama_voice::g2p::romance_sentence_to_ipa("Bonjour, tous les systèmes fonctionnent normalement.", "fr");
+        const std::string es = llama_voice::g2p::romance_sentence_to_ipa("Hola, todos los sistemas funcionan correctamente.", "es");
+        const std::string it = llama_voice::g2p::romance_sentence_to_ipa("Buongiorno, tutti i sistemi sono attivi.", "it");
+        const std::string pt = llama_voice::g2p::romance_sentence_to_ipa("Olá, todos os sistemas funcionam bem.", "pt-br");
+        if (fr.find("bɔ̃ʒuʁ") == std::string::npos || fr.find("mɑ̃") == std::string::npos ||
+            es.find("ˈola") == std::string::npos || es.find("si") == std::string::npos ||
+            it.find("ʤ") == std::string::npos || pt.empty()) {
+            std::fprintf(stderr, "FAIL: Romance G2P mismatch (fr=%s es=%s it=%s pt=%s)\n",
+                         fr.c_str(), es.c_str(), it.c_str(), pt.c_str());
+            return 1;
+        }
+        // Ensure zero raw ASCII 'g' leaks (Kokoro vocab requires IPA 'ɡ' U+0261)
+        if (fr.find('g') != std::string::npos || es.find('g') != std::string::npos ||
+            it.find('g') != std::string::npos || pt.find('g') != std::string::npos) {
+            std::fprintf(stderr, "FAIL: Romance G2P emitted ASCII 'g' instead of IPA 'ɡ'\n");
+            return 1;
+        }
+        std::printf("[PASS] Romance G2P (FR/ES/IT/PT) unit checks passed\n");
     }
 
     if (!fs::exists(model_path)) {
@@ -148,16 +171,48 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
-    // Multilingual raw-IPA voice check (Spanish ef_dora)
+    // Multilingual native G2P (Spanish ef_dora + French ff_siwis) + streaming clause TTFA check!
     if (kokoro.has_voice("ef_dora")) {
         llama_voice::KokoroSynthOptions o_es;
-        o_es.voice       = "ef_dora";
-        o_es.is_phonemes = true;
-        auto r_es = kokoro.synthesize("ˈola mˈundo, bwenos dˈias.", o_es);
-        std::printf("[SYNTH ef_dora IPA] %.2fs in %.1f ms\n",
+        o_es.voice = "ef_dora";
+        auto r_es = kokoro.synthesize("Hola, todos los sistemas funcionan correctamente.", o_es);
+        std::printf("[SYNTH ef_dora native ES G2P] %.2fs in %.1f ms\n",
                     static_cast<double>(r_es.audio.size()) / 24000.0, r_es.total_ms);
         if (r_es.audio.size() < 12000) {
-            std::fprintf(stderr, "FAIL: invalid ef_dora multilingual IPA output\n");
+            std::fprintf(stderr, "FAIL: invalid ef_dora multilingual G2P output\n");
+            return 1;
+        }
+    }
+    if (kokoro.has_voice("ff_siwis")) {
+        llama_voice::KokoroSynthOptions o_fr;
+        o_fr.voice = "ff_siwis";
+        auto r_fr = kokoro.synthesize("Bonjour, tous les systèmes fonctionnent normalement.", o_fr);
+        std::printf("[SYNTH ff_siwis native FR G2P] %.2fs in %.1f ms\n",
+                    static_cast<double>(r_fr.audio.size()) / 24000.0, r_fr.total_ms);
+        if (r_fr.audio.size() < 12000) {
+            std::fprintf(stderr, "FAIL: invalid ff_siwis French G2P output\n");
+            return 1;
+        }
+    }
+    {
+        double first_chunk_ms = 0.0;
+        int n_chunks = 0;
+        size_t total_samp = 0;
+        const std::string long_text =
+            "Local voice synthesis should start playing immediately, even on long paragraphs. "
+            "Progressive clause streaming cuts time to first audio dramatically on every platform.";
+        auto r_st = kokoro.synthesize_stream(long_text, o_us, [&](std::span<const float> pcm, double ms) -> bool {
+            if (ms > 0.0) {
+                if (n_chunks == 0) first_chunk_ms = ms;
+                ++n_chunks;
+            }
+            total_samp += pcm.size();
+            return true;
+        });
+        std::printf("[STREAM af_heart] %d clauses, %.2fs total | first_clause_TTFA=%.1f ms (total=%.1f ms)\n",
+                    n_chunks, static_cast<double>(total_samp) / 24000.0, first_chunk_ms, r_st.total_ms);
+        if (n_chunks < 2 || total_samp < 48000 || first_chunk_ms <= 0.0) {
+            std::fprintf(stderr, "FAIL: synthesize_stream produced invalid chunking\n");
             return 1;
         }
     }
