@@ -20,7 +20,8 @@ struct AecConfig {
 };
 
 struct AecStats {
-    double erle_db            = 0.0; // Echo Return Loss Enhancement (10*log10(E_mic / E_err))
+    double erle_db            = 0.0; // Cumulative Echo Return Loss Enhancement (10*log10(E_mic / E_err))
+    double erle_recent_db     = 0.0; // Recent smoothed ERLE (dB) over active far-end playback
     double detected_delay_ms  = 0.0;
     float  delay_confidence   = 0.0f;
     int    delay_updates      = 0;

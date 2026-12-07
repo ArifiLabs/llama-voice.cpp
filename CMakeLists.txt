@@ -128,6 +128,7 @@ add_library(llama_voice_dsp STATIC
     src/dsp/audio_codecs.cpp
     src/dsp/aec.cpp
     src/dsp/agc.cpp
+    src/dsp/beamformer.cpp
 )
 target_include_directories(llama_voice_dsp PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -230,6 +231,10 @@ if(LLAMA_VOICE_BUILD_TESTS)
     add_executable(test_agc tests/test_agc.cpp)
     target_link_libraries(test_agc PRIVATE llama_voice_dsp)
     add_test(NAME test_agc COMMAND test_agc)
+
+    add_executable(test_beamformer tests/test_beamformer.cpp)
+    target_link_libraries(test_beamformer PRIVATE llama_voice_dsp)
+    add_test(NAME test_beamformer COMMAND test_beamformer)
 
     add_executable(test_text_normalizer tests/test_text_normalizer.cpp)
     target_link_libraries(test_text_normalizer PRIVATE llama_voice_models)

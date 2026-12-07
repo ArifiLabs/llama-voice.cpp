@@ -979,7 +979,7 @@ audio{width:100%;margin-top:10px}
           if (r3.ok) {
             const a = await r3.json();
             const aecTxt = a.aec_enabled
-              ? `AEC: ${a.delay_locked ? 'LOCKED' : 'auto'} delay=${(a.detected_delay_ms||0).toFixed(0)}ms ERLE=${(a.erle_db||0).toFixed(1)}dB`
+              ? `AEC${a.post_filter?'+RES':''}: ${a.delay_locked ? 'LOCKED' : 'auto'} delay=${(a.detected_delay_ms||0).toFixed(0)}ms ERLE=${(a.erle_recent_db||a.erle_db||0).toFixed(1)}dB`
               : 'AEC: off';
             const fuTxt = a.followup_s > 0
               ? ` | Follow-Up (${a.followup_s}s): ${a.followup_triggers||0} trig / ${a.followup_chatter_drops||0} dropped${a.followup_active ? ' [LISTENING]' : ''}`
@@ -987,8 +987,8 @@ audio{width:100%;margin-top:10px}
             hdr += aecTxt + fuTxt + '\n';
           }
         } catch {}
-        if (d2.nearmiss_checked || d2.nearmiss_rescued) {
-          hdr += `Near-miss rescue: ${d2.nearmiss_rescued || 0} rescued / ${d2.nearmiss_checked || 0} checked\n`;
+        if (d2.nearmiss_checked || d2.nearmiss_rescued || d2.vad_spotter_checked || d2.vad_spotter_rescued) {
+          hdr += `Rescue: NM ${d2.nearmiss_rescued||0}/${d2.nearmiss_checked||0} | VAD-Spotter ${d2.vad_spotter_rescued||0}/${d2.vad_spotter_checked||0}\n`;
         }
         if (!d2.events || !d2.events.length) {
           $('wakeEvOut').textContent = hdr + 'No wake events recorded yet.';

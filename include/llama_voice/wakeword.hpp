@@ -102,7 +102,7 @@ struct WakeWordConfig {
     // complete unchopped wake phrase to Stage-2 WeSpeaker/STT. Strong hits (>= peak_settle_strong)
     // still fire immediately with 0 ms extra latency!
     float                peak_settle_strong            = 0.62f;
-    int                  peak_settle_max_frames        = 2;
+    int                  peak_settle_max_frames        = 3;
     // Speaker-agnostic soft-ear near-miss band: when > 0, local peaks in [nearmiss_threshold, eff_thresh)
     // emit `WakeWordDetection{is_nearmiss=true}` after settling so Stage-2 high-confidence STT can
     // rescue quiet/fast/accented wakes for any human speaker with zero speaker bias.

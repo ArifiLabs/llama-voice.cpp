@@ -186,6 +186,12 @@ struct AcousticEchoCanceller::Impl {
     double             recent_e_d             = 1e-8;
     double             recent_e_err           = 1e-8;
 
+    // Per-bin Spectral Residual Echo Suppressor (RES) state (kills nonlinear BT/speaker harmonics!)
+    std::array<float, kFft>  res_err_window{};
+    std::array<float, kBins> res_E_re{}, res_E_im{};
+    std::array<float, kBins> res_See{}, res_Syy{}, res_Sey_re{}, res_Sey_im{};
+    std::array<float, kBins> res_gain{}, res_gain_sm{};
+
     // Reusable scratch (zero heap allocations per block!)
     std::array<float, kFft>  tmp_re{};
     std::array<float, kFft>  tmp_im{};
@@ -224,6 +230,11 @@ struct AcousticEchoCanceller::Impl {
         std::fill(Wsh_im.begin(), Wsh_im.end(), 0.0f);
         x_head = 0;
         S_xx.fill(1e-4f);
+        res_err_window.fill(0.0f);
+        res_See.fill(1e-6f);
+        res_Syy.fill(1e-6f);
+        res_Sey_re.fill(0.0f);
+        res_Sey_im.fill(0.0f);
         env_d = env_efg = env_esh = env_x = 1e-8;
         recent_e_d = recent_e_err = 1e-8;
     }
@@ -280,7 +291,7 @@ struct AcousticEchoCanceller::Impl {
         const double recent_erle_db  = (recent_e_d > 1e-6 && recent_e_err > 1e-12)
             ? (10.0 * std::log10(recent_e_d / recent_e_err))
             : 0.0;
-        const bool need_relock = (delay_locked && blocks_since_est >= 500 && recent_erle_db < 3.5);
+        const bool need_relock = (delay_locked && blocks_since_est >= 125 && recent_erle_db < 4.5);
         if (!need_initial_lock && !need_relock) return;
 
         blocks_since_est = 0;
@@ -421,29 +432,70 @@ struct AcousticEchoCanceller::Impl {
         // Output safeguard: never emit an amplified error if filter hasn't locked yet
         const float * chosen = use_shadow_out ? e_sh.data() : e_fg.data();
         const double chosen_e = use_shadow_out ? e_sh_blk : e_fg_blk;
+        double final_e = chosen_e;
         if (chosen_e <= e_d_blk * 1.05 || !ref_active) {
             std::memcpy(out_256, chosen, kBlock * sizeof(float));
-            if (ref_active) {
-                sum_e_d      += e_d_blk;
-                sum_e_err    += chosen_e;
-                recent_e_d    = 0.96 * recent_e_d   + 0.04 * e_d_blk;
-                recent_e_err  = 0.96 * recent_e_err + 0.04 * chosen_e;
-            }
         } else {
             std::memcpy(out_256, mic_256, kBlock * sizeof(float));
-            if (ref_active) {
-                sum_e_d      += e_d_blk;
-                sum_e_err    += e_d_blk;
-                recent_e_d    = 0.96 * recent_e_d   + 0.04 * e_d_blk;
-                recent_e_err  = 0.96 * recent_e_err + 0.04 * e_d_blk;
+            final_e = e_d_blk;
+        }
+
+        // Per-bin coherence + Wiener Residual Echo Suppressor (RES) for nonlinear Bluetooth / speaker distortion.
+        // Operates on the 257 overlap-save FFT bins (<0.05 ms/block) and preserves near-end double-talk cleanly!
+        if (cfg.post_filter) {
+            std::memmove(res_err_window.data(), res_err_window.data() + kBlock, kBlock * sizeof(float));
+            std::memcpy(res_err_window.data() + kBlock, out_256, kBlock * sizeof(float));
+            if (ref_active && e_d_blk > 1e-8) {
+                fft.rfft(res_err_window.data(), res_E_re.data(), res_E_im.data(), tmp_re.data(), tmp_im.data());
+                const float * y_re = use_shadow_out ? Ysh_re.data() : Yfg_re.data();
+                const float * y_im = use_shadow_out ? Ysh_im.data() : Yfg_im.data();
+                constexpr float kResAlpha = 0.72f;
+                constexpr float kNlBeta   = 0.12f; // Nonlinear harmonic/BT codec residual floor
+                constexpr float kOverSub  = 1.25f;
+                constexpr float kMinGain  = 0.10f; // -20 dB ceiling avoids musical-noise zeroing
+                for (int k = 0; k < kBins; ++k) {
+                    const float er = res_E_re[k], ei = res_E_im[k];
+                    const float yr = y_re[k],     yi = y_im[k];
+                    const float pee = er * er + ei * ei;
+                    const float pyy = yr * yr + yi * yi;
+                    const float cre = er * yr + ei * yi;
+                    const float cim = ei * yr - er * yi;
+                    res_See[k]    = kResAlpha * res_See[k]    + (1.0f - kResAlpha) * pee;
+                    res_Syy[k]    = kResAlpha * res_Syy[k]    + (1.0f - kResAlpha) * pyy;
+                    res_Sey_re[k] = kResAlpha * res_Sey_re[k] + (1.0f - kResAlpha) * cre;
+                    res_Sey_im[k] = kResAlpha * res_Sey_im[k] + (1.0f - kResAlpha) * cim;
+
+                    const float coh_num = res_Sey_re[k] * res_Sey_re[k] + res_Sey_im[k] * res_Sey_im[k];
+                    const float coh     = coh_num / (res_See[k] * res_Syy[k] + 1e-10f);
+                    const float p_res   = std::max(std::clamp(coh, 0.0f, 1.0f) * res_See[k], kNlBeta * res_Syy[k]);
+                    const float g       = (res_See[k] - kOverSub * p_res) / (res_See[k] + 1e-8f);
+                    res_gain[k]         = std::clamp(g, kMinGain, 1.0f);
+                }
+                // 3-bin spectral smoothing prevents musical noise artifacts
+                res_gain_sm[0] = 0.75f * res_gain[0] + 0.25f * res_gain[1];
+                for (int k = 1; k + 1 < kBins; ++k) {
+                    res_gain_sm[k] = 0.20f * res_gain[k - 1] + 0.60f * res_gain[k] + 0.20f * res_gain[k + 1];
+                }
+                res_gain_sm[kBins - 1] = 0.25f * res_gain[kBins - 2] + 0.75f * res_gain[kBins - 1];
+                for (int k = 0; k < kBins; ++k) {
+                    res_E_re[k] *= res_gain_sm[k];
+                    res_E_im[k] *= res_gain_sm[k];
+                }
+                fft.irfft(res_E_re.data(), res_E_im.data(), td_buf.data(), tmp_re.data(), tmp_im.data());
+                final_e = 0.0;
+                for (int i = 0; i < kBlock; ++i) {
+                    const float v = td_buf[kBlock + i];
+                    out_256[i] = v;
+                    final_e += static_cast<double>(v) * static_cast<double>(v);
+                }
             }
         }
 
-        // Optional gentle Wiener residual post-filter when not followed by DPDFNet
-        if (cfg.post_filter && ref_active && e_d_blk > 1e-8) {
-            const float gain = static_cast<float>(std::clamp(chosen_e / (e_d_blk + 1e-12), 0.08, 1.0));
-            const float g_soft = std::sqrt(gain);
-            for (int i = 0; i < kBlock; ++i) out_256[i] *= g_soft;
+        if (ref_active) {
+            sum_e_d     += e_d_blk;
+            sum_e_err   += final_e;
+            recent_e_d   = 0.96 * recent_e_d   + 0.04 * e_d_blk;
+            recent_e_err = 0.96 * recent_e_err + 0.04 * final_e;
         }
 
         // 6. Constrained PBFDAF update on shadow filter (when reference energy is active)
@@ -518,6 +570,9 @@ AecStats AcousticEchoCanceller::stats() const noexcept {
     st.audio_s           = static_cast<double>(impl_->blocks_processed * Impl::kBlock) / static_cast<double>(std::max(1, impl_->cfg.sample_rate));
     if (impl_->sum_e_d > 1e-12 && impl_->sum_e_err > 1e-12) {
         st.erle_db = 10.0 * std::log10(impl_->sum_e_d / impl_->sum_e_err);
+    }
+    if (impl_->recent_e_d > 1e-9 && impl_->recent_e_err > 1e-12) {
+        st.erle_recent_db = 10.0 * std::log10(impl_->recent_e_d / impl_->recent_e_err);
     }
     return st;
 }

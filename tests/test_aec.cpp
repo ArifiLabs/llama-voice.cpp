@@ -324,6 +324,76 @@ int main() {
         std::printf("[AEC PlaybackRefRing] kCursorAuto late-join (%.3f) + new-burst snap (%.3f) PASS\n", late_ref[0], new_ref[0]);
     }
 
+    // 8. Test Nonlinear Bluetooth Speaker Distortion + Per-Bin Spectral RES + Barge-In Preservation
+    {
+        auto ref  = make_speech_like(kSr * 5, kSr, 505, 125.0f);
+        // Simulate nonlinear Bluetooth speaker clipping (tanh saturation) BEFORE room impulse response!
+        std::vector<float> nl_speaker(ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            nl_speaker[i] = 0.55f * std::tanh(2.8f * ref[i]);
+        }
+        auto echo = apply_room_echo(nl_speaker, 1920); // 120 ms BT lag
+        auto near = make_speech_like(kSr * 5, kSr, 888, 225.0f);
+        for (size_t i = 0; i < near.size(); ++i) {
+            if (i < static_cast<size_t>(kSr * 3) || i >= static_cast<size_t>(kSr * 4)) near[i] = 0.0f;
+        }
+        std::vector<float> mic(ref.size());
+        for (size_t i = 0; i < mic.size(); ++i) mic[i] = echo[i] + near[i];
+
+        AecConfig cfg_lin;
+        cfg_lin.sample_rate = kSr; cfg_lin.tail_ms = 160; cfg_lin.auto_delay = true; cfg_lin.post_filter = false;
+        AcousticEchoCanceller aec_lin(cfg_lin);
+        auto out_lin = aec_lin.cancel_offline(mic, ref, kSr);
+
+        AecConfig cfg_res = cfg_lin;
+        cfg_res.post_filter = true;
+        AcousticEchoCanceller aec_res(cfg_res);
+        AecStats st_res{};
+        auto out_res = aec_res.cancel_offline(mic, ref, kSr, &st_res);
+
+        // Echo-only window [1.5s .. 2.9s]
+        const double erle_lin = 10.0 * std::log10(energy(mic, kSr * 3 / 2, kSr * 29 / 10) / std::max(energy(out_lin, kSr * 3 / 2, kSr * 29 / 10), 1e-12));
+        const double erle_res = 10.0 * std::log10(energy(mic, kSr * 3 / 2, kSr * 29 / 10) / std::max(energy(out_res, kSr * 3 / 2, kSr * 29 / 10), 1e-12));
+        // Double-talk barge-in preservation [3.0s .. 4.0s]
+        const double corr_barge = correlation(out_res, near, kSr * 3, kSr * 4);
+        std::printf("[AEC Nonlinear BT + Spectral RES] lin_ERLE=%.2f dB -> RES_ERLE=%.2f dB (+%.2f dB) | barge_corr=%.3f | recent_ERLE=%.2f dB\n",
+                    erle_lin, erle_res, erle_res - erle_lin, corr_barge, st_res.erle_recent_db);
+        if (erle_res < erle_lin + 3.0 || corr_barge < 0.85) {
+            std::fprintf(stderr, "FAIL: Spectral RES underperformed (lin=%.2f res=%.2f corr=%.3f)\n", erle_lin, erle_res, corr_barge);
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 9. Test Online Streaming Bluetooth Delay Jump Re-Lock (160 ms -> 360 ms speaker switch!)
+    {
+        auto ref = make_speech_like(kSr * 9, kSr, 313, 140.0f);
+        auto echo1 = apply_room_echo(ref, 2560); // 160 ms
+        auto echo2 = apply_room_echo(ref, 5760); // 360 ms
+        std::vector<float> mic(ref.size());
+        for (size_t i = 0; i < mic.size(); ++i) {
+            mic[i] = (i < static_cast<size_t>(kSr * 4)) ? echo1[i] : echo2[i];
+        }
+        AecConfig cfg;
+        cfg.sample_rate = kSr; cfg.tail_ms = 160; cfg.delay_ms = 0; cfg.auto_delay = true; cfg.max_delay_ms = 1000;
+        AcousticEchoCanceller aec(cfg);
+        std::vector<float> out;
+        out.reserve(mic.size());
+        for (size_t off = 0; off < mic.size(); off += 1280) {
+            const size_t n = std::min<size_t>(1280, mic.size() - off);
+            auto c = aec.process(std::span<const float>(mic.data() + off, n), std::span<const float>(ref.data() + off, n));
+            out.insert(out.end(), c.begin(), c.end());
+        }
+        const auto st = aec.stats();
+        const double post_erle = 10.0 * std::log10(energy(mic, kSr * 7, out.size()) / std::max(energy(out, kSr * 7, out.size()), 1e-12));
+        std::printf("[AEC Streaming Delay Jump 160ms->360ms] updates=%d final_delay=%.1f ms post_switch_ERLE=%.2f dB\n",
+                    st.delay_updates, st.detected_delay_ms, post_erle);
+        if (st.delay_updates < 2 || std::fabs(st.detected_delay_ms - 344.0) > 20.0 || post_erle < 12.0) {
+            std::fprintf(stderr, "FAIL: streaming AEC failed to re-lock on delay jump (updates=%d delay=%.1f post_erle=%.2f)\n",
+                         st.delay_updates, st.detected_delay_ms, post_erle);
+            return EXIT_FAILURE;
+        }
+    }
+
     std::printf("PASS: test_aec\n");
     return EXIT_SUCCESS;
 }
