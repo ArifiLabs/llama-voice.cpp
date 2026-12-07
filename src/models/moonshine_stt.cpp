@@ -25,6 +25,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llama_voice {
@@ -34,8 +35,9 @@ namespace {
 struct EncLayerWeights {
     ggml_tensor * norm_attn = nullptr;
     ggml_tensor * q         = nullptr;
-    ggml_tensor * k         = nullptr;
-    ggml_tensor * v         = nullptr;
+    ggml_tensor * k         = nullptr; // unfused fallback
+    ggml_tensor * v         = nullptr; // unfused fallback
+    ggml_tensor * kv        = nullptr; // load-time fused [D, 2*D] (k|v), 0 extra VRAM!
     ggml_tensor * out       = nullptr;
     ggml_tensor * norm_ffn  = nullptr;
     ggml_tensor * fc1_w     = nullptr;
@@ -46,14 +48,16 @@ struct EncLayerWeights {
 
 struct DecLayerWeights {
     ggml_tensor * norm_self  = nullptr;
-    ggml_tensor * self_q     = nullptr;
-    ggml_tensor * self_k     = nullptr;
-    ggml_tensor * self_v     = nullptr;
+    ggml_tensor * self_q     = nullptr; // unfused fallback
+    ggml_tensor * self_k     = nullptr; // unfused fallback
+    ggml_tensor * self_v     = nullptr; // unfused fallback
+    ggml_tensor * self_qkv   = nullptr; // load-time fused [D, 3*D] (q|k|v), 0 extra VRAM!
     ggml_tensor * self_out   = nullptr;
     ggml_tensor * norm_cross = nullptr;
     ggml_tensor * cross_q    = nullptr;
-    ggml_tensor * cross_k    = nullptr;
-    ggml_tensor * cross_v    = nullptr;
+    ggml_tensor * cross_k    = nullptr; // unfused fallback
+    ggml_tensor * cross_v    = nullptr; // unfused fallback
+    ggml_tensor * cross_kv   = nullptr; // load-time fused [D, 2*D] (k|v), 0 extra VRAM!
     ggml_tensor * cross_out  = nullptr;
     ggml_tensor * norm_ffn   = nullptr;
     ggml_tensor * fc1_w      = nullptr;
@@ -466,11 +470,20 @@ struct MoonshineSttModel::Impl {
         }
 
         ggml_tensor * xn = ggml_mul(ctx, ggml_norm(ctx, t_in, 1e-5f), lw.norm_attn); // [D, total_in]
-        ggml_tensor * k_new = ggml_cpy(ctx,
-            ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), Hd, H, total_in), 0, 2, 1, 3),
+        ggml_tensor * k_src = nullptr;
+        ggml_tensor * v_src = nullptr;
+        if (lw.kv) {
+            ggml_tensor * kv = ggml_mul_mat(ctx, lw.kv, xn); // [2*Hd*H, total_in]
+            const size_t kv_dim_b = static_cast<size_t>(Hd * H) * sizeof(float);
+            k_src = ggml_view_3d(ctx, kv, Hd, H, total_in, static_cast<size_t>(Hd) * sizeof(float), kv->nb[1], 0);
+            v_src = ggml_view_3d(ctx, kv, Hd, H, total_in, static_cast<size_t>(Hd) * sizeof(float), kv->nb[1], kv_dim_b);
+        } else {
+            k_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), Hd, H, total_in);
+            v_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), Hd, H, total_in);
+        }
+        ggml_tensor * k_new = ggml_cpy(ctx, ggml_permute(ctx, k_src, 0, 2, 1, 3),
             ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, total_in, H));
-        ggml_tensor * v_new = ggml_cpy(ctx,
-            ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), Hd, H, total_in), 0, 2, 1, 3),
+        ggml_tensor * v_new = ggml_cpy(ctx, ggml_permute(ctx, v_src, 0, 2, 1, 3),
             ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, total_in, H));
 
         ggml_tensor * k_all = (prev_n > 0) ? ggml_concat(ctx, t_prev_k, k_new, 1) : k_new; // [Hd, k_total, H]
@@ -607,10 +620,21 @@ struct MoonshineSttModel::Impl {
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
         for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
             const auto & dlw = dec_layers[l];
-            ggml_tensor * kc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, t_h), cfg.dec_head_dim, cfg.dec_n_heads, T2), 0, 2, 1, 3);
-            ggml_tensor * vc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, t_h), cfg.dec_head_dim, cfg.dec_n_heads, T2), 0, 2, 1, 3);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx, kc, k_cross[l]));
-            ggml_build_forward_expand(gf, ggml_cpy(ctx, vc, v_cross[l]));
+            ggml_tensor * kc_src = nullptr;
+            ggml_tensor * vc_src = nullptr;
+            if (dlw.cross_kv) {
+                ggml_tensor * ckv = ggml_mul_mat(ctx, dlw.cross_kv, t_h); // [2*dec_d, T2]
+                kc_src = ggml_view_3d(ctx, ckv, cfg.dec_head_dim, cfg.dec_n_heads, T2,
+                                      static_cast<size_t>(cfg.dec_head_dim) * sizeof(float), ckv->nb[1], 0);
+                vc_src = ggml_view_3d(ctx, ckv, cfg.dec_head_dim, cfg.dec_n_heads, T2,
+                                      static_cast<size_t>(cfg.dec_head_dim) * sizeof(float), ckv->nb[1],
+                                      static_cast<size_t>(cfg.dec_d_model) * sizeof(float));
+            } else {
+                kc_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, t_h), cfg.dec_head_dim, cfg.dec_n_heads, T2);
+                vc_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, t_h), cfg.dec_head_dim, cfg.dec_n_heads, T2);
+            }
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, kc_src, 0, 2, 1, 3), k_cross[l]));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, vc_src, 0, 2, 1, 3), v_cross[l]));
         }
         if (!ggml_gallocr_alloc_graph(allocr, gf)) {
             ggml_free(ctx);
@@ -801,11 +825,20 @@ struct MoonshineSttModel::Impl {
             }
 
             ggml_tensor * xn = ggml_mul(ctx, ggml_norm(ctx, inp_l, 1e-5f), lw.norm_attn);
-            ggml_tensor * k_new = ggml_cpy(ctx,
-                ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), Hd, H, p.total_in), 0, 2, 1, 3),
+            ggml_tensor * k_src = nullptr;
+            ggml_tensor * v_src = nullptr;
+            if (lw.kv) {
+                ggml_tensor * kv = ggml_mul_mat(ctx, lw.kv, xn); // [2*Hd*H, total_in]
+                const size_t kv_dim_b = static_cast<size_t>(Hd * H) * sizeof(float);
+                k_src = ggml_view_3d(ctx, kv, Hd, H, p.total_in, static_cast<size_t>(Hd) * sizeof(float), kv->nb[1], 0);
+                v_src = ggml_view_3d(ctx, kv, Hd, H, p.total_in, static_cast<size_t>(Hd) * sizeof(float), kv->nb[1], kv_dim_b);
+            } else {
+                k_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), Hd, H, p.total_in);
+                v_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), Hd, H, p.total_in);
+            }
+            ggml_tensor * k_new = ggml_cpy(ctx, ggml_permute(ctx, k_src, 0, 2, 1, 3),
                 ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, p.total_in, H));
-            ggml_tensor * v_new = ggml_cpy(ctx,
-                ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), Hd, H, p.total_in), 0, 2, 1, 3),
+            ggml_tensor * v_new = ggml_cpy(ctx, ggml_permute(ctx, v_src, 0, 2, 1, 3),
                 ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, p.total_in, H));
 
             ggml_tensor * k_all = (p.prev_n > 0) ? ggml_concat(ctx, t_prev_k[l], k_new, 1) : k_new;
@@ -866,10 +899,21 @@ struct MoonshineSttModel::Impl {
             }
             for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
                 const auto & dlw = dec_layers[l];
-                ggml_tensor * kc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, h_all), cfg.dec_head_dim, cfg.dec_n_heads, total_T2), 0, 2, 1, 3);
-                ggml_tensor * vc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, h_all), cfg.dec_head_dim, cfg.dec_n_heads, total_T2), 0, 2, 1, 3);
-                ggml_build_forward_expand(gf, ggml_cpy(ctx, kc, k_cross[l]));
-                ggml_build_forward_expand(gf, ggml_cpy(ctx, vc, v_cross[l]));
+                ggml_tensor * kc_src = nullptr;
+                ggml_tensor * vc_src = nullptr;
+                if (dlw.cross_kv) {
+                    ggml_tensor * ckv = ggml_mul_mat(ctx, dlw.cross_kv, h_all);
+                    kc_src = ggml_view_3d(ctx, ckv, cfg.dec_head_dim, cfg.dec_n_heads, total_T2,
+                                          static_cast<size_t>(cfg.dec_head_dim) * sizeof(float), ckv->nb[1], 0);
+                    vc_src = ggml_view_3d(ctx, ckv, cfg.dec_head_dim, cfg.dec_n_heads, total_T2,
+                                          static_cast<size_t>(cfg.dec_head_dim) * sizeof(float), ckv->nb[1],
+                                          static_cast<size_t>(cfg.dec_d_model) * sizeof(float));
+                } else {
+                    kc_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, h_all), cfg.dec_head_dim, cfg.dec_n_heads, total_T2);
+                    vc_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, h_all), cfg.dec_head_dim, cfg.dec_n_heads, total_T2);
+                }
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, kc_src, 0, 2, 1, 3), k_cross[l]));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, vc_src, 0, 2, 1, 3), v_cross[l]));
             }
         }
 
@@ -1045,11 +1089,22 @@ struct MoonshineSttModel::Impl {
             ggml_tensor * xn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_attn);
 
             ggml_tensor * q = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.q, xn), cfg.enc_head_dim, cfg.enc_n_heads, T2), 0, 2, 1, 3);
-            ggml_tensor * k = ggml_cpy(ctx,
-                ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), cfg.enc_head_dim, cfg.enc_n_heads, T2), 0, 2, 1, 3),
+            ggml_tensor * k_src = nullptr;
+            ggml_tensor * v_src = nullptr;
+            if (lw.kv) {
+                ggml_tensor * kv = ggml_mul_mat(ctx, lw.kv, xn);
+                const size_t kv_dim_b = static_cast<size_t>(cfg.enc_head_dim * cfg.enc_n_heads) * sizeof(float);
+                k_src = ggml_view_3d(ctx, kv, cfg.enc_head_dim, cfg.enc_n_heads, T2,
+                                     static_cast<size_t>(cfg.enc_head_dim) * sizeof(float), kv->nb[1], 0);
+                v_src = ggml_view_3d(ctx, kv, cfg.enc_head_dim, cfg.enc_n_heads, T2,
+                                     static_cast<size_t>(cfg.enc_head_dim) * sizeof(float), kv->nb[1], kv_dim_b);
+            } else {
+                k_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), cfg.enc_head_dim, cfg.enc_n_heads, T2);
+                v_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), cfg.enc_head_dim, cfg.enc_n_heads, T2);
+            }
+            ggml_tensor * k = ggml_cpy(ctx, ggml_permute(ctx, k_src, 0, 2, 1, 3),
                 ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.enc_head_dim, T2, cfg.enc_n_heads));
-            ggml_tensor * v = ggml_cpy(ctx,
-                ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), cfg.enc_head_dim, cfg.enc_n_heads, T2), 0, 2, 1, 3),
+            ggml_tensor * v = ggml_cpy(ctx, ggml_permute(ctx, v_src, 0, 2, 1, 3),
                 ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.enc_head_dim, T2, cfg.enc_n_heads));
 
             ggml_tensor * mask = (l < cfg.sliding_windows.size() && cfg.sliding_windows[l].second > 0)
@@ -1075,10 +1130,21 @@ struct MoonshineSttModel::Impl {
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
         for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
             const auto & dlw = dec_layers[l];
-            ggml_tensor * kc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, h), cfg.dec_head_dim, cfg.dec_n_heads, T2), 0, 2, 1, 3);
-            ggml_tensor * vc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, h), cfg.dec_head_dim, cfg.dec_n_heads, T2), 0, 2, 1, 3);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx, kc, k_cross[l]));
-            ggml_build_forward_expand(gf, ggml_cpy(ctx, vc, v_cross[l]));
+            ggml_tensor * kc_src = nullptr;
+            ggml_tensor * vc_src = nullptr;
+            if (dlw.cross_kv) {
+                ggml_tensor * ckv = ggml_mul_mat(ctx, dlw.cross_kv, h);
+                kc_src = ggml_view_3d(ctx, ckv, cfg.dec_head_dim, cfg.dec_n_heads, T2,
+                                      static_cast<size_t>(cfg.dec_head_dim) * sizeof(float), ckv->nb[1], 0);
+                vc_src = ggml_view_3d(ctx, ckv, cfg.dec_head_dim, cfg.dec_n_heads, T2,
+                                      static_cast<size_t>(cfg.dec_head_dim) * sizeof(float), ckv->nb[1],
+                                      static_cast<size_t>(cfg.dec_d_model) * sizeof(float));
+            } else {
+                kc_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, h), cfg.dec_head_dim, cfg.dec_n_heads, T2);
+                vc_src = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, h), cfg.dec_head_dim, cfg.dec_n_heads, T2);
+            }
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, kc_src, 0, 2, 1, 3), k_cross[l]));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, vc_src, 0, 2, 1, 3), v_cross[l]));
         }
 
         if (!ggml_gallocr_alloc_graph(allocr, gf)) {
@@ -1141,9 +1207,21 @@ struct MoonshineSttModel::Impl {
 
             // 1. Causal Self-Attention with static-shape ggml_set_rows KV update + masked FlashAttention!
             ggml_tensor * sn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_self);
-            ggml_tensor * q  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_q, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
-            ggml_tensor * k  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_k, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
-            ggml_tensor * v  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_v, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+            ggml_tensor * q  = nullptr;
+            ggml_tensor * k  = nullptr;
+            ggml_tensor * v  = nullptr;
+            if (lw.self_qkv) {
+                ggml_tensor * qkv = ggml_mul_mat(ctx, lw.self_qkv, sn); // [3*dec_d, 1] contiguous!
+                const size_t hd_b = static_cast<size_t>(cfg.dec_head_dim) * sizeof(float);
+                const size_t d_b  = static_cast<size_t>(cfg.dec_d_model) * sizeof(float);
+                q = ggml_view_3d(ctx, qkv, cfg.dec_head_dim, cfg.dec_n_heads, 1, hd_b, d_b, 0);
+                k = ggml_view_3d(ctx, qkv, cfg.dec_head_dim, cfg.dec_n_heads, 1, hd_b, d_b, d_b);
+                v = ggml_view_3d(ctx, qkv, cfg.dec_head_dim, cfg.dec_n_heads, 1, hd_b, d_b, 2 * d_b);
+            } else {
+                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_q, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_k, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_v, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+            }
 
             q = ggml_rope_ext(ctx, q, t_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NORMAL, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
             k = ggml_rope_ext(ctx, k, t_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NORMAL, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
@@ -1259,9 +1337,21 @@ struct MoonshineSttModel::Impl {
 
             // 1. Causal Self-Attention with partial Normal RoPE (32/64 dims)
             ggml_tensor * sn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_self);
-            ggml_tensor * q  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_q, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
-            ggml_tensor * k  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_k, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
-            ggml_tensor * v  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_v, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+            ggml_tensor * q  = nullptr;
+            ggml_tensor * k  = nullptr;
+            ggml_tensor * v  = nullptr;
+            if (lw.self_qkv) {
+                ggml_tensor * qkv = ggml_mul_mat(ctx, lw.self_qkv, sn); // [3*dec_d, 1] contiguous!
+                const size_t hd_b = static_cast<size_t>(cfg.dec_head_dim) * sizeof(float);
+                const size_t d_b  = static_cast<size_t>(cfg.dec_d_model) * sizeof(float);
+                q = ggml_view_3d(ctx, qkv, cfg.dec_head_dim, cfg.dec_n_heads, 1, hd_b, d_b, 0);
+                k = ggml_view_3d(ctx, qkv, cfg.dec_head_dim, cfg.dec_n_heads, 1, hd_b, d_b, d_b);
+                v = ggml_view_3d(ctx, qkv, cfg.dec_head_dim, cfg.dec_n_heads, 1, hd_b, d_b, 2 * d_b);
+            } else {
+                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_q, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_k, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_v, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+            }
 
             q = ggml_rope_ext(ctx, q, t_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NORMAL, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
             k = ggml_rope_ext(ctx, k, t_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NORMAL, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
@@ -1428,6 +1518,93 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
         }
     }
 
+    // Load-time zero-extra-VRAM raw-byte fusion (GGML_ARIFI_MOONSHINE_FUSED_QKV=0/1, default ON):
+    //   enc.blocks.L.attn.{k,v}        -> enc.blocks.L.attn.kv
+    //   dec.blocks.L.self_attn.{q,k,v} -> dec.blocks.L.self_attn.qkv
+    //   dec.blocks.L.cross_attn.{k,v}  -> dec.blocks.L.cross_attn.kv
+    struct FusedSlice {
+        ggml_tensor * dst    = nullptr;
+        size_t        offset = 0;
+        size_t        nbytes = 0;
+    };
+    std::unordered_map<std::string, FusedSlice> fused_map;
+    bool qkv_fused = false;
+    {
+        const char * fq_env = std::getenv("GGML_ARIFI_MOONSHINE_FUSED_QKV");
+        const bool want_fuse = !(fq_env && std::strcmp(fq_env, "0") == 0);
+        if (want_fuse) {
+            bool ok = true;
+            for (uint32_t l = 0; l < c.enc_n_layers && ok; ++l) {
+                const std::string p = "enc.blocks." + std::to_string(l);
+                ggml_tensor * k = ggml_get_tensor(ctx_meta, (p + ".attn.k.weight").c_str());
+                ggml_tensor * v = ggml_get_tensor(ctx_meta, (p + ".attn.v.weight").c_str());
+                if (!k || !v || k->type != v->type || k->ne[0] != v->ne[0] || ggml_n_dims(k) != 2) ok = false;
+            }
+            for (uint32_t l = 0; l < c.dec_n_layers && ok; ++l) {
+                const std::string p = "dec.blocks." + std::to_string(l);
+                ggml_tensor * sq = ggml_get_tensor(ctx_meta, (p + ".self_attn.q.weight").c_str());
+                ggml_tensor * sk = ggml_get_tensor(ctx_meta, (p + ".self_attn.k.weight").c_str());
+                ggml_tensor * sv = ggml_get_tensor(ctx_meta, (p + ".self_attn.v.weight").c_str());
+                ggml_tensor * ck = ggml_get_tensor(ctx_meta, (p + ".cross_attn.k.weight").c_str());
+                ggml_tensor * cv = ggml_get_tensor(ctx_meta, (p + ".cross_attn.v.weight").c_str());
+                if (!sq || !sk || !sv || !ck || !cv ||
+                    sq->type != sk->type || sq->type != sv->type || sq->ne[0] != sk->ne[0] || sq->ne[0] != sv->ne[0] ||
+                    ck->type != cv->type || ck->ne[0] != cv->ne[0] || ggml_n_dims(sq) != 2 || ggml_n_dims(ck) != 2) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                const int64_t nt = gguf_get_n_tensors(gctx);
+                const size_t ctx_bytes = ggml_tensor_overhead() * static_cast<size_t>(nt + c.enc_n_layers + c.dec_n_layers * 2 + 16);
+                ggml_context * ctx_fused = ggml_init({ctx_bytes, nullptr, true});
+                if (ctx_fused) {
+                    for (uint32_t l = 0; l < c.enc_n_layers; ++l) {
+                        const std::string p = "enc.blocks." + std::to_string(l);
+                        ggml_tensor * k = ggml_get_tensor(ctx_meta, (p + ".attn.k.weight").c_str());
+                        ggml_tensor * v = ggml_get_tensor(ctx_meta, (p + ".attn.v.weight").c_str());
+                        ggml_tensor * kv = ggml_new_tensor_2d(ctx_fused, k->type, k->ne[0], k->ne[1] + v->ne[1]);
+                        ggml_set_name(kv, (p + ".attn.kv.weight").c_str());
+                        const size_t kb = ggml_nbytes(k), vb = ggml_nbytes(v);
+                        fused_map[p + ".attn.k.weight"] = {kv, 0,  kb};
+                        fused_map[p + ".attn.v.weight"] = {kv, kb, vb};
+                    }
+                    for (uint32_t l = 0; l < c.dec_n_layers; ++l) {
+                        const std::string p = "dec.blocks." + std::to_string(l);
+                        ggml_tensor * sq = ggml_get_tensor(ctx_meta, (p + ".self_attn.q.weight").c_str());
+                        ggml_tensor * sk = ggml_get_tensor(ctx_meta, (p + ".self_attn.k.weight").c_str());
+                        ggml_tensor * sv = ggml_get_tensor(ctx_meta, (p + ".self_attn.v.weight").c_str());
+                        ggml_tensor * sqkv = ggml_new_tensor_2d(ctx_fused, sq->type, sq->ne[0], sq->ne[1] + sk->ne[1] + sv->ne[1]);
+                        ggml_set_name(sqkv, (p + ".self_attn.qkv.weight").c_str());
+                        const size_t qb = ggml_nbytes(sq), kb = ggml_nbytes(sk), vb = ggml_nbytes(sv);
+                        fused_map[p + ".self_attn.q.weight"] = {sqkv, 0,       qb};
+                        fused_map[p + ".self_attn.k.weight"] = {sqkv, qb,      kb};
+                        fused_map[p + ".self_attn.v.weight"] = {sqkv, qb + kb, vb};
+
+                        ggml_tensor * ck = ggml_get_tensor(ctx_meta, (p + ".cross_attn.k.weight").c_str());
+                        ggml_tensor * cv = ggml_get_tensor(ctx_meta, (p + ".cross_attn.v.weight").c_str());
+                        ggml_tensor * ckv = ggml_new_tensor_2d(ctx_fused, ck->type, ck->ne[0], ck->ne[1] + cv->ne[1]);
+                        ggml_set_name(ckv, (p + ".cross_attn.kv.weight").c_str());
+                        const size_t ckb = ggml_nbytes(ck), cvb = ggml_nbytes(cv);
+                        fused_map[p + ".cross_attn.k.weight"] = {ckv, 0,   ckb};
+                        fused_map[p + ".cross_attn.v.weight"] = {ckv, ckb, cvb};
+                    }
+                    for (int64_t i = 0; i < nt; ++i) {
+                        const char * name = gguf_get_tensor_name(gctx, i);
+                        if (fused_map.count(name)) continue;
+                        ggml_tensor * orig = ggml_get_tensor(ctx_meta, name);
+                        if (!orig) continue;
+                        ggml_tensor * dup = ggml_new_tensor(ctx_fused, orig->type, ggml_n_dims(orig), orig->ne);
+                        ggml_set_name(dup, name);
+                    }
+                    ggml_free(ctx_meta);
+                    ctx_meta = ctx_fused;
+                    impl_->ctx_weights = ctx_fused;
+                    qkv_fused = true;
+                }
+            }
+        }
+    }
+
     // Allocate weights on backend and stream from GGUF
     impl_->buf_weights = ggml_backend_alloc_ctx_tensors(ctx_meta, impl_->backend);
     if (!impl_->buf_weights) {
@@ -1456,10 +1633,24 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
     std::vector<uint8_t> staging;
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(gctx, i);
+        const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
+        auto fit = fused_map.find(name);
+        if (fit != fused_map.end()) {
+            const auto & fs = fit->second;
+            staging.resize(fs.nbytes);
+            fin.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(fs.nbytes))) {
+                if (err) *err = std::string("Short read on Moonshine fused tensor: ") + name;
+                gguf_free(gctx);
+                impl_->reset();
+                return false;
+            }
+            ggml_backend_tensor_set(fs.dst, staging.data(), fs.offset, fs.nbytes);
+            continue;
+        }
         ggml_tensor * t   = ggml_get_tensor(ctx_meta, name);
         if (!t) continue;
         const size_t nbytes = ggml_nbytes(t);
-        const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
         staging.resize(nbytes);
         fin.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
         if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nbytes))) {
@@ -1512,18 +1703,27 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
         auto & lw = impl_->enc_layers[l];
         lw.norm_attn = req_t(ctx_meta, p + ".norm_attn.weight", err);
         lw.q         = req_t(ctx_meta, p + ".attn.q.weight", err);
-        lw.k         = req_t(ctx_meta, p + ".attn.k.weight", err);
-        lw.v         = req_t(ctx_meta, p + ".attn.v.weight", err);
         lw.out       = req_t(ctx_meta, p + ".attn.out.weight", err);
         lw.norm_ffn  = req_t(ctx_meta, p + ".norm_ffn.weight", err);
         lw.fc1_w     = req_t(ctx_meta, p + ".ffn.fc1.weight", err);
         lw.fc1_b     = req_t(ctx_meta, p + ".ffn.fc1.bias", err);
         lw.fc2_w     = req_t(ctx_meta, p + ".ffn.fc2.weight", err);
         lw.fc2_b     = req_t(ctx_meta, p + ".ffn.fc2.bias", err);
-        if (!lw.norm_attn || !lw.q || !lw.k || !lw.v || !lw.out ||
-            !lw.norm_ffn || !lw.fc1_w || !lw.fc1_b || !lw.fc2_w || !lw.fc2_b) {
-            impl_->reset();
-            return false;
+        if (qkv_fused) {
+            lw.kv = req_t(ctx_meta, p + ".attn.kv.weight", err);
+            if (!lw.norm_attn || !lw.q || !lw.kv || !lw.out ||
+                !lw.norm_ffn || !lw.fc1_w || !lw.fc1_b || !lw.fc2_w || !lw.fc2_b) {
+                impl_->reset();
+                return false;
+            }
+        } else {
+            lw.k = req_t(ctx_meta, p + ".attn.k.weight", err);
+            lw.v = req_t(ctx_meta, p + ".attn.v.weight", err);
+            if (!lw.norm_attn || !lw.q || !lw.k || !lw.v || !lw.out ||
+                !lw.norm_ffn || !lw.fc1_w || !lw.fc1_b || !lw.fc2_w || !lw.fc2_b) {
+                impl_->reset();
+                return false;
+            }
         }
     }
 
@@ -1532,25 +1732,36 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
         const std::string p = "dec.blocks." + std::to_string(l);
         auto & lw = impl_->dec_layers[l];
         lw.norm_self  = req_t(ctx_meta, p + ".norm_self.weight", err);
-        lw.self_q     = req_t(ctx_meta, p + ".self_attn.q.weight", err);
-        lw.self_k     = req_t(ctx_meta, p + ".self_attn.k.weight", err);
-        lw.self_v     = req_t(ctx_meta, p + ".self_attn.v.weight", err);
         lw.self_out   = req_t(ctx_meta, p + ".self_attn.out.weight", err);
         lw.norm_cross = req_t(ctx_meta, p + ".norm_cross.weight", err);
         lw.cross_q    = req_t(ctx_meta, p + ".cross_attn.q.weight", err);
-        lw.cross_k    = req_t(ctx_meta, p + ".cross_attn.k.weight", err);
-        lw.cross_v    = req_t(ctx_meta, p + ".cross_attn.v.weight", err);
         lw.cross_out  = req_t(ctx_meta, p + ".cross_attn.out.weight", err);
         lw.norm_ffn   = req_t(ctx_meta, p + ".norm_ffn.weight", err);
         lw.fc1_w      = req_t(ctx_meta, p + ".ffn.fc1.weight", err);
         lw.fc1_b      = req_t(ctx_meta, p + ".ffn.fc1.bias", err);
         lw.fc2_w      = req_t(ctx_meta, p + ".ffn.fc2.weight", err);
         lw.fc2_b      = req_t(ctx_meta, p + ".ffn.fc2.bias", err);
-        if (!lw.norm_self || !lw.self_q || !lw.self_k || !lw.self_v || !lw.self_out ||
-            !lw.norm_cross || !lw.cross_q || !lw.cross_k || !lw.cross_v || !lw.cross_out ||
-            !lw.norm_ffn || !lw.fc1_w || !lw.fc1_b || !lw.fc2_w || !lw.fc2_b) {
-            impl_->reset();
-            return false;
+        if (qkv_fused) {
+            lw.self_qkv = req_t(ctx_meta, p + ".self_attn.qkv.weight", err);
+            lw.cross_kv = req_t(ctx_meta, p + ".cross_attn.kv.weight", err);
+            if (!lw.norm_self || !lw.self_qkv || !lw.self_out ||
+                !lw.norm_cross || !lw.cross_q || !lw.cross_kv || !lw.cross_out ||
+                !lw.norm_ffn || !lw.fc1_w || !lw.fc1_b || !lw.fc2_w || !lw.fc2_b) {
+                impl_->reset();
+                return false;
+            }
+        } else {
+            lw.self_q  = req_t(ctx_meta, p + ".self_attn.q.weight", err);
+            lw.self_k  = req_t(ctx_meta, p + ".self_attn.k.weight", err);
+            lw.self_v  = req_t(ctx_meta, p + ".self_attn.v.weight", err);
+            lw.cross_k = req_t(ctx_meta, p + ".cross_attn.k.weight", err);
+            lw.cross_v = req_t(ctx_meta, p + ".cross_attn.v.weight", err);
+            if (!lw.norm_self || !lw.self_q || !lw.self_k || !lw.self_v || !lw.self_out ||
+                !lw.norm_cross || !lw.cross_q || !lw.cross_k || !lw.cross_v || !lw.cross_out ||
+                !lw.norm_ffn || !lw.fc1_w || !lw.fc1_b || !lw.fc2_w || !lw.fc2_b) {
+                impl_->reset();
+                return false;
+            }
         }
     }
 

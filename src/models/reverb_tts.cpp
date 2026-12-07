@@ -28,6 +28,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace llama_voice {
@@ -36,15 +37,17 @@ namespace {
 
 struct Qwen3LayerWeights {
     ggml_tensor * attn_norm   = nullptr; // [1024]
-    ggml_tensor * attn_q      = nullptr; // [1024, 1536]
-    ggml_tensor * attn_k      = nullptr; // [1024, 768]
-    ggml_tensor * attn_v      = nullptr; // [1024, 768]
+    ggml_tensor * attn_q      = nullptr; // [1024, 1536] (legacy unfused)
+    ggml_tensor * attn_k      = nullptr; // [1024, 768]  (legacy unfused)
+    ggml_tensor * attn_v      = nullptr; // [1024, 768]  (legacy unfused)
+    ggml_tensor * attn_qkv    = nullptr; // [1024, 3072] (load-time fused Q|K|V, 0 extra VRAM!)
     ggml_tensor * attn_output = nullptr; // [1536, 1024]
     ggml_tensor * attn_q_norm = nullptr; // [128]
     ggml_tensor * attn_k_norm = nullptr; // [128]
     ggml_tensor * ffn_norm    = nullptr; // [1024]
-    ggml_tensor * ffn_gate    = nullptr; // [1024, 2048]
-    ggml_tensor * ffn_up      = nullptr; // [1024, 2048]
+    ggml_tensor * ffn_gate    = nullptr; // [1024, 2048] (legacy unfused)
+    ggml_tensor * ffn_up      = nullptr; // [1024, 2048] (legacy unfused)
+    ggml_tensor * ffn_gate_up = nullptr; // [1024, 4096] (load-time fused gate|up, 0 extra VRAM!)
     ggml_tensor * ffn_down    = nullptr; // [2048, 1024]
 };
 
@@ -121,10 +124,16 @@ ggml_tensor * apply_qwen3_ffn(
     ggml_tensor *             h,
     const Qwen3LayerWeights & lw,
     float                     rms_eps) {
-    ggml_tensor * fn   = ggml_mul(ctx, ggml_rms_norm(ctx, h, rms_eps), lw.ffn_norm);
-    ggml_tensor * gate = ggml_mul_mat(ctx, lw.ffn_gate, fn);
-    ggml_tensor * up   = ggml_mul_mat(ctx, lw.ffn_up, fn);
-    ggml_tensor * act  = ggml_swiglu_split(ctx, gate, up);
+    ggml_tensor * fn  = ggml_mul(ctx, ggml_rms_norm(ctx, h, rms_eps), lw.ffn_norm);
+    ggml_tensor * act = nullptr;
+    if (lw.ffn_gate_up) {
+        ggml_tensor * gu = ggml_mul_mat(ctx, lw.ffn_gate_up, fn); // [2 * n_ff, F]
+        act = ggml_swiglu(ctx, gu);                               // [n_ff, F]
+    } else {
+        ggml_tensor * gate = ggml_mul_mat(ctx, lw.ffn_gate, fn);
+        ggml_tensor * up   = ggml_mul_mat(ctx, lw.ffn_up, fn);
+        act = ggml_swiglu_split(ctx, gate, up);
+    }
     ggml_tensor * down = ggml_mul_mat(ctx, lw.ffn_down, act);
     return ggml_add(ctx, h, down);
 }
@@ -173,7 +182,13 @@ struct ReverbTtsModel::Impl {
         return !(env && std::strcmp(env, "0") == 0);
     }
 
+    static bool use_fused_proj() {
+        const char * env = std::getenv("GGML_ARIFI_REVERB_FUSED_PROJ");
+        return !(env && std::strcmp(env, "0") == 0);
+    }
+
     bool heads_compacted = false;
+    bool proj_fused      = false;
 
     ~Impl() { reset(); }
 
@@ -283,15 +298,41 @@ struct ReverbTtsModel::Impl {
         const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         ggml_cgraph * gf  = ggml_new_graph_custom(ctx, max_nodes, false);
 
+        const int64_t q_dim  = static_cast<int64_t>(cfg.head_dim) * cfg.n_head;
+        const int64_t kv_dim = static_cast<int64_t>(cfg.head_dim) * cfg.n_head_kv;
+
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
             const auto & lw = layers[l];
+            const bool is_last = (l + 1 == cfg.n_layers);
             ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), lw.attn_norm);
 
-            ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, P);
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            if (lw.attn_qkv) {
+                if (is_last) {
+                    // Final prefill layer only needs K & V -> zero-copy view of [K; V] rows!
+                    ggml_tensor * kv_w = ggml_view_2d(ctx, lw.attn_qkv, cfg.n_embd, 2 * kv_dim,
+                                                      lw.attn_qkv->nb[1], static_cast<size_t>(q_dim) * lw.attn_qkv->nb[1]);
+                    ggml_tensor * kv = ggml_mul_mat(ctx, kv_w, norm); // [2*kv_dim, P]
+                    k = ggml_view_3d(ctx, kv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), kv->nb[1], 0);
+                    v = ggml_view_3d(ctx, kv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), kv->nb[1], static_cast<size_t>(kv_dim) * sizeof(float));
+                } else {
+                    ggml_tensor * qkv = ggml_mul_mat(ctx, lw.attn_qkv, norm); // [q_dim + 2*kv_dim, P]
+                    q = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    P, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
+                    k = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
+                    v = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+                }
+            } else {
+                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, P);
+                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, P);
+                if (!is_last) {
+                    q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head, P);
+                }
+            }
+
             k = ggml_mul(ctx, ggml_rms_norm(ctx, k, cfg.rms_eps), lw.attn_k_norm);
             k = ggml_rope_ext(ctx, k, t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-
-            ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, P);
 
             ggml_tensor * k_perm = ggml_permute(ctx, k, 0, 2, 1, 3); // [D, P, Hkv] view
             ggml_tensor * v_perm = ggml_permute(ctx, v, 0, 2, 1, 3); // [D, P, Hkv] view
@@ -309,11 +350,10 @@ struct ReverbTtsModel::Impl {
             ggml_build_forward_expand(gf, cpy_v);
 
             // On the final layer we only need its KV cache populated; skip attention + FFN!
-            if (l + 1 == cfg.n_layers) {
+            if (is_last) {
                 break;
             }
 
-            ggml_tensor * q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head, P);
             q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
             q = ggml_rope_ext(ctx, q, t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
@@ -395,19 +435,32 @@ struct ReverbTtsModel::Impl {
         const bool  inpl  = use_kv_inplace();
         tg->gf = ggml_new_graph_custom(ctx, max_nodes, false);
 
+        const int64_t q_dim  = static_cast<int64_t>(cfg.head_dim) * cfg.n_head;
+        const int64_t kv_dim = static_cast<int64_t>(cfg.head_dim) * cfg.n_head_kv;
+
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
             const auto & lw = layers[l];
             ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), lw.attn_norm);
 
-            ggml_tensor * q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head, F);
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            if (lw.attn_qkv) {
+                ggml_tensor * qkv = ggml_mul_mat(ctx, lw.attn_qkv, norm); // [q_dim + 2*kv_dim, F]
+                q = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    F, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
+                k = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, F, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
+                v = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, F, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+            } else {
+                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head, F);
+                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, F);
+                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, F);
+            }
+
             q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
             q = ggml_rope_ext(ctx, q, tg->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-            ggml_tensor * k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, F);
             k = ggml_mul(ctx, ggml_rms_norm(ctx, k, cfg.rms_eps), lw.attn_k_norm);
             k = ggml_rope_ext(ctx, k, tg->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-
-            ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, F);
 
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [D, F, Hq] F32 (contiguous rows, zero copy!)
             ggml_tensor * ao = nullptr;
@@ -683,6 +736,76 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         }
     }
 
+    // Load-time zero-extra-VRAM raw-byte fusion of (attn_q|k|v -> attn_qkv) and (ffn_gate|up -> ffn_gate_up).
+    // Works across all GGUF quant types (F16, Q8_0, Q5_0, Q5_K, Q6_K, Q4_K) with 0 extra bytes and 100% exact weights!
+    struct FusedSlice {
+        ggml_tensor * dst    = nullptr;
+        size_t        offset = 0;
+        size_t        nbytes = 0;
+    };
+    std::unordered_map<std::string, FusedSlice> fused_map;
+    impl_->proj_fused = false;
+
+    if (Impl::use_fused_proj()) {
+        bool can_fuse = true;
+        for (uint32_t l = 0; l < impl_->cfg.n_layers; ++l) {
+            const std::string p = "blk." + std::to_string(l);
+            ggml_tensor * q  = ggml_get_tensor(ctx_meta, (p + ".attn_q.weight").c_str());
+            ggml_tensor * k  = ggml_get_tensor(ctx_meta, (p + ".attn_k.weight").c_str());
+            ggml_tensor * v  = ggml_get_tensor(ctx_meta, (p + ".attn_v.weight").c_str());
+            ggml_tensor * g  = ggml_get_tensor(ctx_meta, (p + ".ffn_gate.weight").c_str());
+            ggml_tensor * u  = ggml_get_tensor(ctx_meta, (p + ".ffn_up.weight").c_str());
+            if (!q || !k || !v || !g || !u ||
+                q->type != k->type || q->type != v->type ||
+                q->ne[0] != k->ne[0] || q->ne[0] != v->ne[0] ||
+                g->type != u->type || g->ne[0] != u->ne[0] ||
+                ggml_n_dims(q) != 2 || ggml_n_dims(g) != 2) {
+                can_fuse = false;
+                break;
+            }
+        }
+        if (can_fuse) {
+            const int64_t n_t_total = gguf_get_n_tensors(gctx);
+            const size_t fused_ctx_bytes = ggml_tensor_overhead() * static_cast<size_t>(n_t_total + impl_->cfg.n_layers * 2 + 16);
+            ggml_context * ctx_fused = ggml_init({fused_ctx_bytes, nullptr, true});
+            if (ctx_fused) {
+                for (uint32_t l = 0; l < impl_->cfg.n_layers; ++l) {
+                    const std::string p = "blk." + std::to_string(l);
+                    ggml_tensor * q = ggml_get_tensor(ctx_meta, (p + ".attn_q.weight").c_str());
+                    ggml_tensor * k = ggml_get_tensor(ctx_meta, (p + ".attn_k.weight").c_str());
+                    ggml_tensor * v = ggml_get_tensor(ctx_meta, (p + ".attn_v.weight").c_str());
+                    ggml_tensor * g = ggml_get_tensor(ctx_meta, (p + ".ffn_gate.weight").c_str());
+                    ggml_tensor * u = ggml_get_tensor(ctx_meta, (p + ".ffn_up.weight").c_str());
+
+                    ggml_tensor * qkv = ggml_new_tensor_2d(ctx_fused, q->type, q->ne[0], q->ne[1] + k->ne[1] + v->ne[1]);
+                    ggml_set_name(qkv, (p + ".attn_qkv.weight").c_str());
+                    const size_t qb = ggml_nbytes(q), kb = ggml_nbytes(k), vb = ggml_nbytes(v);
+                    fused_map[p + ".attn_q.weight"] = {qkv, 0,       qb};
+                    fused_map[p + ".attn_k.weight"] = {qkv, qb,      kb};
+                    fused_map[p + ".attn_v.weight"] = {qkv, qb + kb, vb};
+
+                    ggml_tensor * gu = ggml_new_tensor_2d(ctx_fused, g->type, g->ne[0], g->ne[1] + u->ne[1]);
+                    ggml_set_name(gu, (p + ".ffn_gate_up.weight").c_str());
+                    const size_t gb = ggml_nbytes(g), ub = ggml_nbytes(u);
+                    fused_map[p + ".ffn_gate.weight"] = {gu, 0,  gb};
+                    fused_map[p + ".ffn_up.weight"]   = {gu, gb, ub};
+                }
+                for (int64_t i = 0; i < n_t_total; ++i) {
+                    const char * name = gguf_get_tensor_name(gctx, i);
+                    if (fused_map.count(name)) continue;
+                    ggml_tensor * orig = ggml_get_tensor(ctx_meta, name);
+                    if (!orig) continue;
+                    ggml_tensor * nt = ggml_new_tensor(ctx_fused, orig->type, ggml_n_dims(orig), orig->ne);
+                    ggml_set_name(nt, name);
+                }
+                ggml_free(ctx_meta);
+                ctx_meta = ctx_fused;
+                impl_->ctx_weights = ctx_fused;
+                impl_->proj_fused  = true;
+            }
+        }
+    }
+
     impl_->buf_weights = ggml_backend_alloc_ctx_tensors(ctx_meta, impl_->backend);
     if (!impl_->buf_weights) {
         if (err) *err = "Failed to allocate Reverb weight buffer on " + impl_->backend_name_str;
@@ -706,9 +829,23 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
     std::vector<uint8_t> compact;
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(gctx, i);
+        const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
+        auto fit = fused_map.find(name);
+        if (fit != fused_map.end()) {
+            const auto & fs = fit->second;
+            staging.resize(fs.nbytes);
+            fin.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(fs.nbytes))) {
+                if (err) *err = std::string("Short read on Reverb fused tensor: ") + name;
+                gguf_free(gctx);
+                impl_->reset();
+                return false;
+            }
+            ggml_backend_tensor_set(fs.dst, staging.data(), fs.offset, fs.nbytes);
+            continue;
+        }
         ggml_tensor * t   = ggml_get_tensor(ctx_meta, name);
         if (!t) continue;
-        const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
         const int ncb_head  = impl_->heads_compacted ? head_cb_count(name) : 0;
         if (ncb_head > 0) {
             const size_t row_bytes  = t->nb[1];
@@ -765,20 +902,30 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         const std::string p = "blk." + std::to_string(l);
         auto & lw = impl_->layers[l];
         lw.attn_norm   = req_tensor(ctx_meta, p + ".attn_norm.weight", err);
-        lw.attn_q      = req_tensor(ctx_meta, p + ".attn_q.weight", err);
-        lw.attn_k      = req_tensor(ctx_meta, p + ".attn_k.weight", err);
-        lw.attn_v      = req_tensor(ctx_meta, p + ".attn_v.weight", err);
         lw.attn_output = req_tensor(ctx_meta, p + ".attn_output.weight", err);
         lw.attn_q_norm = req_tensor(ctx_meta, p + ".attn_q_norm.weight", err);
         lw.attn_k_norm = req_tensor(ctx_meta, p + ".attn_k_norm.weight", err);
         lw.ffn_norm    = req_tensor(ctx_meta, p + ".ffn_norm.weight", err);
-        lw.ffn_gate    = req_tensor(ctx_meta, p + ".ffn_gate.weight", err);
-        lw.ffn_up      = req_tensor(ctx_meta, p + ".ffn_up.weight", err);
         lw.ffn_down    = req_tensor(ctx_meta, p + ".ffn_down.weight", err);
-        if (!lw.attn_norm || !lw.attn_q || !lw.attn_k || !lw.attn_v || !lw.attn_output ||
-            !lw.attn_q_norm || !lw.attn_k_norm || !lw.ffn_norm || !lw.ffn_gate || !lw.ffn_up || !lw.ffn_down) {
-            impl_->reset();
-            return false;
+        if (impl_->proj_fused) {
+            lw.attn_qkv    = req_tensor(ctx_meta, p + ".attn_qkv.weight", err);
+            lw.ffn_gate_up = req_tensor(ctx_meta, p + ".ffn_gate_up.weight", err);
+            if (!lw.attn_norm || !lw.attn_qkv || !lw.attn_output ||
+                !lw.attn_q_norm || !lw.attn_k_norm || !lw.ffn_norm || !lw.ffn_gate_up || !lw.ffn_down) {
+                impl_->reset();
+                return false;
+            }
+        } else {
+            lw.attn_q   = req_tensor(ctx_meta, p + ".attn_q.weight", err);
+            lw.attn_k   = req_tensor(ctx_meta, p + ".attn_k.weight", err);
+            lw.attn_v   = req_tensor(ctx_meta, p + ".attn_v.weight", err);
+            lw.ffn_gate = req_tensor(ctx_meta, p + ".ffn_gate.weight", err);
+            lw.ffn_up   = req_tensor(ctx_meta, p + ".ffn_up.weight", err);
+            if (!lw.attn_norm || !lw.attn_q || !lw.attn_k || !lw.attn_v || !lw.attn_output ||
+                !lw.attn_q_norm || !lw.attn_k_norm || !lw.ffn_norm || !lw.ffn_gate || !lw.ffn_up || !lw.ffn_down) {
+                impl_->reset();
+                return false;
+            }
         }
     }
 

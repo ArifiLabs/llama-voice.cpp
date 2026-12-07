@@ -590,8 +590,10 @@ void PlaybackRefRing::push_audio(std::span<const float> audio, uint32_t sample_r
         src = resamp;
     }
     std::lock_guard<std::mutex> lk(mu_);
-    // If playback was idle > 3 seconds, reset ring epoch cleanly so new playback starts fresh
-    if (last_push_ms_ > 0 && (now_ms - last_push_ms_) > 3000) {
+    // Track the real-time acoustic playback horizon: TTS engines synthesize at 5x-90x RT,
+    // pushing a 6-second reply in < 0.8s while the speaker continues playing for the full 6s.
+    const int64_t prev_end_ms = std::max(last_push_ms_, playback_end_ms_);
+    if (last_push_ms_ > 0 && now_ms >= prev_end_ms + 3000) {
         legacy_cursor_ = total_written_;
     }
     const size_t cap = ring_.size();
@@ -599,6 +601,10 @@ void PlaybackRefRing::push_audio(std::span<const float> audio, uint32_t sample_r
         ring_[static_cast<size_t>(total_written_ % cap)] = v;
         ++total_written_;
     }
+    const int64_t dur_ms = static_cast<int64_t>((src.size() * 1000ULL + 8000ULL) / 16000ULL);
+    const int64_t cap_ms = static_cast<int64_t>((cap * 1000ULL) / 16000ULL);
+    const int64_t base_ms = (playback_end_ms_ > now_ms) ? playback_end_ms_ : now_ms;
+    playback_end_ms_ = std::min(base_ms + dur_ms, now_ms + cap_ms);
     last_push_ms_ = now_ms;
 }
 
@@ -606,8 +612,9 @@ void PlaybackRefRing::read_reference(uint64_t & cursor, size_t n_samples, int64_
     out_ref.assign(n_samples, 0.0f);
     if (n_samples == 0) return;
     std::lock_guard<std::mutex> lk(mu_);
-    // Discard stale reference audio if playback stopped > 3 seconds ago
-    if (last_push_ms_ > 0 && (now_ms - last_push_ms_) > 3000) {
+    // Discard stale reference audio only after the real-time playback horizon ended > 3 seconds ago.
+    const int64_t end_ms = std::max(last_push_ms_, playback_end_ms_);
+    if (last_push_ms_ > 0 && now_ms >= end_ms + 3000) {
         cursor = total_written_;
         return;
     }
@@ -642,14 +649,16 @@ void PlaybackRefRing::pop_reference(size_t n_samples, int64_t now_ms, std::vecto
 
 bool PlaybackRefRing::is_playing(int64_t now_ms, int64_t hold_ms) const {
     std::lock_guard<std::mutex> lk(mu_);
-    return (last_push_ms_ > 0 && (now_ms - last_push_ms_) <= hold_ms);
+    const int64_t end_ms = std::max(last_push_ms_, playback_end_ms_);
+    return (last_push_ms_ > 0 && now_ms <= end_ms + hold_ms);
 }
 
 void PlaybackRefRing::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     std::fill(ring_.begin(), ring_.end(), 0.0f);
-    legacy_cursor_ = total_written_;
-    last_push_ms_  = 0;
+    legacy_cursor_   = total_written_;
+    last_push_ms_    = 0;
+    playback_end_ms_ = 0;
 }
 
 } // namespace llama_voice::dsp

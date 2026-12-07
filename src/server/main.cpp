@@ -479,6 +479,7 @@ struct ServerState {
     std::string                        gpu_backend_name;
     std::vector<llama_voice::KokoroVoiceInfo> kokoro_voices_cache;
     std::map<std::string, VoiceEntry>  voices;
+    std::atomic<size_t>                voice_count_{0};
     std::string                        default_voice;
     std::string                        kale_default_voice;
     mutable std::mutex                 synth_mu;
@@ -508,7 +509,7 @@ struct ServerState {
 
     bool has_llm() const noexcept      { return !llm_cfg.base_url.empty(); }
 
-    bool has_reverb() const noexcept   { return !reverb_path.empty() && !dac_path.empty() && !voices.empty(); }
+    bool has_reverb() const noexcept   { return !reverb_path.empty() && !dac_path.empty() && voice_count_.load(std::memory_order_acquire) > 0; }
     bool has_clone() const noexcept    { return !clone_encoder_path.empty() && !reverb_path.empty() && !dac_path.empty(); }
     bool has_kale() const noexcept     { return !kale_path.empty(); }
     bool has_kokoro() const noexcept   { return !kokoro_path.empty(); }
@@ -565,6 +566,7 @@ struct ServerState {
         voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts};
 
         if (default_voice.empty()) default_voice = base_name;
+        voice_count_.store(voices.size(), std::memory_order_release);
     }
 
     bool remove_voice_locked(const std::string & base_name, bool * deleted_file = nullptr) {
@@ -588,6 +590,7 @@ struct ServerState {
         if (default_voice == base_name) {
             default_voice = voices.empty() ? std::string{} : voices.begin()->first;
         }
+        voice_count_.store(voices.size(), std::memory_order_release);
         return removed;
     }
 
@@ -1033,6 +1036,12 @@ struct ServerState {
         if (ofs) ofs << ls.str();
     }
 
+    bool has_reverb_voice(const std::string & voice_name) const {
+        if (voice_name.empty() || voice_count_.load(std::memory_order_acquire) == 0) return false;
+        std::lock_guard<std::mutex> lk(synth_mu);
+        return voices.find(voice_name) != voices.end();
+    }
+
     bool use_kokoro_for(const std::string & voice_name, const std::string & model_name = "") const {
         if (!has_kokoro()) return false;
         if (!has_reverb() && !has_kale()) return true;
@@ -1042,7 +1051,7 @@ struct ServerState {
             if (ml.find("kokoro") != std::string::npos) return true;
             if (ml.find("kale") != std::string::npos || ml.find("reverb") != std::string::npos) return false;
         }
-        if (!voice_name.empty() && voices.find(voice_name) == voices.end() && has_kokoro_voice_cached(voice_name)) {
+        if (!voice_name.empty() && !has_reverb_voice(voice_name) && has_kokoro_voice_cached(voice_name)) {
             return true;
         }
         return false;
@@ -1058,7 +1067,7 @@ struct ServerState {
             if (ml.find("kale") != std::string::npos) return true;
             if (ml.find("reverb") != std::string::npos || ml.find("kokoro") != std::string::npos) return false;
         }
-        if (!voice_name.empty() && voices.find(voice_name) == voices.end() && kale.has_voice(voice_name)) {
+        if (!voice_name.empty() && !has_reverb_voice(voice_name) && kale.has_voice(voice_name)) {
             return true;
         }
         return !has_reverb();
@@ -1070,12 +1079,33 @@ struct ServerState {
             .count();
     }
 
-    const VoiceEntry & resolve_voice(const std::string & requested) const {
+    // Thread-safe Reverb voice resolution (protects against live /v1/audio/voices/clone & DELETE races).
+    bool resolve_voice_locked(const std::string & requested, VoiceEntry & out) const {
+        if (voices.empty()) return false;
         if (!requested.empty()) {
             auto it = voices.find(requested);
-            if (it != voices.end()) return it->second;
+            if (it != voices.end()) {
+                out = it->second;
+                return true;
+            }
         }
-        return voices.at(default_voice);
+        auto it = voices.find(default_voice);
+        if (it != voices.end()) {
+            out = it->second;
+            return true;
+        }
+        out = voices.begin()->second;
+        return true;
+    }
+
+    bool try_resolve_voice(const std::string & requested, VoiceEntry & out) const {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        return resolve_voice_locked(requested, out);
+    }
+
+    std::string get_default_voice() const {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        return default_voice;
     }
 
     // Fine-grained per-engine lazy GPU wake: reloads ONLY the specific GPU engine requested
@@ -1185,9 +1215,12 @@ struct ServerState {
         const std::string &                 text,
         const std::string &                 voice_name,
         const llama_voice::SynthesisOptions * override_opts = nullptr) {
-        const auto & entry = resolve_voice(voice_name);
-        llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
         std::lock_guard<std::mutex> lk(synth_mu);
+        VoiceEntry entry;
+        if (!resolve_voice_locked(voice_name, entry)) {
+            throw std::runtime_error("No Reverb-TTS voices loaded (pass --voice or clone via POST /v1/audio/voices/clone)");
+        }
+        llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
         std::string err;
         if (!ensure_reverb_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
@@ -1768,7 +1801,7 @@ void handle_realtime_websocket(
     std::atomic<uint64_t> item_seq{1};
     std::atomic<uint64_t> resp_seq{1};
 
-    std::string sess_voice = state.default_voice;
+    std::string sess_voice = state.get_default_voice();
     std::string sess_model;
     if (const size_t mp = query.find("model="); mp != std::string::npos) {
         size_t end = query.find('&', mp + 6);
@@ -1941,7 +1974,10 @@ void handle_realtime_websocket(
                     item.synth_ms = kres.total_ms;
                     item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
                 } else {
-                    const auto & entry = state.resolve_voice(r_voice);
+                    VoiceEntry entry;
+                    if (!state.try_resolve_voice(r_voice, entry)) {
+                        throw std::runtime_error("No Reverb-TTS voices loaded");
+                    }
                     llama_voice::SynthesisOptions opts = entry.defaults;
                     if (speed_snap > 0.0f) opts.sampler.speed = speed_snap;
                     opts.studio_fx = fx_snap;
@@ -2559,7 +2595,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"llm_bridge_enabled\":" << (state.has_llm() ? "true" : "false")
            << ",\"realtime_ws\":true"
            << ",\"sample_rate\":" << srate
-           << ",\"default_voice\":\"" << json_escape(state.default_voice)
+           << ",\"default_voice\":\"" << json_escape(state.get_default_voice())
            << "\",\"peak_rss_mb\":" << max_rss_mb()
            << ",\"enrolled_speakers\":[";
         {
@@ -3702,7 +3738,13 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
 
-        const auto & entry = state.resolve_voice(voice_name);
+        VoiceEntry entry;
+        if (!state.try_resolve_voice(voice_name, entry)) {
+            const std::string e = "{\"error\":{\"message\":\"no Reverb-TTS voices loaded yet; pass --voice or clone a voice via POST /v1/audio/voices/clone\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
         llama_voice::SynthesisOptions opts = entry.defaults;
         double dval = 0.0;
         bool bval = false;
@@ -3973,7 +4015,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     const std::string            port_def_voice =
         ((role_mask & kWyoKale) != 0 && (role_mask & kWyoReverb) == 0 && state.has_kale() && !state.kale.voices().empty())
             ? (!state.kale_default_voice.empty() ? state.kale_default_voice : state.kale.voices()[0].name)
-            : state.default_voice;
+            : state.get_default_voice();
     std::string                  voice_name    = port_def_voice;
     llama_voice::WyomingTtsState wyo_tts;
 

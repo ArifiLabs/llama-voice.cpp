@@ -215,6 +215,48 @@ int main() {
         }
     }
 
+    // 5. Test PlaybackRefRing burst-TTS horizon + multi-consumer broadcast (6.0s TTS pushed in 0.8s!)
+    {
+        PlaybackRefRing ring; // default 20 s capacity
+        std::vector<float> burst24(24000 * 6);
+        for (size_t i = 0; i < burst24.size(); ++i) {
+            burst24[i] = 0.25f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 24000.0f);
+        }
+        ring.push_audio(burst24, 24000, 1000); // playback_end_ms = 7000
+        // At t = 5500 (4.5s after push, still 1.5s before speaker finishes!), AEC MUST stay active!
+        if (!ring.is_playing(5500, 1200)) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing burst-TTS expired prematurely at t=5500\n");
+            return EXIT_FAILURE;
+        }
+        uint64_t wake_cursor = 0;
+        uint64_t stt_cursor  = 0;
+        std::vector<float> wake_ref, stt_ref;
+        ring.read_reference(wake_cursor, 1280, 5500, wake_ref);
+        ring.read_reference(stt_cursor,  1280, 5500, stt_ref);
+        double energy_wake = 0.0;
+        double max_diff = 0.0;
+        for (size_t i = 0; i < 1280; ++i) {
+            energy_wake += static_cast<double>(wake_ref[i]) * wake_ref[i];
+            max_diff = std::max(max_diff, static_cast<double>(std::fabs(wake_ref[i] - stt_ref[i])));
+        }
+        if (energy_wake < 1e-3 || max_diff > 0.0) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing multi-consumer mismatch (energy=%.6f max_diff=%.9f)\n",
+                         energy_wake, max_diff);
+            return EXIT_FAILURE;
+        }
+        // After playback_end_ms (7000) + hold_ms (1200) -> is_playing must turn false, and > 7000+3000 -> stale zero!
+        if (ring.is_playing(8500, 1200)) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing stayed playing past horizon + hold_ms\n");
+            return EXIT_FAILURE;
+        }
+        ring.read_reference(wake_cursor, 1280, 10500, wake_ref);
+        if (std::fabs(wake_ref[0]) > 1e-6f) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing did not expire after horizon + 3000ms\n");
+            return EXIT_FAILURE;
+        }
+        std::printf("[AEC PlaybackRefRing] 6.0s burst-TTS horizon + 2-consumer broadcast PASS (max_diff=%.6f)\n", max_diff);
+    }
+
     std::printf("PASS: test_aec\n");
     return EXIT_SUCCESS;
 }

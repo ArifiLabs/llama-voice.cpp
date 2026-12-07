@@ -82,7 +82,7 @@ private:
 // Wyoming Wake / STT pull time-aligned reference chunks for live AEC barge-in!
 class PlaybackRefRing {
 public:
-    explicit PlaybackRefRing(size_t capacity_samples = 16000 * 12);
+    explicit PlaybackRefRing(size_t capacity_samples = 16000 * 20);
 
     // Push mono float32 TTS audio at `sample_rate` (automatically resampled to 16 kHz).
     void push_audio(std::span<const float> audio, uint32_t sample_rate, int64_t now_ms);
@@ -102,9 +102,10 @@ public:
 private:
     mutable std::mutex mu_;
     std::vector<float> ring_;
-    uint64_t           total_written_ = 0;
-    uint64_t           legacy_cursor_ = 0;
-    int64_t            last_push_ms_  = 0;
+    uint64_t           total_written_   = 0;
+    uint64_t           legacy_cursor_   = 0;
+    int64_t            last_push_ms_    = 0;
+    int64_t            playback_end_ms_ = 0;
 };
 
 } // namespace llama_voice::dsp
