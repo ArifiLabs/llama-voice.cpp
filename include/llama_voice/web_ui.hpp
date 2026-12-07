@@ -267,6 +267,33 @@ audio{width:100%;margin-top:10px}
       </div>
       <audio id="ttsAudio" controls></audio>
     </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <h2 style="margin:0">Instant Zero-Python Voice Cloning (<code>/v1/audio/voices/clone</code>)</h2>
+        <span id="cloneAvail" class="pill">Checking...</span>
+      </div>
+      <p class="sub">Upload or record 3&ndash;12 seconds of clean speech to clone any voice natively on Vulkan/Metal (0 MB idle VRAM, auto-transcribed via STT when transcript is left blank).</p>
+      <div class="row">
+        <div>
+          <label>New Voice Name</label>
+          <input id="cloneName" type="text" placeholder="e.g. narrator, friend" autocomplete="off">
+        </div>
+        <div>
+          <label>Reference Audio (WAV/FLAC/MP3/Opus)</label>
+          <input id="cloneFile" type="file" accept="audio/*">
+        </div>
+        <div>
+          <label>Transcript (optional &mdash; auto-STT)</label>
+          <input id="cloneTranscript" type="text" placeholder="Leave blank to auto-transcribe">
+        </div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="btn fit" id="btnCloneGo">Clone File</button>
+        <button class="sec fit" id="btnCloneRec">Record 5s Mic &amp; Clone</button>
+        <span id="cloneStats" class="pill">Ready</span>
+      </div>
+    </div>
   </section>
 
   <!-- TAB 4: TRANSCRIBE & DIARIZE -->
@@ -472,6 +499,10 @@ audio{width:100%;margin-top:10px}
         `<span class="pill">Hot: <b>${engs}</b></span>`
       ].join('');
       populateVoices(h.voices || [], h.default_voice);
+      if ($('cloneAvail')) {
+        $('cloneAvail').className = 'pill ' + (h.clone_enabled ? 'ok' : '');
+        $('cloneAvail').textContent = h.clone_enabled ? 'On-Demand Ready (0 MB idle VRAM)' : 'Pass --clone-encoder <higgs-encoder.gguf>';
+      }
     } catch (e) {
       $('healthPills').innerHTML = `<span class="pill">Offline</span>`;
     }
@@ -815,6 +846,41 @@ audio{width:100%;margin-top:10px}
       refreshHealth();
     } catch (e) { $('ttsStats').textContent = 'Error: ' + e.message; }
     btn.disabled = false;
+  };
+
+  // Instant Zero-Python Voice Cloning
+  async function runClone(blob) {
+    const nm = $('cloneName').value.trim();
+    if (!nm) { $('cloneStats').textContent = 'Enter a voice name first'; return; }
+    $('cloneStats').textContent = 'Cloning voice on GPU...';
+    try {
+      const fd = new FormData();
+      fd.append('name', nm);
+      fd.append('file', blob, 'ref.wav');
+      const tr = $('cloneTranscript').value.trim();
+      if (tr) fd.append('transcript', tr);
+      const resp = await fetch('/v1/audio/voices/clone', { method: 'POST', body: fd });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error((data.error && data.error.message) || 'Clone failed');
+      $('cloneStats').textContent = `Cloned "${data.name}" (${data.frames} frames, ${Math.round(data.total_ms)} ms${data.auto_transcribed ? ', auto-STT' : ''})`;
+      engFilter = 'all';
+      document.querySelectorAll('[data-eng]').forEach(x => x.classList.toggle('active', x.dataset.eng === 'all'));
+      await refreshHealth();
+      if ($('ttsVoice')) $('ttsVoice').value = data.name;
+      if ($('liveVoice')) $('liveVoice').value = data.name;
+    } catch (e) { $('cloneStats').textContent = 'Error: ' + e.message; }
+  }
+  $('btnCloneGo').onclick = () => { const f = $('cloneFile').files[0]; if (f) runClone(f); else $('cloneStats').textContent = 'Select a reference audio file'; };
+  const cloneMic = createMicRecorder((_, sec) => { $('cloneStats').textContent = `Recording ${sec.toFixed(1)}s...`; });
+  $('btnCloneRec').onclick = async () => {
+    if (!cloneMic.active) {
+      if (!$('cloneName').value.trim()) { $('cloneStats').textContent = 'Enter a voice name first'; return; }
+      await cloneMic.start(); $('btnCloneRec').textContent = 'Stop & Clone';
+    } else {
+      $('btnCloneRec').textContent = 'Record 5s Mic & Clone';
+      const wav = await cloneMic.stop();
+      await runClone(wav);
+    }
   };
 
   // TAB 4: TRANSCRIBE & DIARIZE

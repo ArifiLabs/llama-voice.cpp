@@ -1,3 +1,4 @@
+#include "llama_voice/higgs_encoder.hpp"
 #include "llama_voice/kale_tts.hpp"
 #include "llama_voice/kokoro_tts.hpp"
 #include "llama_voice/moonshine_stt.hpp"
@@ -421,6 +422,9 @@ struct ServerState {
     std::unique_ptr<llama_voice::ChatterGate>       chatter_gate;
     std::string                        reverb_path;
     std::string                        dac_path;
+    std::string                        clone_encoder_path;
+    std::string                        voices_dir;
+    llama_voice::SynthesisOptions      default_reverb_opts;
     std::string                        kale_path;
     std::string                        kokoro_path;
     std::string                        stt_path;
@@ -477,7 +481,7 @@ struct ServerState {
     std::map<std::string, VoiceEntry>  voices;
     std::string                        default_voice;
     std::string                        kale_default_voice;
-    std::mutex                         synth_mu;
+    mutable std::mutex                 synth_mu;
     std::atomic<int64_t>               last_activity_ms{0};
     std::atomic<bool>                  stt_stream_busy{false};
     std::atomic<bool>                  iso_stream_busy{false};
@@ -505,6 +509,7 @@ struct ServerState {
     bool has_llm() const noexcept      { return !llm_cfg.base_url.empty(); }
 
     bool has_reverb() const noexcept   { return !reverb_path.empty() && !dac_path.empty() && !voices.empty(); }
+    bool has_clone() const noexcept    { return !clone_encoder_path.empty() && !reverb_path.empty() && !dac_path.empty(); }
     bool has_kale() const noexcept     { return !kale_path.empty(); }
     bool has_kokoro() const noexcept   { return !kokoro_path.empty(); }
     bool has_tts() const noexcept      { return has_reverb() || has_kale() || has_kokoro(); }
@@ -524,6 +529,66 @@ struct ServerState {
         return pipeline.is_loaded() || kokoro.is_loaded() || stt.is_loaded() ||
                whisper_stt.is_loaded() || voice_isolator.is_loaded() || omni.is_loaded() ||
                speaker_id.is_loaded();
+    }
+
+    void register_voice_profile_unlocked(const std::string & base_name, llama_voice::VoiceProfile vp) {
+        vp.name = base_name;
+        const auto & def_sopts = default_reverb_opts;
+        voices[base_name] = VoiceEntry{base_name, base_name + " (default)", vp, def_sopts};
+
+        auto fast_opts = def_sopts;
+        fast_opts.sampler.steps = 8;
+        fast_opts.sampler.speed = 1.04f;
+        fast_opts.studio_fx     = true;
+        voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (8-step fast studio)", vp, fast_opts};
+
+        auto studio_opts = def_sopts;
+        studio_opts.sampler.steps = 12;
+        studio_opts.sampler.speed = 1.05f;
+        studio_opts.studio_fx     = true;
+        voices[base_name + "_studio"] = {base_name + "_studio", base_name + " (12-step studio)", vp, studio_opts};
+
+        auto brisk_opts = def_sopts;
+        brisk_opts.sampler.steps           = 12;
+        brisk_opts.sampler.speed           = 1.06f;
+        brisk_opts.sampler.polish_bias     = 0.4f;
+        brisk_opts.sampler.polish_guidance = 0.2f;
+        brisk_opts.studio_fx               = false;
+        voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (12-step brisk)", vp, brisk_opts};
+
+        auto mild_opts = def_sopts;
+        mild_opts.sampler.steps           = 12;
+        mild_opts.sampler.speed           = 1.00f;
+        mild_opts.sampler.polish_bias     = 0.4f;
+        mild_opts.sampler.polish_guidance = 0.2f;
+        mild_opts.studio_fx               = false;
+        voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts};
+
+        if (default_voice.empty()) default_voice = base_name;
+    }
+
+    bool remove_voice_locked(const std::string & base_name, bool * deleted_file = nullptr) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        bool removed = false;
+        const std::string keys[5] = {
+            base_name, base_name + "_fast", base_name + "_studio",
+            base_name + "_brisk", base_name + "_mild"
+        };
+        for (const auto & k : keys) {
+            if (voices.erase(k) > 0) removed = true;
+        }
+        if (deleted_file) *deleted_file = false;
+        if (removed && !voices_dir.empty()) {
+            std::error_code ec;
+            const auto vpath = std::filesystem::path(voices_dir) / (base_name + ".voice");
+            if (std::filesystem::exists(vpath, ec) && !ec) {
+                if (std::filesystem::remove(vpath, ec) && !ec && deleted_file) *deleted_file = true;
+            }
+        }
+        if (default_voice == base_name) {
+            default_voice = voices.empty() ? std::string{} : voices.begin()->first;
+        }
+        return removed;
     }
 
     bool has_kokoro_voice_cached(const std::string & voice_name) const {
@@ -2481,6 +2546,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << "\",\"gpu_sleeping\":" << (gpu_sleeping ? "true" : "false")
            << ",\"tts_enabled\":" << (state.has_tts() ? "true" : "false")
            << ",\"reverb_enabled\":" << (state.has_reverb() ? "true" : "false")
+           << ",\"clone_enabled\":" << (state.has_clone() ? "true" : "false")
            << ",\"kale_enabled\":" << (state.has_kale() ? "true" : "false")
            << ",\"kokoro_enabled\":" << (state.has_kokoro() ? "true" : "false")
            << ",\"stt_enabled\":" << (state.has_stt() ? "true" : "false")
@@ -2525,12 +2591,15 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         js << "],\"voices\":[";
         bool first = true;
-        for (const auto & [k, v] : state.voices) {
-            if (!first) js << ",";
-            first = false;
-            js << "{\"name\":\"" << json_escape(k) << "\",\"engine\":\"reverb-tts\",\"language\":\"" << json_escape(v.profile.language)
-               << "\",\"steps\":" << v.defaults.sampler.steps
-               << ",\"studio_fx\":" << (v.defaults.studio_fx ? "true" : "false") << "}";
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            for (const auto & [k, v] : state.voices) {
+                if (!first) js << ",";
+                first = false;
+                js << "{\"name\":\"" << json_escape(k) << "\",\"engine\":\"reverb-tts\",\"language\":\"" << json_escape(v.profile.language)
+                   << "\",\"steps\":" << v.defaults.sampler.steps
+                   << ",\"studio_fx\":" << (v.defaults.studio_fx ? "true" : "false") << "}";
+            }
         }
         if (state.has_kale() && state.kale.is_loaded()) {
             for (const auto & kv : state.kale.voices()) {
@@ -2688,7 +2757,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 const size_t data_start = ph_end + 4;
                 const size_t next_p = body.find("\r\n" + delim, data_start);
                 if (next_p == std::string::npos) break;
-                if (phdr.find("name=\"file\"") != std::string::npos) {
+                if (phdr.find("name=\"file\"") != std::string::npos || phdr.find("name=\"audio\"") != std::string::npos) {
                     audio_bytes = std::span<const uint8_t>(
                         reinterpret_cast<const uint8_t *>(body.data() + data_start), next_p - data_start);
                     break;
@@ -2708,6 +2777,198 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         return false;
     };
+
+    if (method == "DELETE" && path == "/v1/audio/voices") {
+        const std::string raw_name = get_query_param("name");
+        std::string safe_name;
+        for (char c : raw_name) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (std::isalnum(uc) || c == '_' || c == '-') safe_name.push_back(c);
+        }
+        if (safe_name.empty() || safe_name != raw_name) {
+            const std::string e = "{\"error\":{\"message\":\"invalid or missing ?name=<voice> (use letters, digits, _ or -)\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        bool deleted_file = false;
+        const bool removed = state.remove_voice_locked(safe_name, &deleted_file);
+        std::ostringstream js;
+        js << "{\"removed\":" << (removed ? "true" : "false")
+           << ",\"name\":\"" << json_escape(safe_name) << "\""
+           << ",\"deleted_file\":" << (deleted_file ? "true" : "false") << "}";
+        const std::string s = js.str();
+        send_http_response(fd, removed ? 200 : 404, removed ? "OK" : "Not Found", "application/json", s.data(), s.size());
+        std::fprintf(stderr, "[HTTP] DELETE /v1/audio/voices name=%s removed=%d file_deleted=%d\n",
+                     safe_name.c_str(), removed ? 1 : 0, deleted_file ? 1 : 0);
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/audio/voices/clone") {
+        if (!state.has_clone()) {
+            const std::string e = "{\"error\":{\"message\":\"Voice cloning not enabled (pass --clone-encoder <higgs-codec-encoder-f16.gguf> with --reverb and --dac)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const auto t_req0 = std::chrono::steady_clock::now();
+        std::vector<float> samples;
+        uint32_t sr = 16000;
+        if (!extract_audio_payload(samples, sr) || samples.empty() || sr == 0) {
+            const std::string e = "{\"error\":{\"message\":\"invalid audio payload (expected WAV/FLAC/MP3/Opus or PCM16)\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        auto get_form_or_query = [&](const std::string & key) -> std::string {
+            std::string qv = get_query_param(key);
+            if (!qv.empty()) return qv;
+            const std::string needle = "name=\"" + key + "\"";
+            const size_t mp = body.find(needle);
+            if (mp != std::string::npos) {
+                const size_t hs = body.find("\r\n\r\n", mp);
+                if (hs != std::string::npos) {
+                    const size_t vs = hs + 4;
+                    const size_t ve = body.find("\r\n--", vs);
+                    if (ve != std::string::npos) {
+                        std::string v = body.substr(vs, ve - vs);
+                        while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+                        while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+                        return v;
+                    }
+                }
+            }
+            return {};
+        };
+
+        const std::string raw_name = get_form_or_query("name");
+        std::string safe_name;
+        for (char c : raw_name) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (std::isalnum(uc) || c == '_' || c == '-') safe_name.push_back(static_cast<char>(std::tolower(uc)));
+            else if (c == ' ') safe_name.push_back('_');
+        }
+        while (!safe_name.empty() && (safe_name.front() == '_' || safe_name.front() == '-')) safe_name.erase(safe_name.begin());
+        if (safe_name.empty() || safe_name.size() > 48) {
+            const std::string e = "{\"error\":{\"message\":\"missing or invalid voice name (1-48 chars: letters, digits, _ or -)\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+
+        const double audio_s = static_cast<double>(samples.size()) / static_cast<double>(sr);
+        if (audio_s < 0.8) {
+            const std::string e = "{\"error\":{\"message\":\"reference audio too short (need at least 1.0 second of clear speech)\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const size_t max_samples = static_cast<size_t>(sr) * 20;
+        if (samples.size() > max_samples) {
+            samples.resize(max_samples);
+        }
+
+        std::string lang = get_form_or_query("language");
+        if (lang.empty()) lang = "en";
+        std::string transcript = get_form_or_query("transcript");
+        bool auto_transcribed = false;
+        double stt_ms = 0.0;
+        if (transcript.empty() && state.has_stt()) {
+            auto tr = state.transcribe_detailed_locked(samples, sr, lang, false);
+            transcript = tr.text;
+            stt_ms = tr.total_ms;
+            auto_transcribed = !transcript.empty();
+        }
+        if (transcript.empty()) {
+            const std::string e = "{\"error\":{\"message\":\"transcript is required (or enable --stt for automatic transcription of reference audio)\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+
+        const std::string persist_s = get_form_or_query("persist");
+        const bool want_persist = (persist_s != "0" && persist_s != "false");
+
+        llama_voice::VoiceProfile vp;
+        llama_voice::HiggsEncodeStats enc_stats{};
+        bool persisted = false;
+        std::string saved_path;
+        std::string clone_err;
+        double load_ms = 0.0;
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            const auto t_ld0 = std::chrono::steady_clock::now();
+            void * shared_bk = state.ensure_gpu_backend_locked();
+            llama_voice::HiggsCodecEncoder enc;
+            llama_voice::HiggsEncoderLoadOptions eopts;
+            eopts.use_vulkan     = state.load_opts.use_vulkan;
+            eopts.gpu_device     = state.load_opts.gpu_device;
+            eopts.cpu_threads    = state.load_opts.cpu_threads;
+            eopts.shared_backend = shared_bk;
+            if (!enc.load(state.clone_encoder_path, eopts, &clone_err)) {
+                const std::string e = "{\"error\":{\"message\":\"failed to load clone encoder: " + json_escape(clone_err) + "\"}}";
+                send_http_response(fd, 500, "Internal Server Error", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ld0).count();
+            try {
+                vp = enc.enroll(samples, static_cast<int>(sr), transcript, safe_name, lang, true, &enc_stats);
+            } catch (const std::exception & ex) {
+                enc.unload();
+                const std::string e = "{\"error\":{\"message\":\"voice cloning failed: " + json_escape(ex.what()) + "\"}}";
+                send_http_response(fd, 500, "Internal Server Error", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            // Immediately release HiggsCodecEncoder weights -> 0 MB idle VRAM/RAM!
+            enc.unload();
+
+            state.register_voice_profile_unlocked(safe_name, vp);
+            if (want_persist && !state.voices_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(state.voices_dir, ec);
+                const auto dst = std::filesystem::path(state.voices_dir) / (safe_name + ".voice");
+                std::string serr;
+                if (vp.save_binary(dst.string(), &serr)) {
+                    persisted = true;
+                    saved_path = dst.filename().string();
+                } else {
+                    std::fprintf(stderr, "[HTTP] Warning: could not persist cloned voice %s: %s\n",
+                                 dst.string().c_str(), serr.c_str());
+                }
+            }
+            state.last_activity_ms.store(ServerState::now_ms());
+        }
+
+        const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_req0).count();
+        std::ostringstream js;
+        js << "{\"ok\":true,\"name\":\"" << json_escape(safe_name) << "\""
+           << ",\"variants\":[\"" << json_escape(safe_name) << "\",\"" << json_escape(safe_name) << "_fast\",\""
+           << json_escape(safe_name) << "_studio\",\"" << json_escape(safe_name) << "_brisk\",\"" << json_escape(safe_name) << "_mild\"]"
+           << ",\"transcript\":\"" << json_escape(transcript) << "\""
+           << ",\"language\":\"" << json_escape(lang) << "\""
+           << ",\"auto_transcribed\":" << (auto_transcribed ? "true" : "false")
+           << ",\"audio_s\":" << audio_s
+           << ",\"frames\":" << vp.n_frames
+           << ",\"speech_frames\":" << enc_stats.speech_frames
+           << ",\"persisted\":" << (persisted ? "true" : "false")
+           << ",\"saved_file\":\"" << json_escape(saved_path) << "\""
+           << ",\"stt_ms\":" << stt_ms
+           << ",\"load_ms\":" << load_ms
+           << ",\"encode_ms\":" << enc_stats.total_ms
+           << ",\"total_ms\":" << total_ms << "}";
+        const std::string out_s = js.str();
+        char chdr[160];
+        std::snprintf(chdr, sizeof(chdr), "X-Clone-Ms: %.1f\r\nX-Encode-Ms: %.1f\r\n", total_ms, enc_stats.total_ms);
+        send_http_response(fd, 200, "OK", "application/json", out_s.data(), out_s.size(), chdr);
+        std::fprintf(stderr, "[HTTP] /v1/audio/voices/clone name=%s audio=%.2fs frames=%d auto_stt=%d persisted=%d (load=%.1fms enc=%.1fms total=%.1fms)\n",
+                     safe_name.c_str(), audio_s, vp.n_frames, auto_transcribed ? 1 : 0, persisted ? 1 : 0,
+                     load_ms, enc_stats.total_ms, total_ms);
+        close_socket(fd);
+        return;
+    }
 
     if (method == "POST" && path == "/v1/audio/embeddings") {
         if (!state.has_omni()) {
@@ -3642,6 +3903,7 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
            << "\"installed\":true,\"version\":\"0.1.0\",\"supports_synthesize_streaming\":true,\"voices\":[";
         bool first = true;
         if (show_reverb) {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
             for (const auto & [k, v] : state.voices) {
                 if (!first) js << ",";
                 first = false;
@@ -3748,6 +4010,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     uint32_t                                      wake_width           = 2;
     uint32_t                                      wake_ch              = 1;
     std::unique_ptr<llama_voice::WakeWordSession> wake_sess;
+    std::vector<int16_t> wake_batch_pcm;
+    wake_batch_pcm.reserve(2560);
     std::unique_ptr<llama_voice::dsp::AcousticEchoCanceller> wyo_wake_aec;
     std::unique_ptr<llama_voice::dsp::AcousticEchoCanceller> wyo_asr_aec;
     uint64_t wyo_wake_aec_cursor = 0;
@@ -3928,6 +4192,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             wake_detected        = false;
             wake_handoff_capture = false;
             wake_sess.reset();
+            wake_batch_pcm.clear();
             if (state.has_wake()) {
                 std::vector<std::string> req_names;
                 (void) json_get_string_array(ev.data_json, "names", req_names);
@@ -3944,6 +4209,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             wake_detected        = false;
             wake_handoff_capture = false;
             if (wake_sess) wake_sess->reset();
+            wake_batch_pcm.clear();
         } else if (ev.type == "audio-chunk" && wake_active) {
             if (wake_sess && wake_width == 2 && wake_ch >= 1 && !ev.payload.empty()) {
                 const size_t frames = ev.payload.size() / (2u * wake_ch);
@@ -3982,9 +4248,17 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 if (wake_handoff_capture && state.wake_preroll_ms > 0) {
                     state.append_wake_handoff_pcm16(feed_span);
                 }
+                // Batch tiny Wyoming audio chunks (e.g. 20-32 ms) into openWakeWord's native 80 ms (1280-sample)
+                // hop so DPDFNet runs full CHUNK=8 Pack16+VNNI512 batches and FeaturePipe avoids 4x memmove overhead!
+                wake_batch_pcm.insert(wake_batch_pcm.end(), feed_span.begin(), feed_span.end());
+                if (wake_batch_pcm.size() < 1280) {
+                    continue;
+                }
+                const size_t run_n = (wake_batch_pcm.size() / 1280) * 1280;
                 const bool playback_on = state.is_playback_active();
                 const float floor_v = state.read_wake_dynamic_floor();
-                const auto hits = wake_sess->process(feed_span, floor_v);
+                const auto hits = wake_sess->process(std::span<const int16_t>(wake_batch_pcm.data(), run_n), floor_v);
+                wake_batch_pcm.erase(wake_batch_pcm.begin(), wake_batch_pcm.begin() + static_cast<std::ptrdiff_t>(run_n));
                 bool write_ok = true;
                 for (const auto & h : hits) {
                     auto recent_pcm       = wake_sess->recent_audio_16k(40000); // last 2.5 s @ 16 kHz
@@ -4426,7 +4700,8 @@ void print_usage(const char * prog) {
         "  --aec-delay-ms <int>       Fixed acoustic playback-to-mic delay in ms (default: 0)\n"
         "  --no-wake-room-filter      Disable dual-path RoomNoiseFilter on wake-word stream\n"
         "  --voice <[name=]path>      Load a .json or .voice Reverb speaker profile (repeatable)\n"
-        "  --voices-dir <dir>         Auto-load all *.json and *.voice profiles in directory\n"
+        "  --voices-dir <dir>         Auto-load all *.json and *.voice profiles in directory (and save cloned voices)\n"
+        "  --clone-encoder <gguf>     Higgs Codec Encoder GGUF for on-demand POST /v1/audio/voices/clone (0 MB idle VRAM)\n"
         "  --default-voice <name>     Default voice name\n"
         "  --kale-default-voice <nm>  Default voice for kale-only --wyoming-bind ports\n"
         "  --http-host <ip>           HTTP bind host (default: 127.0.0.1)\n"
@@ -4504,6 +4779,7 @@ int main(int argc, char ** argv) {
     std::vector<std::pair<std::string, std::string>> speaker_refs;
     std::vector<std::string> voice_specs;
     std::string voices_dir;
+    std::string clone_encoder_path;
     std::string default_voice_arg;
     std::string kale_default_voice_arg;
     std::string http_host    = "127.0.0.1";
@@ -4578,6 +4854,7 @@ int main(int argc, char ** argv) {
         else if (a == "--no-wake-room-filter") wake_cfg.enable_room_filter = false;
         else if (a == "--voice" && i + 1 < argc) voice_specs.push_back(argv[++i]);
         else if (a == "--voices-dir" && i + 1 < argc) voices_dir = argv[++i];
+        else if (a == "--clone-encoder" && i + 1 < argc) clone_encoder_path = argv[++i];
         else if (a == "--default-voice" && i + 1 < argc) default_voice_arg = argv[++i];
         else if (a == "--kale-default-voice" && i + 1 < argc) kale_default_voice_arg = argv[++i];
         else if (a == "--http-host" && i + 1 < argc) http_host = argv[++i];
@@ -4634,7 +4911,8 @@ int main(int argc, char ** argv) {
         }
     }
 
-    const bool want_reverb = !reverb_path.empty() && !dac_path.empty() && (!voice_specs.empty() || !voices_dir.empty());
+    const bool want_reverb = !reverb_path.empty() && !dac_path.empty() &&
+                             (!voice_specs.empty() || !voices_dir.empty() || !clone_encoder_path.empty());
     const bool want_kale   = !kale_path.empty();
     const bool want_kokoro = !kokoro_path.empty();
     const bool want_stt    = !stt_path.empty();
@@ -4649,6 +4927,9 @@ int main(int argc, char ** argv) {
     ServerState state;
     state.reverb_path    = reverb_path;
     state.dac_path       = dac_path;
+    state.clone_encoder_path = want_reverb ? clone_encoder_path : "";
+    state.voices_dir     = voices_dir;
+    state.default_reverb_opts = def_sopts;
     state.kale_path      = kale_path;
     state.kokoro_path    = kokoro_path;
     state.stt_path           = stt_path;
@@ -4904,41 +5185,7 @@ int main(int argc, char ** argv) {
             return;
         }
         const std::string base_name = name_override.empty() ? vp.name : name_override;
-        vp.name = base_name;
-
-        // Register base profile + fast (8-step) & studio (12-step) presets for every voice
-        VoiceEntry base_entry{base_name, base_name + " (default)", vp, def_sopts};
-        state.voices[base_name] = base_entry;
-
-        auto fast_opts = def_sopts;
-        fast_opts.sampler.steps = 8;
-        fast_opts.sampler.speed = 1.04f;
-        fast_opts.studio_fx     = true;
-        state.voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (8-step fast studio)", vp, fast_opts};
-
-        auto studio_opts = def_sopts;
-        studio_opts.sampler.steps = 12;
-        studio_opts.sampler.speed = 1.05f;
-        studio_opts.studio_fx     = true;
-        state.voices[base_name + "_studio"] = {base_name + "_studio", base_name + " (12-step studio)", vp, studio_opts};
-
-        auto brisk_opts = def_sopts;
-        brisk_opts.sampler.steps           = 12;
-        brisk_opts.sampler.speed           = 1.06f;
-        brisk_opts.sampler.polish_bias     = 0.4f;
-        brisk_opts.sampler.polish_guidance = 0.2f;
-        brisk_opts.studio_fx               = false;
-        state.voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (12-step brisk)", vp, brisk_opts};
-
-        auto mild_opts = def_sopts;
-        mild_opts.sampler.steps           = 12;
-        mild_opts.sampler.speed           = 1.00f;
-        mild_opts.sampler.polish_bias     = 0.4f;
-        mild_opts.sampler.polish_guidance = 0.2f;
-        mild_opts.studio_fx               = false;
-        state.voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts};
-
-        if (state.default_voice.empty()) state.default_voice = base_name;
+        state.register_voice_profile_unlocked(base_name, std::move(vp));
     };
 
     for (const auto & spec : voice_specs) {
@@ -4957,7 +5204,7 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if (want_reverb && state.voices.empty()) {
+    if (want_reverb && state.voices.empty() && state.clone_encoder_path.empty()) {
         std::fprintf(stderr, "Error: no valid Reverb voices loaded\n");
         return EXIT_FAILURE;
     }
@@ -4978,7 +5225,7 @@ int main(int argc, char ** argv) {
 
     // Warmup GPU shaders before opening sockets so first live request has zero lazy-compile latency
     const auto t_warm0 = std::chrono::steady_clock::now();
-    if (want_reverb) {
+    if (want_reverb && !state.voices.empty()) {
         // Warm both small (F < 64) and standard (F >= 64) FlashAttention tile buckets in 1-step passes
         // so RADV compiles all masked/unmasked pipelines before the first live utterance.
         llama_voice::SynthesisOptions wopts = state.voices.begin()->second.defaults;

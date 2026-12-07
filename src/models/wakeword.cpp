@@ -7,8 +7,15 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <unordered_map>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 namespace llama_voice {
 
@@ -86,6 +93,606 @@ void rfft512_power(const float * x_win, float * power_257) noexcept {
 
     for (int b = 0; b < 257; ++b) {
         power_257[b] = re[b] * re[b] + im[b] * im[b];
+    }
+}
+
+// Kill-switch for ABBA parity/speed verification: GGML_ARIFI_WAKE_SIMD=0 forces scalar reference path.
+bool wake_simd_enabled() noexcept {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_ARIFI_WAKE_SIMD");
+        return !(env && std::strcmp(env, "0") == 0);
+    }();
+    return enabled;
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+bool wake_has_avx512f_vl_fma() noexcept {
+    static const bool ok =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("fma");
+    return ok;
+}
+
+bool wake_has_avx2_fma() noexcept {
+    static const bool ok =
+        __builtin_cpu_supports("avx2") &&
+        __builtin_cpu_supports("fma");
+    return ok;
+}
+
+// AVX-512F + AVX-512VL + FMA 8x24 panel-major micro-kernel (compiled via target attr even in portable x86-64-v3 builds!)
+// Computes C[m, 0..23] = act(bias[0..23] + sum_{s=0..NSegs-1} sum_{k=0..seg_k-1} A_s[m*lda + k] * W[(s*seg_k + k)*24 + 0..23])
+template <int NSegs>
+__attribute__((target("avx512f,avx512vl,fma")))
+void sgemm_panel24_avx512(
+    const float * const * a_segs,
+    int seg_k,
+    int lda,
+    const float * __restrict panel_w,
+    const float * __restrict bias_24,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+
+    const __m512 b_lo = _mm512_loadu_ps(bias_24);
+    const __m256 b_hi = _mm256_loadu_ps(bias_24 + 16);
+    const __m512 v02_512    = _mm512_set1_ps(0.2f);
+    const __m512 vneg04_512 = _mm512_set1_ps(-0.4f);
+    const __m256 v02_256    = _mm256_set1_ps(0.2f);
+    const __m256 vneg04_256 = _mm256_set1_ps(-0.4f);
+
+#define WAKE_STORE_ROW_512(dst, lo, hi) do { \
+        __m512 _lo = (lo); \
+        __m256 _hi = (hi); \
+        if (apply_emb_act) { \
+            _lo = _mm512_max_ps(vneg04_512, _mm512_max_ps(_lo, _mm512_mul_ps(_lo, v02_512))); \
+            _hi = _mm256_max_ps(vneg04_256, _mm256_max_ps(_hi, _mm256_mul_ps(_hi, v02_256))); \
+        } \
+        _mm512_storeu_ps((dst), _lo); \
+        _mm256_storeu_ps((dst) + 16, _hi); \
+    } while (0)
+
+    int m = 0;
+    for (; m + 8 <= M; m += 8) {
+        __m512 lo0 = b_lo, lo1 = b_lo, lo2 = b_lo, lo3 = b_lo;
+        __m512 lo4 = b_lo, lo5 = b_lo, lo6 = b_lo, lo7 = b_lo;
+        __m256 hi0 = b_hi, hi1 = b_hi, hi2 = b_hi, hi3 = b_hi;
+        __m256 hi4 = b_hi, hi5 = b_hi, hi6 = b_hi, hi7 = b_hi;
+
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * base = a_segs[s] + static_cast<size_t>(m) * lda;
+            const float * p0 = base + static_cast<size_t>(0) * lda;
+            const float * p1 = base + static_cast<size_t>(1) * lda;
+            const float * p2 = base + static_cast<size_t>(2) * lda;
+            const float * p3 = base + static_cast<size_t>(3) * lda;
+            const float * p4 = base + static_cast<size_t>(4) * lda;
+            const float * p5 = base + static_cast<size_t>(5) * lda;
+            const float * p6 = base + static_cast<size_t>(6) * lda;
+            const float * p7 = base + static_cast<size_t>(7) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const __m512 wlo = _mm512_loadu_ps(bw);
+                const __m256 whi = _mm256_loadu_ps(bw + 16);
+                bw += 24;
+                lo0 = _mm512_fmadd_ps(_mm512_set1_ps(p0[k]), wlo, lo0);
+                hi0 = _mm256_fmadd_ps(_mm256_set1_ps(p0[k]), whi, hi0);
+                lo1 = _mm512_fmadd_ps(_mm512_set1_ps(p1[k]), wlo, lo1);
+                hi1 = _mm256_fmadd_ps(_mm256_set1_ps(p1[k]), whi, hi1);
+                lo2 = _mm512_fmadd_ps(_mm512_set1_ps(p2[k]), wlo, lo2);
+                hi2 = _mm256_fmadd_ps(_mm256_set1_ps(p2[k]), whi, hi2);
+                lo3 = _mm512_fmadd_ps(_mm512_set1_ps(p3[k]), wlo, lo3);
+                hi3 = _mm256_fmadd_ps(_mm256_set1_ps(p3[k]), whi, hi3);
+                lo4 = _mm512_fmadd_ps(_mm512_set1_ps(p4[k]), wlo, lo4);
+                hi4 = _mm256_fmadd_ps(_mm256_set1_ps(p4[k]), whi, hi4);
+                lo5 = _mm512_fmadd_ps(_mm512_set1_ps(p5[k]), wlo, lo5);
+                hi5 = _mm256_fmadd_ps(_mm256_set1_ps(p5[k]), whi, hi5);
+                lo6 = _mm512_fmadd_ps(_mm512_set1_ps(p6[k]), wlo, lo6);
+                hi6 = _mm256_fmadd_ps(_mm256_set1_ps(p6[k]), whi, hi6);
+                lo7 = _mm512_fmadd_ps(_mm512_set1_ps(p7[k]), wlo, lo7);
+                hi7 = _mm256_fmadd_ps(_mm256_set1_ps(p7[k]), whi, hi7);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(0) * ldc, lo0, hi0);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(1) * ldc, lo1, hi1);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(2) * ldc, lo2, hi2);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(3) * ldc, lo3, hi3);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(4) * ldc, lo4, hi4);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(5) * ldc, lo5, hi5);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(6) * ldc, lo6, hi6);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(7) * ldc, lo7, hi7);
+    }
+
+    for (; m + 4 <= M; m += 4) {
+        __m512 lo0 = b_lo, lo1 = b_lo, lo2 = b_lo, lo3 = b_lo;
+        __m256 hi0 = b_hi, hi1 = b_hi, hi2 = b_hi, hi3 = b_hi;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * base = a_segs[s] + static_cast<size_t>(m) * lda;
+            const float * p0 = base + static_cast<size_t>(0) * lda;
+            const float * p1 = base + static_cast<size_t>(1) * lda;
+            const float * p2 = base + static_cast<size_t>(2) * lda;
+            const float * p3 = base + static_cast<size_t>(3) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const __m512 wlo = _mm512_loadu_ps(bw);
+                const __m256 whi = _mm256_loadu_ps(bw + 16);
+                bw += 24;
+                lo0 = _mm512_fmadd_ps(_mm512_set1_ps(p0[k]), wlo, lo0);
+                hi0 = _mm256_fmadd_ps(_mm256_set1_ps(p0[k]), whi, hi0);
+                lo1 = _mm512_fmadd_ps(_mm512_set1_ps(p1[k]), wlo, lo1);
+                hi1 = _mm256_fmadd_ps(_mm256_set1_ps(p1[k]), whi, hi1);
+                lo2 = _mm512_fmadd_ps(_mm512_set1_ps(p2[k]), wlo, lo2);
+                hi2 = _mm256_fmadd_ps(_mm256_set1_ps(p2[k]), whi, hi2);
+                lo3 = _mm512_fmadd_ps(_mm512_set1_ps(p3[k]), wlo, lo3);
+                hi3 = _mm256_fmadd_ps(_mm256_set1_ps(p3[k]), whi, hi3);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(0) * ldc, lo0, hi0);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(1) * ldc, lo1, hi1);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(2) * ldc, lo2, hi2);
+        WAKE_STORE_ROW_512(cd + static_cast<size_t>(3) * ldc, lo3, hi3);
+    }
+
+    for (; m < M; ++m) {
+        __m512 lo0 = b_lo;
+        __m256 hi0 = b_hi;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * p0 = a_segs[s] + static_cast<size_t>(m) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const __m512 wlo = _mm512_loadu_ps(bw);
+                const __m256 whi = _mm256_loadu_ps(bw + 16);
+                bw += 24;
+                lo0 = _mm512_fmadd_ps(_mm512_set1_ps(p0[k]), wlo, lo0);
+                hi0 = _mm256_fmadd_ps(_mm256_set1_ps(p0[k]), whi, hi0);
+            }
+        }
+        WAKE_STORE_ROW_512(C + static_cast<size_t>(m) * ldc, lo0, hi0);
+    }
+#undef WAKE_STORE_ROW_512
+}
+
+template <int NSegs>
+__attribute__((target("avx2,fma")))
+void sgemm_panel24_avx2(
+    const float * const * a_segs,
+    int seg_k,
+    int lda,
+    const float * __restrict panel_w,
+    const float * __restrict bias_24,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+
+    const __m256 b0 = _mm256_loadu_ps(bias_24);
+    const __m256 b1 = _mm256_loadu_ps(bias_24 + 8);
+    const __m256 b2 = _mm256_loadu_ps(bias_24 + 16);
+    const __m256 v02    = _mm256_set1_ps(0.2f);
+    const __m256 vneg04 = _mm256_set1_ps(-0.4f);
+
+#define WAKE_STORE_ROW_256(dst, r0, r1, r2) do { \
+        __m256 _r0 = (r0), _r1 = (r1), _r2 = (r2); \
+        if (apply_emb_act) { \
+            _r0 = _mm256_max_ps(vneg04, _mm256_max_ps(_r0, _mm256_mul_ps(_r0, v02))); \
+            _r1 = _mm256_max_ps(vneg04, _mm256_max_ps(_r1, _mm256_mul_ps(_r1, v02))); \
+            _r2 = _mm256_max_ps(vneg04, _mm256_max_ps(_r2, _mm256_mul_ps(_r2, v02))); \
+        } \
+        _mm256_storeu_ps((dst), _r0); \
+        _mm256_storeu_ps((dst) + 8, _r1); \
+        _mm256_storeu_ps((dst) + 16, _r2); \
+    } while (0)
+
+    int m = 0;
+    for (; m + 4 <= M; m += 4) {
+        __m256 a0_0 = b0, a0_1 = b1, a0_2 = b2;
+        __m256 a1_0 = b0, a1_1 = b1, a1_2 = b2;
+        __m256 a2_0 = b0, a2_1 = b1, a2_2 = b2;
+        __m256 a3_0 = b0, a3_1 = b1, a3_2 = b2;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * base = a_segs[s] + static_cast<size_t>(m) * lda;
+            const float * p0 = base + static_cast<size_t>(0) * lda;
+            const float * p1 = base + static_cast<size_t>(1) * lda;
+            const float * p2 = base + static_cast<size_t>(2) * lda;
+            const float * p3 = base + static_cast<size_t>(3) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const __m256 w0 = _mm256_loadu_ps(bw);
+                const __m256 w1 = _mm256_loadu_ps(bw + 8);
+                const __m256 w2 = _mm256_loadu_ps(bw + 16);
+                bw += 24;
+                __m256 av = _mm256_broadcast_ss(p0 + k);
+                a0_0 = _mm256_fmadd_ps(av, w0, a0_0);
+                a0_1 = _mm256_fmadd_ps(av, w1, a0_1);
+                a0_2 = _mm256_fmadd_ps(av, w2, a0_2);
+                av = _mm256_broadcast_ss(p1 + k);
+                a1_0 = _mm256_fmadd_ps(av, w0, a1_0);
+                a1_1 = _mm256_fmadd_ps(av, w1, a1_1);
+                a1_2 = _mm256_fmadd_ps(av, w2, a1_2);
+                av = _mm256_broadcast_ss(p2 + k);
+                a2_0 = _mm256_fmadd_ps(av, w0, a2_0);
+                a2_1 = _mm256_fmadd_ps(av, w1, a2_1);
+                a2_2 = _mm256_fmadd_ps(av, w2, a2_2);
+                av = _mm256_broadcast_ss(p3 + k);
+                a3_0 = _mm256_fmadd_ps(av, w0, a3_0);
+                a3_1 = _mm256_fmadd_ps(av, w1, a3_1);
+                a3_2 = _mm256_fmadd_ps(av, w2, a3_2);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_STORE_ROW_256(cd + static_cast<size_t>(0) * ldc, a0_0, a0_1, a0_2);
+        WAKE_STORE_ROW_256(cd + static_cast<size_t>(1) * ldc, a1_0, a1_1, a1_2);
+        WAKE_STORE_ROW_256(cd + static_cast<size_t>(2) * ldc, a2_0, a2_1, a2_2);
+        WAKE_STORE_ROW_256(cd + static_cast<size_t>(3) * ldc, a3_0, a3_1, a3_2);
+    }
+
+    for (; m < M; ++m) {
+        __m256 a0_0 = b0, a0_1 = b1, a0_2 = b2;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * p0 = a_segs[s] + static_cast<size_t>(m) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const __m256 w0 = _mm256_loadu_ps(bw);
+                const __m256 w1 = _mm256_loadu_ps(bw + 8);
+                const __m256 w2 = _mm256_loadu_ps(bw + 16);
+                bw += 24;
+                const __m256 av = _mm256_broadcast_ss(p0 + k);
+                a0_0 = _mm256_fmadd_ps(av, w0, a0_0);
+                a0_1 = _mm256_fmadd_ps(av, w1, a0_1);
+                a0_2 = _mm256_fmadd_ps(av, w2, a0_2);
+            }
+        }
+        WAKE_STORE_ROW_256(C + static_cast<size_t>(m) * ldc, a0_0, a0_1, a0_2);
+    }
+#undef WAKE_STORE_ROW_256
+}
+#elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
+template <int NSegs>
+void sgemm_panel24_avx2_msvc(
+    const float * const * a_segs,
+    int seg_k,
+    int lda,
+    const float * __restrict panel_w,
+    const float * __restrict bias_24,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+
+    const __m256 b0 = _mm256_loadu_ps(bias_24);
+    const __m256 b1 = _mm256_loadu_ps(bias_24 + 8);
+    const __m256 b2 = _mm256_loadu_ps(bias_24 + 16);
+    const __m256 v02    = _mm256_set1_ps(0.2f);
+    const __m256 vneg04 = _mm256_set1_ps(-0.4f);
+
+    auto store_row = [&](float * dst, __m256 r0, __m256 r1, __m256 r2) {
+        if (apply_emb_act) {
+            r0 = _mm256_max_ps(vneg04, _mm256_max_ps(r0, _mm256_mul_ps(r0, v02)));
+            r1 = _mm256_max_ps(vneg04, _mm256_max_ps(r1, _mm256_mul_ps(r1, v02)));
+            r2 = _mm256_max_ps(vneg04, _mm256_max_ps(r2, _mm256_mul_ps(r2, v02)));
+        }
+        _mm256_storeu_ps(dst, r0);
+        _mm256_storeu_ps(dst + 8, r1);
+        _mm256_storeu_ps(dst + 16, r2);
+    };
+
+    int m = 0;
+    for (; m + 4 <= M; m += 4) {
+        __m256 a0_0 = b0, a0_1 = b1, a0_2 = b2;
+        __m256 a1_0 = b0, a1_1 = b1, a1_2 = b2;
+        __m256 a2_0 = b0, a2_1 = b1, a2_2 = b2;
+        __m256 a3_0 = b0, a3_1 = b1, a3_2 = b2;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * base = a_segs[s] + static_cast<size_t>(m) * lda;
+            const float * p0 = base + static_cast<size_t>(0) * lda;
+            const float * p1 = base + static_cast<size_t>(1) * lda;
+            const float * p2 = base + static_cast<size_t>(2) * lda;
+            const float * p3 = base + static_cast<size_t>(3) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const __m256 w0 = _mm256_loadu_ps(bw);
+                const __m256 w1 = _mm256_loadu_ps(bw + 8);
+                const __m256 w2 = _mm256_loadu_ps(bw + 16);
+                bw += 24;
+                __m256 av = _mm256_broadcast_ss(p0 + k);
+                a0_0 = _mm256_fmadd_ps(av, w0, a0_0);
+                a0_1 = _mm256_fmadd_ps(av, w1, a0_1);
+                a0_2 = _mm256_fmadd_ps(av, w2, a0_2);
+                av = _mm256_broadcast_ss(p1 + k);
+                a1_0 = _mm256_fmadd_ps(av, w0, a1_0);
+                a1_1 = _mm256_fmadd_ps(av, w1, a1_1);
+                a1_2 = _mm256_fmadd_ps(av, w2, a1_2);
+                av = _mm256_broadcast_ss(p2 + k);
+                a2_0 = _mm256_fmadd_ps(av, w0, a2_0);
+                a2_1 = _mm256_fmadd_ps(av, w1, a2_1);
+                a2_2 = _mm256_fmadd_ps(av, w2, a2_2);
+                av = _mm256_broadcast_ss(p3 + k);
+                a3_0 = _mm256_fmadd_ps(av, w0, a3_0);
+                a3_1 = _mm256_fmadd_ps(av, w1, a3_1);
+                a3_2 = _mm256_fmadd_ps(av, w2, a3_2);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        store_row(cd + static_cast<size_t>(0) * ldc, a0_0, a0_1, a0_2);
+        store_row(cd + static_cast<size_t>(1) * ldc, a1_0, a1_1, a1_2);
+        store_row(cd + static_cast<size_t>(2) * ldc, a2_0, a2_1, a2_2);
+        store_row(cd + static_cast<size_t>(3) * ldc, a3_0, a3_1, a3_2);
+    }
+
+    for (; m < M; ++m) {
+        __m256 a0_0 = b0, a0_1 = b1, a0_2 = b2;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * p0 = a_segs[s] + static_cast<size_t>(m) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const __m256 w0 = _mm256_loadu_ps(bw);
+                const __m256 w1 = _mm256_loadu_ps(bw + 8);
+                const __m256 w2 = _mm256_loadu_ps(bw + 16);
+                bw += 24;
+                const __m256 av = _mm256_broadcast_ss(p0 + k);
+                a0_0 = _mm256_fmadd_ps(av, w0, a0_0);
+                a0_1 = _mm256_fmadd_ps(av, w1, a0_1);
+                a0_2 = _mm256_fmadd_ps(av, w2, a0_2);
+            }
+        }
+        store_row(C + static_cast<size_t>(m) * ldc, a0_0, a0_1, a0_2);
+    }
+}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+template <int NSegs>
+void sgemm_panel24_neon(
+    const float * const * a_segs,
+    int seg_k,
+    int lda,
+    const float * __restrict panel_w,
+    const float * __restrict bias_24,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+
+    const float32x4_t b0 = vld1q_f32(bias_24 + 0);
+    const float32x4_t b1 = vld1q_f32(bias_24 + 4);
+    const float32x4_t b2 = vld1q_f32(bias_24 + 8);
+    const float32x4_t b3 = vld1q_f32(bias_24 + 12);
+    const float32x4_t b4 = vld1q_f32(bias_24 + 16);
+    const float32x4_t b5 = vld1q_f32(bias_24 + 20);
+    const float32x4_t v02    = vdupq_n_f32(0.2f);
+    const float32x4_t vneg04 = vdupq_n_f32(-0.4f);
+
+    auto store_row = [&](float * dst, float32x4_t r0, float32x4_t r1, float32x4_t r2,
+                         float32x4_t r3, float32x4_t r4, float32x4_t r5) {
+        if (apply_emb_act) {
+            r0 = vmaxq_f32(vneg04, vmaxq_f32(r0, vmulq_f32(r0, v02)));
+            r1 = vmaxq_f32(vneg04, vmaxq_f32(r1, vmulq_f32(r1, v02)));
+            r2 = vmaxq_f32(vneg04, vmaxq_f32(r2, vmulq_f32(r2, v02)));
+            r3 = vmaxq_f32(vneg04, vmaxq_f32(r3, vmulq_f32(r3, v02)));
+            r4 = vmaxq_f32(vneg04, vmaxq_f32(r4, vmulq_f32(r4, v02)));
+            r5 = vmaxq_f32(vneg04, vmaxq_f32(r5, vmulq_f32(r5, v02)));
+        }
+        vst1q_f32(dst + 0,  r0);
+        vst1q_f32(dst + 4,  r1);
+        vst1q_f32(dst + 8,  r2);
+        vst1q_f32(dst + 12, r3);
+        vst1q_f32(dst + 16, r4);
+        vst1q_f32(dst + 20, r5);
+    };
+
+    int m = 0;
+    for (; m + 4 <= M; m += 4) {
+        float32x4_t a0_0 = b0, a0_1 = b1, a0_2 = b2, a0_3 = b3, a0_4 = b4, a0_5 = b5;
+        float32x4_t a1_0 = b0, a1_1 = b1, a1_2 = b2, a1_3 = b3, a1_4 = b4, a1_5 = b5;
+        float32x4_t a2_0 = b0, a2_1 = b1, a2_2 = b2, a2_3 = b3, a2_4 = b4, a2_5 = b5;
+        float32x4_t a3_0 = b0, a3_1 = b1, a3_2 = b2, a3_3 = b3, a3_4 = b4, a3_5 = b5;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * base = a_segs[s] + static_cast<size_t>(m) * lda;
+            const float * p0 = base + static_cast<size_t>(0) * lda;
+            const float * p1 = base + static_cast<size_t>(1) * lda;
+            const float * p2 = base + static_cast<size_t>(2) * lda;
+            const float * p3 = base + static_cast<size_t>(3) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const float av4[4] = {p0[k], p1[k], p2[k], p3[k]};
+                const float32x4_t av = vld1q_f32(av4);
+                const float32x4_t w0 = vld1q_f32(bw + 0);
+                const float32x4_t w1 = vld1q_f32(bw + 4);
+                const float32x4_t w2 = vld1q_f32(bw + 8);
+                a0_0 = vfmaq_laneq_f32(a0_0, w0, av, 0); a1_0 = vfmaq_laneq_f32(a1_0, w0, av, 1);
+                a2_0 = vfmaq_laneq_f32(a2_0, w0, av, 2); a3_0 = vfmaq_laneq_f32(a3_0, w0, av, 3);
+                a0_1 = vfmaq_laneq_f32(a0_1, w1, av, 0); a1_1 = vfmaq_laneq_f32(a1_1, w1, av, 1);
+                a2_1 = vfmaq_laneq_f32(a2_1, w1, av, 2); a3_1 = vfmaq_laneq_f32(a3_1, w1, av, 3);
+                a0_2 = vfmaq_laneq_f32(a0_2, w2, av, 0); a1_2 = vfmaq_laneq_f32(a1_2, w2, av, 1);
+                a2_2 = vfmaq_laneq_f32(a2_2, w2, av, 2); a3_2 = vfmaq_laneq_f32(a3_2, w2, av, 3);
+
+                const float32x4_t w3 = vld1q_f32(bw + 12);
+                const float32x4_t w4 = vld1q_f32(bw + 16);
+                const float32x4_t w5 = vld1q_f32(bw + 20);
+                bw += 24;
+                a0_3 = vfmaq_laneq_f32(a0_3, w3, av, 0); a1_3 = vfmaq_laneq_f32(a1_3, w3, av, 1);
+                a2_3 = vfmaq_laneq_f32(a2_3, w3, av, 2); a3_3 = vfmaq_laneq_f32(a3_3, w3, av, 3);
+                a0_4 = vfmaq_laneq_f32(a0_4, w4, av, 0); a1_4 = vfmaq_laneq_f32(a1_4, w4, av, 1);
+                a2_4 = vfmaq_laneq_f32(a2_4, w4, av, 2); a3_4 = vfmaq_laneq_f32(a3_4, w4, av, 3);
+                a0_5 = vfmaq_laneq_f32(a0_5, w5, av, 0); a1_5 = vfmaq_laneq_f32(a1_5, w5, av, 1);
+                a2_5 = vfmaq_laneq_f32(a2_5, w5, av, 2); a3_5 = vfmaq_laneq_f32(a3_5, w5, av, 3);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        store_row(cd + static_cast<size_t>(0) * ldc, a0_0, a0_1, a0_2, a0_3, a0_4, a0_5);
+        store_row(cd + static_cast<size_t>(1) * ldc, a1_0, a1_1, a1_2, a1_3, a1_4, a1_5);
+        store_row(cd + static_cast<size_t>(2) * ldc, a2_0, a2_1, a2_2, a2_3, a2_4, a2_5);
+        store_row(cd + static_cast<size_t>(3) * ldc, a3_0, a3_1, a3_2, a3_3, a3_4, a3_5);
+    }
+
+    for (; m < M; ++m) {
+        float32x4_t a0 = b0, a1 = b1, a2 = b2, a3 = b3, a4 = b4, a5 = b5;
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * p0 = a_segs[s] + static_cast<size_t>(m) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const float32x4_t av = vdupq_n_f32(p0[k]);
+                a0 = vfmaq_f32(a0, vld1q_f32(bw + 0),  av);
+                a1 = vfmaq_f32(a1, vld1q_f32(bw + 4),  av);
+                a2 = vfmaq_f32(a2, vld1q_f32(bw + 8),  av);
+                a3 = vfmaq_f32(a3, vld1q_f32(bw + 12), av);
+                a4 = vfmaq_f32(a4, vld1q_f32(bw + 16), av);
+                a5 = vfmaq_f32(a5, vld1q_f32(bw + 20), av);
+                bw += 24;
+            }
+        }
+        store_row(C + static_cast<size_t>(m) * ldc, a0, a1, a2, a3, a4, a5);
+    }
+}
+#endif
+
+template <int NSegs>
+void sgemm_panel24_scalar(
+    const float * const * a_segs,
+    int seg_k,
+    int lda,
+    const float * __restrict panel_w,
+    const float * __restrict bias_24,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+    for (int m = 0; m < M; ++m) {
+        alignas(64) float acc[24];
+        for (int j = 0; j < 24; ++j) acc[j] = bias_24[j];
+        const float * bw = panel_w;
+        for (int s = 0; s < NSegs; ++s) {
+            const float * p0 = a_segs[s] + static_cast<size_t>(m) * lda;
+            for (int k = 0; k < seg_k; ++k) {
+                const float v = p0[k];
+                for (int j = 0; j < 24; ++j) acc[j] += v * bw[j];
+                bw += 24;
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        if (apply_emb_act) {
+            for (int j = 0; j < 24; ++j) cd[j] = emb_act(acc[j]);
+        } else {
+            for (int j = 0; j < 24; ++j) cd[j] = acc[j];
+        }
+    }
+}
+
+template <int NSegs>
+void sgemm_panel24_dispatch(
+    const float * const * a_segs,
+    int seg_k,
+    int lda,
+    const float * __restrict panel_w,
+    const float * __restrict bias_24,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+    if (wake_has_avx512f_vl_fma()) {
+        sgemm_panel24_avx512<NSegs>(a_segs, seg_k, lda, panel_w, bias_24, C, ldc, M, apply_emb_act);
+        return;
+    }
+    if (wake_has_avx2_fma()) {
+        sgemm_panel24_avx2<NSegs>(a_segs, seg_k, lda, panel_w, bias_24, C, ldc, M, apply_emb_act);
+        return;
+    }
+#elif defined(_MSC_VER) && defined(_M_X64) && defined(__AVX2__)
+    sgemm_panel24_avx2_msvc<NSegs>(a_segs, seg_k, lda, panel_w, bias_24, C, ldc, M, apply_emb_act);
+    return;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    sgemm_panel24_neon<NSegs>(a_segs, seg_k, lda, panel_w, bias_24, C, ldc, M, apply_emb_act);
+    return;
+#endif
+    sgemm_panel24_scalar<NSegs>(a_segs, seg_k, lda, panel_w, bias_24, C, ldc, M, apply_emb_act);
+}
+
+// Zero-im2col + L1-resident panel-24 SIMD Conv2D (NHWC, stride=(1,1), Cout % 24 == 0).
+// Eliminates col_buf write/read traffic completely on Kh=3,Kw=1 layers (10/20 convs) and
+// reduces it 3x to a single row-pad copy on Kh=1,Kw=3 layers (9/20 convs), while keeping each
+// K x 24 weight panel (<= 27.6 KB) pinned in L1D across all output pixels!
+void conv2d_nhwc_panels24(
+    const float * in, int H, int W, int Cin,
+    const float * w_panels, const float * bias,
+    int Cout, int Kh, int Kw,
+    bool pad_same, bool apply_emb_act,
+    float * col_buf,
+    float * out, int & out_H, int & out_W) noexcept {
+
+    const int pad_h = pad_same ? (Kh - 1) / 2 : 0;
+    const int pad_w = pad_same ? (Kw - 1) / 2 : 0;
+    out_H = pad_same ? H : (H - Kh + 1);
+    out_W = pad_same ? W : (W - Kw + 1);
+    const int K = Kh * Kw * Cin;
+    const int M = out_H * out_W;
+    const int n_panels = Cout / 24;
+
+    if (Kh == 3 && Kw == 1 && !pad_same) {
+        // Direct 3-segment zero-copy GEMM from `in`: zero col_buf writes, exact same sum order!
+        const float * segs[3] = {
+            in,
+            in + static_cast<size_t>(W) * Cin,
+            in + static_cast<size_t>(2 * W) * Cin
+        };
+        for (int p = 0; p < n_panels; ++p) {
+            const int n0 = p * 24;
+            const float * panel_w = w_panels + static_cast<size_t>(p) * K * 24;
+            sgemm_panel24_dispatch<3>(segs, Cin, Cin, panel_w, bias + n0, out + n0, Cout, M, apply_emb_act);
+        }
+        return;
+    }
+
+    if (Kh == 1 && Kw == 3 && pad_same) {
+        // Row-pad once into col_buf as [H, W+2, Cin] (3x smaller than im2col, H memcpys instead of H*W!)
+        const int row_elems = W * Cin;
+        const int pad_stride = (W + 2) * Cin;
+        for (int y = 0; y < H; ++y) {
+            float * dst = col_buf + static_cast<size_t>(y) * pad_stride;
+            std::memset(dst, 0, static_cast<size_t>(Cin) * sizeof(float));
+            std::memcpy(dst + Cin, in + static_cast<size_t>(y) * row_elems, static_cast<size_t>(row_elems) * sizeof(float));
+            std::memset(dst + static_cast<size_t>(W + 1) * Cin, 0, static_cast<size_t>(Cin) * sizeof(float));
+        }
+        // Outer loop over panels keeps K x 24 weights (6.9 - 27.6 KB) pinned in L1D across all H rows!
+        for (int p = 0; p < n_panels; ++p) {
+            const int n0 = p * 24;
+            const float * panel_w = w_panels + static_cast<size_t>(p) * K * 24;
+            for (int y = 0; y < H; ++y) {
+                const float * seg0 = col_buf + static_cast<size_t>(y) * pad_stride;
+                sgemm_panel24_dispatch<1>(&seg0, K, Cin, panel_w, bias + n0,
+                                          out + static_cast<size_t>(y * W) * Cout + n0, Cout, W, apply_emb_act);
+            }
+        }
+        return;
+    }
+
+    // Generic fallback (e.g. stem Conv0: 3x3, Cin=1 -> K=9, M=2368)
+    for (int y = 0; y < out_H; ++y) {
+        for (int x = 0; x < out_W; ++x) {
+            float * dst = col_buf + static_cast<size_t>(y * out_W + x) * K;
+            int k_off = 0;
+            for (int ky = 0; ky < Kh; ++ky) {
+                const int iy = y + ky - pad_h;
+                for (int kx = 0; kx < Kw; ++kx) {
+                    const int ix = x + kx - pad_w;
+                    if (iy < 0 || iy >= H || ix < 0 || ix >= W) {
+                        std::memset(dst + k_off, 0, static_cast<size_t>(Cin) * sizeof(float));
+                    } else {
+                        std::memcpy(dst + k_off,
+                                    in + static_cast<size_t>(iy * W + ix) * Cin,
+                                    static_cast<size_t>(Cin) * sizeof(float));
+                    }
+                    k_off += Cin;
+                }
+            }
+        }
+    }
+    const float * seg0 = col_buf;
+    for (int p = 0; p < n_panels; ++p) {
+        const int n0 = p * 24;
+        const float * panel_w = w_panels + static_cast<size_t>(p) * K * 24;
+        sgemm_panel24_dispatch<1>(&seg0, K, K, panel_w, bias + n0, out + n0, Cout, M, apply_emb_act);
     }
 }
 
@@ -346,7 +953,8 @@ struct MlpHead {
 
 struct ConvWeights {
     int cout = 0, kh = 0, kw = 0, cin = 0;
-    std::vector<float> w_packed; // [Kh * Kw * Cin, Cout]
+    std::vector<float> w_packed; // [Kh * Kw * Cin, Cout] (fallback / ABBA kill-switch)
+    std::vector<float> w_panels; // [Cout / 24, Kh * Kw * Cin, 24] L1-resident SIMD panels
     std::vector<float> b;
 };
 
@@ -485,11 +1093,27 @@ bool WakeWordEngine::load(const std::string & gguf_path, std::string * err) {
             return false;
         }
         const int K = c.kh * c.kw * c.cin;
-        c.w_packed.resize(static_cast<size_t>(K) * c.cout);
-        for (int oc = 0; oc < c.cout; ++oc) {
-            const float * src = raw_w.data() + static_cast<size_t>(oc) * K;
-            for (int k = 0; k < K; ++k) {
-                c.w_packed[static_cast<size_t>(k) * c.cout + oc] = src[k];
+        if (wake_simd_enabled() && (c.cout % 24) == 0) {
+            const int n_panels = c.cout / 24;
+            c.w_panels.resize(static_cast<size_t>(n_panels) * K * 24);
+            for (int p = 0; p < n_panels; ++p) {
+                float * dst_panel = c.w_panels.data() + static_cast<size_t>(p) * K * 24;
+                for (int k = 0; k < K; ++k) {
+                    for (int j = 0; j < 24; ++j) {
+                        const int oc = p * 24 + j;
+                        dst_panel[static_cast<size_t>(k) * 24 + j] = raw_w[static_cast<size_t>(oc) * K + k];
+                    }
+                }
+            }
+            c.w_packed.clear();
+        } else {
+            c.w_panels.clear();
+            c.w_packed.resize(static_cast<size_t>(K) * c.cout);
+            for (int oc = 0; oc < c.cout; ++oc) {
+                const float * src = raw_w.data() + static_cast<size_t>(oc) * K;
+                for (int k = 0; k < K; ++k) {
+                    c.w_packed[static_cast<size_t>(k) * c.cout + oc] = src[k];
+                }
             }
         }
     }
@@ -659,7 +1283,11 @@ void WakeWordEngine::compute_embedding(const float * mel_76x32, float * out_96) 
     auto run_conv = [&](int idx, bool pad_same, bool act) {
         const auto & c = impl_->emb_convs[static_cast<size_t>(idx)];
         int oh = 0, ow = 0;
-        conv2d_nhwc_fast(cur, H, W, C, c.w_packed.data(), c.b.data(), c.cout, c.kh, c.kw, pad_same, act, sc.col.data(), nxt, oh, ow);
+        if (!c.w_panels.empty()) {
+            conv2d_nhwc_panels24(cur, H, W, C, c.w_panels.data(), c.b.data(), c.cout, c.kh, c.kw, pad_same, act, sc.col.data(), nxt, oh, ow);
+        } else {
+            conv2d_nhwc_fast(cur, H, W, C, c.w_packed.data(), c.b.data(), c.cout, c.kh, c.kw, pad_same, act, sc.col.data(), nxt, oh, ow);
+        }
         H = oh;
         W = ow;
         C = c.cout;
@@ -783,9 +1411,9 @@ void WakeWordSession::FeaturePipe::reset(const WakeWordEngine & eng) {
 }
 
 void WakeWordSession::FeaturePipe::push(
-    const WakeWordEngine &            eng,
-    std::span<const int16_t>          pcm16,
-    std::vector<std::vector<float>> & out_embs) {
+    const WakeWordEngine &               eng,
+    std::span<const int16_t>             pcm16,
+    std::vector<std::array<float, 96>> & out_embs) {
     if (pcm16.empty()) return;
     const size_t n = std::min(pcm16.size(), kMaxSamples);
     if (n < kMaxSamples) {
@@ -810,9 +1438,9 @@ void WakeWordSession::FeaturePipe::push(
 
         while (new_mels >= kEmbFrames) {
             const size_t mstart = kMaxMels - new_mels;
-            std::vector<float> emb(96);
+            std::array<float, 96> emb{};
             eng.compute_embedding(mels.data() + mstart * 32, emb.data());
-            out_embs.push_back(std::move(emb));
+            out_embs.push_back(emb);
             new_mels = (new_mels >= kEmbStep) ? (new_mels - kEmbStep) : 0;
         }
     }
@@ -911,7 +1539,7 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     };
     std::vector<ChunkBest> best(detectors_.size());
 
-    auto eval_embs = [&](const std::vector<std::vector<float>> & embs, Branch branch) {
+    auto eval_embs = [&](const std::vector<std::array<float, 96>> & embs, Branch branch) {
         const float base_thresh = (branch == Branch::Raw)
             ? cfg_.threshold
             : ((branch == Branch::DpdfNet) ? cfg_.dpdfnet_threshold : cfg_.filtered_threshold);
@@ -954,21 +1582,29 @@ std::vector<WakeWordDetection> WakeWordSession::process(
         }
     };
 
-    std::vector<std::vector<float>> embs_raw;
+    std::vector<std::array<float, 96>> embs_raw;
+    embs_raw.reserve(2);
     pipe_raw_.push(engine_, pcm16, embs_raw);
     eval_embs(embs_raw, Branch::Raw);
 
     if (dpdf_state_ && cfg_.dpdfnet_model) {
         auto clean_f32 = cfg_.dpdfnet_model->stream_push_and_pop_f32(pcm16, *dpdf_state_, cfg_.dpdfnet_blend);
         if (!clean_f32.empty()) {
-            std::vector<int16_t> clean_pcm16(clean_f32.size());
+            std::array<int16_t, 2048> stack_pcm16{};
+            std::vector<int16_t> heap_pcm16;
+            int16_t * dst_pcm = stack_pcm16.data();
+            if (clean_f32.size() > stack_pcm16.size()) {
+                heap_pcm16.resize(clean_f32.size());
+                dst_pcm = heap_pcm16.data();
+            }
             for (size_t i = 0; i < clean_f32.size(); ++i) {
                 const float v = std::clamp(clean_f32[i] * 32767.0f, -32768.0f, 32767.0f);
-                clean_pcm16[i] = static_cast<int16_t>(std::lround(v));
+                dst_pcm[i] = static_cast<int16_t>(std::lround(v));
             }
-            total_dpdf_samples_ += clean_pcm16.size();
-            std::vector<std::vector<float>> embs_dpdf;
-            pipe_dpdf_.push(engine_, clean_pcm16, embs_dpdf);
+            total_dpdf_samples_ += clean_f32.size();
+            std::vector<std::array<float, 96>> embs_dpdf;
+            embs_dpdf.reserve(2);
+            pipe_dpdf_.push(engine_, std::span<const int16_t>(dst_pcm, clean_f32.size()), embs_dpdf);
             eval_embs(embs_dpdf, Branch::DpdfNet);
         }
     }
@@ -976,7 +1612,8 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     if (cfg_.enable_room_filter && (!dpdf_state_ || cfg_.keep_room_filter_with_dpdfnet)) {
         auto flt_pcm = room_filter_.process(pcm16);
         if (!flt_pcm.empty()) {
-            std::vector<std::vector<float>> embs_flt;
+            std::vector<std::array<float, 96>> embs_flt;
+            embs_flt.reserve(2);
             pipe_flt_.push(engine_, flt_pcm, embs_flt);
             eval_embs(embs_flt, Branch::RoomFlt);
         }

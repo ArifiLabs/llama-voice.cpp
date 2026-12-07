@@ -3,6 +3,7 @@
 #include "llama_voice/dpdfnet.hpp"
 #include "llama_voice/stft_blend.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -140,7 +141,7 @@ private:
         FeaturePipe();
         void reset(const WakeWordEngine & eng);
         // Push PCM16 samples; emits zero or more 96-dim embeddings into `out_embs`.
-        void push(const WakeWordEngine & eng, std::span<const int16_t> pcm16, std::vector<std::vector<float>> & out_embs);
+        void push(const WakeWordEngine & eng, std::span<const int16_t> pcm16, std::vector<std::array<float, 96>> & out_embs);
     };
 
     struct DetectorState {

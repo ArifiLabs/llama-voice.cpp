@@ -3874,6 +3874,18 @@ std::vector<float> DpdfNetModel::stream_push_and_pop_f32(
         out[k] = std::clamp(b * st.stream_out_model[i + shift] + one_m_b * st.stream_raw_in[i], -1.0f, 1.0f);
     }
     st.stream_popped_samples = ready_total;
+
+    // Compact already-popped samples so 24/7 continuous streams (e.g., always-on wake denoise)
+    // stay strictly bounded at <= ~136 KB instead of growing indefinitely!
+    constexpr size_t kCompactThresh = 16384;
+    if (st.stream_popped_samples >= kCompactThresh) {
+        const size_t drop = st.stream_popped_samples;
+        st.stream_raw_in.erase(st.stream_raw_in.begin(),
+                               st.stream_raw_in.begin() + static_cast<std::ptrdiff_t>(drop));
+        st.stream_out_model.erase(st.stream_out_model.begin(),
+                                  st.stream_out_model.begin() + static_cast<std::ptrdiff_t>(drop));
+        st.stream_popped_samples = 0;
+    }
     return out;
 }
 

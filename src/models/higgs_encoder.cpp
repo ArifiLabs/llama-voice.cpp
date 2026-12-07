@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -26,6 +27,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 
 namespace llama_voice {
 
@@ -175,6 +182,370 @@ ggml_tensor * conv1d_lc_to_cl(
         y_cl = ggml_add(ctx, y_cl, ggml_reshape_2d(ctx, b, OC, 1));
     }
     return y_cl;
+}
+
+// 1D Convolution on x [L, IC] with w [K, IC, OC], optional bias [OC], returning [L_out, OC] directly (zero post-GEMM transpose!)
+ggml_tensor * conv1d_lc_to_lc(
+    ggml_context * ctx,
+    ggml_tensor *  x_lc,
+    ggml_tensor *  w,
+    ggml_tensor *  b,
+    int            stride,
+    int            pad,
+    int            dilation) {
+    const int64_t L  = x_lc->ne[0];
+    const int64_t K  = w->ne[0];
+    const int64_t IC = w->ne[1];
+    const int64_t OC = w->ne[2];
+    const ggml_type im_type = (w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    ggml_tensor * x_3d   = ggml_reshape_3d(ctx, x_lc, L, IC, 1);
+    ggml_tensor * im2col = ggml_im2col(ctx, w, x_3d, stride, 0, pad, 0, dilation, 0, false, im_type); // [K*IC, L_out, 1]
+    const int64_t L_out  = im2col->ne[1];
+    ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w, K * IC, OC);
+    ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L_out);
+    ggml_tensor * y_lc   = ggml_mul_mat(ctx, im_2d, w_2d); // [L_out, OC] directly!
+    if (b) {
+        y_lc = ggml_add(ctx, y_lc, ggml_reshape_2d(ctx, b, 1, OC));
+    }
+    return y_lc;
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+bool enc_has_avx512f_fma() noexcept {
+    static const bool ok = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("fma");
+    return ok;
+}
+
+bool enc_has_avx2_fma() noexcept {
+    static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return ok;
+}
+
+// Compute Y[M, N] = X[M, K] @ W[N, K]^T + bias[N] (bias optional, K multiple of 16)
+// Loops N outer (4 rows at a time, kept in L1D!) so large W matrices (e.g. 4 MiB fc_w) are read ONCE!
+__attribute__((target("avx512f,fma")))
+void gemm_nt_avx512(
+    const float * __restrict X,
+    const float * __restrict W,
+    const float * __restrict bias,
+    float * __restrict Y,
+    int M, int N, int K) noexcept {
+
+    int n = 0;
+    for (; n + 4 <= N; n += 4) {
+        const float * w0 = W + static_cast<size_t>(n + 0) * K;
+        const float * w1 = W + static_cast<size_t>(n + 1) * K;
+        const float * w2 = W + static_cast<size_t>(n + 2) * K;
+        const float * w3 = W + static_cast<size_t>(n + 3) * K;
+        const float b0 = bias ? bias[n + 0] : 0.0f;
+        const float b1 = bias ? bias[n + 1] : 0.0f;
+        const float b2 = bias ? bias[n + 2] : 0.0f;
+        const float b3 = bias ? bias[n + 3] : 0.0f;
+
+        int m = 0;
+        for (; m + 4 <= M; m += 4) {
+            const float * x0 = X + static_cast<size_t>(m + 0) * K;
+            const float * x1 = X + static_cast<size_t>(m + 1) * K;
+            const float * x2 = X + static_cast<size_t>(m + 2) * K;
+            const float * x3 = X + static_cast<size_t>(m + 3) * K;
+            __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(), c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
+            __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(), c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
+            __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(), c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
+            __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(), c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
+            int k = 0;
+            for (; k + 16 <= K; k += 16) {
+                const __m512 vw0 = _mm512_loadu_ps(w0 + k);
+                const __m512 vw1 = _mm512_loadu_ps(w1 + k);
+                const __m512 vw2 = _mm512_loadu_ps(w2 + k);
+                const __m512 vw3 = _mm512_loadu_ps(w3 + k);
+                const __m512 vx0 = _mm512_loadu_ps(x0 + k);
+                c00 = _mm512_fmadd_ps(vx0, vw0, c00); c01 = _mm512_fmadd_ps(vx0, vw1, c01);
+                c02 = _mm512_fmadd_ps(vx0, vw2, c02); c03 = _mm512_fmadd_ps(vx0, vw3, c03);
+                const __m512 vx1 = _mm512_loadu_ps(x1 + k);
+                c10 = _mm512_fmadd_ps(vx1, vw0, c10); c11 = _mm512_fmadd_ps(vx1, vw1, c11);
+                c12 = _mm512_fmadd_ps(vx1, vw2, c12); c13 = _mm512_fmadd_ps(vx1, vw3, c13);
+                const __m512 vx2 = _mm512_loadu_ps(x2 + k);
+                c20 = _mm512_fmadd_ps(vx2, vw0, c20); c21 = _mm512_fmadd_ps(vx2, vw1, c21);
+                c22 = _mm512_fmadd_ps(vx2, vw2, c22); c23 = _mm512_fmadd_ps(vx2, vw3, c23);
+                const __m512 vx3 = _mm512_loadu_ps(x3 + k);
+                c30 = _mm512_fmadd_ps(vx3, vw0, c30); c31 = _mm512_fmadd_ps(vx3, vw1, c31);
+                c32 = _mm512_fmadd_ps(vx3, vw2, c32); c33 = _mm512_fmadd_ps(vx3, vw3, c33);
+            }
+            float s00 = _mm512_reduce_add_ps(c00) + b0, s01 = _mm512_reduce_add_ps(c01) + b1, s02 = _mm512_reduce_add_ps(c02) + b2, s03 = _mm512_reduce_add_ps(c03) + b3;
+            float s10 = _mm512_reduce_add_ps(c10) + b0, s11 = _mm512_reduce_add_ps(c11) + b1, s12 = _mm512_reduce_add_ps(c12) + b2, s13 = _mm512_reduce_add_ps(c13) + b3;
+            float s20 = _mm512_reduce_add_ps(c20) + b0, s21 = _mm512_reduce_add_ps(c21) + b1, s22 = _mm512_reduce_add_ps(c22) + b2, s23 = _mm512_reduce_add_ps(c23) + b3;
+            float s30 = _mm512_reduce_add_ps(c30) + b0, s31 = _mm512_reduce_add_ps(c31) + b1, s32 = _mm512_reduce_add_ps(c32) + b2, s33 = _mm512_reduce_add_ps(c33) + b3;
+            for (; k < K; ++k) {
+                s00 += x0[k]*w0[k]; s01 += x0[k]*w1[k]; s02 += x0[k]*w2[k]; s03 += x0[k]*w3[k];
+                s10 += x1[k]*w0[k]; s11 += x1[k]*w1[k]; s12 += x1[k]*w2[k]; s13 += x1[k]*w3[k];
+                s20 += x2[k]*w0[k]; s21 += x2[k]*w1[k]; s22 += x2[k]*w2[k]; s23 += x2[k]*w3[k];
+                s30 += x3[k]*w0[k]; s31 += x3[k]*w1[k]; s32 += x3[k]*w2[k]; s33 += x3[k]*w3[k];
+            }
+            float * y0 = Y + static_cast<size_t>(m + 0) * N + n;
+            float * y1 = Y + static_cast<size_t>(m + 1) * N + n;
+            float * y2 = Y + static_cast<size_t>(m + 2) * N + n;
+            float * y3 = Y + static_cast<size_t>(m + 3) * N + n;
+            y0[0] = s00; y0[1] = s01; y0[2] = s02; y0[3] = s03;
+            y1[0] = s10; y1[1] = s11; y1[2] = s12; y1[3] = s13;
+            y2[0] = s20; y2[1] = s21; y2[2] = s22; y2[3] = s23;
+            y3[0] = s30; y3[1] = s31; y3[2] = s32; y3[3] = s33;
+        }
+        for (; m < M; ++m) {
+            const float * x0 = X + static_cast<size_t>(m) * K;
+            __m512 c0 = _mm512_setzero_ps(), c1 = _mm512_setzero_ps(), c2 = _mm512_setzero_ps(), c3 = _mm512_setzero_ps();
+            int k = 0;
+            for (; k + 16 <= K; k += 16) {
+                const __m512 vx = _mm512_loadu_ps(x0 + k);
+                c0 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(w0 + k), c0);
+                c1 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(w1 + k), c1);
+                c2 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(w2 + k), c2);
+                c3 = _mm512_fmadd_ps(vx, _mm512_loadu_ps(w3 + k), c3);
+            }
+            float s0 = _mm512_reduce_add_ps(c0) + b0, s1 = _mm512_reduce_add_ps(c1) + b1;
+            float s2 = _mm512_reduce_add_ps(c2) + b2, s3 = _mm512_reduce_add_ps(c3) + b3;
+            for (; k < K; ++k) { s0 += x0[k]*w0[k]; s1 += x0[k]*w1[k]; s2 += x0[k]*w2[k]; s3 += x0[k]*w3[k]; }
+            float * y0 = Y + static_cast<size_t>(m) * N + n;
+            y0[0] = s0; y0[1] = s1; y0[2] = s2; y0[3] = s3;
+        }
+    }
+    for (; n < N; ++n) {
+        const float * w0 = W + static_cast<size_t>(n) * K;
+        const float b0 = bias ? bias[n] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const float * x0 = X + static_cast<size_t>(m) * K;
+            __m512 c0 = _mm512_setzero_ps();
+            int k = 0;
+            for (; k + 16 <= K; k += 16) c0 = _mm512_fmadd_ps(_mm512_loadu_ps(x0 + k), _mm512_loadu_ps(w0 + k), c0);
+            float s0 = _mm512_reduce_add_ps(c0) + b0;
+            for (; k < K; ++k) s0 += x0[k] * w0[k];
+            Y[static_cast<size_t>(m) * N + n] = s0;
+        }
+    }
+}
+
+__attribute__((target("avx2,fma")))
+inline float enc_hsum256(__m256 v) noexcept {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s  = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(s);
+    s = _mm_add_ps(s, sh);
+    sh = _mm_movehl_ps(sh, s);
+    return _mm_cvtss_f32(_mm_add_ss(s, sh));
+}
+
+__attribute__((target("avx2,fma")))
+void gemm_nt_avx2(
+    const float * __restrict X,
+    const float * __restrict W,
+    const float * __restrict bias,
+    float * __restrict Y,
+    int M, int N, int K) noexcept {
+
+    int n = 0;
+    for (; n + 4 <= N; n += 4) {
+        const float * w0 = W + static_cast<size_t>(n + 0) * K;
+        const float * w1 = W + static_cast<size_t>(n + 1) * K;
+        const float * w2 = W + static_cast<size_t>(n + 2) * K;
+        const float * w3 = W + static_cast<size_t>(n + 3) * K;
+        const float b0 = bias ? bias[n + 0] : 0.0f;
+        const float b1 = bias ? bias[n + 1] : 0.0f;
+        const float b2 = bias ? bias[n + 2] : 0.0f;
+        const float b3 = bias ? bias[n + 3] : 0.0f;
+
+        int m = 0;
+        for (; m + 2 <= M; m += 2) {
+            const float * x0 = X + static_cast<size_t>(m + 0) * K;
+            const float * x1 = X + static_cast<size_t>(m + 1) * K;
+            __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps(), c03 = _mm256_setzero_ps();
+            __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps(), c13 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vw0 = _mm256_loadu_ps(w0 + k);
+                const __m256 vw1 = _mm256_loadu_ps(w1 + k);
+                const __m256 vw2 = _mm256_loadu_ps(w2 + k);
+                const __m256 vw3 = _mm256_loadu_ps(w3 + k);
+                const __m256 vx0 = _mm256_loadu_ps(x0 + k);
+                c00 = _mm256_fmadd_ps(vx0, vw0, c00); c01 = _mm256_fmadd_ps(vx0, vw1, c01);
+                c02 = _mm256_fmadd_ps(vx0, vw2, c02); c03 = _mm256_fmadd_ps(vx0, vw3, c03);
+                const __m256 vx1 = _mm256_loadu_ps(x1 + k);
+                c10 = _mm256_fmadd_ps(vx1, vw0, c10); c11 = _mm256_fmadd_ps(vx1, vw1, c11);
+                c12 = _mm256_fmadd_ps(vx1, vw2, c12); c13 = _mm256_fmadd_ps(vx1, vw3, c13);
+            }
+            float s00 = enc_hsum256(c00) + b0, s01 = enc_hsum256(c01) + b1, s02 = enc_hsum256(c02) + b2, s03 = enc_hsum256(c03) + b3;
+            float s10 = enc_hsum256(c10) + b0, s11 = enc_hsum256(c11) + b1, s12 = enc_hsum256(c12) + b2, s13 = enc_hsum256(c13) + b3;
+            for (; k < K; ++k) {
+                s00 += x0[k]*w0[k]; s01 += x0[k]*w1[k]; s02 += x0[k]*w2[k]; s03 += x0[k]*w3[k];
+                s10 += x1[k]*w0[k]; s11 += x1[k]*w1[k]; s12 += x1[k]*w2[k]; s13 += x1[k]*w3[k];
+            }
+            float * y0 = Y + static_cast<size_t>(m + 0) * N + n;
+            float * y1 = Y + static_cast<size_t>(m + 1) * N + n;
+            y0[0] = s00; y0[1] = s01; y0[2] = s02; y0[3] = s03;
+            y1[0] = s10; y1[1] = s11; y1[2] = s12; y1[3] = s13;
+        }
+        for (; m < M; ++m) {
+            const float * x0 = X + static_cast<size_t>(m) * K;
+            __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) {
+                const __m256 vx = _mm256_loadu_ps(x0 + k);
+                c0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w0 + k), c0);
+                c1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w1 + k), c1);
+                c2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w2 + k), c2);
+                c3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w3 + k), c3);
+            }
+            float s0 = enc_hsum256(c0) + b0, s1 = enc_hsum256(c1) + b1, s2 = enc_hsum256(c2) + b2, s3 = enc_hsum256(c3) + b3;
+            for (; k < K; ++k) { s0 += x0[k]*w0[k]; s1 += x0[k]*w1[k]; s2 += x0[k]*w2[k]; s3 += x0[k]*w3[k]; }
+            float * y0 = Y + static_cast<size_t>(m) * N + n;
+            y0[0] = s0; y0[1] = s1; y0[2] = s2; y0[3] = s3;
+        }
+    }
+    for (; n < N; ++n) {
+        const float * w0 = W + static_cast<size_t>(n) * K;
+        const float b0 = bias ? bias[n] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const float * x0 = X + static_cast<size_t>(m) * K;
+            __m256 c0 = _mm256_setzero_ps();
+            int k = 0;
+            for (; k + 8 <= K; k += 8) c0 = _mm256_fmadd_ps(_mm256_loadu_ps(x0 + k), _mm256_loadu_ps(w0 + k), c0);
+            float s0 = enc_hsum256(c0) + b0;
+            for (; k < K; ++k) s0 += x0[k] * w0[k];
+            Y[static_cast<size_t>(m) * N + n] = s0;
+        }
+    }
+}
+#elif defined(__aarch64__) || defined(_M_ARM64)
+void gemm_nt_neon(
+    const float * __restrict X,
+    const float * __restrict W,
+    const float * __restrict bias,
+    float * __restrict Y,
+    int M, int N, int K) noexcept {
+
+    int n = 0;
+    for (; n + 4 <= N; n += 4) {
+        const float * w0 = W + static_cast<size_t>(n + 0) * K;
+        const float * w1 = W + static_cast<size_t>(n + 1) * K;
+        const float * w2 = W + static_cast<size_t>(n + 2) * K;
+        const float * w3 = W + static_cast<size_t>(n + 3) * K;
+        const float b0 = bias ? bias[n + 0] : 0.0f;
+        const float b1 = bias ? bias[n + 1] : 0.0f;
+        const float b2 = bias ? bias[n + 2] : 0.0f;
+        const float b3 = bias ? bias[n + 3] : 0.0f;
+
+        int m = 0;
+        for (; m + 4 <= M; m += 4) {
+            const float * x0 = X + static_cast<size_t>(m + 0) * K;
+            const float * x1 = X + static_cast<size_t>(m + 1) * K;
+            const float * x2 = X + static_cast<size_t>(m + 2) * K;
+            const float * x3 = X + static_cast<size_t>(m + 3) * K;
+            float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
+            float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
+            float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
+            float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vw0 = vld1q_f32(w0 + k);
+                const float32x4_t vw1 = vld1q_f32(w1 + k);
+                const float32x4_t vw2 = vld1q_f32(w2 + k);
+                const float32x4_t vw3 = vld1q_f32(w3 + k);
+                const float32x4_t vx0 = vld1q_f32(x0 + k);
+                c00 = vfmaq_f32(c00, vx0, vw0); c01 = vfmaq_f32(c01, vx0, vw1);
+                c02 = vfmaq_f32(c02, vx0, vw2); c03 = vfmaq_f32(c03, vx0, vw3);
+                const float32x4_t vx1 = vld1q_f32(x1 + k);
+                c10 = vfmaq_f32(c10, vx1, vw0); c11 = vfmaq_f32(c11, vx1, vw1);
+                c12 = vfmaq_f32(c12, vx1, vw2); c13 = vfmaq_f32(c13, vx1, vw3);
+                const float32x4_t vx2 = vld1q_f32(x2 + k);
+                c20 = vfmaq_f32(c20, vx2, vw0); c21 = vfmaq_f32(c21, vx2, vw1);
+                c22 = vfmaq_f32(c22, vx2, vw2); c23 = vfmaq_f32(c23, vx2, vw3);
+                const float32x4_t vx3 = vld1q_f32(x3 + k);
+                c30 = vfmaq_f32(c30, vx3, vw0); c31 = vfmaq_f32(c31, vx3, vw1);
+                c32 = vfmaq_f32(c32, vx3, vw2); c33 = vfmaq_f32(c33, vx3, vw3);
+            }
+            float s00 = vaddvq_f32(c00) + b0, s01 = vaddvq_f32(c01) + b1, s02 = vaddvq_f32(c02) + b2, s03 = vaddvq_f32(c03) + b3;
+            float s10 = vaddvq_f32(c10) + b0, s11 = vaddvq_f32(c11) + b1, s12 = vaddvq_f32(c12) + b2, s13 = vaddvq_f32(c13) + b3;
+            float s20 = vaddvq_f32(c20) + b0, s21 = vaddvq_f32(c21) + b1, s22 = vaddvq_f32(c22) + b2, s23 = vaddvq_f32(c23) + b3;
+            float s30 = vaddvq_f32(c30) + b0, s31 = vaddvq_f32(c31) + b1, s32 = vaddvq_f32(c32) + b2, s33 = vaddvq_f32(c33) + b3;
+            for (; k < K; ++k) {
+                s00 += x0[k]*w0[k]; s01 += x0[k]*w1[k]; s02 += x0[k]*w2[k]; s03 += x0[k]*w3[k];
+                s10 += x1[k]*w0[k]; s11 += x1[k]*w1[k]; s12 += x1[k]*w2[k]; s13 += x1[k]*w3[k];
+                s20 += x2[k]*w0[k]; s21 += x2[k]*w1[k]; s22 += x2[k]*w2[k]; s23 += x2[k]*w3[k];
+                s30 += x3[k]*w0[k]; s31 += x3[k]*w1[k]; s32 += x3[k]*w2[k]; s33 += x3[k]*w3[k];
+            }
+            float * y0 = Y + static_cast<size_t>(m + 0) * N + n;
+            float * y1 = Y + static_cast<size_t>(m + 1) * N + n;
+            float * y2 = Y + static_cast<size_t>(m + 2) * N + n;
+            float * y3 = Y + static_cast<size_t>(m + 3) * N + n;
+            y0[0] = s00; y0[1] = s01; y0[2] = s02; y0[3] = s03;
+            y1[0] = s10; y1[1] = s11; y1[2] = s12; y1[3] = s13;
+            y2[0] = s20; y2[1] = s21; y2[2] = s22; y2[3] = s23;
+            y3[0] = s30; y3[1] = s31; y3[2] = s32; y3[3] = s33;
+        }
+        for (; m < M; ++m) {
+            const float * x0 = X + static_cast<size_t>(m) * K;
+            float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f), c3 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                const float32x4_t vx = vld1q_f32(x0 + k);
+                c0 = vfmaq_f32(c0, vx, vld1q_f32(w0 + k));
+                c1 = vfmaq_f32(c1, vx, vld1q_f32(w1 + k));
+                c2 = vfmaq_f32(c2, vx, vld1q_f32(w2 + k));
+                c3 = vfmaq_f32(c3, vx, vld1q_f32(w3 + k));
+            }
+            float s0 = vaddvq_f32(c0) + b0, s1 = vaddvq_f32(c1) + b1;
+            float s2 = vaddvq_f32(c2) + b2, s3 = vaddvq_f32(c3) + b3;
+            for (; k < K; ++k) { s0 += x0[k]*w0[k]; s1 += x0[k]*w1[k]; s2 += x0[k]*w2[k]; s3 += x0[k]*w3[k]; }
+            float * y0 = Y + static_cast<size_t>(m) * N + n;
+            y0[0] = s0; y0[1] = s1; y0[2] = s2; y0[3] = s3;
+        }
+    }
+    for (; n < N; ++n) {
+        const float * w0 = W + static_cast<size_t>(n) * K;
+        const float b0 = bias ? bias[n] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const float * x0 = X + static_cast<size_t>(m) * K;
+            float32x4_t c0 = vdupq_n_f32(0.0f);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) c0 = vfmaq_f32(c0, vld1q_f32(x0 + k), vld1q_f32(w0 + k));
+            float s0 = vaddvq_f32(c0) + b0;
+            for (; k < K; ++k) s0 += x0[k] * w0[k];
+            Y[static_cast<size_t>(m) * N + n] = s0;
+        }
+    }
+}
+#endif
+
+void gemm_nt_f32(
+    const float * __restrict X,
+    const float * __restrict W,
+    const float * __restrict bias,
+    float * __restrict Y,
+    int M, int N, int K) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+    if (enc_has_avx512f_fma()) {
+        gemm_nt_avx512(X, W, bias, Y, M, N, K);
+        return;
+    }
+    if (enc_has_avx2_fma()) {
+        gemm_nt_avx2(X, W, bias, Y, M, N, K);
+        return;
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    gemm_nt_neon(X, W, bias, Y, M, N, K);
+    return;
+#endif
+    // Cache-tiled portable scalar fallback (N outer so W is read once!)
+    for (int n = 0; n < N; ++n) {
+        const float * wrow = W + static_cast<size_t>(n) * K;
+        const float bv = bias ? bias[n] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const float * xrow = X + static_cast<size_t>(m) * K;
+            float acc = bv;
+            for (int k = 0; k < K; ++k) acc += wrow[k] * xrow[k];
+            Y[static_cast<size_t>(m) * N + n] = acc;
+        }
+    }
 }
 
 // LayerNorm along ne[0] = D for [D, T] tensor
@@ -449,9 +820,23 @@ struct HiggsCodecEncoder::Impl {
         ggml_tensor * t_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, L0, 1);
         ggml_set_input(t_in);
 
+        // ABBA-proven zero-transpose F16/F32 LC-GEMM on high-L blocks (kill-switch: GGML_ARIFI_HIGGS_ENC_LC_GEMM=0)
+        const char * env_lc = std::getenv("GGML_ARIFI_HIGGS_ENC_LC_GEMM");
+        const bool use_lc_gemm = !(env_lc && std::strcmp(env_lc, "0") == 0);
+        int64_t lc_max_c = 256;
+        if (const char * env_maxc = std::getenv("GGML_ARIFI_HIGGS_ENC_LC_MAX_C")) {
+            const int v = std::atoi(env_maxc);
+            if (v > 0) lc_max_c = v;
+        }
+
         // 1. conv1(1 -> 64, K=7, p=3) -> [L0, 64]
-        ggml_tensor * x = conv1d_lc_to_cl(ctx, t_in, ac_conv1_w, ac_conv1_b, 1, 3, 1); // [64, L0]
-        x = ggml_cont(ctx, ggml_transpose(ctx, x));                                    // [L0, 64]
+        ggml_tensor * x = nullptr;
+        if (use_lc_gemm && (ac_conv1_w->type == GGML_TYPE_F32 || ac_conv1_w->type == GGML_TYPE_F16)) {
+            x = conv1d_lc_to_lc(ctx, t_in, ac_conv1_w, ac_conv1_b, 1, 3, 1);           // [L0, 64] directly!
+        } else {
+            x = conv1d_lc_to_cl(ctx, t_in, ac_conv1_w, ac_conv1_b, 1, 3, 1);           // [64, L0]
+            x = ggml_cont(ctx, ggml_transpose(ctx, x));                                // [L0, 64]
+        }
 
         // 2. 5 Downsampling Blocks [8, 5, 4, 2, 3]
         constexpr int kDilations[3] = {1, 3, 9};
@@ -459,6 +844,9 @@ struct HiggsCodecEncoder::Impl {
             const auto & blk    = ac_blocks[b];
             const int    stride = static_cast<int>(cfg.downsampling_ratios[b]);
             const int    pad    = (stride + 1) / 2;
+            const int64_t C_in  = x->ne[1];
+            const int64_t L_cur = x->ne[0];
+            const bool block_lc = use_lc_gemm && (C_in <= lc_max_c);
 
             for (size_t r = 0; r < 3; ++r) {
                 const auto & ru = blk.res[r];
@@ -466,17 +854,38 @@ struct HiggsCodecEncoder::Impl {
                 const int rpad  = 3 * d;
 
                 ggml_tensor * h = apply_snake_lc(ctx, x, ru.snake1);                         // [L, C]
-                h = conv1d_lc_to_cl(ctx, h, ru.conv1_w, ru.conv1_b, 1, rpad, d);             // [C, L]
-                h = ggml_cont(ctx, ggml_transpose(ctx, h));                                  // [L, C]
-                h = apply_snake_lc(ctx, h, ru.snake2);                                       // [L, C]
-                h = ggml_mul_mat(ctx, ru.conv2_w, ggml_cont(ctx, ggml_transpose(ctx, h)));   // [C, L]
-                h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, ru.conv2_b->ne[0], 1));// [C, L]
-                x = ggml_add(ctx, x, ggml_cont(ctx, ggml_transpose(ctx, h)));                // [L, C]
+                if (block_lc && (ru.conv1_w->type == GGML_TYPE_F32 || ru.conv1_w->type == GGML_TYPE_F16)) {
+                    h = conv1d_lc_to_lc(ctx, h, ru.conv1_w, ru.conv1_b, 1, rpad, d);         // [L, C] directly!
+                    h = apply_snake_lc(ctx, h, ru.snake2);                                   // [L, C]
+                    if (ru.conv2_w->type == GGML_TYPE_F16) {
+                        ggml_tensor * ht_dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, C_in, L_cur);
+                        ggml_tensor * ht = ggml_cpy(ctx, ggml_transpose(ctx, h), ht_dst);    // [C, L] F16
+                        h = ggml_mul_mat(ctx, ht, ru.conv2_w);                               // [L, C] directly!
+                    } else {
+                        ggml_tensor * ht = ggml_cont(ctx, ggml_transpose(ctx, h));           // [C, L] F32
+                        h = ggml_mul_mat(ctx, ht, ru.conv2_w);                               // [L, C] directly!
+                    }
+                    h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, 1, C_in));         // [L, C]
+                    x = ggml_add(ctx, x, h);                                                 // [L, C]
+                } else {
+                    h = conv1d_lc_to_cl(ctx, h, ru.conv1_w, ru.conv1_b, 1, rpad, d);         // [C, L]
+                    h = ggml_cont(ctx, ggml_transpose(ctx, h));                              // [L, C]
+                    h = apply_snake_lc(ctx, h, ru.snake2);                                   // [L, C]
+                    h = ggml_mul_mat(ctx, ru.conv2_w, ggml_cont(ctx, ggml_transpose(ctx, h))); // [C, L]
+                    h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, ru.conv2_b->ne[0], 1)); // [C, L]
+                    x = ggml_add(ctx, x, ggml_cont(ctx, ggml_transpose(ctx, h)));            // [L, C]
+                }
             }
 
             x = apply_snake_lc(ctx, x, blk.snake1);                                          // [L, C]
-            x = conv1d_lc_to_cl(ctx, x, blk.conv1_w, blk.conv1_b, stride, pad, 1);           // [2C, L/s]
-            x = ggml_cont(ctx, ggml_transpose(ctx, x));                                      // [L/s, 2C]
+            const int64_t C_out = blk.conv1_b->ne[0];
+            if (use_lc_gemm && (C_out <= lc_max_c) &&
+                (blk.conv1_w->type == GGML_TYPE_F32 || blk.conv1_w->type == GGML_TYPE_F16)) {
+                x = conv1d_lc_to_lc(ctx, x, blk.conv1_w, blk.conv1_b, stride, pad, 1);       // [L/s, 2C] directly!
+            } else {
+                x = conv1d_lc_to_cl(ctx, x, blk.conv1_w, blk.conv1_b, stride, pad, 1);       // [2C, L/s]
+                x = ggml_cont(ctx, ggml_transpose(ctx, x));                                  // [L/s, 2C]
+            }
         }
 
         // 3. Final Snake + conv2(2048 -> 256, K=3, p=1) -> [256, F]
@@ -515,6 +924,62 @@ struct HiggsCodecEncoder::Impl {
         const int K     = static_cast<int>(cfg.codebook_size); // 1024
         const int n_cb  = static_cast<int>(cfg.n_codebooks);   // 8
 
+        const char * env_rvq = std::getenv("GGML_ARIFI_HIGGS_ENC_FAST_RVQ");
+        const bool fast_rvq = !(env_rvq && std::strcmp(env_rvq, "0") == 0);
+
+        if (fast_rvq) {
+            // Batched cache-tiled SIMD RVQ: every weight matrix is streamed ONCE across all F frames!
+            std::vector<float> cat_all(static_cast<size_t>(F) * H);
+            for (int f = 0; f < F; ++f) {
+                float * dst = cat_all.data() + static_cast<size_t>(f) * H;
+                std::memcpy(dst,        e_ac.data()  + static_cast<size_t>(f) * ac_d,  static_cast<size_t>(ac_d)  * sizeof(float));
+                std::memcpy(dst + ac_d, e_sem.data() + static_cast<size_t>(f) * sem_d, static_cast<size_t>(sem_d) * sizeof(float));
+            }
+            std::vector<float> residual(static_cast<size_t>(F) * H);
+            gemm_nt_f32(cat_all.data(), fc_w.data(), fc_b.data(), residual.data(), F, H, H);
+
+            std::vector<int32_t> codes(static_cast<size_t>(n_cb) * F, 0);
+            std::vector<float> z_all(static_cast<size_t>(F) * D);
+            std::vector<float> dots_all(static_cast<size_t>(F) * K);
+            std::vector<float> ek_all(static_cast<size_t>(F) * D);
+            std::vector<float> sub_all(static_cast<size_t>(F) * H);
+
+            for (int q = 0; q < n_cb; ++q) {
+                const auto & st = rvq[static_cast<size_t>(q)];
+                gemm_nt_f32(residual.data(), st.proj_in_w.data(), st.proj_in_b.data(), z_all.data(), F, D, H);
+                gemm_nt_f32(z_all.data(), st.embed.data(), nullptr, dots_all.data(), F, K, D);
+
+                for (int f = 0; f < F; ++f) {
+                    const float * drow = dots_all.data() + static_cast<size_t>(f) * K;
+                    int   best_k = 0;
+                    float best_s = -std::numeric_limits<float>::infinity();
+                    for (int k = 0; k < K; ++k) {
+                        const float score = 2.0f * drow[k] - st.embed_norm2[static_cast<size_t>(k)];
+                        if (score > best_s) {
+                            best_s = score;
+                            best_k = k;
+                        }
+                    }
+                    codes[static_cast<size_t>(q) * F + f] = best_k;
+                    if (q + 1 < n_cb) {
+                        std::memcpy(ek_all.data() + static_cast<size_t>(f) * D,
+                                    st.embed.data() + static_cast<size_t>(best_k) * D,
+                                    static_cast<size_t>(D) * sizeof(float));
+                    }
+                }
+
+                if (q + 1 < n_cb) {
+                    gemm_nt_f32(ek_all.data(), st.proj_out_w.data(), st.proj_out_b.data(), sub_all.data(), F, H, D);
+                    const size_t total_elems = static_cast<size_t>(F) * H;
+                    for (size_t i = 0; i < total_elems; ++i) {
+                        residual[i] -= sub_all[i];
+                    }
+                }
+            }
+            return codes;
+        }
+
+        // Reference scalar path (GGML_ARIFI_HIGGS_ENC_FAST_RVQ=0)
         // Concatenate [e_acoustic, e_semantic] per frame and apply fc -> residual [F, 1024]
         std::vector<float> residual(static_cast<size_t>(F) * H);
         std::vector<float> cat(static_cast<size_t>(H));
