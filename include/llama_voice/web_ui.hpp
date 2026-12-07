@@ -399,6 +399,8 @@ audio{width:100%;margin-top:10px}
             <button class="sec fit" id="btnCtxRefresh">Refresh</button>
           </div>
           <div id="ctxOut" class="mono-out" style="min-height:90px">Polling /v1/voice/context...</div>
+          <label style="margin-top:12px">Recent Wake &amp; Stage-2 Decisions (<code>/v1/wake/events</code>)</label>
+          <div id="wakeEvOut" class="mono-out" style="min-height:110px;max-height:220px;overflow:auto">Loading recent wake events...</div>
         </div>
       </div>
     </div>
@@ -962,9 +964,30 @@ audio{width:100%;margin-top:10px}
   async function refreshVoiceContext() {
     try {
       const r = await fetch('/v1/voice/context');
-      if (!r.ok) return;
-      const d = await r.json();
-      $('ctxOut').textContent = JSON.stringify(d, null, 2);
+      if (r.ok) {
+        const d = await r.json();
+        $('ctxOut').textContent = JSON.stringify(d, null, 2);
+      }
+    } catch {}
+    try {
+      const r2 = await fetch('/v1/wake/events?limit=15');
+      if (r2.ok) {
+        const d2 = await r2.json();
+        if (!d2.events || !d2.events.length) {
+          $('wakeEvOut').textContent = 'No wake events recorded yet.';
+        } else {
+          $('wakeEvOut').textContent = d2.events.map(ev => {
+            const st = ev.detected ? 'HIT' : 'REJ';
+            const src = ev.filtered ? 'DPDFNet' : 'RAW';
+            const pk = typeof ev.peak === 'number' ? ev.peak.toFixed(2) : '?';
+            const spk = ev.speaker ? ` spk=${ev.speaker}(${(ev.owner_cos||0).toFixed(2)})` : '';
+            const sc = ev.self_cos ? ` self=${ev.self_cos.toFixed(2)}` : '';
+            const rsn = ev.reason ? ` [${ev.reason}]` : '';
+            const txt = ev.wake_stt ? ` "${ev.wake_stt}"` : '';
+            return `${ev.time || ''} ${st} ${src} peak=${pk}${spk}${sc}${rsn}${txt}`;
+          }).join('\n');
+        }
+      }
     } catch {}
   }
   $('btnCtxRefresh').onclick = refreshVoiceContext;

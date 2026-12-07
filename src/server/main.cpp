@@ -444,6 +444,7 @@ struct ServerState {
     llama_voice::WakeWordConfig        wake_cfg;
     std::string                        wake_flag_file;
     std::string                        wake_log_dir;
+    std::deque<std::string>            recent_wake_events; // newest at back (capped at 50)
     bool                               wake_verify          = false;
     float                              wake_strong_thresh   = 0.62f;
     float                              wake_owner_min_cos   = 0.36f;
@@ -473,7 +474,7 @@ struct ServerState {
     mutable std::mutex                 wake_handoff_mu;
     std::vector<int16_t>               wake_handoff_pcm16;
     int64_t                            wake_handoff_ts_ms       = 0;
-    std::mutex                         wake_log_mu;
+    mutable std::mutex                 wake_log_mu;
     llama_voice::ReverbLoadOptions     load_opts;
     void *                             gpu_backend = nullptr;
     std::string                        gpu_backend_name;
@@ -986,13 +987,42 @@ struct ServerState {
         return finish(true, "unverified", false);
     }
 
+    void load_recent_wake_events_from(const std::string & jsonl_path) {
+        if (jsonl_path.empty()) return;
+        std::ifstream ifs(jsonl_path);
+        if (!ifs) return;
+        std::deque<std::string> tail;
+        std::string line;
+        while (std::getline(ifs, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+            if (line.size() < 2 || line.front() != '{' || line.back() != '}') continue;
+            tail.push_back(std::move(line));
+            if (tail.size() > 50) tail.pop_front();
+        }
+        std::lock_guard<std::mutex> lk(wake_log_mu);
+        recent_wake_events = std::move(tail);
+    }
+
+    std::string build_wake_events_json(size_t limit = 25) const {
+        if (limit == 0) limit = 1;
+        if (limit > 50) limit = 50;
+        std::lock_guard<std::mutex> lk(wake_log_mu);
+        const size_t n = std::min(limit, recent_wake_events.size());
+        std::ostringstream out;
+        out << "{\"count\":" << n << ",\"total_buffered\":" << recent_wake_events.size() << ",\"events\":[";
+        // Return newest first for convenient live diagnostics display
+        for (size_t i = 0; i < n; ++i) {
+            if (i > 0) out << ",";
+            out << recent_wake_events[recent_wake_events.size() - 1 - i];
+        }
+        out << "]}";
+        return out.str();
+    }
+
     void log_wake_detection(
         const llama_voice::WakeWordDetection & det,
         std::span<const int16_t>               recent_pcm16 = {},
         const WakeVerifyResult *               ver          = nullptr) {
-        if (wake_log_dir.empty()) return;
-        std::error_code ec;
-        std::filesystem::create_directories(wake_log_dir, ec);
         const std::time_t now_t = std::time(nullptr);
         std::tm lt{};
         llama_voice::platform::local_time(now_t, lt);
@@ -1003,13 +1033,17 @@ struct ServerState {
 
         const bool accepted = (ver == nullptr) ? true : ver->accepted;
         std::string clip_name;
-        if (!recent_pcm16.empty()) {
-            char cbuf[128];
-            std::snprintf(cbuf, sizeof(cbuf), "%s_%s_%.2f_%s.wav",
-                          fts, det.model.c_str(), det.probability, accepted ? "hit" : "rej");
-            clip_name = cbuf;
-            (void) llama_voice::io::write_wav_pcm16(
-                (std::filesystem::path(wake_log_dir) / clip_name).string(), recent_pcm16, 16000);
+        if (!wake_log_dir.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(wake_log_dir, ec);
+            if (!recent_pcm16.empty()) {
+                char cbuf[128];
+                std::snprintf(cbuf, sizeof(cbuf), "%s_%s_%.2f_%s.wav",
+                              fts, det.model.c_str(), det.probability, accepted ? "hit" : "rej");
+                clip_name = cbuf;
+                (void) llama_voice::io::write_wav_pcm16(
+                    (std::filesystem::path(wake_log_dir) / clip_name).string(), recent_pcm16, 16000);
+            }
         }
 
         std::ostringstream ls;
@@ -1030,10 +1064,15 @@ struct ServerState {
         if (!clip_name.empty()) {
             ls << ",\"clip\":\"" << json_escape(clip_name) << "\"";
         }
-        ls << "}\n";
+        ls << "}";
+        const std::string ev_json = ls.str();
         std::lock_guard<std::mutex> lk(wake_log_mu);
-        std::ofstream ofs(std::filesystem::path(wake_log_dir) / "events.jsonl", std::ios::app);
-        if (ofs) ofs << ls.str();
+        recent_wake_events.push_back(ev_json);
+        if (recent_wake_events.size() > 50) recent_wake_events.pop_front();
+        if (!wake_log_dir.empty()) {
+            std::ofstream ofs(std::filesystem::path(wake_log_dir) / "events.jsonl", std::ios::app);
+            if (ofs) ofs << ev_json << "\n";
+        }
     }
 
     bool has_reverb_voice(const std::string & voice_name) const {
@@ -3215,6 +3254,19 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return;
     }
 
+    if (method == "GET" && path == "/v1/wake/events") {
+        size_t lim = 25;
+        const std::string lim_s = get_query_param("limit");
+        if (!lim_s.empty()) {
+            const int v = std::atoi(lim_s.c_str());
+            if (v > 0) lim = static_cast<size_t>(v);
+        }
+        const std::string s = state.build_wake_events_json(lim);
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
     if (method == "POST" && path == "/v1/wake/verify") {
         if (!state.has_wake()) {
             const std::string e = "{\"error\":{\"message\":\"Wake word model not configured (pass --wake <openwakeword.gguf>)\"}}";
@@ -5013,6 +5065,11 @@ int main(int argc, char ** argv) {
     state.wake_cfg       = wake_cfg;
     state.wake_flag_file          = wake_flag_file;
     state.wake_log_dir            = wake_log_dir;
+    if (!wake_log_dir.empty()) {
+        state.load_recent_wake_events_from((std::filesystem::path(wake_log_dir) / "events.jsonl").string());
+    } else if (!wake_events_path.empty()) {
+        state.load_recent_wake_events_from(wake_events_path);
+    }
     state.wake_preroll_ms         = wake_preroll_ms;
     state.voice_context_file      = voice_context_file;
     if (!state.voice_context_file.empty()) {

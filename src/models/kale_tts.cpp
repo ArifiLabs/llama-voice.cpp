@@ -647,45 +647,168 @@ static void unpack_tensor_f32(const ggml_tensor * t, std::vector<float> & dst) {
 }
 
 // Input x: [L, in_dim] row-major. Output y: [L, 2*H] row-major.
-// Runs forward & backward directions concurrently with 4-row unrolled FMA inner loops.
-static void run_bilstm(const LstmWeights & lw, const float * x, int L, float * y) {
+// Runs forward & backward directions concurrently with 4x4 tiled input projection & 4-row recurrence.
+static void run_bilstm(const LstmWeights & lw, const float * x, int L, float * y, int n_threads = 2, bool fast_opt = true) {
     const int H  = lw.hidden;
     const int H4 = 4 * H;
     const int D  = lw.in_dim;
 
-    auto run_dir = [&](int dir) {
-        const float * W = lw.w.data() + static_cast<size_t>(dir) * H4 * D;
-        const float * R = lw.r.data() + static_cast<size_t>(dir) * H4 * H;
-        const float * B = lw.b.data() + static_cast<size_t>(dir) * H4;
+    if (!fast_opt) {
+        auto run_dir = [&](int dir) {
+            const float * W = lw.w.data() + static_cast<size_t>(dir) * H4 * D;
+            const float * R = lw.r.data() + static_cast<size_t>(dir) * H4 * H;
+            const float * B = lw.b.data() + static_cast<size_t>(dir) * H4;
 
-        std::vector<float> xw(static_cast<size_t>(L) * H4);
-        for (int t = 0; t < L; ++t) {
-            const float * xt = x + static_cast<size_t>(t) * D;
-            float * out_t = xw.data() + static_cast<size_t>(t) * H4;
-            for (int row = 0; row < H4; row += 4) {
-                const float * w0 = W + static_cast<size_t>(row + 0) * D;
-                const float * w1 = W + static_cast<size_t>(row + 1) * D;
-                const float * w2 = W + static_cast<size_t>(row + 2) * D;
-                const float * w3 = W + static_cast<size_t>(row + 3) * D;
-                float s0 = B[row + 0], s1 = B[row + 1], s2 = B[row + 2], s3 = B[row + 3];
-                for (int j = 0; j < D; ++j) {
-                    const float xj = xt[j];
-                    s0 += w0[j] * xj;
-                    s1 += w1[j] * xj;
-                    s2 += w2[j] * xj;
-                    s3 += w3[j] * xj;
+            std::vector<float> xw(static_cast<size_t>(L) * H4);
+            for (int t = 0; t < L; ++t) {
+                const float * xt = x + static_cast<size_t>(t) * D;
+                float * out_t = xw.data() + static_cast<size_t>(t) * H4;
+                for (int row = 0; row < H4; row += 4) {
+                    const float * w0 = W + static_cast<size_t>(row + 0) * D;
+                    const float * w1 = W + static_cast<size_t>(row + 1) * D;
+                    const float * w2 = W + static_cast<size_t>(row + 2) * D;
+                    const float * w3 = W + static_cast<size_t>(row + 3) * D;
+                    float s0 = B[row + 0], s1 = B[row + 1], s2 = B[row + 2], s3 = B[row + 3];
+                    for (int j = 0; j < D; ++j) {
+                        const float xj = xt[j];
+                        s0 += w0[j] * xj;
+                        s1 += w1[j] * xj;
+                        s2 += w2[j] * xj;
+                        s3 += w3[j] * xj;
+                    }
+                    out_t[row + 0] = s0;
+                    out_t[row + 1] = s1;
+                    out_t[row + 2] = s2;
+                    out_t[row + 3] = s3;
                 }
-                out_t[row + 0] = s0;
-                out_t[row + 1] = s1;
-                out_t[row + 2] = s2;
-                out_t[row + 3] = s3;
             }
-        }
 
+            std::vector<float> h(H, 0.0f), c(H, 0.0f), gates(H4);
+            for (int step = 0; step < L; ++step) {
+                const int t = (dir == 0) ? step : (L - 1 - step);
+                const float * xwt = xw.data() + static_cast<size_t>(t) * H4;
+                for (int row = 0; row < H4; row += 4) {
+                    const float * r0 = R + static_cast<size_t>(row + 0) * H;
+                    const float * r1 = R + static_cast<size_t>(row + 1) * H;
+                    const float * r2 = R + static_cast<size_t>(row + 2) * H;
+                    const float * r3 = R + static_cast<size_t>(row + 3) * H;
+                    float s0 = xwt[row + 0], s1 = xwt[row + 1], s2 = xwt[row + 2], s3 = xwt[row + 3];
+                    for (int j = 0; j < H; ++j) {
+                        const float hj = h[j];
+                        s0 += r0[j] * hj;
+                        s1 += r1[j] * hj;
+                        s2 += r2[j] * hj;
+                        s3 += r3[j] * hj;
+                    }
+                    gates[row + 0] = s0;
+                    gates[row + 1] = s1;
+                    gates[row + 2] = s2;
+                    gates[row + 3] = s3;
+                }
+                float * yt = y + static_cast<size_t>(t) * (2 * H) + dir * H;
+                for (int k = 0; k < H; ++k) {
+                    const float gi = sigmoid_f(gates[k]);
+                    const float go = sigmoid_f(gates[H + k]);
+                    const float gf = sigmoid_f(gates[2 * H + k]);
+                    const float gc = std::tanh(gates[3 * H + k]);
+                    const float ck = gf * c[k] + gi * gc;
+                    const float hk = go * std::tanh(ck);
+                    c[k]  = ck;
+                    h[k]  = hk;
+                    yt[k] = hk;
+                }
+            }
+        };
+        std::thread bwd_thread(run_dir, 1);
+        run_dir(0);
+        bwd_thread.join();
+        return;
+    }
+
+    // Fast path: multi-threaded 4-frame x 4-row register-blocked input GEMM across both directions,
+    // followed by concurrent forward + backward recurrence.
+    std::vector<float> xw_f(static_cast<size_t>(L) * H4);
+    std::vector<float> xw_b(static_cast<size_t>(L) * H4);
+    const float * Wf = lw.w.data();
+    const float * Wb = lw.w.data() + static_cast<size_t>(H4) * D;
+    const float * Bf = lw.b.data();
+    const float * Bb = lw.b.data() + H4;
+
+    auto compute_xw_slice = [&](int t0, int t1) {
+        auto do_dir = [&](const float * W, const float * B, float * dst) {
+            int t = t0;
+            for (; t + 4 <= t1; t += 4) {
+                const float * x0 = x + static_cast<size_t>(t + 0) * D;
+                const float * x1 = x + static_cast<size_t>(t + 1) * D;
+                const float * x2 = x + static_cast<size_t>(t + 2) * D;
+                const float * x3 = x + static_cast<size_t>(t + 3) * D;
+                float * o0 = dst + static_cast<size_t>(t + 0) * H4;
+                float * o1 = dst + static_cast<size_t>(t + 1) * H4;
+                float * o2 = dst + static_cast<size_t>(t + 2) * H4;
+                float * o3 = dst + static_cast<size_t>(t + 3) * H4;
+                for (int row = 0; row < H4; row += 4) {
+                    const float * w0 = W + static_cast<size_t>(row + 0) * D;
+                    const float * w1 = W + static_cast<size_t>(row + 1) * D;
+                    const float * w2 = W + static_cast<size_t>(row + 2) * D;
+                    const float * w3 = W + static_cast<size_t>(row + 3) * D;
+                    float a00 = B[row + 0], a01 = B[row + 1], a02 = B[row + 2], a03 = B[row + 3];
+                    float a10 = a00, a11 = a01, a12 = a02, a13 = a03;
+                    float a20 = a00, a21 = a01, a22 = a02, a23 = a03;
+                    float a30 = a00, a31 = a01, a32 = a02, a33 = a03;
+                    for (int j = 0; j < D; ++j) {
+                        const float u0 = w0[j], u1 = w1[j], u2 = w2[j], u3 = w3[j];
+                        const float v0 = x0[j], v1 = x1[j], v2 = x2[j], v3 = x3[j];
+                        a00 += u0 * v0; a01 += u1 * v0; a02 += u2 * v0; a03 += u3 * v0;
+                        a10 += u0 * v1; a11 += u1 * v1; a12 += u2 * v1; a13 += u3 * v1;
+                        a20 += u0 * v2; a21 += u1 * v2; a22 += u2 * v2; a23 += u3 * v2;
+                        a30 += u0 * v3; a31 += u1 * v3; a32 += u2 * v3; a33 += u3 * v3;
+                    }
+                    o0[row + 0] = a00; o0[row + 1] = a01; o0[row + 2] = a02; o0[row + 3] = a03;
+                    o1[row + 0] = a10; o1[row + 1] = a11; o1[row + 2] = a12; o1[row + 3] = a13;
+                    o2[row + 0] = a20; o2[row + 1] = a21; o2[row + 2] = a22; o2[row + 3] = a23;
+                    o3[row + 0] = a30; o3[row + 1] = a31; o3[row + 2] = a32; o3[row + 3] = a33;
+                }
+            }
+            for (; t < t1; ++t) {
+                const float * xt = x + static_cast<size_t>(t) * D;
+                float * out_t = dst + static_cast<size_t>(t) * H4;
+                for (int row = 0; row < H4; row += 4) {
+                    const float * w0 = W + static_cast<size_t>(row + 0) * D;
+                    const float * w1 = W + static_cast<size_t>(row + 1) * D;
+                    const float * w2 = W + static_cast<size_t>(row + 2) * D;
+                    const float * w3 = W + static_cast<size_t>(row + 3) * D;
+                    float s0 = B[row + 0], s1 = B[row + 1], s2 = B[row + 2], s3 = B[row + 3];
+                    for (int j = 0; j < D; ++j) {
+                        const float xj = xt[j];
+                        s0 += w0[j] * xj; s1 += w1[j] * xj; s2 += w2[j] * xj; s3 += w3[j] * xj;
+                    }
+                    out_t[row + 0] = s0; out_t[row + 1] = s1; out_t[row + 2] = s2; out_t[row + 3] = s3;
+                }
+            }
+        };
+        do_dir(Wf, Bf, xw_f.data());
+        do_dir(Wb, Bb, xw_b.data());
+    };
+
+    const int nt = (n_threads > 1 && L >= 48) ? std::min(n_threads, 8) : 1;
+    if (nt == 1) {
+        compute_xw_slice(0, L);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(nt - 1));
+        for (int th = 1; th < nt; ++th) {
+            pool.emplace_back(compute_xw_slice, (L * th) / nt, (L * (th + 1)) / nt);
+        }
+        compute_xw_slice(0, L / nt);
+        for (auto & th : pool) th.join();
+    }
+
+    auto run_rec = [&](int dir, const float * xw_dir) {
+        const float * R = lw.r.data() + static_cast<size_t>(dir) * H4 * H;
         std::vector<float> h(H, 0.0f), c(H, 0.0f), gates(H4);
         for (int step = 0; step < L; ++step) {
             const int t = (dir == 0) ? step : (L - 1 - step);
-            const float * xwt = xw.data() + static_cast<size_t>(t) * H4;
+            const float * xwt = xw_dir + static_cast<size_t>(t) * H4;
             for (int row = 0; row < H4; row += 4) {
                 const float * r0 = R + static_cast<size_t>(row + 0) * H;
                 const float * r1 = R + static_cast<size_t>(row + 1) * H;
@@ -719,8 +842,8 @@ static void run_bilstm(const LstmWeights & lw, const float * x, int L, float * y
         }
     };
 
-    std::thread bwd_thread(run_dir, 1);
-    run_dir(0);
+    std::thread bwd_thread(run_rec, 1, xw_b.data());
+    run_rec(0, xw_f.data());
     bwd_thread.join();
 }
 
@@ -1028,9 +1151,9 @@ struct AdainBlockWeights {
     ggml_tensor * pool_b     = nullptr;
     ggml_tensor * conv1x1_w  = nullptr;
 
-    // Pre-unpacked FC weights for instant CPU AdaIN gamma/beta computation
-    std::vector<float> fc1_w_f32, fc1_b_f32;
-    std::vector<float> fc2_w_f32, fc2_b_f32;
+    // Pre-unpacked FC & InstanceNorm affine weights for instant CPU AdaIN folding
+    std::vector<float> fc1_w_f32, fc1_b_f32, norm1_w_f32, norm1_b_f32;
+    std::vector<float> fc2_w_f32, fc2_b_f32, norm2_w_f32, norm2_b_f32;
     int c_in = 0, c_out = 0, s_dim = 0;
 };
 
@@ -1073,6 +1196,7 @@ static std::vector<float> linear_vec(const std::vector<float> & W, const std::ve
 
 struct KaleTtsModel::Impl {
     bool loaded = false;
+    bool use_kale_opt = true;
     int cpu_threads = 8;
     uint32_t sample_rate = 24000;
     uint32_t albert_n_layers = 6;
@@ -1081,6 +1205,9 @@ struct KaleTtsModel::Impl {
     ggml_backend_t        backend     = nullptr;
     ggml_context        * ctx_weights = nullptr;
     ggml_backend_buffer_t buf_weights = nullptr;
+    mutable ggml_gallocr_t allocr_a   = nullptr;
+    mutable ggml_gallocr_t allocr_b   = nullptr;
+    mutable ggml_gallocr_t allocr_c   = nullptr;
 
     // Vocab & Voices & Frontends
     std::unordered_map<uint32_t, int32_t> vocab;
@@ -1150,6 +1277,9 @@ struct KaleTtsModel::Impl {
     ~Impl() { reset(); }
 
     void reset() {
+        if (allocr_c)    { ggml_gallocr_free(allocr_c); allocr_c = nullptr; }
+        if (allocr_b)    { ggml_gallocr_free(allocr_b); allocr_b = nullptr; }
+        if (allocr_a)    { ggml_gallocr_free(allocr_a); allocr_a = nullptr; }
         if (buf_weights) { ggml_backend_buffer_free(buf_weights); buf_weights = nullptr; }
         if (ctx_weights) { ggml_free(ctx_weights); ctx_weights = nullptr; }
         if (backend)     { ggml_backend_free(backend); backend = nullptr; }
@@ -1202,8 +1332,12 @@ struct KaleTtsModel::Impl {
         blk.s_dim = static_cast<int>(blk.norm1_fc_w->ne[0]);
         unpack_tensor_f32(blk.norm1_fc_w, blk.fc1_w_f32);
         unpack_tensor_f32(blk.norm1_fc_b, blk.fc1_b_f32);
+        unpack_tensor_f32(blk.norm1_w,    blk.norm1_w_f32);
+        unpack_tensor_f32(blk.norm1_b,    blk.norm1_b_f32);
         unpack_tensor_f32(blk.norm2_fc_w, blk.fc2_w_f32);
         unpack_tensor_f32(blk.norm2_fc_b, blk.fc2_b_f32);
+        unpack_tensor_f32(blk.norm2_w,    blk.norm2_w_f32);
+        unpack_tensor_f32(blk.norm2_b,    blk.norm2_b_f32);
     }
 
     // Helper: LayerNorm over ne[0]
@@ -1244,17 +1378,20 @@ struct KaleTtsModel::Impl {
     }
 
     // Helper: AdainResBlk1d on x [T, C_in] -> [T_out, C_out]
-    // g1/b1 [1, C_in] and g2/b2 [1, C_out] are precomputed style scale/shift tensors (g already has +1)
+    // When fold_affine=true, g1/b1 and g2/b2 already incorporate norm_w/norm_b on host (44 fewer CPU ops)
+    // and conv1_b is dropped because norm2's InstanceNorm1d cancels any per-channel constant (11 fewer ADDs)!
     static ggml_tensor * add_adain_block(
         ggml_context * ctx,
         ggml_tensor * x,
         const AdainBlockWeights & blk,
         ggml_tensor * g1, ggml_tensor * b1,
-        ggml_tensor * g2, ggml_tensor * b2) {
-        // norm1 (InstanceNorm along ne[0]=T) -> (1 + g1) * IN(x) + b1 -> LeakyReLU(0.2)
+        ggml_tensor * g2, ggml_tensor * b2,
+        bool fold_affine = true) {
         ggml_tensor * h = ggml_norm(ctx, x, 1e-5f);
-        h = ggml_mul(ctx, h, ggml_reshape_2d(ctx, blk.norm1_w, 1, blk.c_in));
-        h = ggml_add(ctx, h, ggml_reshape_2d(ctx, blk.norm1_b, 1, blk.c_in));
+        if (!fold_affine) {
+            h = ggml_mul(ctx, h, ggml_reshape_2d(ctx, blk.norm1_w, 1, blk.c_in));
+            h = ggml_add(ctx, h, ggml_reshape_2d(ctx, blk.norm1_b, 1, blk.c_in));
+        }
         h = ggml_mul(ctx, h, g1);
         h = ggml_add(ctx, h, b1);
         h = ggml_leaky_relu(ctx, h, 0.2f, false);
@@ -1265,12 +1402,14 @@ struct KaleTtsModel::Impl {
                                args, 3, op_dw_conv_transpose_k3s2, GGML_N_TASKS_MAX, nullptr);
         }
 
-        h = add_conv1d(ctx, h, blk.conv1_w, blk.conv1_b, 1, 1);
+        h = add_conv1d(ctx, h, blk.conv1_w, fold_affine ? nullptr : blk.conv1_b, 1, 1);
 
         // norm2
         h = ggml_norm(ctx, h, 1e-5f);
-        h = ggml_mul(ctx, h, ggml_reshape_2d(ctx, blk.norm2_w, 1, blk.c_out));
-        h = ggml_add(ctx, h, ggml_reshape_2d(ctx, blk.norm2_b, 1, blk.c_out));
+        if (!fold_affine) {
+            h = ggml_mul(ctx, h, ggml_reshape_2d(ctx, blk.norm2_w, 1, blk.c_out));
+            h = ggml_add(ctx, h, ggml_reshape_2d(ctx, blk.norm2_b, 1, blk.c_out));
+        }
         h = ggml_mul(ctx, h, g2);
         h = ggml_add(ctx, h, b2);
         h = ggml_leaky_relu(ctx, h, 0.2f, false);
@@ -1326,6 +1465,8 @@ std::string KaleTtsModel::resolve_voice(const std::string & name_or_id) const {
 bool KaleTtsModel::load(const std::string & gguf_path, KaleLoadOptions opts, std::string * err) {
     impl_->reset();
     impl_->cpu_threads = std::max(1, opts.cpu_threads);
+    const char * env_kopt = std::getenv("GGML_ARIFI_KALE_OPT");
+    impl_->use_kale_opt = !(env_kopt && std::strcmp(env_kopt, "0") == 0);
 
     ggml_context * meta_ctx = nullptr;
     gguf_init_params gparams{ /*no_alloc=*/true, &meta_ctx };
@@ -1725,15 +1866,14 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
         const int32_t z0 = 0;
         std::memcpy(t_z0->data, &z0, sizeof(int32_t));
 
-        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
-        if (!ggml_gallocr_alloc_graph(allocr, gf)) throw std::runtime_error("Kale Graph A alloc failed");
+        if (!impl_->allocr_a) impl_->allocr_a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        if (!ggml_gallocr_alloc_graph(impl_->allocr_a, gf)) throw std::runtime_error("Kale Graph A alloc failed");
         if (ggml_backend_graph_compute(impl_->backend, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Kale Graph A compute failed");
         }
         std::memcpy(bert_out.data(),   t_bert_out->data, bert_out.size() * sizeof(float));
         std::memcpy(te_cnn_out.data(), te->data,         te_cnn_out.size() * sizeof(float));
 
-        ggml_gallocr_free(allocr);
         ggml_backend_buffer_free(buf_in);
         ggml_free(ctx_g);
         ggml_free(ctx_in);
@@ -1745,16 +1885,27 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
 
     // ------------------------------------------------------------------------
     // Stage 2 (CPU BiLSTMs): Duration predictor + Alignment + Shared & TE BiLSTM
+    // Note: te_lstm is independent of pred_te_lstm[0..2] + pred_dur_lstm -> overlap!
     // ------------------------------------------------------------------------
+    const bool kopt = impl_->use_kale_opt;
+    std::vector<float> te_out(static_cast<size_t>(L) * 192);
+    std::thread te_thread;
+    if (kopt && L >= 16) {
+        te_thread = std::thread([&]() {
+            run_bilstm(impl_->te_lstm, te_cnn_out.data(), L, te_out.data(), std::max(2, impl_->cpu_threads / 2), true);
+        });
+    }
+
     std::vector<float> d_cat(static_cast<size_t>(L) * 224);
     for (int t = 0; t < L; ++t) {
         std::memcpy(&d_cat[t * 224],       &bert_out[t * 192], 192 * sizeof(float));
         std::memcpy(&d_cat[t * 224 + 192], v.prosody.data(),    32 * sizeof(float));
     }
     std::vector<float> h192(static_cast<size_t>(L) * 192);
+    const int pred_th = te_thread.joinable() ? std::max(2, impl_->cpu_threads / 2) : impl_->cpu_threads;
 
     for (int layer = 0; layer < 3; ++layer) {
-        run_bilstm(impl_->pred_te_lstm[layer], d_cat.data(), L, h192.data());
+        run_bilstm(impl_->pred_te_lstm[layer], d_cat.data(), L, h192.data(), pred_th, kopt);
         // AdaLayerNorm over 192 channels, conditioned on v.prosody [32]
         const auto gb = linear_vec(impl_->pred_te_aln_w[layer], impl_->pred_te_aln_b[layer],
                                    v.prosody.data(), 384, 32);
@@ -1778,7 +1929,7 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
     }
 
     // Duration BiLSTM -> duration_proj (192 -> 50) -> sigmoid sum / speed -> round half to even
-    run_bilstm(impl_->pred_dur_lstm, d_cat.data(), L, h192.data());
+    run_bilstm(impl_->pred_dur_lstm, d_cat.data(), L, h192.data(), pred_th, kopt);
     std::vector<int32_t> durations(L, 1);
     int T = 0;
     const float speed = std::max(0.25f, opts.speed);
@@ -1797,9 +1948,12 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
     res.num_frames = T;
     if (debug_out) debug_out->durations = durations;
 
-    // Acoustic Text Encoder BiLSTM on te_cnn_out [L, 192]
-    std::vector<float> te_out(static_cast<size_t>(L) * 192);
-    run_bilstm(impl_->te_lstm, te_cnn_out.data(), L, te_out.data());
+    // Wait for overlapped Acoustic Text Encoder BiLSTM (or run sequentially)
+    if (te_thread.joinable()) {
+        te_thread.join();
+    } else {
+        run_bilstm(impl_->te_lstm, te_cnn_out.data(), L, te_out.data(), impl_->cpu_threads, kopt);
+    }
 
     // Expand d_cat [L, 224] -> en [T, 224] and te_out [L, 192] -> asr [T, 192] (stored channel-major [192, T] for GGML!)
     std::vector<float> en(static_cast<size_t>(T) * 224);
@@ -1822,7 +1976,7 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
 
     // Shared BiLSTM: en [T, 224] -> shared [T, 192] -> transpose to [ne0=T, ne1=192]
     std::vector<float> shared_lc(static_cast<size_t>(T) * 192);
-    run_bilstm(impl_->pred_shared_lstm, en.data(), T, shared_lc.data());
+    run_bilstm(impl_->pred_shared_lstm, en.data(), T, shared_lc.data(), impl_->cpu_threads, kopt);
     std::vector<float> shared_tc(static_cast<size_t>(192) * T);
     for (int t = 0; t < T; ++t) {
         for (int c = 0; c < 192; ++c) {
@@ -1861,13 +2015,13 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
 
         ggml_tensor * xf = t_shared;
         for (int i = 0; i < 3; ++i) {
-            xf = Impl::add_adain_block(ctx_g, xf, impl_->pred_f0[i], f0_s[i].g1, f0_s[i].b1, f0_s[i].g2, f0_s[i].b2);
+            xf = Impl::add_adain_block(ctx_g, xf, impl_->pred_f0[i], f0_s[i].g1, f0_s[i].b1, f0_s[i].g2, f0_s[i].b2, kopt);
         }
         ggml_tensor * t_f0 = Impl::add_conv1x1(ctx_g, xf, impl_->pred_f0_proj_w, impl_->pred_f0_proj_b); // [2T, 1]
 
         ggml_tensor * xn = t_shared;
         for (int i = 0; i < 3; ++i) {
-            xn = Impl::add_adain_block(ctx_g, xn, impl_->pred_n[i], n_s[i].g1, n_s[i].b1, n_s[i].g2, n_s[i].b2);
+            xn = Impl::add_adain_block(ctx_g, xn, impl_->pred_n[i], n_s[i].g1, n_s[i].b1, n_s[i].g2, n_s[i].b2, kopt);
         }
         ggml_tensor * t_n = Impl::add_conv1x1(ctx_g, xn, impl_->pred_n_proj_w, impl_->pred_n_proj_b); // [2T, 1]
 
@@ -1881,25 +2035,32 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
             const auto gb2 = linear_vec(blk.fc2_w_f32, blk.fc2_b_f32, svec, 2 * blk.c_out, blk.s_dim);
             float * g1p = static_cast<float *>(sl.g1->data);
             float * b1p = static_cast<float *>(sl.b1->data);
-            for (int c = 0; c < blk.c_in; ++c) { g1p[c] = 1.0f + gb1[c]; b1p[c] = gb1[blk.c_in + c]; }
+            for (int c = 0; c < blk.c_in; ++c) {
+                const float g = 1.0f + gb1[c];
+                g1p[c] = kopt ? (g * blk.norm1_w_f32[c]) : g;
+                b1p[c] = kopt ? (g * blk.norm1_b_f32[c] + gb1[blk.c_in + c]) : gb1[blk.c_in + c];
+            }
             float * g2p = static_cast<float *>(sl.g2->data);
             float * b2p = static_cast<float *>(sl.b2->data);
-            for (int c = 0; c < blk.c_out; ++c) { g2p[c] = 1.0f + gb2[c]; b2p[c] = gb2[blk.c_out + c]; }
+            for (int c = 0; c < blk.c_out; ++c) {
+                const float g = 1.0f + gb2[c];
+                g2p[c] = kopt ? (g * blk.norm2_w_f32[c]) : g;
+                b2p[c] = kopt ? (g * blk.norm2_b_f32[c] + gb2[blk.c_out + c]) : gb2[blk.c_out + c];
+            }
         };
         for (int i = 0; i < 3; ++i) {
             fill_style(impl_->pred_f0[i], f0_s[i], v.prosody.data());
             fill_style(impl_->pred_n[i],  n_s[i],  v.prosody.data());
         }
 
-        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
-        if (!ggml_gallocr_alloc_graph(allocr, gf)) throw std::runtime_error("Kale Graph B alloc failed");
+        if (!impl_->allocr_b) impl_->allocr_b = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        if (!ggml_gallocr_alloc_graph(impl_->allocr_b, gf)) throw std::runtime_error("Kale Graph B alloc failed");
         if (ggml_backend_graph_compute(impl_->backend, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Kale Graph B compute failed");
         }
         std::memcpy(f0.data(),     t_f0->data, T2 * sizeof(float));
         std::memcpy(n_pred.data(), t_n->data,  T2 * sizeof(float));
 
-        ggml_gallocr_free(allocr);
         ggml_backend_buffer_free(buf_in);
         ggml_free(ctx_g);
         ggml_free(ctx_in);
@@ -1986,14 +2147,14 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
         // encode(concat(asr, f0_ds, n_ds)) -> [T, 256]
         ggml_tensor * f0_n = ggml_concat(ctx_g, t_f0d, t_nd, 1); // [T, 2]
         ggml_tensor * x = Impl::add_adain_block(ctx_g, ggml_concat(ctx_g, t_asr, f0_n, 1),
-                                                impl_->dec_encode, enc_s.g1, enc_s.b1, enc_s.g2, enc_s.b2);
+                                                impl_->dec_encode, enc_s.g1, enc_s.b1, enc_s.g2, enc_s.b2, kopt);
         ggml_tensor * asr_res = Impl::add_conv1x1(ctx_g, t_asr, impl_->dec_asr_res_w, impl_->dec_asr_res_b); // [T, 64]
         ggml_tensor * tail66  = ggml_concat(ctx_g, asr_res, f0_n, 1); // [T, 66]
 
         for (int i = 0; i < 4; ++i) {
             ggml_tensor * inp = ggml_concat(ctx_g, x, tail66, 1); // [T, 322]
             x = Impl::add_adain_block(ctx_g, inp, impl_->dec_blk[i],
-                                      dec_s[i].g1, dec_s[i].b1, dec_s[i].g2, dec_s[i].b2);
+                                      dec_s[i].g1, dec_s[i].b1, dec_s[i].g2, dec_s[i].b2, kopt);
         }
         ggml_tensor * t_dec_out = x; // [2T, 128]
 
@@ -2063,16 +2224,24 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
             const auto gb2 = linear_vec(blk.fc2_w_f32, blk.fc2_b_f32, svec, 2 * blk.c_out, blk.s_dim);
             float * g1p = static_cast<float *>(sl.g1->data);
             float * b1p = static_cast<float *>(sl.b1->data);
-            for (int c = 0; c < blk.c_in; ++c) { g1p[c] = 1.0f + gb1[c]; b1p[c] = gb1[blk.c_in + c]; }
+            for (int c = 0; c < blk.c_in; ++c) {
+                const float g = 1.0f + gb1[c];
+                g1p[c] = kopt ? (g * blk.norm1_w_f32[c]) : g;
+                b1p[c] = kopt ? (g * blk.norm1_b_f32[c] + gb1[blk.c_in + c]) : gb1[blk.c_in + c];
+            }
             float * g2p = static_cast<float *>(sl.g2->data);
             float * b2p = static_cast<float *>(sl.b2->data);
-            for (int c = 0; c < blk.c_out; ++c) { g2p[c] = 1.0f + gb2[c]; b2p[c] = gb2[blk.c_out + c]; }
+            for (int c = 0; c < blk.c_out; ++c) {
+                const float g = 1.0f + gb2[c];
+                g2p[c] = kopt ? (g * blk.norm2_w_f32[c]) : g;
+                b2p[c] = kopt ? (g * blk.norm2_b_f32[c] + gb2[blk.c_out + c]) : gb2[blk.c_out + c];
+            }
         };
         fill_style(impl_->dec_encode, enc_s, v.sound.data());
         for (int i = 0; i < 4; ++i) fill_style(impl_->dec_blk[i], dec_s[i], v.sound.data());
 
-        ggml_gallocr_t allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
-        if (!ggml_gallocr_alloc_graph(allocr, gf)) throw std::runtime_error("Kale Graph C alloc failed");
+        if (!impl_->allocr_c) impl_->allocr_c = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        if (!ggml_gallocr_alloc_graph(impl_->allocr_c, gf)) throw std::runtime_error("Kale Graph C alloc failed");
         if (ggml_backend_graph_compute(impl_->backend, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Kale Graph C compute failed");
         }
@@ -2088,7 +2257,6 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
             std::memcpy(debug_out->head_out_b.data(), t_houtb->data,   debug_out->head_out_b.size() * sizeof(float));
         }
 
-        ggml_gallocr_free(allocr);
         ggml_backend_buffer_free(buf_in);
         ggml_free(ctx_g);
         ggml_free(ctx_in);
@@ -2124,37 +2292,96 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
         for (int i = 0; i < nsamp; ++i) noise[i] = norm_dist(rng);
     }
 
-    for (int i = 0; i < nsamp; ++i) {
-        const float u = (static_cast<float>(i) + 0.5f) / 300.0f - 0.5f;
-        const float fu = std::max(std::floor(u), 0.0f);
-        const int i0 = std::min(static_cast<int>(fu), T2 - 1);
-        const float frac = std::clamp(u - fu, 0.0f, 1.0f);
-        const float df_next = (i0 + 1 < T2) ? df[i0 + 1] : 0.0f;
-        const float phi = phi_base[i0] + frac * df_next;
+    const int nth = std::max(1, std::min(impl_->cpu_threads, 8));
+    if (kopt) {
+        // Parallelized harmonic & modulated-noise source synthesis using exact double-angle trig identities:
+        // p1 = 2*h -> c1 = cd^2 - sd^2, s1 = 2*sd*cd; p2 = 2*p1 -> c2 = c1^2 - s1^2, s2 = 2*s1*c1 (5 fewer trig calls/sample!)
+        auto synth_src_blocks = [&](int b0, int b1) {
+            constexpr float inv300 = 1.0f / 300.0f;
+            for (int blk = b0; blk < b1; ++blk) {
+                const int i_base = blk * 300;
+                const float f0_s = f0[blk];
+                if (f0_s <= 10.0f) {
+                    std::memset(harm.data()  + i_base, 0, 300 * sizeof(float));
+                    std::memset(vn_c1.data() + i_base, 0, 300 * sizeof(float));
+                    std::memset(vn_s1.data() + i_base, 0, 300 * sizeof(float));
+                    std::memset(vn_c2.data() + i_base, 0, 300 * sizeof(float));
+                    std::memset(vn_s2.data() + i_base, 0, 300 * sizeof(float));
+                    continue;
+                }
+                const float K = std::clamp(std::ceil(11000.0f / f0_s) - 1.0f, 0.0f, 64.0f);
+                for (int j = 0; j < 300; ++j) {
+                    const int i = i_base + j;
+                    const float u  = (static_cast<float>(i) + 0.5f) * inv300 - 0.5f;
+                    const float fu = (u > 0.0f) ? std::floor(u) : 0.0f;
+                    const int i0   = std::min(static_cast<int>(fu), T2 - 1);
+                    const float frac = std::clamp(u - fu, 0.0f, 1.0f);
+                    const float df_next = (i0 + 1 < T2) ? df[i0 + 1] : 0.0f;
+                    const float phi = phi_base[i0] + frac * df_next;
 
-        const float f0_s = f0[i / 300];
-        const float voiced = (f0_s > 10.0f) ? 1.0f : 0.0f;
-        if (voiced > 0.0f) {
-            const float K = std::clamp(std::ceil(11000.0f / f0_s) - 1.0f, 0.0f, 64.0f);
-            const float h = kPi * phi;
-            const float sd = std::sin(h);
-            const float q = (std::fabs(sd) < 1e-6f)
-                                ? 0.0f
-                                : (std::sin(K * h) * std::sin((K + 1.0f) * h) / sd);
-            harm[i] = 0.1f * q;
-            const float vn = noise[i];
-            const float p1 = kTwoPi * phi;
-            const float p2 = 2.0f * p1;
-            vn_c1[i] = vn * std::cos(p1);
-            vn_s1[i] = vn * std::sin(p1);
-            vn_c2[i] = vn * std::cos(p2);
-            vn_s2[i] = vn * std::sin(p2);
+                    const float h  = kPi * phi;
+                    const float sd = std::sin(h);
+                    const float cd = std::cos(h);
+                    const float sk = std::sin(K * h);
+                    const float ck = std::cos(K * h);
+                    const float sk1 = sk * cd + ck * sd; // sin((K + 1) * h)
+                    const float q  = (std::fabs(sd) < 1e-6f) ? 0.0f : (sk * sk1 / sd);
+                    harm[i] = 0.1f * q;
+
+                    const float vn = noise[i];
+                    const float c1 = cd * cd - sd * sd;
+                    const float s1 = 2.0f * sd * cd;
+                    const float c2 = c1 * c1 - s1 * s1;
+                    const float s2 = 2.0f * s1 * c1;
+                    vn_c1[i] = vn * c1;
+                    vn_s1[i] = vn * s1;
+                    vn_c2[i] = vn * c2;
+                    vn_s2[i] = vn * s2;
+                }
+            }
+        };
+        if (nth > 1 && T2 >= 16) {
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(nth - 1));
+            for (int t = 1; t < nth; ++t) pool.emplace_back(synth_src_blocks, (T2 * t) / nth, (T2 * (t + 1)) / nth);
+            synth_src_blocks(0, T2 / nth);
+            for (auto & th : pool) th.join();
         } else {
-            harm[i]  = 0.0f;
-            vn_c1[i] = 0.0f;
-            vn_s1[i] = 0.0f;
-            vn_c2[i] = 0.0f;
-            vn_s2[i] = 0.0f;
+            synth_src_blocks(0, T2);
+        }
+    } else {
+        for (int i = 0; i < nsamp; ++i) {
+            const float u = (static_cast<float>(i) + 0.5f) / 300.0f - 0.5f;
+            const float fu = std::max(std::floor(u), 0.0f);
+            const int i0 = std::min(static_cast<int>(fu), T2 - 1);
+            const float frac = std::clamp(u - fu, 0.0f, 1.0f);
+            const float df_next = (i0 + 1 < T2) ? df[i0 + 1] : 0.0f;
+            const float phi = phi_base[i0] + frac * df_next;
+
+            const float f0_s = f0[i / 300];
+            const float voiced = (f0_s > 10.0f) ? 1.0f : 0.0f;
+            if (voiced > 0.0f) {
+                const float K = std::clamp(std::ceil(11000.0f / f0_s) - 1.0f, 0.0f, 64.0f);
+                const float h = kPi * phi;
+                const float sd = std::sin(h);
+                const float q = (std::fabs(sd) < 1e-6f)
+                                    ? 0.0f
+                                    : (std::sin(K * h) * std::sin((K + 1.0f) * h) / sd);
+                harm[i] = 0.1f * q;
+                const float vn = noise[i];
+                const float p1 = kTwoPi * phi;
+                const float p2 = 2.0f * p1;
+                vn_c1[i] = vn * std::cos(p1);
+                vn_s1[i] = vn * std::sin(p1);
+                vn_c2[i] = vn * std::cos(p2);
+                vn_s2[i] = vn * std::sin(p2);
+            } else {
+                harm[i]  = 0.0f;
+                vn_c1[i] = 0.0f;
+                vn_s1[i] = 0.0f;
+                vn_c2[i] = 0.0f;
+                vn_s2[i] = 0.0f;
+            }
         }
     }
     if (debug_out) debug_out->harm_src = harm;
@@ -2179,10 +2406,36 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
     std::vector<float> sb_pad;
     reflect_pad(rev_noise.data(), nsamp, pad_sb, sb_pad);
 
+    // Precompute which STFT frames have ANY voiced sample inside their 600-pt window
+    // (unvoiced frames have pads[0,2,3,4,5] == 0 identically -> skip 5 of 6 600-pt RFFTs!)
+    std::vector<uint8_t> st_voiced(static_cast<size_t>(F_st), 1u);
+    if (kopt) {
+        for (int f = 0; f < F_st; ++f) {
+            // Window covers unpadded sample range [f*150 - 300, f*150 + 299], reflected at boundaries
+            const int s_lo = f * hop_st - pad_st;
+            const int s_hi = s_lo + 599;
+            const int b_lo = std::max(0, (s_lo < 0 ? 0 : s_lo) / 300);
+            const int b_hi = std::min(T2 - 1, std::max(0, s_hi) / 300);
+            bool any_v = false;
+            // Include reflected boundary blocks when touching edges
+            if (s_lo < 0 && T2 > 0) {
+                const int r_hi = std::min(T2 - 1, (-s_lo) / 300);
+                for (int b = 0; b <= r_hi; ++b) if (f0[b] > 10.0f) { any_v = true; break; }
+            }
+            if (!any_v && s_hi >= nsamp && T2 > 0) {
+                const int r_lo = std::max(0, (nsamp - 2 - (s_hi - nsamp)) / 300);
+                for (int b = r_lo; b < T2; ++b) if (f0[b] > 10.0f) { any_v = true; break; }
+            }
+            for (int b = b_lo; !any_v && b <= b_hi; ++b) {
+                if (f0[b] > 10.0f) any_v = true;
+            }
+            st_voiced[static_cast<size_t>(f)] = any_v ? 1u : 0u;
+        }
+    }
+
     // Parallelize frame synthesis across cpu_threads into per-frame output buffers, then overlap-add
     std::vector<float> st_frames(static_cast<size_t>(F_st) * 600);
     std::vector<float> sb_frames(static_cast<size_t>(F_sb_pad) * 150);
-    const int nth = std::max(1, std::min(impl_->cpu_threads, 8));
 
     auto worker = [&](int tid) {
         // Main 600-pt STFT slice
@@ -2195,13 +2448,28 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
 
             for (int f = f0_st; f < f1_st; ++f) {
                 const int off = f * hop_st;
+                const float * s_base = spec_main_flat.data() + static_cast<size_t>(f) * 8 * 301;
+                if (kopt && !st_voiced[static_cast<size_t>(f)]) {
+                    // Exact unvoiced fast path: pads[0,2,3,4,5] are identically zero -> 1 RFFT instead of 6!
+                    const float * src = pads[1].data() + off;
+                    for (int n = 0; n < 600; ++n) xw[n] = src[n] * st.win[n];
+                    st.rfft(xw.data(), Xr[1].data(), Xi[1].data(), tmp_r.data(), tmp_i.data());
+                    const float * s3 = s_base + 3 * 301;
+                    for (int b = 0; b < 301; ++b) {
+                        const float amp_n = std::exp(std::min(s3[b], 6.0f));
+                        Yr[b] = Xr[1][b] * amp_n;
+                        Yi[b] = Xi[1][b] * amp_n;
+                    }
+                    float * fout = st_frames.data() + static_cast<size_t>(f) * 600;
+                    st.irfft(Yr.data(), Yi.data(), fout, full_r.data(), full_i.data(), tmp_r.data(), tmp_i.data());
+                    continue;
+                }
                 for (int ch = 0; ch < 6; ++ch) {
                     const float * src = pads[ch].data() + off;
                     for (int n = 0; n < 600; ++n) xw[n] = src[n] * st.win[n];
                     st.rfft(xw.data(), Xr[ch].data(), Xi[ch].data(), tmp_r.data(), tmp_i.data());
                 }
 
-                const float * s_base = spec_main_flat.data() + static_cast<size_t>(f) * 8 * 301;
                 const float * s0 = s_base + 0 * 301;
                 const float * s1 = s_base + 1 * 301;
                 const float * s2 = s_base + 2 * 301;
