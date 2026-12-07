@@ -1079,6 +1079,20 @@ struct ServerState {
             .count();
     }
 
+    // Tap outgoing TTS audio (Wyoming, HTTP /v1/audio/speech, or /v1/realtime) into live AEC reference ring.
+    void tap_playback_ref_f32(std::span<const float> audio, uint32_t rate) {
+        if (!aec_enabled || audio.empty() || rate == 0) return;
+        playback_ref_ring.push_audio(audio, rate, now_ms());
+    }
+
+    void tap_playback_ref_pcm16(std::span<const int16_t> pcm, uint32_t rate) {
+        if (!aec_enabled || pcm.empty() || rate == 0) return;
+        std::vector<float> ref_f(pcm.size());
+        constexpr float inv = 1.0f / 32768.0f;
+        for (size_t i = 0; i < pcm.size(); ++i) ref_f[i] = static_cast<float>(pcm[i]) * inv;
+        playback_ref_ring.push_audio(ref_f, rate, now_ms());
+    }
+
     // Thread-safe Reverb voice resolution (protects against live /v1/audio/voices/clone & DELETE races).
     bool resolve_voice_locked(const std::string & requested, VoiceEntry & out) const {
         if (voices.empty()) return false;
@@ -1938,6 +1952,7 @@ void handle_realtime_websocket(
             bool   ok       = true;
 
             auto stream_pcm_deltas = [&](const int16_t * pcm, size_t n_samp) -> bool {
+                state.tap_playback_ref_pcm16({pcm, n_samp}, 24000);
                 constexpr size_t kChunkSamp = 2400; // 100 ms @ 24 kHz
                 for (size_t off = 0; off < n_samp; off += kChunkSamp) {
                     if (cancel->load() || g_stop.load()) return false;
@@ -3634,6 +3649,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                         [&](const PipelinedClauseAudio & item) -> bool {
                             total_ms += item.synth_ms;
                             total_s  += item.audio_s;
+                            state.tap_playback_ref_pcm16(item.pcm, 24000);
                             if (item.index > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) return false;
                             return send_http_chunk(item.pcm.data(), item.pcm.size() * sizeof(int16_t));
                         });
@@ -3645,14 +3661,15 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 return;
             }
             auto kres = state.synthesize_kokoro_locked(input_text, kopts);
+            state.tap_playback_ref_f32(kres.audio, kres.sample_rate);
             std::vector<int16_t> pcm;
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
             const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
             const double rtf     = (kres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
             char xhdr[256];
             std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Engine: kokoro-82m\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          kres.total_ms, audio_s, rtf);
+                          "X-Engine: kokoro-82m\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          kres.total_ms, kres.total_ms, audio_s, rtf);
             const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
             const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
             std::vector<uint8_t> encoded;
@@ -3703,6 +3720,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                         [&](const PipelinedClauseAudio & item) -> bool {
                             total_ms += item.synth_ms;
                             total_s  += item.audio_s;
+                            state.tap_playback_ref_pcm16(item.pcm, 24000);
                             if (item.index > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) return false;
                             return send_http_chunk(item.pcm.data(), item.pcm.size() * sizeof(int16_t));
                         });
@@ -3714,6 +3732,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 return;
             }
             auto kres = state.synthesize_kale_locked(input_text, kopts);
+            state.tap_playback_ref_f32(kres.audio, kres.sample_rate);
             std::vector<int16_t> pcm;
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
             const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
@@ -3781,6 +3800,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                     [&](const PipelinedClauseAudio & item) -> bool {
                         total_ms += item.synth_ms;
                         total_s  += item.audio_s;
+                        state.tap_playback_ref_pcm16(item.pcm, 24000);
                         if (item.index > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) return false;
                         return send_http_chunk(item.pcm.data(), item.pcm.size() * sizeof(int16_t));
                     });
@@ -3793,6 +3813,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
 
         auto res = state.synthesize_locked(input_text, voice_name, &opts);
+        state.tap_playback_ref_f32(res.audio_f32, res.sample_rate);
         const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
 
@@ -4135,12 +4156,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
     auto send_pcm = [&](const std::vector<int16_t> & pcm) -> bool {
         if (pcm.empty()) return true;
-        if (state.aec_enabled) {
-            std::vector<float> ref_f(pcm.size());
-            constexpr float inv = 1.0f / 32768.0f;
-            for (size_t i = 0; i < pcm.size(); ++i) ref_f[i] = static_cast<float>(pcm[i]) * inv;
-            state.playback_ref_ring.push_audio(ref_f, rate, ServerState::now_ms());
-        }
+        state.tap_playback_ref_pcm16(pcm, rate);
         char audio_hdr[96];
         std::snprintf(audio_hdr, sizeof(audio_hdr), "{\"rate\":%u,\"width\":2,\"channels\":1}", rate);
         if (!audio_started) {

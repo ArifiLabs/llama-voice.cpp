@@ -107,6 +107,7 @@ struct EncLayerWeights {
     ggml_tensor * q_w = nullptr, * q_b = nullptr;
     ggml_tensor * k_w = nullptr;
     ggml_tensor * v_w = nullptr, * v_b = nullptr;
+    ggml_tensor * qkv_w = nullptr, * qkv_b = nullptr; // load-time fused [D, 3*D], 0 extra VRAM!
     ggml_tensor * o_w = nullptr, * o_b = nullptr;
     ggml_tensor * ln2_w = nullptr, * ln2_b = nullptr;
     ggml_tensor * fc1_w = nullptr, * fc1_b = nullptr;
@@ -118,11 +119,13 @@ struct DecLayerWeights {
     ggml_tensor * sq_w = nullptr, * sq_b = nullptr;
     ggml_tensor * sk_w = nullptr;
     ggml_tensor * sv_w = nullptr, * sv_b = nullptr;
+    ggml_tensor * sqkv_w = nullptr, * sqkv_b = nullptr; // load-time fused [D, 3*D], 0 extra VRAM!
     ggml_tensor * so_w = nullptr, * so_b = nullptr;
     ggml_tensor * ln_x_w = nullptr, * ln_x_b = nullptr;
     ggml_tensor * xq_w = nullptr, * xq_b = nullptr;
     ggml_tensor * xk_w = nullptr;
     ggml_tensor * xv_w = nullptr, * xv_b = nullptr;
+    ggml_tensor * xkv_w = nullptr, * xkv_b = nullptr;   // load-time fused [D, 2*D], 0 extra VRAM!
     ggml_tensor * xo_w = nullptr, * xo_b = nullptr;
     ggml_tensor * ln2_w = nullptr, * ln2_b = nullptr;
     ggml_tensor * fc1_w = nullptr, * fc1_b = nullptr;
@@ -227,6 +230,13 @@ struct WhisperSttModel::Impl {
         }();
         return en;
     }
+
+    static bool use_fused_qkv() {
+        const char * e = std::getenv("GGML_ARIFI_WHISPER_FUSED_QKV");
+        return !(e && std::strcmp(e, "0") == 0);
+    }
+
+    bool qkv_fused = false;
 
     void init_dft_tables() {
         for (int n = 0; n < 400; ++n) {
@@ -477,12 +487,14 @@ struct WhisperSttModel::Impl {
         ggml_tensor * t_mel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, M);
         ggml_set_input(t_mel);
 
-        ggml_tensor * im1 = ggml_im2col(ctx, enc_conv1_w, ggml_reshape_3d(ctx, t_mel, T_mel, M, 1), 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
+        const ggml_type im1_t = (qkv_fused && enc_conv1_w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        ggml_tensor * im1 = ggml_im2col(ctx, enc_conv1_w, ggml_reshape_3d(ctx, t_mel, T_mel, M, 1), 1, 0, 1, 0, 1, 0, false, im1_t);
         ggml_tensor * c1  = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, enc_conv1_w, 3 * M, D), ggml_reshape_2d(ctx, im1, 3 * M, T_mel));
         c1 = ggml_gelu_erf(ctx, ggml_add(ctx, c1, ggml_reshape_2d(ctx, enc_conv1_b, D, 1))); // [D, 3000]
         ggml_tensor * c1_t = ggml_cont(ctx, ggml_transpose(ctx, c1)); // [3000, D]
 
-        ggml_tensor * im2 = ggml_im2col(ctx, enc_conv2_w, ggml_reshape_3d(ctx, c1_t, T_mel, D, 1), 2, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
+        const ggml_type im2_t = (qkv_fused && enc_conv2_w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        ggml_tensor * im2 = ggml_im2col(ctx, enc_conv2_w, ggml_reshape_3d(ctx, c1_t, T_mel, D, 1), 2, 0, 1, 0, 1, 0, false, im2_t);
         ggml_tensor * x   = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, enc_conv2_w, 3 * D, D), ggml_reshape_2d(ctx, im2, 3 * D, T_ctx));
         x = ggml_gelu_erf(ctx, ggml_add(ctx, x, ggml_reshape_2d(ctx, enc_conv2_b, D, 1))); // [D, 1500]
         x = ggml_add(ctx, x, enc_pos_emb); // [D, 1500]
@@ -490,9 +502,19 @@ struct WhisperSttModel::Impl {
         for (size_t l = 0; l < enc_layers.size(); ++l) {
             const auto & lw = enc_layers[l];
             ggml_tensor * h = ln_2d(ctx, x, lw.ln1_w, lw.ln1_b);
-            ggml_tensor * q = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.q_w, lw.q_b), Dh, H, T_ctx);
-            ggml_tensor * k = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.k_w, nullptr), Dh, H, T_ctx);
-            ggml_tensor * v = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.v_w, lw.v_b), Dh, H, T_ctx);
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            if (lw.qkv_w) {
+                ggml_tensor * qkv = lin_2d(ctx, h, lw.qkv_w, lw.qkv_b); // [3*D, T_ctx]
+                q = ggml_view_3d(ctx, qkv, Dh, H, T_ctx, Dh * sizeof(float), qkv->nb[1], 0);
+                k = ggml_view_3d(ctx, qkv, Dh, H, T_ctx, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(D) * sizeof(float));
+                v = ggml_view_3d(ctx, qkv, Dh, H, T_ctx, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(2 * D) * sizeof(float));
+            } else {
+                q = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.q_w, lw.q_b), Dh, H, T_ctx);
+                k = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.k_w, nullptr), Dh, H, T_ctx);
+                v = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.v_w, lw.v_b), Dh, H, T_ctx);
+            }
 
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
             ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Dh, T_ctx, H));
@@ -507,13 +529,22 @@ struct WhisperSttModel::Impl {
         }
         ggml_tensor * enc_out = ln_2d(ctx, x, enc_ln_w, enc_ln_b); // [D, 1500]
 
+        const int64_t DD  = static_cast<int64_t>(cfg.n_text_state);
         const int64_t DH  = static_cast<int64_t>(cfg.n_text_head);
-        const int64_t DDh = static_cast<int64_t>(cfg.n_text_state) / DH;
+        const int64_t DDh = DD / DH;
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
         for (size_t l = 0; l < dec_layers.size(); ++l) {
             const auto & dl = dec_layers[l];
-            ggml_tensor * xk = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xk_w, nullptr), DDh, DH, T_ctx);
-            ggml_tensor * xv = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xv_w, dl.xv_b), DDh, DH, T_ctx);
+            ggml_tensor * xk = nullptr;
+            ggml_tensor * xv = nullptr;
+            if (dl.xkv_w) {
+                ggml_tensor * xkv = lin_2d(ctx, enc_out, dl.xkv_w, dl.xkv_b); // [2*DD, T_ctx]
+                xk = ggml_view_3d(ctx, xkv, DDh, DH, T_ctx, DDh * sizeof(float), xkv->nb[1], 0);
+                xv = ggml_view_3d(ctx, xkv, DDh, DH, T_ctx, DDh * sizeof(float), xkv->nb[1], static_cast<size_t>(DD) * sizeof(float));
+            } else {
+                xk = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xk_w, nullptr), DDh, DH, T_ctx);
+                xv = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xv_w, dl.xv_b), DDh, DH, T_ctx);
+            }
             ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, xk, 0, 2, 1, 3), cross_k[l]));
             ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, xv, 0, 2, 1, 3), cross_v[l]));
         }
@@ -568,9 +599,19 @@ struct WhisperSttModel::Impl {
         for (size_t l = 0; l < enc_layers.size(); ++l) {
             const auto & lw = enc_layers[l];
             ggml_tensor * h = ln_2d(ctx, x, lw.ln1_w, lw.ln1_b);
-            ggml_tensor * q = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.q_w, lw.q_b), Dh, H, T_ctx);
-            ggml_tensor * k = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.k_w, nullptr), Dh, H, T_ctx);
-            ggml_tensor * v = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.v_w, lw.v_b), Dh, H, T_ctx);
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            if (lw.qkv_w) {
+                ggml_tensor * qkv = lin_2d(ctx, h, lw.qkv_w, lw.qkv_b);
+                q = ggml_view_3d(ctx, qkv, Dh, H, T_ctx, Dh * sizeof(float), qkv->nb[1], 0);
+                k = ggml_view_3d(ctx, qkv, Dh, H, T_ctx, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(D) * sizeof(float));
+                v = ggml_view_3d(ctx, qkv, Dh, H, T_ctx, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(2 * D) * sizeof(float));
+            } else {
+                q = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.q_w, lw.q_b), Dh, H, T_ctx);
+                k = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.k_w, nullptr), Dh, H, T_ctx);
+                v = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.v_w, lw.v_b), Dh, H, T_ctx);
+            }
 
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [Dh, T_ctx, H]
             ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Dh, T_ctx, H));
@@ -586,13 +627,22 @@ struct WhisperSttModel::Impl {
         ggml_tensor * enc_out = ln_2d(ctx, x, enc_ln_w, enc_ln_b); // [D, 1500]
 
         // Project and store all decoder cross-attention K & V once into persistent buf_kv!
+        const int64_t DD  = static_cast<int64_t>(cfg.n_text_state);
         const int64_t DH  = static_cast<int64_t>(cfg.n_text_head);
-        const int64_t DDh = static_cast<int64_t>(cfg.n_text_state) / DH;
+        const int64_t DDh = DD / DH;
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
         for (size_t l = 0; l < dec_layers.size(); ++l) {
             const auto & dl = dec_layers[l];
-            ggml_tensor * xk = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xk_w, nullptr), DDh, DH, T_ctx);
-            ggml_tensor * xv = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xv_w, dl.xv_b), DDh, DH, T_ctx);
+            ggml_tensor * xk = nullptr;
+            ggml_tensor * xv = nullptr;
+            if (dl.xkv_w) {
+                ggml_tensor * xkv = lin_2d(ctx, enc_out, dl.xkv_w, dl.xkv_b);
+                xk = ggml_view_3d(ctx, xkv, DDh, DH, T_ctx, DDh * sizeof(float), xkv->nb[1], 0);
+                xv = ggml_view_3d(ctx, xkv, DDh, DH, T_ctx, DDh * sizeof(float), xkv->nb[1], static_cast<size_t>(DD) * sizeof(float));
+            } else {
+                xk = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xk_w, nullptr), DDh, DH, T_ctx);
+                xv = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xv_w, dl.xv_b), DDh, DH, T_ctx);
+            }
             ggml_tensor * ck = ggml_cpy(ctx, ggml_permute(ctx, xk, 0, 2, 1, 3), cross_k[l]);
             ggml_tensor * cv = ggml_cpy(ctx, ggml_permute(ctx, xv, 0, 2, 1, 3), cross_v[l]);
             ggml_build_forward_expand(gf, ck);
@@ -649,9 +699,19 @@ struct WhisperSttModel::Impl {
         for (size_t l = 0; l < dec_layers.size(); ++l) {
             const auto & dl = dec_layers[l];
             ggml_tensor * h  = ln_2d(ctx, x, dl.ln1_w, dl.ln1_b);
-            ggml_tensor * sq = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sq_w, dl.sq_b), Dh, 1, H);
-            ggml_tensor * sk = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sk_w, nullptr), Dh, 1, H);
-            ggml_tensor * sv = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sv_w, dl.sv_b), Dh, 1, H);
+            ggml_tensor * sq = nullptr;
+            ggml_tensor * sk = nullptr;
+            ggml_tensor * sv = nullptr;
+            if (dl.sqkv_w) {
+                ggml_tensor * qkv = lin_2d(ctx, h, dl.sqkv_w, dl.sqkv_b); // [3*D, 1]
+                sq = ggml_view_3d(ctx, qkv, Dh, 1, H, Dh * sizeof(float), Dh * sizeof(float), 0);
+                sk = ggml_view_3d(ctx, qkv, Dh, 1, H, Dh * sizeof(float), Dh * sizeof(float), static_cast<size_t>(D) * sizeof(float));
+                sv = ggml_view_3d(ctx, qkv, Dh, 1, H, Dh * sizeof(float), Dh * sizeof(float), static_cast<size_t>(2 * D) * sizeof(float));
+            } else {
+                sq = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sq_w, dl.sq_b), Dh, 1, H);
+                sk = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sk_w, nullptr), Dh, 1, H);
+                sv = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sv_w, dl.sv_b), Dh, 1, H);
+            }
 
             ggml_tensor * sk_win = ggml_view_3d(ctx, self_k[l], Dh, want_win, H, self_k[l]->nb[1], self_k[l]->nb[2], 0);
             ggml_tensor * sv_win = ggml_view_3d(ctx, self_v[l], Dh, want_win, H, self_v[l]->nb[1], self_v[l]->nb[2], 0);
@@ -747,9 +807,19 @@ struct WhisperSttModel::Impl {
 
             // 1. Causal Self-Attention with GPU KV cache
             ggml_tensor * h  = ln_2d(ctx, x, dl.ln1_w, dl.ln1_b);
-            ggml_tensor * sq = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sq_w, dl.sq_b), Dh, H, N);
-            ggml_tensor * sk = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sk_w, nullptr), Dh, H, N);
-            ggml_tensor * sv = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sv_w, dl.sv_b), Dh, H, N);
+            ggml_tensor * sq = nullptr;
+            ggml_tensor * sk = nullptr;
+            ggml_tensor * sv = nullptr;
+            if (dl.sqkv_w) {
+                ggml_tensor * qkv = lin_2d(ctx, h, dl.sqkv_w, dl.sqkv_b); // [3*D, N]
+                sq = ggml_view_3d(ctx, qkv, Dh, H, N, Dh * sizeof(float), qkv->nb[1], 0);
+                sk = ggml_view_3d(ctx, qkv, Dh, H, N, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(D) * sizeof(float));
+                sv = ggml_view_3d(ctx, qkv, Dh, H, N, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(2 * D) * sizeof(float));
+            } else {
+                sq = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sq_w, dl.sq_b), Dh, H, N);
+                sk = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sk_w, nullptr), Dh, H, N);
+                sv = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sv_w, dl.sv_b), Dh, H, N);
+            }
 
             // Store new K, V slices into persistent self_k[l] / self_v[l] [Dh, n_text_ctx, H] F16
             ggml_tensor * sk_dst = ggml_view_3d(ctx, self_k[l], Dh, N, H, self_k[l]->nb[1], self_k[l]->nb[2],
@@ -876,7 +946,6 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
         impl_->reset();
         return false;
     }
-    impl_->ctx_weights = ctx_meta;
 
     auto & c = impl_->cfg;
     c.n_mels          = get_u32_kv(gctx, "whisper.n_mels", 80);
@@ -922,10 +991,120 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
     impl_->u2b = build_gpt2_unicode_to_byte();
     impl_->init_dft_tables();
 
-    impl_->buf_weights = ggml_backend_alloc_ctx_tensors(ctx_meta, impl_->backend);
+    // Load-time zero-VRAM raw-byte QKV/KV fusion (GGML_ARIFI_WHISPER_FUSED_QKV=0|1, works on F16/Q8_0/Q5_0/etc.)
+    struct FusedGroup {
+        std::string              name;
+        std::vector<std::string> src_names; // empty entry = zero-fill D floats (for biasless K)
+        bool                     is_bias = false;
+        int64_t                  zero_len = 0;
+        ggml_tensor *            dst = nullptr;
+    };
+    std::vector<FusedGroup> fused_groups;
+    std::unordered_map<std::string, bool> skipped_names;
+    const bool want_fuse = Impl::use_fused_qkv();
+    bool can_fuse = want_fuse;
+
+    auto check_same_w = [&](const std::string & a, const std::string & b, const std::string & d = "") -> bool {
+        ggml_tensor * ta = ggml_get_tensor(ctx_meta, a.c_str());
+        ggml_tensor * tb = ggml_get_tensor(ctx_meta, b.c_str());
+        if (!ta || !tb || ta->type != tb->type || ta->ne[0] != tb->ne[0]) return false;
+        if (!d.empty()) {
+            ggml_tensor * td = ggml_get_tensor(ctx_meta, d.c_str());
+            if (!td || ta->type != td->type || ta->ne[0] != td->ne[0]) return false;
+        }
+        return true;
+    };
+
+    if (can_fuse) {
+        for (uint32_t l = 0; l < c.n_audio_layer && can_fuse; ++l) {
+            const std::string p = "encoder.layers." + std::to_string(l);
+            if (!check_same_w(p + ".self_attn.q_proj.weight", p + ".self_attn.k_proj.weight", p + ".self_attn.v_proj.weight")) {
+                can_fuse = false;
+            }
+        }
+        for (uint32_t l = 0; l < c.n_text_layer && can_fuse; ++l) {
+            const std::string p = "decoder.layers." + std::to_string(l);
+            if (!check_same_w(p + ".self_attn.q_proj.weight", p + ".self_attn.k_proj.weight", p + ".self_attn.v_proj.weight") ||
+                !check_same_w(p + ".encoder_attn.k_proj.weight", p + ".encoder_attn.v_proj.weight")) {
+                can_fuse = false;
+            }
+        }
+    }
+    impl_->qkv_fused = can_fuse;
+
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
+    std::unordered_map<std::string, int64_t> name_to_tid;
+    name_to_tid.reserve(static_cast<size_t>(n_tensors));
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        name_to_tid[gguf_get_tensor_name(gctx, i)] = i;
+    }
+
+    if (can_fuse) {
+        for (uint32_t l = 0; l < c.n_audio_layer; ++l) {
+            const std::string p = "encoder.layers." + std::to_string(l);
+            const std::string qw = p + ".self_attn.q_proj.weight";
+            const std::string kw = p + ".self_attn.k_proj.weight";
+            const std::string vw = p + ".self_attn.v_proj.weight";
+            const std::string qb = p + ".self_attn.q_proj.bias";
+            const std::string vb = p + ".self_attn.v_proj.bias";
+            skipped_names[qw] = skipped_names[kw] = skipped_names[vw] = true;
+            skipped_names[qb] = skipped_names[vb] = true;
+            fused_groups.push_back({p + ".self_attn.qkv_proj.weight", {qw, kw, vw}, false, 0, nullptr});
+            fused_groups.push_back({p + ".self_attn.qkv_proj.bias",   {qb, "", vb}, true,  static_cast<int64_t>(c.n_audio_state), nullptr});
+        }
+        for (uint32_t l = 0; l < c.n_text_layer; ++l) {
+            const std::string p = "decoder.layers." + std::to_string(l);
+            const std::string sqw = p + ".self_attn.q_proj.weight";
+            const std::string skw = p + ".self_attn.k_proj.weight";
+            const std::string svw = p + ".self_attn.v_proj.weight";
+            const std::string sqb = p + ".self_attn.q_proj.bias";
+            const std::string svb = p + ".self_attn.v_proj.bias";
+            const std::string xkw = p + ".encoder_attn.k_proj.weight";
+            const std::string xvw = p + ".encoder_attn.v_proj.weight";
+            const std::string xvb = p + ".encoder_attn.v_proj.bias";
+            skipped_names[sqw] = skipped_names[skw] = skipped_names[svw] = true;
+            skipped_names[sqb] = skipped_names[svb] = true;
+            skipped_names[xkw] = skipped_names[xvw] = skipped_names[xvb] = true;
+            fused_groups.push_back({p + ".self_attn.qkv_proj.weight",   {sqw, skw, svw}, false, 0, nullptr});
+            fused_groups.push_back({p + ".self_attn.qkv_proj.bias",     {sqb, "",  svb}, true,  static_cast<int64_t>(c.n_text_state), nullptr});
+            fused_groups.push_back({p + ".encoder_attn.kv_proj.weight", {xkw, xvw},      false, 0, nullptr});
+            fused_groups.push_back({p + ".encoder_attn.kv_proj.bias",   {"",  xvb},      true,  static_cast<int64_t>(c.n_text_state), nullptr});
+        }
+    }
+    // Host-only mel_filters never needs GPU VRAM!
+    skipped_names["mel_filters"] = true;
+
+    const size_t wctx_sz = ggml_tensor_overhead() * (static_cast<size_t>(n_tensors) + fused_groups.size() + 32u);
+    impl_->ctx_weights = ggml_init({wctx_sz, nullptr, true});
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * cname = gguf_get_tensor_name(gctx, i);
+        if (skipped_names.count(cname)) continue;
+        ggml_tensor * src = ggml_get_tensor(ctx_meta, cname);
+        if (!src) continue;
+        ggml_tensor * dst = ggml_dup_tensor(impl_->ctx_weights, src);
+        ggml_set_name(dst, cname);
+    }
+    for (auto & fg : fused_groups) {
+        if (fg.is_bias) {
+            int64_t total_n = 0;
+            for (const auto & sn : fg.src_names) {
+                total_n += sn.empty() ? fg.zero_len : ggml_get_tensor(ctx_meta, sn.c_str())->ne[0];
+            }
+            fg.dst = ggml_new_tensor_1d(impl_->ctx_weights, GGML_TYPE_F32, total_n);
+        } else {
+            ggml_tensor * t0 = ggml_get_tensor(ctx_meta, fg.src_names[0].c_str());
+            int64_t rows = 0;
+            for (const auto & sn : fg.src_names) rows += ggml_get_tensor(ctx_meta, sn.c_str())->ne[1];
+            fg.dst = ggml_new_tensor_2d(impl_->ctx_weights, t0->type, t0->ne[0], rows);
+        }
+        ggml_set_name(fg.dst, fg.name.c_str());
+    }
+
+    impl_->buf_weights = ggml_backend_alloc_ctx_tensors(impl_->ctx_weights, impl_->backend);
     if (!impl_->buf_weights) {
         if (err) *err = "Failed to allocate Whisper weights on " + impl_->backend_name_str;
         gguf_free(gctx);
+        ggml_free(ctx_meta);
         impl_->reset();
         return false;
     }
@@ -935,16 +1114,31 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
     if (!fin) {
         if (err) *err = "Failed to open Whisper GGUF for streaming: " + gguf_path;
         gguf_free(gctx);
+        ggml_free(ctx_meta);
         impl_->reset();
         return false;
     }
 
-    const size_t  data_offset = gguf_get_data_offset(gctx);
-    const int64_t n_tensors   = gguf_get_n_tensors(gctx);
+    const size_t data_offset = gguf_get_data_offset(gctx);
     std::vector<uint8_t> staging;
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * cname = gguf_get_tensor_name(gctx, i);
-        ggml_tensor * t    = ggml_get_tensor(ctx_meta, cname);
+        if (std::strcmp(cname, "mel_filters") == 0) {
+            const size_t nbytes = gguf_get_tensor_size(gctx, i);
+            const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
+            impl_->mel_filters.resize(nbytes / sizeof(float));
+            fin.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+            if (!fin.read(reinterpret_cast<char *>(impl_->mel_filters.data()), static_cast<std::streamsize>(nbytes))) {
+                if (err) *err = "Short read on Whisper mel_filters";
+                gguf_free(gctx);
+                ggml_free(ctx_meta);
+                impl_->reset();
+                return false;
+            }
+            continue;
+        }
+        if (skipped_names.count(cname)) continue;
+        ggml_tensor * t = ggml_get_tensor(impl_->ctx_weights, cname);
         if (!t) continue;
         const size_t nbytes = ggml_nbytes(t);
         const size_t offset = data_offset + gguf_get_tensor_offset(gctx, i);
@@ -953,16 +1147,40 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
         if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nbytes))) {
             if (err) *err = std::string("Short read on Whisper tensor: ") + cname;
             gguf_free(gctx);
+            ggml_free(ctx_meta);
             impl_->reset();
             return false;
         }
-        if (std::strcmp(cname, "mel_filters") == 0) {
-            impl_->mel_filters.resize(nbytes / sizeof(float));
-            std::memcpy(impl_->mel_filters.data(), staging.data(), nbytes);
-        }
         ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
     }
+    for (const auto & fg : fused_groups) {
+        size_t dst_off = 0;
+        for (const auto & sn : fg.src_names) {
+            if (sn.empty()) {
+                const size_t nb = static_cast<size_t>(fg.zero_len) * sizeof(float);
+                staging.assign(nb, 0u);
+                ggml_backend_tensor_set(fg.dst, staging.data(), dst_off, nb);
+                dst_off += nb;
+            } else {
+                const int64_t tid = name_to_tid.at(sn);
+                const size_t nb   = gguf_get_tensor_size(gctx, tid);
+                const size_t off  = data_offset + gguf_get_tensor_offset(gctx, tid);
+                staging.resize(nb);
+                fin.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+                if (!fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(nb))) {
+                    if (err) *err = "Short read on Whisper fused tensor: " + sn;
+                    gguf_free(gctx);
+                    ggml_free(ctx_meta);
+                    impl_->reset();
+                    return false;
+                }
+                ggml_backend_tensor_set(fg.dst, staging.data(), dst_off, nb);
+                dst_off += nb;
+            }
+        }
+    }
     gguf_free(gctx);
+    ggml_free(ctx_meta);
 
     if (impl_->mel_filters.size() != static_cast<size_t>(c.n_mels) * 201u) {
         if (err) *err = "Invalid or missing mel_filters tensor in Whisper GGUF";
@@ -970,14 +1188,15 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
         return false;
     }
 
+    ggml_context * ctx_w = impl_->ctx_weights;
     // Bind encoder & decoder weight pointers
-    impl_->enc_conv1_w = req_tensor(ctx_meta, "encoder.conv1.weight", err);
-    impl_->enc_conv1_b = req_tensor(ctx_meta, "encoder.conv1.bias", err);
-    impl_->enc_conv2_w = req_tensor(ctx_meta, "encoder.conv2.weight", err);
-    impl_->enc_conv2_b = req_tensor(ctx_meta, "encoder.conv2.bias", err);
-    impl_->enc_pos_emb = req_tensor(ctx_meta, "encoder.embed_positions.weight", err);
-    impl_->enc_ln_w    = req_tensor(ctx_meta, "encoder.layer_norm.weight", err);
-    impl_->enc_ln_b    = req_tensor(ctx_meta, "encoder.layer_norm.bias", err);
+    impl_->enc_conv1_w = req_tensor(ctx_w, "encoder.conv1.weight", err);
+    impl_->enc_conv1_b = req_tensor(ctx_w, "encoder.conv1.bias", err);
+    impl_->enc_conv2_w = req_tensor(ctx_w, "encoder.conv2.weight", err);
+    impl_->enc_conv2_b = req_tensor(ctx_w, "encoder.conv2.bias", err);
+    impl_->enc_pos_emb = req_tensor(ctx_w, "encoder.embed_positions.weight", err);
+    impl_->enc_ln_w    = req_tensor(ctx_w, "encoder.layer_norm.weight", err);
+    impl_->enc_ln_b    = req_tensor(ctx_w, "encoder.layer_norm.bias", err);
     if (!impl_->enc_conv1_w || !impl_->enc_conv2_w || !impl_->enc_pos_emb || !impl_->enc_ln_w) {
         impl_->reset();
         return false;
@@ -987,31 +1206,36 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
     for (uint32_t l = 0; l < c.n_audio_layer; ++l) {
         const std::string p = "encoder.layers." + std::to_string(l);
         auto & lw = impl_->enc_layers[l];
-        lw.ln1_w = req_tensor(ctx_meta, p + ".self_attn_layer_norm.weight", err);
-        lw.ln1_b = req_tensor(ctx_meta, p + ".self_attn_layer_norm.bias", err);
-        lw.q_w   = req_tensor(ctx_meta, p + ".self_attn.q_proj.weight", err);
-        lw.q_b   = req_tensor(ctx_meta, p + ".self_attn.q_proj.bias", err);
-        lw.k_w   = req_tensor(ctx_meta, p + ".self_attn.k_proj.weight", err);
-        lw.v_w   = req_tensor(ctx_meta, p + ".self_attn.v_proj.weight", err);
-        lw.v_b   = req_tensor(ctx_meta, p + ".self_attn.v_proj.bias", err);
-        lw.o_w   = req_tensor(ctx_meta, p + ".self_attn.out_proj.weight", err);
-        lw.o_b   = req_tensor(ctx_meta, p + ".self_attn.out_proj.bias", err);
-        lw.ln2_w = req_tensor(ctx_meta, p + ".final_layer_norm.weight", err);
-        lw.ln2_b = req_tensor(ctx_meta, p + ".final_layer_norm.bias", err);
-        lw.fc1_w = req_tensor(ctx_meta, p + ".fc1.weight", err);
-        lw.fc1_b = req_tensor(ctx_meta, p + ".fc1.bias", err);
-        lw.fc2_w = req_tensor(ctx_meta, p + ".fc2.weight", err);
-        lw.fc2_b = req_tensor(ctx_meta, p + ".fc2.bias", err);
-        if (!lw.ln1_w || !lw.q_w || !lw.k_w || !lw.v_w || !lw.o_w || !lw.fc1_w || !lw.fc2_w) {
+        lw.ln1_w = req_tensor(ctx_w, p + ".self_attn_layer_norm.weight", err);
+        lw.ln1_b = req_tensor(ctx_w, p + ".self_attn_layer_norm.bias", err);
+        if (can_fuse) {
+            lw.qkv_w = req_tensor(ctx_w, p + ".self_attn.qkv_proj.weight", err);
+            lw.qkv_b = req_tensor(ctx_w, p + ".self_attn.qkv_proj.bias", err);
+        } else {
+            lw.q_w = req_tensor(ctx_w, p + ".self_attn.q_proj.weight", err);
+            lw.q_b = req_tensor(ctx_w, p + ".self_attn.q_proj.bias", err);
+            lw.k_w = req_tensor(ctx_w, p + ".self_attn.k_proj.weight", err);
+            lw.v_w = req_tensor(ctx_w, p + ".self_attn.v_proj.weight", err);
+            lw.v_b = req_tensor(ctx_w, p + ".self_attn.v_proj.bias", err);
+        }
+        lw.o_w   = req_tensor(ctx_w, p + ".self_attn.out_proj.weight", err);
+        lw.o_b   = req_tensor(ctx_w, p + ".self_attn.out_proj.bias", err);
+        lw.ln2_w = req_tensor(ctx_w, p + ".final_layer_norm.weight", err);
+        lw.ln2_b = req_tensor(ctx_w, p + ".final_layer_norm.bias", err);
+        lw.fc1_w = req_tensor(ctx_w, p + ".fc1.weight", err);
+        lw.fc1_b = req_tensor(ctx_w, p + ".fc1.bias", err);
+        lw.fc2_w = req_tensor(ctx_w, p + ".fc2.weight", err);
+        lw.fc2_b = req_tensor(ctx_w, p + ".fc2.bias", err);
+        if (!lw.ln1_w || (!lw.qkv_w && (!lw.q_w || !lw.k_w || !lw.v_w)) || !lw.o_w || !lw.fc1_w || !lw.fc2_w) {
             impl_->reset();
             return false;
         }
     }
 
-    impl_->dec_tok_emb = req_tensor(ctx_meta, "decoder.embed_tokens.weight", err);
-    impl_->dec_pos_emb = req_tensor(ctx_meta, "decoder.embed_positions.weight", err);
-    impl_->dec_ln_w    = req_tensor(ctx_meta, "decoder.layer_norm.weight", err);
-    impl_->dec_ln_b    = req_tensor(ctx_meta, "decoder.layer_norm.bias", err);
+    impl_->dec_tok_emb = req_tensor(ctx_w, "decoder.embed_tokens.weight", err);
+    impl_->dec_pos_emb = req_tensor(ctx_w, "decoder.embed_positions.weight", err);
+    impl_->dec_ln_w    = req_tensor(ctx_w, "decoder.layer_norm.weight", err);
+    impl_->dec_ln_b    = req_tensor(ctx_w, "decoder.layer_norm.bias", err);
     if (!impl_->dec_tok_emb || !impl_->dec_pos_emb || !impl_->dec_ln_w) {
         impl_->reset();
         return false;
@@ -1021,31 +1245,42 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
     for (uint32_t l = 0; l < c.n_text_layer; ++l) {
         const std::string p = "decoder.layers." + std::to_string(l);
         auto & dl = impl_->dec_layers[l];
-        dl.ln1_w  = req_tensor(ctx_meta, p + ".self_attn_layer_norm.weight", err);
-        dl.ln1_b  = req_tensor(ctx_meta, p + ".self_attn_layer_norm.bias", err);
-        dl.sq_w   = req_tensor(ctx_meta, p + ".self_attn.q_proj.weight", err);
-        dl.sq_b   = req_tensor(ctx_meta, p + ".self_attn.q_proj.bias", err);
-        dl.sk_w   = req_tensor(ctx_meta, p + ".self_attn.k_proj.weight", err);
-        dl.sv_w   = req_tensor(ctx_meta, p + ".self_attn.v_proj.weight", err);
-        dl.sv_b   = req_tensor(ctx_meta, p + ".self_attn.v_proj.bias", err);
-        dl.so_w   = req_tensor(ctx_meta, p + ".self_attn.out_proj.weight", err);
-        dl.so_b   = req_tensor(ctx_meta, p + ".self_attn.out_proj.bias", err);
-        dl.ln_x_w = req_tensor(ctx_meta, p + ".encoder_attn_layer_norm.weight", err);
-        dl.ln_x_b = req_tensor(ctx_meta, p + ".encoder_attn_layer_norm.bias", err);
-        dl.xq_w   = req_tensor(ctx_meta, p + ".encoder_attn.q_proj.weight", err);
-        dl.xq_b   = req_tensor(ctx_meta, p + ".encoder_attn.q_proj.bias", err);
-        dl.xk_w   = req_tensor(ctx_meta, p + ".encoder_attn.k_proj.weight", err);
-        dl.xv_w   = req_tensor(ctx_meta, p + ".encoder_attn.v_proj.weight", err);
-        dl.xv_b   = req_tensor(ctx_meta, p + ".encoder_attn.v_proj.bias", err);
-        dl.xo_w   = req_tensor(ctx_meta, p + ".encoder_attn.out_proj.weight", err);
-        dl.xo_b   = req_tensor(ctx_meta, p + ".encoder_attn.out_proj.bias", err);
-        dl.ln2_w  = req_tensor(ctx_meta, p + ".final_layer_norm.weight", err);
-        dl.ln2_b  = req_tensor(ctx_meta, p + ".final_layer_norm.bias", err);
-        dl.fc1_w  = req_tensor(ctx_meta, p + ".fc1.weight", err);
-        dl.fc1_b  = req_tensor(ctx_meta, p + ".fc1.bias", err);
-        dl.fc2_w  = req_tensor(ctx_meta, p + ".fc2.weight", err);
-        dl.fc2_b  = req_tensor(ctx_meta, p + ".fc2.bias", err);
-        if (!dl.ln1_w || !dl.sq_w || !dl.xq_w || !dl.xk_w || !dl.xv_w || !dl.fc1_w || !dl.fc2_w) {
+        dl.ln1_w  = req_tensor(ctx_w, p + ".self_attn_layer_norm.weight", err);
+        dl.ln1_b  = req_tensor(ctx_w, p + ".self_attn_layer_norm.bias", err);
+        if (can_fuse) {
+            dl.sqkv_w = req_tensor(ctx_w, p + ".self_attn.qkv_proj.weight", err);
+            dl.sqkv_b = req_tensor(ctx_w, p + ".self_attn.qkv_proj.bias", err);
+        } else {
+            dl.sq_w   = req_tensor(ctx_w, p + ".self_attn.q_proj.weight", err);
+            dl.sq_b   = req_tensor(ctx_w, p + ".self_attn.q_proj.bias", err);
+            dl.sk_w   = req_tensor(ctx_w, p + ".self_attn.k_proj.weight", err);
+            dl.sv_w   = req_tensor(ctx_w, p + ".self_attn.v_proj.weight", err);
+            dl.sv_b   = req_tensor(ctx_w, p + ".self_attn.v_proj.bias", err);
+        }
+        dl.so_w   = req_tensor(ctx_w, p + ".self_attn.out_proj.weight", err);
+        dl.so_b   = req_tensor(ctx_w, p + ".self_attn.out_proj.bias", err);
+        dl.ln_x_w = req_tensor(ctx_w, p + ".encoder_attn_layer_norm.weight", err);
+        dl.ln_x_b = req_tensor(ctx_w, p + ".encoder_attn_layer_norm.bias", err);
+        dl.xq_w   = req_tensor(ctx_w, p + ".encoder_attn.q_proj.weight", err);
+        dl.xq_b   = req_tensor(ctx_w, p + ".encoder_attn.q_proj.bias", err);
+        if (can_fuse) {
+            dl.xkv_w = req_tensor(ctx_w, p + ".encoder_attn.kv_proj.weight", err);
+            dl.xkv_b = req_tensor(ctx_w, p + ".encoder_attn.kv_proj.bias", err);
+        } else {
+            dl.xk_w   = req_tensor(ctx_w, p + ".encoder_attn.k_proj.weight", err);
+            dl.xv_w   = req_tensor(ctx_w, p + ".encoder_attn.v_proj.weight", err);
+            dl.xv_b   = req_tensor(ctx_w, p + ".encoder_attn.v_proj.bias", err);
+        }
+        dl.xo_w   = req_tensor(ctx_w, p + ".encoder_attn.out_proj.weight", err);
+        dl.xo_b   = req_tensor(ctx_w, p + ".encoder_attn.out_proj.bias", err);
+        dl.ln2_w  = req_tensor(ctx_w, p + ".final_layer_norm.weight", err);
+        dl.ln2_b  = req_tensor(ctx_w, p + ".final_layer_norm.bias", err);
+        dl.fc1_w  = req_tensor(ctx_w, p + ".fc1.weight", err);
+        dl.fc1_b  = req_tensor(ctx_w, p + ".fc1.bias", err);
+        dl.fc2_w  = req_tensor(ctx_w, p + ".fc2.weight", err);
+        dl.fc2_b  = req_tensor(ctx_w, p + ".fc2.bias", err);
+        if (!dl.ln1_w || (!dl.sqkv_w && (!dl.sq_w || !dl.sk_w || !dl.sv_w)) || !dl.xq_w ||
+            (!dl.xkv_w && (!dl.xk_w || !dl.xv_w)) || !dl.fc1_w || !dl.fc2_w) {
             impl_->reset();
             return false;
         }

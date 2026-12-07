@@ -883,7 +883,7 @@ struct Stft20 {
     }
 
     // Forward STFT of x[L] (center=True, reflect pad=10) -> har [n_frames, 22] in GGML [W=n_frames, C=22]
-    std::vector<float> forward_har_lc(std::span<const float> x, int & out_frames) const {
+    std::vector<float> forward_har_lc(std::span<const float> x, int & out_frames, int n_threads = 1) const {
         const int L = static_cast<int>(x.size());
         std::vector<float> xp(static_cast<size_t>(L + 2 * PAD));
         for (int i = 0; i < PAD; ++i) {
@@ -899,47 +899,104 @@ struct Stft20 {
         out_frames = L / HOP + 1;
         // GGML [W=out_frames, C=22] -> channel c at offset c * out_frames + m
         std::vector<float> har(static_cast<size_t>(22) * out_frames, 0.0f);
-        for (int m = 0; m < out_frames; ++m) {
-            const float * seg = xp.data() + m * HOP;
-            float xw[N];
-            for (int n = 0; n < N; ++n) xw[n] = seg[n] * win[n];
-            for (int k = 0; k < BINS; ++k) {
-                float re = 0.0f, im = 0.0f;
-                for (int n = 0; n < N; ++n) {
-                    re += xw[n] * cos_t[k][n];
-                    im -= xw[n] * sin_t[k][n];
+        auto run_range = [&](int m0, int m1) {
+            for (int m = m0; m < m1; ++m) {
+                const float * seg = xp.data() + m * HOP;
+                float xw[N];
+                for (int n = 0; n < N; ++n) xw[n] = seg[n] * win[n];
+                for (int k = 0; k < BINS; ++k) {
+                    float re = 0.0f, im = 0.0f;
+                    const float * ct = cos_t[k];
+                    const float * st = sin_t[k];
+                    for (int n = 0; n < N; ++n) {
+                        re += xw[n] * ct[n];
+                        im -= xw[n] * st[n];
+                    }
+                    har[static_cast<size_t>(k) * out_frames + m]        = std::sqrt(re * re + im * im);
+                    har[static_cast<size_t>(BINS + k) * out_frames + m] = std::atan2(im, re);
                 }
-                har[static_cast<size_t>(k) * out_frames + m]        = std::sqrt(re * re + im * im);
-                har[static_cast<size_t>(BINS + k) * out_frames + m] = std::atan2(im, re);
             }
+        };
+        const int nt = (n_threads > 1 && out_frames >= 2048) ? std::min(n_threads, 8) : 1;
+        if (nt == 1) {
+            run_range(0, out_frames);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(nt - 1));
+            for (int t = 1; t < nt; ++t) {
+                const int m0 = (out_frames * t) / nt;
+                const int m1 = (out_frames * (t + 1)) / nt;
+                pool.emplace_back(run_range, m0, m1);
+            }
+            run_range(0, out_frames / nt);
+            for (auto & th : pool) th.join();
         }
         return har;
     }
 
     // Inverse STFT from post [W=n_frames, C=22]: spec = exp(c=0..10), phase = sin(c=11..21)
-    std::vector<float> inverse_from_post_lc(const float * post, int n_frames) const {
+    std::vector<float> inverse_from_post_lc(const float * post, int n_frames, int n_threads = 1) const {
         const int out_full = (n_frames - 1) * HOP + N;
         std::vector<float> y(out_full, 0.0f);
         std::vector<float> env(out_full, 0.0f);
         const float inv_n = 1.0f / static_cast<float>(N);
 
-        for (int m = 0; m < n_frames; ++m) {
-            float re[BINS], im[BINS];
-            for (int k = 0; k < BINS; ++k) {
-                const float mag = std::exp(std::clamp(post[static_cast<size_t>(k) * n_frames + m], -20.0f, 20.0f));
-                const float ph  = std::sin(post[static_cast<size_t>(BINS + k) * n_frames + m]);
-                re[k] = mag * std::cos(ph);
-                im[k] = mag * std::sin(ph);
-            }
-            const int base = m * HOP;
-            for (int n = 0; n < N; ++n) {
-                // Real iDFT: (re[0] + (-1)^n * re[N/2] + 2 * sum_{k=1..N/2-1} (re[k]*cos + im[k]*sin)) / N
-                float val = re[0] + ((n & 1) ? -re[BINS - 1] : re[BINS - 1]);
-                for (int k = 1; k < BINS - 1; ++k) {
-                    val += 2.0f * (re[k] * cos_t[k][n] - im[k] * sin_t[k][n]);
+        const int nt = (n_threads > 1 && n_frames >= 4096) ? std::min(n_threads, 4) : 1;
+        if (nt == 1) {
+            for (int m = 0; m < n_frames; ++m) {
+                float re[BINS], im[BINS];
+                for (int k = 0; k < BINS; ++k) {
+                    const float mag = std::exp(std::clamp(post[static_cast<size_t>(k) * n_frames + m], -20.0f, 20.0f));
+                    const float ph  = std::sin(post[static_cast<size_t>(BINS + k) * n_frames + m]);
+                    re[k] = mag * std::cos(ph);
+                    im[k] = mag * std::sin(ph);
                 }
-                y[base + n]   += (val * inv_n) * win[n];
-                env[base + n] += w2[n];
+                const int base = m * HOP;
+                for (int n = 0; n < N; ++n) {
+                    float val = re[0] + ((n & 1) ? -re[BINS - 1] : re[BINS - 1]);
+                    for (int k = 1; k < BINS - 1; ++k) {
+                        val += 2.0f * (re[k] * cos_t[k][n] - im[k] * sin_t[k][n]);
+                    }
+                    y[base + n]   += (val * inv_n) * win[n];
+                    env[base + n] += w2[n];
+                }
+            }
+        } else {
+            // Compute per-frame windowed time-domain frames in parallel, then deterministic OLA sum
+            std::vector<float> frames(static_cast<size_t>(n_frames) * N);
+            auto run_idft = [&](int m0, int m1) {
+                for (int m = m0; m < m1; ++m) {
+                    float re[BINS], im[BINS];
+                    for (int k = 0; k < BINS; ++k) {
+                        const float mag = std::exp(std::clamp(post[static_cast<size_t>(k) * n_frames + m], -20.0f, 20.0f));
+                        const float ph  = std::sin(post[static_cast<size_t>(BINS + k) * n_frames + m]);
+                        re[k] = mag * std::cos(ph);
+                        im[k] = mag * std::sin(ph);
+                    }
+                    float * dst = frames.data() + static_cast<size_t>(m) * N;
+                    for (int n = 0; n < N; ++n) {
+                        float val = re[0] + ((n & 1) ? -re[BINS - 1] : re[BINS - 1]);
+                        for (int k = 1; k < BINS - 1; ++k) {
+                            val += 2.0f * (re[k] * cos_t[k][n] - im[k] * sin_t[k][n]);
+                        }
+                        dst[n] = (val * inv_n) * win[n];
+                    }
+                }
+            };
+            std::vector<std::thread> pool;
+            pool.reserve(static_cast<size_t>(nt - 1));
+            for (int t = 1; t < nt; ++t) {
+                pool.emplace_back(run_idft, (n_frames * t) / nt, (n_frames * (t + 1)) / nt);
+            }
+            run_idft(0, n_frames / nt);
+            for (auto & th : pool) th.join();
+            for (int m = 0; m < n_frames; ++m) {
+                const int base = m * HOP;
+                const float * src = frames.data() + static_cast<size_t>(m) * N;
+                for (int n = 0; n < N; ++n) {
+                    y[base + n]   += src[n];
+                    env[base + n] += w2[n];
+                }
             }
         }
 
@@ -959,7 +1016,9 @@ std::vector<float> run_sine_gen(
     const float *          src_w9,
     float                  src_b,
     uint64_t               rng_seed,
-    bool                   zero_noise) {
+    bool                   zero_noise,
+    int                    n_threads = 1,
+    bool                   fast_path = true) {
     constexpr int   kScale = 300;
     constexpr int   kDim   = 9;
     constexpr float kSr    = 24000.0f;
@@ -970,12 +1029,7 @@ std::vector<float> run_sine_gen(
     const int T2   = static_cast<int>(f0_2t.size());
     const int Nwav = T2 * kScale;
 
-    std::mt19937_64 rng(rng_seed);
-    std::normal_distribution<float> norm(0.0f, 1.0f);
-
     // rad_low[t, h] after align_corners=False linear downsample by 1/300:
-    // Because f0_up is nearest-upsampled by 300, for every t in 0..T2-1, src=(t+0.5)*300-0.5=300*t+149.5
-    // lies strictly inside block t (unless Nwav<=1), so rad_low[t,h] = fmod_pos(f0_2t[t]*(h+1)/24000, 1).
     std::vector<float> phase_low(static_cast<size_t>(T2) * kDim, 0.0f);
     double acc[kDim]{};
     for (int t = 0; t < T2; ++t) {
@@ -983,36 +1037,117 @@ std::vector<float> run_sine_gen(
         for (int h = 0; h < kDim; ++h) {
             double r = std::fmod(f0 * static_cast<double>(h + 1) / static_cast<double>(kSr), 1.0);
             if (r < 0.0) r += 1.0;
-            // Note: rand_ini only sits at sample 0; linear interp at src=149.5 doesn't touch sample 0,
-            // matching PyTorch F.interpolate(rad, scale_factor=1/300, mode='linear')!
             acc[h] += r;
             phase_low[static_cast<size_t>(t) * kDim + h] = static_cast<float>(acc[h] * static_cast<double>(kTwoPi) * kScale);
         }
     }
 
-    // Linear upsample phase_low [T2, 9] -> [Nwav, 9] (align_corners=False) + harmonic merge
     std::vector<float> har_source(Nwav, 0.0f);
-    for (int k = 0; k < Nwav; ++k) {
-        const float f0 = f0_2t[k / kScale];
-        const float uv = (f0 > kVth) ? 1.0f : 0.0f;
-        const float n_amp = uv * kNstd + (1.0f - uv) * (kAmp / 3.0f);
+    if (!fast_path) {
+        std::mt19937_64 rng(rng_seed);
+        std::normal_distribution<float> norm(0.0f, 1.0f);
+        for (int k = 0; k < Nwav; ++k) {
+            const float f0 = f0_2t[k / kScale];
+            const float uv = (f0 > kVth) ? 1.0f : 0.0f;
+            const float n_amp = uv * kNstd + (1.0f - uv) * (kAmp / 3.0f);
 
-        float src = (static_cast<float>(k) + 0.5f) / static_cast<float>(kScale) - 0.5f;
-        src = std::clamp(src, 0.0f, static_cast<float>(T2 - 1));
-        const int i0 = static_cast<int>(src);
-        const int i1 = std::min(T2 - 1, i0 + 1);
-        const float fr = src - static_cast<float>(i0);
-        const float * p0 = &phase_low[static_cast<size_t>(i0) * kDim];
-        const float * p1 = &phase_low[static_cast<size_t>(i1) * kDim];
+            float src = (static_cast<float>(k) + 0.5f) / static_cast<float>(kScale) - 0.5f;
+            src = std::clamp(src, 0.0f, static_cast<float>(T2 - 1));
+            const int i0 = static_cast<int>(src);
+            const int i1 = std::min(T2 - 1, i0 + 1);
+            const float fr = src - static_cast<float>(i0);
+            const float * p0 = &phase_low[static_cast<size_t>(i0) * kDim];
+            const float * p1 = &phase_low[static_cast<size_t>(i1) * kDim];
 
-        float sum = src_b;
-        for (int h = 0; h < kDim; ++h) {
-            const float ph = p0[h] + fr * (p1[h] - p0[h]);
-            const float n  = zero_noise ? 0.0f : (n_amp * norm(rng));
-            const float sw = (std::sin(ph) * kAmp) * uv + n;
-            sum += src_w9[h] * sw;
+            float sum = src_b;
+            for (int h = 0; h < kDim; ++h) {
+                const float ph = p0[h] + fr * (p1[h] - p0[h]);
+                const float n  = zero_noise ? 0.0f : (n_amp * norm(rng));
+                const float sw = (std::sin(ph) * kAmp) * uv + n;
+                sum += src_w9[h] * sw;
+            }
+            har_source[k] = std::tanh(sum);
         }
-        har_source[k] = std::tanh(sum);
+        return har_source;
+    }
+
+    // Fast parallel path: exact harmonic phase interpolation, skips 9x sin() on unvoiced blocks,
+    // and collapses sum_h(src_w9[h] * N(0,1)) into exact distribution-equivalent ||src_w9||_2 * N(0,1)
+    // via Box-Muller SplitMix64 (zero_noise=true remains bit-exact!).
+    float w_norm2 = 0.0f;
+    for (int h = 0; h < kDim; ++h) w_norm2 += src_w9[h] * src_w9[h];
+    const float w_norm = std::sqrt(w_norm2);
+    const float inv_scale = 1.0f / static_cast<float>(kScale);
+    const float max_idx   = static_cast<float>(T2 - 1);
+
+    auto run_blocks = [&](int b0, int b1, int tid) {
+        uint64_t s = rng_seed ^ (static_cast<uint64_t>(tid + 1) * 0x9e3779b97f4a7c15ULL);
+        auto next_u64 = [&]() -> uint64_t {
+            s += 0x9e3779b97f4a7c15ULL;
+            uint64_t z = s;
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            return z ^ (z >> 31);
+        };
+        bool has_spare = false;
+        float spare = 0.0f;
+        auto next_gauss = [&]() -> float {
+            if (has_spare) { has_spare = false; return spare; }
+            const float u1 = std::max(1e-7f, static_cast<float>((next_u64() >> 11) * (1.0 / 9007199254740992.0)));
+            const float u2 = static_cast<float>((next_u64() >> 11) * (1.0 / 9007199254740992.0));
+            const float r  = std::sqrt(-2.0f * std::log(u1));
+            const float th = kTwoPi * u2;
+            spare = r * std::sin(th);
+            has_spare = true;
+            return r * std::cos(th);
+        };
+
+        for (int t = b0; t < b1; ++t) {
+            const bool voiced = (f0_2t[t] > kVth);
+            const float n_sig = (voiced ? kNstd : (kAmp / 3.0f)) * w_norm;
+            const int k_base = t * kScale;
+            if (!voiced) {
+                if (zero_noise) {
+                    const float c = std::tanh(src_b);
+                    for (int j = 0; j < kScale; ++j) har_source[k_base + j] = c;
+                } else {
+                    for (int j = 0; j < kScale; ++j) {
+                        har_source[k_base + j] = std::tanh(src_b + n_sig * next_gauss());
+                    }
+                }
+                continue;
+            }
+            for (int j = 0; j < kScale; ++j) {
+                const int k = k_base + j;
+                float src = (static_cast<float>(k) + 0.5f) * inv_scale - 0.5f;
+                if (src < 0.0f) src = 0.0f;
+                else if (src > max_idx) src = max_idx;
+                const int i0 = static_cast<int>(src);
+                const int i1 = (i0 + 1 < T2) ? (i0 + 1) : (T2 - 1);
+                const float fr = src - static_cast<float>(i0);
+                const float * p0 = &phase_low[static_cast<size_t>(i0) * kDim];
+                const float * p1 = &phase_low[static_cast<size_t>(i1) * kDim];
+                float sum = src_b + (zero_noise ? 0.0f : (n_sig * next_gauss()));
+                for (int h = 0; h < kDim; ++h) {
+                    const float ph = p0[h] + fr * (p1[h] - p0[h]);
+                    sum += (src_w9[h] * kAmp) * std::sin(ph);
+                }
+                har_source[k] = std::tanh(sum);
+            }
+        }
+    };
+
+    const int nt = (n_threads > 1 && T2 >= 64) ? std::min(n_threads, 8) : 1;
+    if (nt == 1) {
+        run_blocks(0, T2, 0);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(nt - 1));
+        for (int th = 1; th < nt; ++th) {
+            pool.emplace_back(run_blocks, (T2 * th) / nt, (T2 * (th + 1)) / nt, th);
+        }
+        run_blocks(0, T2 / nt, 0);
+        for (auto & th : pool) th.join();
     }
     return har_source;
 }
@@ -1234,10 +1369,12 @@ struct KokoroTtsModel::Impl {
     std::vector<float> gen_src_w, gen_src_b;
 
     // Backend tensors: PL-BERT + bert_enc
+    bool          use_kokoro_opt = true;
     ggml_tensor * bert_in_w = nullptr, * bert_in_b = nullptr;
     ggml_tensor * bert_q_w = nullptr, * bert_q_b = nullptr;
     ggml_tensor * bert_k_w = nullptr, * bert_k_b = nullptr;
     ggml_tensor * bert_v_w = nullptr, * bert_v_b = nullptr;
+    ggml_tensor * bert_qkv_w = nullptr, * bert_qkv_b = nullptr; // load-time fused [768, 2304], 0 extra VRAM!
     ggml_tensor * bert_o_w = nullptr, * bert_o_b = nullptr;
     ggml_tensor * bert_aln_w = nullptr, * bert_aln_b = nullptr;
     ggml_tensor * bert_ff1_w = nullptr, * bert_ff1_b = nullptr;
@@ -1264,6 +1401,7 @@ struct KokoroTtsModel::Impl {
     ggml_tensor * gen_nconv_w[2]{}, * gen_nconv_b[2]{};
     GenResBlkW    gen_nres[2];
     GenResBlkW    gen_res[6];
+    ggml_tensor * gen_stage_bias[2]{}; // exact algebraically folded [1, 256] / [1, 128] stage bias!
     ggml_tensor * gen_post_w = nullptr, * gen_post_b = nullptr;
 
     ~Impl() { reset(); }
@@ -1310,14 +1448,14 @@ struct KokoroTtsModel::Impl {
             return t;
         };
 
-        // Residual path
+        // Residual path (c1_b cancels identically in subsequent InstanceNorm1d when use_kokoro_opt is ON!)
         ggml_tensor * h = adain1d_lc(ctx, x_lc, add_1c(p1.gamma1), add_1c(p1.beta));
         h = ggml_leaky_relu(ctx, h, 0.2f, false);
         if (blk.upsample) {
             std::vector<float> z(static_cast<size_t>(C1), 0.0f);
             h = dw_pool_upsample_lc(ctx, h, blk.pool_w0, blk.pool_w1, blk.pool_w2, blk.pool_b, add_1c(z));
         }
-        h = conv1d_lc(ctx, h, blk.c1_w, blk.c1_b, 1, 1, 1, is_gpu);
+        h = conv1d_lc(ctx, h, blk.c1_w, use_kokoro_opt ? nullptr : blk.c1_b, 1, 1, 1, is_gpu);
         h = adain1d_lc(ctx, h, add_1c(p2.gamma1), add_1c(p2.beta));
         h = ggml_leaky_relu(ctx, h, 0.2f, false);
         h = conv1d_lc(ctx, h, blk.c2_w, blk.c2_b, 1, 1, 1, is_gpu);
@@ -1336,7 +1474,9 @@ struct KokoroTtsModel::Impl {
         ggml_tensor *                x_lc,
         const GenResBlkW &           blk,
         const float *                s128,
-        std::vector<PendingUpload> & uploads) const {
+        std::vector<PendingUpload> & uploads,
+        bool                         fold_biases = false,
+        ggml_tensor *                pre_norm0   = nullptr) const {
         constexpr int kDil[3] = {1, 3, 5};
         auto add_1c = [&](const std::vector<float> & v) -> ggml_tensor * {
             ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, static_cast<int64_t>(v.size()));
@@ -1351,12 +1491,14 @@ struct KokoroTtsModel::Impl {
             const int p2 = (K - 1) / 2;
             const auto a1 = eval_adain(blk.a1_fc[j], s128);
             const auto a2 = eval_adain(blk.a2_fc[j], s128);
-            ggml_tensor * xt = adain1d_lc(ctx, x, add_1c(a1.gamma1), add_1c(a1.beta));
+            ggml_tensor * xt = (j == 0 && pre_norm0)
+                ? ggml_add(ctx, ggml_mul(ctx, pre_norm0, add_1c(a1.gamma1)), add_1c(a1.beta))
+                : adain1d_lc(ctx, x, add_1c(a1.gamma1), add_1c(a1.beta));
             xt = snake1d_lc(ctx, xt, blk.al1[j], blk.inv_al1[j]);
-            xt = conv1d_lc(ctx, xt, blk.c1_w[j], blk.c1_b[j], 1, p1, kDil[j], is_gpu);
+            xt = conv1d_lc(ctx, xt, blk.c1_w[j], fold_biases ? nullptr : blk.c1_b[j], 1, p1, kDil[j], is_gpu);
             xt = adain1d_lc(ctx, xt, add_1c(a2.gamma1), add_1c(a2.beta));
             xt = snake1d_lc(ctx, xt, blk.al2[j], blk.inv_al2[j]);
-            xt = conv1d_lc(ctx, xt, blk.c2_w[j], blk.c2_b[j], 1, p2, 1, is_gpu);
+            xt = conv1d_lc(ctx, xt, blk.c2_w[j], fold_biases ? nullptr : blk.c2_b[j], 1, p2, 1, is_gpu);
             x  = ggml_add(ctx, xt, x);
         }
         return x;
@@ -1408,13 +1550,24 @@ struct KokoroTtsModel::Impl {
         const float   sc = 1.0f / std::sqrt(static_cast<float>(hd));
 
         for (uint32_t lay = 0; lay < plbert_layers; ++lay) {
-            ggml_tensor * q = ggml_add(ctx, ggml_mul_mat(ctx, bert_q_w, x), bert_q_b);
-            ggml_tensor * k = ggml_add(ctx, ggml_mul_mat(ctx, bert_k_w, x), bert_k_b);
-            ggml_tensor * v = ggml_add(ctx, ggml_mul_mat(ctx, bert_v_w, x), bert_v_b);
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            if (bert_qkv_w && bert_qkv_b) {
+                ggml_tensor * qkv = ggml_add(ctx, ggml_mul_mat(ctx, bert_qkv_w, x), bert_qkv_b); // [3*D, L]
+                const int64_t D = static_cast<int64_t>(plbert_hidden);
+                q = ggml_view_3d(ctx, qkv, hd, nh, L, hd * sizeof(float), qkv->nb[1], 0);
+                k = ggml_view_3d(ctx, qkv, hd, nh, L, hd * sizeof(float), qkv->nb[1], static_cast<size_t>(D) * sizeof(float));
+                v = ggml_view_3d(ctx, qkv, hd, nh, L, hd * sizeof(float), qkv->nb[1], static_cast<size_t>(2 * D) * sizeof(float));
+            } else {
+                q = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, bert_q_w, x), bert_q_b), hd, nh, L);
+                k = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, bert_k_w, x), bert_k_b), hd, nh, L);
+                v = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, bert_v_w, x), bert_v_b), hd, nh, L);
+            }
 
-            q = ggml_permute(ctx, ggml_reshape_3d(ctx, q, hd, nh, L), 0, 2, 1, 3); // [hd, L, nh]
-            k = ggml_permute(ctx, ggml_reshape_3d(ctx, k, hd, nh, L), 0, 2, 1, 3); // [hd, L, nh]
-            v = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v, hd, nh, L), 1, 2, 0, 3)); // [L, hd, nh]
+            q = ggml_permute(ctx, q, 0, 2, 1, 3); // [hd, L, nh]
+            k = ggml_permute(ctx, k, 0, 2, 1, 3); // [hd, L, nh]
+            v = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3)); // [L, hd, nh]
 
             ggml_tensor * kq = ggml_mul_mat(ctx, k, q); // [L, L, nh]
             kq = ggml_soft_max_ext(ctx, kq, nullptr, sc, 0.0f);
@@ -1579,46 +1732,54 @@ struct KokoroTtsModel::Impl {
         }
         // Now x is [2T, 512]
 
-        auto run_upsample = [&](ggml_tensor * in_lc, int idx, int stride, int pad) -> ggml_tensor * {
+        auto run_upsample = [&](ggml_tensor * in_lc, int idx, int stride, int pad, bool skip_bias) -> ggml_tensor * {
             if (use_col2im_ups && gen_ups_w_gemm[idx]) {
                 ggml_tensor * xt  = ggml_cont(ctx, ggml_transpose(ctx, in_lc));          // [IC, L]
                 ggml_tensor * col = ggml_mul_mat(ctx, gen_ups_w_gemm[idx], xt);          // [OC*K, L]
                 ggml_tensor * up  = ggml_col2im_1d(ctx, col, stride, gen_ups_oc[idx], pad); // [L*stride, OC]
-                if (gen_ups_b[idx]) {
+                if (!skip_bias && gen_ups_b[idx]) {
                     up = ggml_add(ctx, up, ggml_reshape_2d(ctx, gen_ups_b[idx], 1, gen_ups_oc[idx]));
                 }
                 return up;
             }
-            return conv_transpose1d_lc(ctx, in_lc, gen_ups_w[idx], gen_ups_b[idx], stride, pad);
+            return conv_transpose1d_lc(ctx, in_lc, gen_ups_w[idx], skip_bias ? nullptr : gen_ups_b[idx], stride, pad);
         };
 
+        const bool fold_b = use_kokoro_opt && gen_stage_bias[0] && gen_stage_bias[1];
+
         // Generator Stage 0 (u=10, k=20, pad=5, C=256)
+        // When fold_b is enabled: 24 full-res bias ADDs collapse algebraically into 1 post-stage bias ADD,
+        // and r0/r1/r2 share a single initial ggml_norm(x) with exact mathematical identity!
         {
             x = ggml_leaky_relu(ctx, x, 0.1f, false);
-            ggml_tensor * xs = conv1d_lc(ctx, t_har, gen_nconv_w[0], gen_nconv_b[0], 6, 3, 1, is_gpu); // [20T, 256]
-            xs = build_gen_resblk(ctx, xs, gen_nres[0], s_dec128, uploads);
-            x  = run_upsample(x, 0, 10, 5); // [20T, 256]
+            ggml_tensor * xs = conv1d_lc(ctx, t_har, gen_nconv_w[0], fold_b ? nullptr : gen_nconv_b[0], 6, 3, 1, is_gpu); // [20T, 256]
+            xs = build_gen_resblk(ctx, xs, gen_nres[0], s_dec128, uploads, fold_b);
+            x  = run_upsample(x, 0, 10, 5, fold_b); // [20T, 256]
             x  = ggml_add(ctx, x, xs);
 
-            ggml_tensor * r0 = build_gen_resblk(ctx, x, gen_res[0], s_dec128, uploads);
-            ggml_tensor * r1 = build_gen_resblk(ctx, x, gen_res[1], s_dec128, uploads);
-            ggml_tensor * r2 = build_gen_resblk(ctx, x, gen_res[2], s_dec128, uploads);
+            ggml_tensor * xn = fold_b ? ggml_norm(ctx, x, 1e-5f) : nullptr;
+            ggml_tensor * r0 = build_gen_resblk(ctx, x, gen_res[0], s_dec128, uploads, fold_b, xn);
+            ggml_tensor * r1 = build_gen_resblk(ctx, x, gen_res[1], s_dec128, uploads, fold_b, xn);
+            ggml_tensor * r2 = build_gen_resblk(ctx, x, gen_res[2], s_dec128, uploads, fold_b, xn);
             x = ggml_scale(ctx, ggml_add(ctx, ggml_add(ctx, r0, r1), r2), 1.0f / 3.0f);
+            if (fold_b) x = ggml_add(ctx, x, gen_stage_bias[0]);
         }
 
         // Generator Stage 1 (u=6, k=12, pad=3, C=128)
         {
             x = ggml_leaky_relu(ctx, x, 0.1f, false);
-            ggml_tensor * xs = conv1d_lc(ctx, t_har, gen_nconv_w[1], gen_nconv_b[1], 1, 0, 1, is_gpu); // [120T+1, 128]
-            xs = build_gen_resblk(ctx, xs, gen_nres[1], s_dec128, uploads);
-            x  = run_upsample(x, 1, 6, 3); // [120T, 128]
+            ggml_tensor * xs = conv1d_lc(ctx, t_har, gen_nconv_w[1], fold_b ? nullptr : gen_nconv_b[1], 1, 0, 1, is_gpu); // [120T+1, 128]
+            xs = build_gen_resblk(ctx, xs, gen_nres[1], s_dec128, uploads, fold_b);
+            x  = run_upsample(x, 1, 6, 3, fold_b); // [120T, 128]
             x  = ggml_pad_reflect_1d(ctx, x, 1, 0); // [120T+1, 128]
             x  = ggml_add(ctx, x, xs);
 
-            ggml_tensor * r3 = build_gen_resblk(ctx, x, gen_res[3], s_dec128, uploads);
-            ggml_tensor * r4 = build_gen_resblk(ctx, x, gen_res[4], s_dec128, uploads);
-            ggml_tensor * r5 = build_gen_resblk(ctx, x, gen_res[5], s_dec128, uploads);
+            ggml_tensor * xn = fold_b ? ggml_norm(ctx, x, 1e-5f) : nullptr;
+            ggml_tensor * r3 = build_gen_resblk(ctx, x, gen_res[3], s_dec128, uploads, fold_b, xn);
+            ggml_tensor * r4 = build_gen_resblk(ctx, x, gen_res[4], s_dec128, uploads, fold_b, xn);
+            ggml_tensor * r5 = build_gen_resblk(ctx, x, gen_res[5], s_dec128, uploads, fold_b, xn);
             x = ggml_scale(ctx, ggml_add(ctx, ggml_add(ctx, r3, r4), r5), 1.0f / 3.0f);
+            if (fold_b) x = ggml_add(ctx, x, gen_stage_bias[1]);
         }
 
         // Final LeakyReLU(0.01) + conv_post(128 -> 22, k=7, pad=3)
@@ -1774,11 +1935,20 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
     }
     const uint64_t data_off = gguf_get_data_offset(gctx);
 
-    // ABBA kill-switch for GEMM + COL2IM_1D upsampler (GGML_ARIFI_KOKORO_COL2IM=0 -> legacy conv_transpose_1d)
+    // ABBA kill-switches: GEMM+COL2IM_1D upsampler & RC6 algebraic bias folding + BERT QKV/FA + parallel SineGen/STFT
     {
         const char * env_c2i = std::getenv("GGML_ARIFI_KOKORO_COL2IM");
         impl_->use_col2im_ups = !(env_c2i && std::strcmp(env_c2i, "0") == 0);
+        const char * env_opt = std::getenv("GGML_ARIFI_KOKORO_OPT");
+        impl_->use_kokoro_opt = !(env_opt && std::strcmp(env_opt, "0") == 0);
     }
+
+    const int64_t tid_bq = gguf_find_tensor(gctx, "bert.attn.q_w");
+    const int64_t tid_bk = gguf_find_tensor(gctx, "bert.attn.k_w");
+    const int64_t tid_bv = gguf_find_tensor(gctx, "bert.attn.v_w");
+    const bool fuse_bert_qkv = impl_->use_kokoro_opt && tid_bq >= 0 && tid_bk >= 0 && tid_bv >= 0 &&
+        gguf_get_tensor_type(gctx, tid_bq) == gguf_get_tensor_type(gctx, tid_bk) &&
+        gguf_get_tensor_type(gctx, tid_bq) == gguf_get_tensor_type(gctx, tid_bv);
 
     // Helper: check if tensor belongs on GPU backend vs host RAM
     auto is_backend_tensor = [&](const std::string & nm) -> bool {
@@ -1792,6 +1962,9 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
         if (nm.rfind("pred.shared.", 0) == 0) return false;
         if (nm.rfind("pred.f0_proj.", 0) == 0 || nm.rfind("pred.n_proj.", 0) == 0) return false;
         if (nm == "gen.src_w" || nm == "gen.src_b") return false;
+        // Zero-VRAM load-time fusion of PL-BERT Q/K/V weights & biases into a single [768, 2304] GEMM!
+        if (fuse_bert_qkv && (nm == "bert.attn.q_w" || nm == "bert.attn.k_w" || nm == "bert.attn.v_w" ||
+                              nm == "bert.attn.q_b" || nm == "bert.attn.k_b" || nm == "bert.attn.v_b")) return false;
         // When GEMM+COL2IM_1D is enabled, repack gen.ups.*.w directly into F16/F32 weight_gemm (saves 6 MiB VRAM!)
         if (impl_->use_col2im_ups && (nm == "gen.ups.0.w" || nm == "gen.ups.1.w")) return false;
         // AdaIN FC weights & depthwise pool weights are evaluated/split on host
@@ -1875,13 +2048,22 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
             if (is_backend_tensor(gguf_get_tensor_name(gctx, i))) backend_tids.push_back(i);
         }
 
-        const size_t wctx_sz = ggml_tensor_overhead() * (backend_tids.size() + 32);
+        const size_t wctx_sz = ggml_tensor_overhead() * (backend_tids.size() + 36);
         impl_->ctx_weights   = ggml_init({wctx_sz, nullptr, true});
         for (int64_t tid : backend_tids) {
             const char * tname = gguf_get_tensor_name(gctx, tid);
             ggml_tensor * src  = ggml_get_tensor(meta_ctx, tname);
             ggml_tensor * dst  = ggml_dup_tensor(impl_->ctx_weights, src);
             ggml_set_name(dst, tname);
+        }
+        if (fuse_bert_qkv) {
+            ggml_tensor * tq = ggml_get_tensor(meta_ctx, "bert.attn.q_w");
+            ggml_tensor * tk = ggml_get_tensor(meta_ctx, "bert.attn.k_w");
+            ggml_tensor * tv = ggml_get_tensor(meta_ctx, "bert.attn.v_w");
+            impl_->bert_qkv_w = ggml_new_tensor_2d(impl_->ctx_weights, tq->type, tq->ne[0], tq->ne[1] + tk->ne[1] + tv->ne[1]);
+            ggml_set_name(impl_->bert_qkv_w, "bert.attn.qkv_w");
+            impl_->bert_qkv_b = ggml_new_tensor_1d(impl_->ctx_weights, GGML_TYPE_F32, tq->ne[1] + tk->ne[1] + tv->ne[1]);
+            ggml_set_name(impl_->bert_qkv_b, "bert.attn.qkv_b");
         }
         impl_->buf_weights = ggml_backend_alloc_ctx_tensors(impl_->ctx_weights, impl_->backend);
         if (!impl_->buf_weights) throw std::runtime_error("Failed to allocate Kokoro backend weights buffer");
@@ -1895,6 +2077,27 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
             file.seekg(static_cast<std::streamoff>(data_off + gguf_get_tensor_offset(gctx, tid)));
             file.read(reinterpret_cast<char *>(io_buf.data()), static_cast<std::streamsize>(nbytes));
             ggml_backend_tensor_set(dst, io_buf.data(), 0, nbytes);
+        }
+        if (fuse_bert_qkv) {
+            const int64_t tids[3] = {tid_bq, tid_bk, tid_bv};
+            size_t off = 0;
+            for (int k = 0; k < 3; ++k) {
+                const size_t nb = gguf_get_tensor_size(gctx, tids[k]);
+                io_buf.resize(nb);
+                file.seekg(static_cast<std::streamoff>(data_off + gguf_get_tensor_offset(gctx, tids[k])));
+                file.read(reinterpret_cast<char *>(io_buf.data()), static_cast<std::streamsize>(nb));
+                ggml_backend_tensor_set(impl_->bert_qkv_w, io_buf.data(), off, nb);
+                off += nb;
+            }
+            std::vector<float> qb = read_f32("bert.attn.q_b");
+            std::vector<float> kb = read_f32("bert.attn.k_b");
+            std::vector<float> vb = read_f32("bert.attn.v_b");
+            std::vector<float> qkvb;
+            qkvb.reserve(qb.size() + kb.size() + vb.size());
+            qkvb.insert(qkvb.end(), qb.begin(), qb.end());
+            qkvb.insert(qkvb.end(), kb.begin(), kb.end());
+            qkvb.insert(qkvb.end(), vb.begin(), vb.end());
+            ggml_backend_tensor_set(impl_->bert_qkv_b, qkvb.data(), 0, qkvb.size() * sizeof(float));
         }
 
         // 3. Derived small backend tensors: [1, C] alpha + inv_alpha for Snake1D, [1, C] pool_w0/w1/w2/b,
@@ -1916,9 +2119,11 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
 
         // Bind PL-BERT + bert_enc
         impl_->bert_in_w  = req("bert.in_proj.w");  impl_->bert_in_b  = req("bert.in_proj.b");
-        impl_->bert_q_w   = req("bert.attn.q_w");   impl_->bert_q_b   = req("bert.attn.q_b");
-        impl_->bert_k_w   = req("bert.attn.k_w");   impl_->bert_k_b   = req("bert.attn.k_b");
-        impl_->bert_v_w   = req("bert.attn.v_w");   impl_->bert_v_b   = req("bert.attn.v_b");
+        if (!fuse_bert_qkv) {
+            impl_->bert_q_w = req("bert.attn.q_w"); impl_->bert_q_b = req("bert.attn.q_b");
+            impl_->bert_k_w = req("bert.attn.k_w"); impl_->bert_k_b = req("bert.attn.k_b");
+            impl_->bert_v_w = req("bert.attn.v_w"); impl_->bert_v_b = req("bert.attn.v_b");
+        }
         impl_->bert_o_w   = req("bert.attn.o_w");   impl_->bert_o_b   = req("bert.attn.o_b");
         impl_->bert_aln_w = req("bert.attn.ln_w");  impl_->bert_aln_b = req("bert.attn.ln_b");
         impl_->bert_ff1_w = req("bert.ffn.w1");     impl_->bert_ff1_b = req("bert.ffn.b1");
@@ -2051,6 +2256,29 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
         }
         for (int r = 0; r < 6; ++r) {
             bind_gen_res(impl_->gen_res[r], "gen.res." + std::to_string(r), r < 3 ? 256 : 128);
+        }
+        // Precompute exact algebraically folded per-stage bias vectors [1, 256] and [1, 128]:
+        // stage_b = ups_b + nconv_b + sum(nres.c2_b) + (1/3) * sum_{r=0..2} sum(res[r].c2_b)
+        for (int s = 0; s < 2; ++s) {
+            const int C = (s == 0) ? 256 : 128;
+            const std::string ss = std::to_string(s);
+            std::vector<float> sb = read_f32("gen.ups." + ss + ".b");
+            const auto ncb = read_f32("gen.nconv." + ss + ".b");
+            for (int c = 0; c < C; ++c) sb[c] += ncb[c];
+            for (int j = 0; j < 3; ++j) {
+                const auto b = read_f32("gen.nres." + ss + ".c2." + std::to_string(j) + ".b");
+                for (int c = 0; c < C; ++c) sb[c] += b[c];
+            }
+            std::vector<float> rb_sum(C, 0.0f);
+            for (int r = 0; r < 3; ++r) {
+                const std::string rs = std::to_string(s * 3 + r);
+                for (int j = 0; j < 3; ++j) {
+                    const auto b = read_f32("gen.res." + rs + ".c2." + std::to_string(j) + ".b");
+                    for (int c = 0; c < C; ++c) rb_sum[c] += b[c];
+                }
+            }
+            for (int c = 0; c < C; ++c) sb[c] += rb_sum[c] * (1.0f / 3.0f);
+            impl_->gen_stage_bias[s] = make_1c(sb);
         }
         impl_->gen_post_w = req("gen.post.w");
         impl_->gen_post_b = req("gen.post.b");
@@ -2210,16 +2438,18 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
     const auto t2 = std::chrono::steady_clock::now();
 
     // SineGen + 20-pt STFT -> har [n_stft, 22]
-    auto har_src = run_sine_gen(f0_pred, impl_->gen_src_w.data(), impl_->gen_src_b[0], opts.rng_seed, opts.zero_noise);
+    const int dsp_threads = impl_->use_kokoro_opt ? impl_->cpu_threads : 1;
+    auto har_src = run_sine_gen(f0_pred, impl_->gen_src_w.data(), impl_->gen_src_b[0],
+                                opts.rng_seed, opts.zero_noise, dsp_threads, impl_->use_kokoro_opt);
     int n_stft = 0;
-    auto har_lc = impl_->stft20.forward_har_lc(har_src, n_stft);
+    auto har_lc = impl_->stft20.forward_har_lc(har_src, n_stft, dsp_threads);
 
     // Stage D: Fused Decoder + iSTFTNet Generator on Backend
     auto post = impl_->run_stage_d(asr_lc, f0_pred, n_pred, har_lc, T, n_stft, s_dec);
     const auto t3 = std::chrono::steady_clock::now();
 
     // Stage E: 20-pt Periodic Hann iSTFT -> 24 kHz float32 audio
-    res.audio = impl_->stft20.inverse_from_post_lc(post.data(), n_stft);
+    res.audio = impl_->stft20.inverse_from_post_lc(post.data(), n_stft, dsp_threads);
     if (opts.studio_fx && !res.audio.empty()) {
         dsp::StudioFxConfig fxc;
         fxc.sample_rate_hz = static_cast<float>(res.sample_rate);

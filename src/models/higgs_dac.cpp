@@ -391,9 +391,14 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
     latent = ggml_add(ctx, latent, ggml_reshape_2d(ctx, impl_->code_bias, D, 1));
     ggml_tensor * x = ggml_cont(ctx, ggml_transpose(ctx, latent)); // [F, 256]
 
-    // ABBA-proven pure-FP32 zero-transpose LC GEMM on high-L blocks (OC <= 128) & final conv2 (kill-switch: =0)
+    // ABBA-proven zero-transpose LC GEMM on high-L blocks & final conv2 (kill-switch: =0)
+    // On F16 models, OC <= 256 eliminates Block-1 CONT transposes cleanly; F32 keeps OC <= 128.
     const char * env_lc = std::getenv("GGML_ARIFI_DAC_LC_GEMM");
     const bool use_lc_gemm = !(env_lc && std::strcmp(env_lc, "0") == 0);
+    int64_t lc_max_oc = (impl_->conv1_w->type == GGML_TYPE_F16) ? 256 : 128;
+    if (const char * env_oc = std::getenv("GGML_ARIFI_DAC_LC_MAX_OC")) {
+        lc_max_oc = std::atoi(env_oc);
+    }
 
     // 2. Input Conv1d(256 -> 1024, K=7, p=3) -> [F, 1024]
     x = conv1d_lc_to_cl(ctx, x, impl_->conv1_w, impl_->conv1_b, 3, 1); // [1024, F]
@@ -423,8 +428,8 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
         x = ggml_add(ctx, up, ggml_reshape_2d(ctx, blk.conv_t1_b, 1, OC)); // [cur_L, OC]
 
         // 3 Dilated Residual Units: keep [cur_L, OC] for every Snake1D so all 36 Snake ops fuse into SNAKE MUL!
-        // On high-L blocks (OC <= 128), mul_mat(im2col, w) outputs [cur_L, OC] directly, eliminating 20+ large CONT copies!
-        const bool block_lc = use_lc_gemm && (OC <= 128);
+        // On high-L blocks (OC <= lc_max_oc), mul_mat(im2col, w) outputs [cur_L, OC] directly, eliminating large CONT copies!
+        const bool block_lc = use_lc_gemm && (OC <= lc_max_oc);
         for (size_t r = 0; r < 3; ++r) {
             const auto & ru = blk.res[r];
             const int d     = kDilations[r];
