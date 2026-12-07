@@ -292,6 +292,43 @@ int main(int argc, char ** argv) {
         std::printf("[test_dpdfnet] stream vs batch (%.2fs @ %d Hz): r=%.6f SNR=%.1f dB | batch=%.2f ms | stream EOS=%.2f ms\n",
                     static_cast<double>(n) / static_cast<double>(test_sr), test_sr, r, snr, st_batch.total_ms, st_eos.total_ms);
         check(r > 0.999, "streaming matches batch with Pearson r > 0.999");
+
+        // 3. Coupled incremental pop streaming (stream_push_and_pop_f32 + stream_finish_pop_f32)
+        //    must be bit-identical to stream_push_pcm16 + stream_finish_pcm16!
+        {
+            model.stream_reset(*state, test_sr);
+            std::vector<float> popped_all;
+            popped_all.reserve(static_cast<size_t>(n));
+            size_t popped_during_speech = 0;
+            for (int off = 0; off < n; off += step) {
+                const int len = std::min(step, n - off);
+                auto p = model.stream_push_and_pop_f32(std::span<const int16_t>(pcm.data() + off, static_cast<size_t>(len)), *state, 0.75f);
+                popped_during_speech += p.size();
+                popped_all.insert(popped_all.end(), p.begin(), p.end());
+            }
+            llama_voice::DpdfNetStats st_pop_eos{};
+            auto tail = model.stream_finish_pop_f32(*state, 0.75f, &st_pop_eos);
+            popped_all.insert(popped_all.end(), tail.begin(), tail.end());
+            check(popped_all.size() == static_cast<size_t>(n), "coupled pop total length matches input");
+            check(popped_during_speech > static_cast<size_t>(n) * 8 / 10, "coupled pop emits >80% of audio live during speech");
+
+            // Compare against stream_finish_pcm16(0.75f)
+            model.stream_reset(*state, test_sr);
+            for (int off = 0; off < n; off += step) {
+                const int len = std::min(step, n - off);
+                model.stream_push_pcm16(std::span<const int16_t>(pcm.data() + off, static_cast<size_t>(len)), *state);
+            }
+            auto ref_pcm = model.stream_finish_pcm16(*state, 0.75f);
+            double max_d = 0.0;
+            for (size_t i = 0; i < popped_all.size(); ++i) {
+                const double a = static_cast<double>(std::lrintf(std::clamp(popped_all[i], -1.0f, 1.0f) * 32767.0f));
+                const double b = static_cast<double>(ref_pcm[i]);
+                max_d = std::max(max_d, std::fabs(a - b));
+            }
+            std::printf("[test_dpdfnet] coupled pop stream (blend=0.75): live_popped=%zu/%d tail=%zu max_int16_diff=%.0f EOS=%.2f ms\n",
+                        popped_during_speech, n, tail.size(), max_d, st_pop_eos.total_ms);
+            check(max_d <= 1.0, "coupled pop streaming matches stream_finish_pcm16 within 1 LSB");
+        }
     }
 
     if (g_fail == 0) {

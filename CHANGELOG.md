@@ -2,6 +2,23 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## v0.4.2 — 2026-12-07
+
+**Engine #13: Native C++20 SIMD `Ceva-IP/DPDFNet` (8/16/48 kHz HR, `0` VRAM, `4.74×–7.44×` faster than ONNX Runtime), Coupled Real-Time `DPDFNet → Silero VAD → Moonshine` Streaming (`67.8 ms` EOS, `4.84×` faster), `DPDFNet`-Assisted Stage-2 Wake Fallback & 4 Apache-2.0 Hugging Face Presets (`L-028`)**
+
+- **Engine #13 — Pure C++20 SIMD `Ceva-IP/DPDFNet` Speech Enhancer (`include/llama_voice/dpdfnet.hpp`, `src/models/dpdfnet.cpp`, `tools/convert_dpdfnet_to_gguf.py`):**
+  - Zero-PyTorch, zero-`onnx`-package converter supporting all 8 official Apache-2.0 checkpoints (`8`/`16`/`48 kHz HR`, `0`/`2`/`4`/`8` DPRNN blocks) with algebraic `df_conv0` fusion (`4×` fewer MACs), canonical `[z,r,n]` GRU bias folding, and selective GGML `Q8_0` (`2.42–4.19 MiB`, `3.3×–3.5×` smaller than ONNX).
+  - Custom 512-bit **`Pack16` Broadcast-VNNI512** (`_mm512_dpbusd_epi32` with zero horizontal reductions, `32×8` & `64×1` register tiling), chunk-batched DPRNN (`CHUNK=8`), transposed 4-bin AVX-512F outer-product convs, vectorized Cody-Waite degree-5 `exp`/`sigmoid`/`tanh` GRU gates, mixed-radix Cooley-Tukey RFFT/IRFFT (`160`/`320`/`960`) with Vorbis window + full `2*n_fft` tail flush (fixing upstream 20 ms end-clipping), and an exact rational polyphase Hann-sinc resampler (`137×` faster `24 kHz ↔ 48 kHz` resampling) with AVX2/NEON fallbacks and **`0` VRAM**.
+  - Verified quiet-SER7 1-thread speed vs ONNX Runtime `1.32.0` (`10.0 s` audio): `baseline` **`7.44×`** (`183.7× RT`), `dpdfnet2` **`6.35×`** (`76.0× RT`), `dpdfnet4` **`6.57×`** (`48.5× RT`), `dpdfnet8` **`6.74×`** (`27.8× RT`), `dpdfnet2_48khz_hr` **`4.74×`** (`35.3× RT`), `dpdfnet8_48khz_hr` **`5.33×`** (`15.4× RT`). Exact ORT parity: **`131–134 dB`** (`F32`, `r = 1.000000`) and **`40.7–45.8 dB`** (`Q8_0`, `r = 0.99996–0.99999`, `|ΔSI-SNR| ≤ 0.017 dB`). Strict same-binary ABBA proof (`GGML_ARIFI_DPDFNET_PACK16` / `VNNI` / `ROW_Q8` / `CHUNK`): **`4.03×–5.60×`** SIMD ladder (`1.40×–1.61×` from `Pack16+C8` alone).
+- **Coupled Real-Time `DPDFNet` → `Silero VAD` → `Moonshine` Wyoming Streaming + `DPDFNet`-Assisted Stage-2 Wake Gate (`src/server/main.cpp`):**
+  - Added `stream_push_and_pop_f32()` / `stream_finish_pop_f32()` (`0.66–1.43 ms` EOS, `max_int16_diff = 0`) so `llama-voice-server` runs CPU `DPDFNet` (`0` VRAM) → `Silero VAD` (`320 ms` pre-roll, `800 ms` hangover, `< 0.20` zero-speech fast reject, 15 s timeout noise gating) → incremental `Moonshine` streaming live while the user speaks!
+  - Isolated Wyoming STT A/B vs `v0.4.1` GPU `Inworld 0.35`: **`4.84×` faster real-time EOS** (`328.3 ms → 67.8 ms`), **`77.8×` faster** 15 s room-hum timeout (`21.9 s → 281 ms`), **`42.5%` lower average WER** (`8.0% → 4.6%`, `3.3×` lower on `TV+Fan +3 dB`), and **`-226 MB` server RSS** (`0` VRAM).
+  - Added `DPDFNet`-assisted Stage-2 wake verification fallback (`verify_wake_stage2`): recovers **`+75%`** more noisy `+3 dB` kitchen-fan wakes with **`0%` (`0/12`)** false accepts on real 15 s TV/call negatives.
+  - Added `POST /v1/audio/denoise` (WAV/FLAC/MP3/Opus/PCM, bit-exact to CLI, full 48 kHz preservation), `--audio-filter-attn-limit-db <dB>`, CLI `--attn-limit-db`, and multi-shape Moonshine streaming warmup at server startup (eliminating cold first-utterance Vulkan JIT stalls).
+- **Zero-Python Hugging Face `DPDFNet` Presets (`include/llama_voice/model_hub.hpp`) & `21/21` `ctest`:**
+  - Published 4 Apache-2.0 `DPDFNet` `Q8_0` GGUFs (`dpdfnet-baseline`, `dpdfnet2`, `dpdfnet2-48khz-hr`, `dpdfnet8-48khz-hr`) to `angeloarifi/llama-voice-gguf` with FIPS-180-4 SHA-256 verification and added `dpdfnet2` into `--download starter-pack` (`11` total verified MIT/Apache-2.0 GGUFs).
+  - Added `test_dpdfnet` (#21), bumped Web Voice Console badge to `v0.4.2`, verified `21/21` `ctest` PASS on `arifi-v122-rc4`.
+
 ## v0.4.1 — 2026-12-06
 
 **Stage-2 Multi-Factor Wake Verification, Self-Voice Loop Prevention & Context-Aware ChatterGate (`L-027`)**

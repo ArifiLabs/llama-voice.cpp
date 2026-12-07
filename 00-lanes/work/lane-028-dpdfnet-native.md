@@ -1,9 +1,10 @@
 # L-028: Native C++20 SIMD `Ceva-IP/DPDFNet` Speech Enhancement Engine (8/16/48 kHz HR, 0 VRAM)
 
 ## Status
-**IN PROGRESS (Implementation & Quality Parity Complete — Quiet-SER7 Speed Receipts Queued)**
-- Built, compiled with zero warnings (`-Wall -Wextra -Wpedantic`), verified against official `Ceva-IP/DPDFNet` ONNX Runtime across all 6 checkpoints (`baseline`, `dpdfnet2`, `dpdfnet4`, `dpdfnet8`, `dpdfnet2_48khz_hr`, `dpdfnet8_48khz_hr`), and wired into `llama-voice-cli`, `llama-voice-server` (Wyoming + Realtime + `POST /v1/audio/denoise`), and `ctest` #21 (`test_dpdfnet`).
-- Formal quiet-SER7 ABBA speed benchmarks and full `21/21` GPU+CPU `ctest` run are intentionally deferred until the concurrent SER7 working session clears.
+**DONE — Verified on Quiet SER7, Promoted to Live SER7 Default (`voice-unified.service`), Published to Hugging Face & GitHub `v0.4.2`**
+- Built with zero compiler warnings (`-Wall -Wextra -Wpedantic`) linked against `arifi-v122-rc4`, **`21/21` GPU+CPU `ctest` PASS**, exact ORT parity across all 6 checkpoints (`131–134 dB` F32, `40.7–45.8 dB` Q8_0), **`4.74×–7.44×` faster than ONNX Runtime `1.32.0`** on 1 CPU thread (`0` VRAM) via **`Pack16` Broadcast-VNNI512** + `CHUNK=8` + exact polyphase FIR resampler (`137×` faster resampling).
+- Coupled real-time `DPDFNet → Silero VAD → Moonshine` streaming + `DPDFNet`-assisted Stage-2 wake verification verified on isolated `:18125/:18131` servers: **`4.84×` faster RT-EOS (`67.8 ms` vs `328.3 ms`)**, **`-42.5%` lower AVG WER (`4.6%` vs `8.0%`)**, **`-226 MB` RAM**, **`+75%` noisy Stage-2 wake recoveries (`0%` false accepts)**. Full receipt: [`docs/receipts/2026-12-07-v0.4.2-dpdfnet-benchmark-report.md`](../../docs/receipts/2026-12-07-v0.4.2-dpdfnet-benchmark-report.md).
+- Uploaded 4 Apache-2.0 `Q8_0` GGUFs to `angeloarifi/llama-voice-gguf` and wired into `llama-voice-cli --download` (FIPS-180-4 SHA-256 verified).
 
 ## Architecture & Engineering Highlights
 

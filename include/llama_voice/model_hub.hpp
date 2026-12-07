@@ -38,7 +38,19 @@ inline const std::vector<ModelPreset> & builtin_presets() {
     static const std::vector<ModelPreset> kPresets = {
         {"silero-vad", kDefaultRepo, "silero-vad-v5.gguf", "MIT", "1.2 MiB",
          "10842fbc79d1cb60829845ba6e556fc120e0478b631011f7f71bbba6555421ab",
-         "Silero VAD v5 neural speech detector & barge-in (0 VRAM)"},
+         "Silero VAD v5/v6.3 neural speech detector & barge-in (0 VRAM)"},
+        {"dpdfnet-baseline", kDefaultRepo, "dpdfnet-baseline-q8_0.gguf", "Apache-2.0", "2.4 MiB",
+         "69161852abb0552f58af3cd004a9b7fec94babef3bcd30be9f862e86764013d2",
+         "Ceva-IP DPDFNet Baseline Q8_0 16 kHz speech denoiser (184x RT, 0 VRAM)"},
+        {"dpdfnet2", kDefaultRepo, "dpdfnet2-q8_0.gguf", "Apache-2.0", "2.8 MiB",
+         "eb33943664d0a665c95edfcea1afec8a4556decf90accc2051953db4ae5298eb",
+         "Ceva-IP DPDFNet-2 Q8_0 16 kHz default speech denoiser (76x RT, 0 VRAM)"},
+        {"dpdfnet2-48khz-hr", kDefaultRepo, "dpdfnet2-48khz-hr-q8_0.gguf", "Apache-2.0", "3.1 MiB",
+         "d08102e8a7a59559d7693cf17d7b40e66e52dd83dbe0ac848e19cf23def1416f",
+         "Ceva-IP DPDFNet-2 48 kHz HR Q8_0 studio speech denoiser (35x RT, 0 VRAM)"},
+        {"dpdfnet8-48khz-hr", kDefaultRepo, "dpdfnet8-48khz-hr-q8_0.gguf", "Apache-2.0", "4.2 MiB",
+         "46415227e03c5e2a068ed522f4a5ac488fa72bd1d7ab37bef7a9cda73067f8db",
+         "Ceva-IP DPDFNet-8 48 kHz HR Q8_0 max-quality studio denoiser (15x RT, 0 VRAM)"},
         {"openwakeword", kDefaultRepo, "openwakeword.gguf", "Apache-2.0", "4.7 MiB",
          "ac2f278aa251f44c2285776a91662cc57cdc9f0e07aeeda0accc307a3798ddca",
          "openWakeWord streaming bundle (hey_jarvis + 4 wake words, 0 VRAM)"},
@@ -268,10 +280,10 @@ inline void print_presets() {
         std::printf("  %-19s %-10s %-11s %s\n", p.preset, p.size_str, p.license, p.description);
     }
     std::printf("\nBundle presets:\n");
-    std::printf("  %-19s %-10s %-11s %s\n", "starter-pack", "~272 MiB", "MIT/Apache",
-                "Downloads kokoro-82m + whisper-tiny-q5_0 + silero-vad + wespeaker + openwakeword");
+    std::printf("  %-19s %-10s %-11s %s\n", "starter-pack", "~275 MiB", "MIT/Apache",
+                "Downloads kokoro-82m + whisper-tiny-q5_0 + silero-vad + dpdfnet2 + wespeaker + openwakeword");
     std::printf("\nUsage:\n  llama-voice-cli --download starter-pack [--models-dir models]\n"
-                "  llama-voice-cli --download silero-vad\n"
+                "  llama-voice-cli --download dpdfnet2-48khz-hr\n"
                 "  llama-voice-cli --hf <org/repo:filename.gguf> [--models-dir models]\n");
 }
 

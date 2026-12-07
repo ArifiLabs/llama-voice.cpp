@@ -222,7 +222,7 @@ int main(int argc, char ** argv) {
         }
         std::vector<std::string> targets;
         if (download_preset == "starter-pack" || download_preset == "all") {
-            targets = {"kokoro-82m", "whisper-tiny-q5_0", "silero-vad", "wespeaker", "openwakeword"};
+            targets = {"kokoro-82m", "whisper-tiny-q5_0", "silero-vad", "dpdfnet2", "wespeaker", "openwakeword"};
         } else {
             targets.push_back(download_preset);
         }

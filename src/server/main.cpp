@@ -430,6 +430,7 @@ struct ServerState {
     float                              vad_threshold = 0.50f;
     std::string                        isolator_path;
     float                              audio_filter_blend = 0.35f;
+    float                              audio_filter_attn_limit_db = -1.0f;
     std::string                        wake_path;
     llama_voice::WakeWordConfig        wake_cfg;
     std::string                        wake_flag_file;
@@ -496,6 +497,9 @@ struct ServerState {
     bool has_enrolled_speakers() const noexcept { return has_speaker_id() && speaker_id.gallery_size() > 0; }
     bool has_vad() const noexcept        { return !vad_path.empty() && vad.is_loaded(); }
     bool has_isolator() const noexcept { return !isolator_path.empty() && audio_filter_blend > 0.0f; }
+    bool iso_is_coupled_dpdfnet_16k() const noexcept {
+        return has_isolator() && isolator_is_dpdfnet && dpdfnet.is_loaded() && dpdfnet.config().sample_rate == 16000;
+    }
     bool has_any_audio_filter() const noexcept { return has_isolator() || audio_filter != nullptr; }
     bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
 
@@ -676,7 +680,7 @@ struct ServerState {
             return finish(false, "self_voice:" + best_self_name, false);
         }
 
-        const bool owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
+        bool owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
 
         // Strong Stage-1 wake passes immediately (when not during active external playback)
         if (det.probability >= wake_strong_thresh && !playback_on) {
@@ -688,6 +692,55 @@ struct ServerState {
             return finish(true, playback_on ? "playback+owner" : "owner", true);
         }
 
+        // Noisy / far-field / playback fallback: if zero-VRAM CPU DPDFNet is loaded, denoise the
+        // wake clip on an isolated State (~35 ms, 0 GPU contention) and re-check WeSpeaker + STT!
+        std::vector<float> clean_wake_f32;
+        if (dpdfnet.is_loaded() && audio_f32.size() >= 6400) {
+            clean_wake_f32 = dpdfnet.denoise(audio_f32, 16000);
+            if (has_enrolled_speakers() && clean_wake_f32.size() >= 6400) {
+                auto qc = llama_voice::SpeakerIdModel::prepare_speech_clip(
+                    clean_wake_f32, 16000, has_vad() ? &vad : nullptr, vad_threshold, 0.35);
+                std::span<const float> cclip = !qc.active_16k.empty()
+                    ? std::span<const float>(qc.active_16k)
+                    : std::span<const float>(clean_wake_f32);
+                std::vector<float> cemb;
+                {
+                    std::lock_guard<std::mutex> lk(synth_mu);
+                    std::string err;
+                    if (ensure_speaker_id_loaded_locked(&err)) {
+                        auto er = speaker_id.embed(cclip, 16000);
+                        cemb = std::move(er.embedding);
+                        last_activity_ms.store(now_ms());
+                    }
+                    for (const auto & p : speaker_id.profiles()) {
+                        if (cemb.empty()) continue;
+                        const bool blocked = is_blocked_speaker_name(p.name);
+                        const float c_sim = llama_voice::SpeakerIdModel::cosine_similarity(cemb, p.centroid);
+                        float max_ex = c_sim;
+                        for (const auto & ex : p.exemplars) {
+                            max_ex = std::max(max_ex, llama_voice::SpeakerIdModel::cosine_similarity(cemb, ex));
+                        }
+                        const float s = 0.65f * c_sim + 0.35f * max_ex;
+                        if (blocked) {
+                            if (s > best_self_cos) { best_self_cos = s; best_self_name = p.name; }
+                        } else {
+                            if (s > best_owner_cos) { best_owner_cos = s; best_owner_name = p.name; }
+                        }
+                    }
+                }
+                out.speaker     = best_owner_name.empty() ? "unknown" : best_owner_name;
+                out.speaker_cos = std::max(0.0f, best_owner_cos);
+                out.self_cos    = std::max(0.0f, best_self_cos);
+                if (!best_self_name.empty() && best_self_cos >= wake_block_min_cos && best_self_cos > best_owner_cos + 0.08f) {
+                    return finish(false, "self_voice_clean:" + best_self_name, false);
+                }
+                owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
+                if (owner_ok) {
+                    return finish(true, playback_on ? "playback+owner_clean" : "owner_clean", true);
+                }
+            }
+        }
+
         // During external speaker playback, reject non-owner wakes to prevent echo/self loops
         if (playback_on) {
             return finish(false, "playback_non_owner", false);
@@ -697,11 +750,12 @@ struct ServerState {
         // require Stage-2 phonetic wake confirmation from Moonshine STT (~35-50 ms).
         if (has_stt() && audio_f32.size() >= 6400) {
             try {
-                auto mres = transcribe_locked(audio_f32, 16000, /*max_tokens=*/16);
+                const auto & stt_clip = !clean_wake_f32.empty() ? clean_wake_f32 : audio_f32;
+                auto mres = transcribe_locked(stt_clip, 16000, /*max_tokens=*/16);
                 out.stt_text    = mres.text;
                 out.stt_logprob = mres.avg_logprob;
                 if (matches_wake_phrase_stt(det.model, mres.text) && mres.avg_logprob >= -1.15f) {
-                    return finish(true, "stt_confirm", false);
+                    return finish(true, !clean_wake_f32.empty() ? "stt_confirm_clean" : "stt_confirm", false);
                 }
                 return finish(false, "stt_mismatch", false);
             } catch (...) {
@@ -2783,7 +2837,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         const std::string req_blend = get_param("blend");
         const float blend = req_blend.empty() ? 1.0f : std::clamp(std::strtof(req_blend.c_str(), nullptr), 0.0f, 1.0f);
         const std::string req_attn = get_param("attn_limit_db");
-        const float attn_db = req_attn.empty() ? -1.0f : std::strtof(req_attn.c_str(), nullptr);
+        const float attn_db = req_attn.empty() ? state.audio_filter_attn_limit_db : std::strtof(req_attn.c_str(), nullptr);
 
         std::vector<int16_t> clean_pcm;
         double infer_ms = 0.0;
@@ -3407,12 +3461,23 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     bool                 asr_active     = false;
     bool                 filter_acq     = false;
     bool                 iso_acq        = false;
+    bool                 dpdf_coupled   = false;
     bool                 stt_stream_acq = false;
     uint32_t             asr_rate       = 16000;
     uint32_t             asr_width  = 2;
     uint32_t             asr_ch     = 1;
     std::vector<float>   asr_samples;
+    std::vector<float>   asr_clean_samples;
     std::vector<int16_t> asr_pcm16; // 16 kHz mono PCM16 when streaming audio filter is active
+    llama_voice::DpdfNetModel::StatePtr wyo_dpdf_state; // Isolated per-connection CPU DPDFNet state (0 VRAM, lock-free!)
+    llama_voice::SileroVadModel::State  asr_vad_state;
+    std::vector<float>                  asr_vad_buf;
+    std::vector<float>                  asr_vad_preroll;
+    bool                                asr_vad_in_speech   = false;
+    int                                 asr_vad_hangover    = 0;
+    int                                 asr_vad_speech_cnt  = 0;
+    float                               asr_vad_max_prob    = 0.0f;
+    size_t                              asr_stt_pushed      = 0;
 
     // Wake-word streaming state (Wyoming Detect -> AudioStart -> AudioChunk* -> Detection / NotDetected)
     bool                                          wake_active   = false;
@@ -3431,9 +3496,64 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             state.iso_stream_release();
             iso_acq = false;
         }
+        dpdf_coupled = false;
         if (stt_stream_acq) {
             state.stt_stream_release();
             stt_stream_acq = false;
+        }
+    };
+
+    // Feed cleaned 16 kHz audio through real-time Silero VAD (0 VRAM) into incremental Moonshine streaming:
+    // - Buffers 320 ms pre-roll so the first consonant is never clipped.
+    // - Keeps 800 ms hangover after speech so natural pauses stay intact.
+    // - Pauses feeding trailing room noise on 15s HA timeouts (eliminates noise-tail hallucinations!).
+    auto feed_coupled_asr_audio = [&](std::span<const float> clean_16k) {
+        if (clean_16k.empty()) return;
+        asr_clean_samples.insert(asr_clean_samples.end(), clean_16k.begin(), clean_16k.end());
+        if (!stt_stream_acq) return;
+        if (!state.has_vad()) {
+            state.stt_stream_push_locked(clean_16k);
+            asr_stt_pushed += clean_16k.size();
+            return;
+        }
+        asr_vad_buf.insert(asr_vad_buf.end(), clean_16k.begin(), clean_16k.end());
+        constexpr size_t kWin     = llama_voice::SileroVadModel::kWindowSamples; // 512 (32 ms)
+        constexpr size_t kPreRoll = 5120; // 320 ms pre-roll
+        size_t pos = 0;
+        while (pos + kWin <= asr_vad_buf.size()) {
+            std::span<const float> frame(asr_vad_buf.data() + pos, kWin);
+            const float prob = state.vad.process_chunk(frame, asr_vad_state);
+            if (prob > asr_vad_max_prob) asr_vad_max_prob = prob;
+            if (prob >= state.vad_threshold) {
+                if (!asr_vad_in_speech && !asr_vad_preroll.empty()) {
+                    state.stt_stream_push_locked(asr_vad_preroll);
+                    asr_stt_pushed += asr_vad_preroll.size();
+                    asr_vad_preroll.clear();
+                }
+                asr_vad_in_speech = true;
+                asr_vad_hangover  = 25; // 800 ms hangover
+                ++asr_vad_speech_cnt;
+                state.stt_stream_push_locked(frame);
+                asr_stt_pushed += kWin;
+            } else if (asr_vad_in_speech && asr_vad_hangover > 0) {
+                --asr_vad_hangover;
+                state.stt_stream_push_locked(frame);
+                asr_stt_pushed += kWin;
+                if (asr_vad_hangover == 0) {
+                    asr_vad_in_speech = false;
+                    asr_vad_preroll.clear();
+                }
+            } else {
+                asr_vad_preroll.insert(asr_vad_preroll.end(), frame.begin(), frame.end());
+                if (asr_vad_preroll.size() > kPreRoll) {
+                    asr_vad_preroll.erase(asr_vad_preroll.begin(),
+                                          asr_vad_preroll.begin() + static_cast<std::ptrdiff_t>(asr_vad_preroll.size() - kPreRoll));
+                }
+            }
+            pos += kWin;
+        }
+        if (pos > 0) {
+            asr_vad_buf.erase(asr_vad_buf.begin(), asr_vad_buf.begin() + static_cast<std::ptrdiff_t>(pos));
         }
     };
 
@@ -3630,9 +3750,27 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_width = json_get_number(ev.data_json, "width", v) ? static_cast<uint32_t>(v) : 2;
             asr_ch    = json_get_number(ev.data_json, "channels", v) ? static_cast<uint32_t>(v) : 1;
             asr_samples.clear();
+            asr_clean_samples.clear();
             asr_pcm16.clear();
-            if (state.has_stt() && !state.has_any_audio_filter() && asr_rate == 16000) {
-                stt_stream_acq = state.stt_stream_acquire();
+            asr_vad_state.reset();
+            asr_vad_buf.clear();
+            asr_vad_preroll.clear();
+            asr_vad_in_speech  = false;
+            asr_vad_hangover   = 0;
+            asr_vad_speech_cnt = 0;
+            asr_vad_max_prob   = 0.0f;
+            asr_stt_pushed     = 0;
+            if (state.has_stt() && asr_rate == 16000) {
+                if (state.iso_is_coupled_dpdfnet_16k()) {
+                    if (!wyo_dpdf_state) wyo_dpdf_state = state.dpdfnet.make_state();
+                    state.dpdfnet.stream_reset(*wyo_dpdf_state, 16000);
+                    dpdf_coupled = true;
+                    if (!state.stt_is_whisper) {
+                        stt_stream_acq = state.stt_stream_acquire();
+                    }
+                } else if (!state.has_any_audio_filter() && !state.stt_is_whisper) {
+                    stt_stream_acq = state.stt_stream_acquire();
+                }
             }
         } else if (ev.type == "audio-chunk" && asr_active) {
             if (asr_width == 2 && asr_ch >= 1 && !ev.payload.empty()) {
@@ -3641,7 +3779,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const size_t base   = asr_samples.size();
                 asr_samples.resize(base + frames);
                 std::vector<int16_t> chunk_mono;
-                if (state.has_any_audio_filter() && asr_rate == 16000) chunk_mono.resize(frames);
+                if ((dpdf_coupled || state.has_any_audio_filter()) && asr_rate == 16000) chunk_mono.resize(frames);
                 for (size_t i = 0; i < frames; ++i) {
                     int32_t acc_i = 0;
                     for (uint32_t c = 0; c < asr_ch; ++c) acc_i += p16[i * asr_ch + c];
@@ -3649,7 +3787,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     asr_samples[base + i] = static_cast<float>(mono16) / 32768.0f;
                     if (!chunk_mono.empty()) chunk_mono[i] = mono16;
                 }
-                if (!chunk_mono.empty()) {
+                if (dpdf_coupled && !chunk_mono.empty()) {
+                    auto clean_pop = state.dpdfnet.stream_push_and_pop_f32(chunk_mono, *wyo_dpdf_state, state.audio_filter_blend);
+                    if (!clean_pop.empty()) {
+                        feed_coupled_asr_audio(clean_pop);
+                    }
+                } else if (!chunk_mono.empty()) {
                     if (state.has_isolator()) {
                         if (asr_pcm16.empty() && !iso_acq) {
                             iso_acq = state.iso_stream_acquire();
@@ -3678,9 +3821,46 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const auto t_asr0 = std::chrono::steady_clock::now();
                 bool used_filter = false;
                 bool used_stream = false;
+                bool vad_no_speech = false;
                 double filter_ms = 0.0;
                 llama_voice::MoonshineResult res;
-                if (stt_stream_acq) {
+                if (dpdf_coupled) {
+                    llama_voice::DpdfNetStats dp_st{};
+                    auto tail = state.dpdfnet.stream_finish_pop_f32(*wyo_dpdf_state, state.audio_filter_blend, &dp_st);
+                    dpdf_coupled = false;
+                    used_filter  = true;
+                    filter_ms    = dp_st.total_ms;
+                    feed_coupled_asr_audio(tail);
+                    if (stt_stream_acq && asr_vad_in_speech && !asr_vad_buf.empty()) {
+                        state.stt_stream_push_locked(asr_vad_buf);
+                        asr_stt_pushed += asr_vad_buf.size();
+                        asr_vad_buf.clear();
+                    }
+                    if (!asr_clean_samples.empty()) {
+                        asr_samples = std::move(asr_clean_samples);
+                        asr_rate    = 16000;
+                    }
+                    if (state.has_vad() && asr_vad_speech_cnt == 0 && asr_vad_max_prob < 0.20f) {
+                        // Zero human speech detected across entire turn -> instant reject, zero hallucination!
+                        vad_no_speech = true;
+                        if (stt_stream_acq) {
+                            state.stt_stream_release();
+                            stt_stream_acq = false;
+                        }
+                        res.audio_s = static_cast<double>(asr_samples.size()) / 16000.0;
+                    } else if (stt_stream_acq) {
+                        // If very quiet whisper fell below vad_threshold (0.20 <= max_prob < thresh), feed full clip
+                        if (asr_stt_pushed == 0 && !asr_samples.empty()) {
+                            state.stt_stream_push_locked(asr_samples);
+                            asr_stt_pushed = asr_samples.size();
+                        }
+                        stt_stream_acq = false;
+                        used_stream    = true;
+                        res            = state.stt_stream_finish_locked();
+                    } else {
+                        res = state.transcribe_locked(asr_samples, asr_rate);
+                    }
+                } else if (stt_stream_acq) {
                     stt_stream_acq = false;
                     used_stream    = true;
                     res            = state.stt_stream_finish_locked();
@@ -3713,16 +3893,44 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     } else {
                         release_asr_filter();
                     }
-                    res = state.transcribe_locked(asr_samples, asr_rate);
+                    // On long batch clips (> 3.0s, e.g. 15s HA timeouts), crop dead room noise using Silero VAD!
+                    if (state.has_vad() && asr_rate == 16000 && asr_samples.size() > 48000) {
+                        auto vst = state.vad.make_state();
+                        auto probs = state.vad.process_stream(asr_samples, vst);
+                        float max_p = 0.0f;
+                        int first_sp = -1, last_sp = -1;
+                        for (size_t fi = 0; fi < probs.size(); ++fi) {
+                            if (probs[fi] > max_p) max_p = probs[fi];
+                            if (probs[fi] >= state.vad_threshold) {
+                                if (first_sp < 0) first_sp = static_cast<int>(fi);
+                                last_sp = static_cast<int>(fi);
+                            }
+                        }
+                        if (first_sp < 0 && max_p < 0.20f) {
+                            vad_no_speech = true;
+                            res.audio_s = static_cast<double>(asr_samples.size()) / 16000.0;
+                        } else if (first_sp >= 0) {
+                            const size_t s0 = static_cast<size_t>(std::max(0, first_sp * 512 - 5120));
+                            const size_t s1 = std::min(asr_samples.size(), static_cast<size_t>((last_sp + 1) * 512 + 9600));
+                            if (s1 > s0 && (s1 - s0) + 16000 < asr_samples.size()) {
+                                std::vector<float> trimmed(asr_samples.begin() + static_cast<std::ptrdiff_t>(s0),
+                                                           asr_samples.begin() + static_cast<std::ptrdiff_t>(s1));
+                                asr_samples = std::move(trimmed);
+                            }
+                        }
+                    }
+                    if (!vad_no_speech) {
+                        res = state.transcribe_locked(asr_samples, asr_rate);
+                    }
                 }
-                transcript = state.transcript_rules.normalize(res.text);
+                transcript = vad_no_speech ? std::string{} : state.transcript_rules.normalize(res.text);
                 float rms_dbfs = -96.0f;
                 const float snr_db = compute_audio_snr_db(asr_samples, rms_dbfs);
 
                 std::string spk_note;
                 bool speaker_blocked = false;
                 bool utt_owner_match = false;
-                if (state.has_enrolled_speakers() && !transcript.empty() && !asr_samples.empty()) {
+                if (!vad_no_speech && state.has_enrolled_speakers() && !transcript.empty() && !asr_samples.empty()) {
                     llama_voice::SpeakerMatch sm;
                     if (state.identify_utterance_speaker_locked(asr_samples, asr_rate, sm, &speaker_blocked)) {
                         utt_owner_match = true;
@@ -3736,7 +3944,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                 }
 
-                std::string gate_note;
+                std::string gate_note = vad_no_speech ? "vad:no-speech" : "";
                 if (state.chatter_gate && !transcript.empty()) {
                     llama_voice::ChatterGateContext gctx;
                     float w_peak = 0.0f;
@@ -3774,7 +3982,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
                 std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f lp=%.2f snr=%.1fdB, %s%.0f ms%s%s%s%s) -> %s\n",
                              res.audio_s, total_ms, res.total_ms, rtf, res.avg_logprob, snr_db,
-                             used_stream ? "stream " : (used_filter ? "filter+" : "raw "),
+                             (used_stream && used_filter) ? "dpdf+stream " : (used_stream ? "stream " : (used_filter ? "filter+" : "raw ")),
                              filter_ms,
                              gate_note.empty() ? "" : ", ",
                              gate_note.c_str(),
@@ -3886,6 +4094,7 @@ void print_usage(const char * prog) {
         "  --audio-filter-model <gguf> Native C++20 denoiser (auto-detects Ceva-IP DPDFNet 0-VRAM CPU or Inworld Voice Isolator)\n"
         "  --audio-filter-cmd <cmd>   Optional legacy subprocess 16kHz PCM denoiser/isolator worker command\n"
         "  --audio-filter-blend <f>   STFT phase-preserving blend strength 0..1 (default: 0.35)\n"
+        "  --audio-filter-attn-limit-db <dB> Optional DPDFNet attenuation limit in dB (e.g. 12.0; overrides blend if >= 0)\n"
         "  --transcript-rules <json>  Optional post-STT regex replacement & pass-keyword rules JSON\n"
         "  --chatter-gate-model <gguf> Optional native C++20 Sidechat GGUF chatter gate (zero Python!)\n"
         "  --chatter-agent-name <s>   Assistant name for Sidechat context (default: Assistant)\n"
@@ -3958,6 +4167,7 @@ int main(int argc, char ** argv) {
     std::string                    audio_filter_model;
     std::string                    audio_filter_cmd;
     float                          audio_filter_blend = 0.35f;
+    float                          audio_filter_attn_limit_db = -1.0f;
     std::string                    transcript_rules_path;
     std::string                    chatter_gate_model;
     llama_voice::SidechatAgent     chatter_agent;
@@ -4026,6 +4236,7 @@ int main(int argc, char ** argv) {
         else if (a == "--audio-filter-model" && i + 1 < argc) audio_filter_model = argv[++i];
         else if (a == "--audio-filter-cmd" && i + 1 < argc) audio_filter_cmd = argv[++i];
         else if (a == "--audio-filter-blend" && i + 1 < argc) audio_filter_blend = std::strtof(argv[++i], nullptr);
+        else if (a == "--audio-filter-attn-limit-db" && i + 1 < argc) audio_filter_attn_limit_db = std::strtof(argv[++i], nullptr);
         else if (a == "--transcript-rules" && i + 1 < argc) transcript_rules_path = argv[++i];
         else if (a == "--chatter-gate-model" && i + 1 < argc) chatter_gate_model = argv[++i];
         else if (a == "--chatter-agent-name" && i + 1 < argc) chatter_agent.name = argv[++i];
@@ -4090,7 +4301,12 @@ int main(int argc, char ** argv) {
     state.vad_threshold      = vad_threshold;
     state.isolator_path       = audio_filter_model;
     state.isolator_is_dpdfnet = !audio_filter_model.empty() && llama_voice::DpdfNetModel::is_dpdfnet_gguf(audio_filter_model);
-    state.audio_filter_blend  = audio_filter_blend;
+    state.audio_filter_attn_limit_db = audio_filter_attn_limit_db;
+    if (state.isolator_is_dpdfnet && audio_filter_attn_limit_db >= 0.0f) {
+        state.audio_filter_blend = std::clamp(1.0f - std::pow(10.0f, -audio_filter_attn_limit_db / 20.0f), 0.0f, 1.0f);
+    } else {
+        state.audio_filter_blend = audio_filter_blend;
+    }
     state.wake_path          = wake_path;
     state.wake_cfg       = wake_cfg;
     state.wake_flag_file          = wake_flag_file;
@@ -4385,10 +4601,23 @@ int main(int argc, char ** argv) {
             state.iso_stream_push_locked(std::span<const int16_t>(z16.data(), 3200));
             state.iso_stream_push_locked(std::span<const int16_t>(z16.data() + 3200, 1600));
             (void) state.iso_stream_finish_locked();
-        } else if (!state.has_any_audio_filter() && state.stt_stream_acquire()) {
-            state.stt_stream_push_locked(std::span<const float>(z.data(), 12000));
-            state.stt_stream_push_locked(std::span<const float>(z.data() + 12000, 12000));
-            (void) state.stt_stream_finish_locked();
+        }
+        // Pre-warm Moonshine incremental streaming Vulkan graphs (both short & multi-chunk shapes)
+        // when streaming is active (no filter OR coupled CPU DPDFNet!) so the first user command hits ~65ms!
+        if (!state.stt_is_whisper && (!state.has_any_audio_filter() || state.isolator_is_dpdfnet)) {
+            if (state.stt_stream_acquire()) {
+                state.stt_stream_push_locked(std::span<const float>(z.data(), 12000));
+                state.stt_stream_push_locked(std::span<const float>(z.data() + 12000, 12000));
+                (void) state.stt_stream_finish_locked();
+            }
+            if (state.stt_stream_acquire()) {
+                std::vector<float> z_long(68000, 0.0f); // 4.25s: warms multi-chunk KV + longer flash-attn shape
+                for (size_t off = 0; off < z_long.size(); off += 10240) {
+                    const size_t n = std::min<size_t>(10240, z_long.size() - off);
+                    state.stt_stream_push_locked(std::span<const float>(z_long.data() + off, n));
+                }
+                (void) state.stt_stream_finish_locked();
+            }
         }
     }
     if (want_omni) {

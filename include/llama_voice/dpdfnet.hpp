@@ -103,6 +103,18 @@ public:
         float          blend_strength = 1.0f,
         DpdfNetStats * stats          = nullptr) const;
 
+    // Coupled low-latency streaming pop API: immediately emits newly-aligned denoised+blended
+    // float32 samples (50 ms causal lookahead) while speaking so downstream streaming STT
+    // (e.g. Moonshine) can encode concurrently with DPDFNet (0 VRAM CPU) and finish in ~25 ms!
+    std::vector<float> stream_push_and_pop_f32(
+        std::span<const int16_t> pcm16,
+        State &                  state,
+        float                    blend_strength = 1.0f) const;
+    std::vector<float> stream_finish_pop_f32(
+        State &        state,
+        float          blend_strength = 1.0f,
+        DpdfNetStats * stats          = nullptr) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

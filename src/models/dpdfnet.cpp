@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -384,9 +385,10 @@ struct Matrix {
     std::vector<float>  c8;     // [rows * (cols/32)] -128 * sum(q8_block) * d8 for VNNI offset
     // Fast per-row INT8 representation unpacked from Q8_0 at load() for cols % 64 == 0
     // (enables zero-hadd 512-bit AVX-512 VNNI accumulation across the entire K dimension!).
-    std::vector<int8_t> row_q8; // [rows * cols]
-    std::vector<float>  row_d;  // [rows]
-    std::vector<float>  row_c;  // [rows] = -128 * sum(row_q8) * row_d
+    std::vector<int8_t> row_q8;    // [rows * cols] (used when PACK16=0)
+    std::vector<int8_t> pack16_q8; // [rows/16][cols/4][16 rows x 4 int8] for zero-hsum broadcast VNNI512
+    std::vector<float>  row_d;     // [rows]
+    std::vector<float>  row_c;     // [rows] = -128 * sum(row_q8) * row_d
 };
 
 inline float dot_f32(const float * a, const float * b, int n) noexcept {
@@ -572,6 +574,64 @@ void matvec_add(
     // Q8_0 path
     const int nb = C >> 5;
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    // Ultra-fast 16-row packed Broadcast-VNNI512 matvec: ZERO horizontal reductions!
+    if (use_vnni && use_row_q8 && !W.pack16_q8.empty() && C <= 1024) {
+        alignas(64) uint8_t ux[1024];
+        const float dx = quantize_act_row_u8_avx512(x, C, ux);
+        const __m512 vdx = _mm512_set1_ps(dx);
+        const int nk = C >> 2;
+        const size_t blk_stride = static_cast<size_t>(16) * C;
+
+        int r = 0;
+        for (; r + 64 <= R; r += 64) {
+            const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
+            const int8_t * p1 = p0 + blk_stride;
+            const int8_t * p2 = p1 + blk_stride;
+            const int8_t * p3 = p2 + blk_stride;
+            __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+            __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+            for (int kb = 0; kb < nk; ++kb) {
+                int32_t w4;
+                std::memcpy(&w4, ux + (kb << 2), 4);
+                const __m512i vx = _mm512_set1_epi32(w4);
+                const size_t off = static_cast<size_t>(kb) << 6;
+                a0 = _mm512_dpbusd_epi32(a0, vx, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p0 + off)));
+                a1 = _mm512_dpbusd_epi32(a1, vx, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p1 + off)));
+                a2 = _mm512_dpbusd_epi32(a2, vx, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p2 + off)));
+                a3 = _mm512_dpbusd_epi32(a3, vx, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p3 + off)));
+            }
+            auto store16 = [&](int ro, __m512i a) noexcept {
+                const __m512 rd = _mm512_loadu_ps(W.row_d.data() + ro);
+                const __m512 rc = _mm512_loadu_ps(W.row_c.data() + ro);
+                const __m512 vb = bias ? _mm512_loadu_ps(bias + ro) : _mm512_setzero_ps();
+                const __m512 o  = _mm512_fmadd_ps(_mm512_cvtepi32_ps(a), _mm512_mul_ps(rd, vdx),
+                                                  _mm512_fmadd_ps(rc, vdx, vb));
+                _mm512_storeu_ps(y + ro, o);
+            };
+            store16(r,      a0);
+            store16(r + 16, a1);
+            store16(r + 32, a2);
+            store16(r + 48, a3);
+        }
+        for (; r + 16 <= R; r += 16) {
+            const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
+            __m512i a0 = _mm512_setzero_si512();
+            for (int kb = 0; kb < nk; ++kb) {
+                int32_t w4;
+                std::memcpy(&w4, ux + (kb << 2), 4);
+                const __m512i vx = _mm512_set1_epi32(w4);
+                const size_t off = static_cast<size_t>(kb) << 6;
+                a0 = _mm512_dpbusd_epi32(a0, vx, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p0 + off)));
+            }
+            const __m512 rd = _mm512_loadu_ps(W.row_d.data() + r);
+            const __m512 rc = _mm512_loadu_ps(W.row_c.data() + r);
+            const __m512 vb = bias ? _mm512_loadu_ps(bias + r) : _mm512_setzero_ps();
+            _mm512_storeu_ps(y + r, _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), _mm512_mul_ps(rd, vdx),
+                                                    _mm512_fmadd_ps(rc, vdx, vb)));
+        }
+        return;
+    }
+
     // Fast 512-bit AVX-512 VNNI per-row kernel (zero hadd inside K loop!)
     if (use_vnni && use_row_q8 && !W.row_q8.empty() && C <= 1024) {
         alignas(64) uint8_t ux[1024];
@@ -774,6 +834,149 @@ void gemm_nt_add(
     const int C = W.cols;
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    // Ultra-fast 32-row x 8-col packed Broadcast-VNNI512 GEMM (16 ZMM accumulators, ZERO horizontal reductions!)
+    if (W.is_q8 && use_vnni && use_row_q8 && !W.pack16_q8.empty() && C <= 1024) {
+        alignas(64) uint8_t ux[8][1024];
+        float dx[8];
+        const int nk = C >> 2;
+        const size_t blk_stride = static_cast<size_t>(16) * C;
+
+        int n = 0;
+        for (; n + 8 <= N; n += 8) {
+            __m512 vdx[8];
+            float * yn[8];
+            for (int c = 0; c < 8; ++c) {
+                dx[c]  = quantize_act_row_u8_avx512(X + static_cast<size_t>(n + c) * C, C, ux[c]);
+                vdx[c] = _mm512_set1_ps(dx[c]);
+                yn[c]  = Y + static_cast<size_t>(n + c) * R;
+            }
+            int r = 0;
+            for (; r + 32 <= R; r += 32) {
+                const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
+                const int8_t * p1 = p0 + blk_stride;
+                __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512();
+                __m512i a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512(), a06 = _mm512_setzero_si512(), a07 = _mm512_setzero_si512();
+                __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(), a12 = _mm512_setzero_si512(), a13 = _mm512_setzero_si512();
+                __m512i a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512(), a16 = _mm512_setzero_si512(), a17 = _mm512_setzero_si512();
+                for (int kb = 0; kb < nk; ++kb) {
+                    const size_t off = static_cast<size_t>(kb) << 6;
+                    const __m512i vw0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p0 + off));
+                    const __m512i vw1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p1 + off));
+                    const int k4 = kb << 2;
+                    int32_t w4;
+                    std::memcpy(&w4, ux[0] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a00 = _mm512_dpbusd_epi32(a00, vx, vw0); a10 = _mm512_dpbusd_epi32(a10, vx, vw1); }
+                    std::memcpy(&w4, ux[1] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a01 = _mm512_dpbusd_epi32(a01, vx, vw0); a11 = _mm512_dpbusd_epi32(a11, vx, vw1); }
+                    std::memcpy(&w4, ux[2] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a02 = _mm512_dpbusd_epi32(a02, vx, vw0); a12 = _mm512_dpbusd_epi32(a12, vx, vw1); }
+                    std::memcpy(&w4, ux[3] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a03 = _mm512_dpbusd_epi32(a03, vx, vw0); a13 = _mm512_dpbusd_epi32(a13, vx, vw1); }
+                    std::memcpy(&w4, ux[4] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a04 = _mm512_dpbusd_epi32(a04, vx, vw0); a14 = _mm512_dpbusd_epi32(a14, vx, vw1); }
+                    std::memcpy(&w4, ux[5] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a05 = _mm512_dpbusd_epi32(a05, vx, vw0); a15 = _mm512_dpbusd_epi32(a15, vx, vw1); }
+                    std::memcpy(&w4, ux[6] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a06 = _mm512_dpbusd_epi32(a06, vx, vw0); a16 = _mm512_dpbusd_epi32(a16, vx, vw1); }
+                    std::memcpy(&w4, ux[7] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a07 = _mm512_dpbusd_epi32(a07, vx, vw0); a17 = _mm512_dpbusd_epi32(a17, vx, vw1); }
+                }
+                const __m512 rd0 = _mm512_loadu_ps(W.row_d.data() + r);
+                const __m512 rc0 = _mm512_loadu_ps(W.row_c.data() + r);
+                const __m512 vb0 = bias ? _mm512_loadu_ps(bias + r) : _mm512_setzero_ps();
+                const __m512 rd1 = _mm512_loadu_ps(W.row_d.data() + r + 16);
+                const __m512 rc1 = _mm512_loadu_ps(W.row_c.data() + r + 16);
+                const __m512 vb1 = bias ? _mm512_loadu_ps(bias + r + 16) : _mm512_setzero_ps();
+                auto emit = [&](int c, __m512i a0, __m512i a1) noexcept {
+                    _mm512_storeu_ps(yn[c] + r,      _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), _mm512_mul_ps(rd0, vdx[c]), _mm512_fmadd_ps(rc0, vdx[c], vb0)));
+                    _mm512_storeu_ps(yn[c] + r + 16, _mm512_fmadd_ps(_mm512_cvtepi32_ps(a1), _mm512_mul_ps(rd1, vdx[c]), _mm512_fmadd_ps(rc1, vdx[c], vb1)));
+                };
+                emit(0, a00, a10); emit(1, a01, a11); emit(2, a02, a12); emit(3, a03, a13);
+                emit(4, a04, a14); emit(5, a05, a15); emit(6, a06, a16); emit(7, a07, a17);
+            }
+            for (; r + 16 <= R; r += 16) {
+                const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
+                __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512();
+                __m512i a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512(), a06 = _mm512_setzero_si512(), a07 = _mm512_setzero_si512();
+                for (int kb = 0; kb < nk; ++kb) {
+                    const __m512i vw0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p0 + (static_cast<size_t>(kb) << 6)));
+                    const int k4 = kb << 2;
+                    int32_t w4;
+                    std::memcpy(&w4, ux[0] + k4, 4); a00 = _mm512_dpbusd_epi32(a00, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[1] + k4, 4); a01 = _mm512_dpbusd_epi32(a01, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[2] + k4, 4); a02 = _mm512_dpbusd_epi32(a02, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[3] + k4, 4); a03 = _mm512_dpbusd_epi32(a03, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[4] + k4, 4); a04 = _mm512_dpbusd_epi32(a04, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[5] + k4, 4); a05 = _mm512_dpbusd_epi32(a05, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[6] + k4, 4); a06 = _mm512_dpbusd_epi32(a06, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[7] + k4, 4); a07 = _mm512_dpbusd_epi32(a07, _mm512_set1_epi32(w4), vw0);
+                }
+                const __m512 rd0 = _mm512_loadu_ps(W.row_d.data() + r);
+                const __m512 rc0 = _mm512_loadu_ps(W.row_c.data() + r);
+                const __m512 vb0 = bias ? _mm512_loadu_ps(bias + r) : _mm512_setzero_ps();
+                auto emit1 = [&](int c, __m512i a0) noexcept {
+                    _mm512_storeu_ps(yn[c] + r, _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), _mm512_mul_ps(rd0, vdx[c]), _mm512_fmadd_ps(rc0, vdx[c], vb0)));
+                };
+                emit1(0, a00); emit1(1, a01); emit1(2, a02); emit1(3, a03);
+                emit1(4, a04); emit1(5, a05); emit1(6, a06); emit1(7, a07);
+            }
+        }
+        for (; n + 4 <= N; n += 4) {
+            __m512 vdx[4];
+            float * yn[4];
+            for (int c = 0; c < 4; ++c) {
+                dx[c]  = quantize_act_row_u8_avx512(X + static_cast<size_t>(n + c) * C, C, ux[c]);
+                vdx[c] = _mm512_set1_ps(dx[c]);
+                yn[c]  = Y + static_cast<size_t>(n + c) * R;
+            }
+            int r = 0;
+            for (; r + 32 <= R; r += 32) {
+                const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
+                const int8_t * p1 = p0 + blk_stride;
+                __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512();
+                __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(), a12 = _mm512_setzero_si512(), a13 = _mm512_setzero_si512();
+                for (int kb = 0; kb < nk; ++kb) {
+                    const size_t off = static_cast<size_t>(kb) << 6;
+                    const __m512i vw0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p0 + off));
+                    const __m512i vw1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p1 + off));
+                    const int k4 = kb << 2;
+                    int32_t w4;
+                    std::memcpy(&w4, ux[0] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a00 = _mm512_dpbusd_epi32(a00, vx, vw0); a10 = _mm512_dpbusd_epi32(a10, vx, vw1); }
+                    std::memcpy(&w4, ux[1] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a01 = _mm512_dpbusd_epi32(a01, vx, vw0); a11 = _mm512_dpbusd_epi32(a11, vx, vw1); }
+                    std::memcpy(&w4, ux[2] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a02 = _mm512_dpbusd_epi32(a02, vx, vw0); a12 = _mm512_dpbusd_epi32(a12, vx, vw1); }
+                    std::memcpy(&w4, ux[3] + k4, 4); { __m512i vx = _mm512_set1_epi32(w4); a03 = _mm512_dpbusd_epi32(a03, vx, vw0); a13 = _mm512_dpbusd_epi32(a13, vx, vw1); }
+                }
+                const __m512 rd0 = _mm512_loadu_ps(W.row_d.data() + r);
+                const __m512 rc0 = _mm512_loadu_ps(W.row_c.data() + r);
+                const __m512 vb0 = bias ? _mm512_loadu_ps(bias + r) : _mm512_setzero_ps();
+                const __m512 rd1 = _mm512_loadu_ps(W.row_d.data() + r + 16);
+                const __m512 rc1 = _mm512_loadu_ps(W.row_c.data() + r + 16);
+                const __m512 vb1 = bias ? _mm512_loadu_ps(bias + r + 16) : _mm512_setzero_ps();
+                auto emit = [&](int c, __m512i a0, __m512i a1) noexcept {
+                    _mm512_storeu_ps(yn[c] + r,      _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), _mm512_mul_ps(rd0, vdx[c]), _mm512_fmadd_ps(rc0, vdx[c], vb0)));
+                    _mm512_storeu_ps(yn[c] + r + 16, _mm512_fmadd_ps(_mm512_cvtepi32_ps(a1), _mm512_mul_ps(rd1, vdx[c]), _mm512_fmadd_ps(rc1, vdx[c], vb1)));
+                };
+                emit(0, a00, a10); emit(1, a01, a11); emit(2, a02, a12); emit(3, a03, a13);
+            }
+            for (; r + 16 <= R; r += 16) {
+                const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
+                __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512();
+                for (int kb = 0; kb < nk; ++kb) {
+                    const __m512i vw0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p0 + (static_cast<size_t>(kb) << 6)));
+                    const int k4 = kb << 2;
+                    int32_t w4;
+                    std::memcpy(&w4, ux[0] + k4, 4); a00 = _mm512_dpbusd_epi32(a00, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[1] + k4, 4); a01 = _mm512_dpbusd_epi32(a01, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[2] + k4, 4); a02 = _mm512_dpbusd_epi32(a02, _mm512_set1_epi32(w4), vw0);
+                    std::memcpy(&w4, ux[3] + k4, 4); a03 = _mm512_dpbusd_epi32(a03, _mm512_set1_epi32(w4), vw0);
+                }
+                const __m512 rd0 = _mm512_loadu_ps(W.row_d.data() + r);
+                const __m512 rc0 = _mm512_loadu_ps(W.row_c.data() + r);
+                const __m512 vb0 = bias ? _mm512_loadu_ps(bias + r) : _mm512_setzero_ps();
+                auto emit1 = [&](int c, __m512i a0) noexcept {
+                    _mm512_storeu_ps(yn[c] + r, _mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), _mm512_mul_ps(rd0, vdx[c]), _mm512_fmadd_ps(rc0, vdx[c], vb0)));
+                };
+                emit1(0, a00); emit1(1, a01); emit1(2, a02); emit1(3, a03);
+            }
+        }
+        for (; n < N; ++n) {
+            matvec_add(W, X + static_cast<size_t>(n) * C, bias, Y + static_cast<size_t>(n) * R, use_vnni, use_row_q8);
+        }
+        return;
+    }
+
     // 4-row x 4-col 512-bit AVX-512 VNNI register-tiled kernel (zero hadd inside K loop!)
     if (W.is_q8 && use_vnni && use_row_q8 && !W.row_q8.empty() && C <= 1024) {
         alignas(64) uint8_t ux[4][1024];
@@ -1442,7 +1645,8 @@ inline void conv0_out_sigmoid(const float * skip_buf, int f0, const float * wt, 
     }
 }
 
-// Polyphase Hann-windowed sinc resampler (exact, zero-dep, supports any sr_in -> sr_out).
+// Exact polyphase Hann-windowed sinc resampler (zero-dep, SIMD FIR table for rational rates,
+// supports any sr_in -> sr_out; >150x faster than scalar sin/cos per sample!).
 std::vector<float> resample_sinc(std::span<const float> in, int sr_in, int sr_out) {
     if (in.empty() || sr_in <= 0 || sr_out <= 0) return {};
     if (sr_in == sr_out) return std::vector<float>(in.begin(), in.end());
@@ -1454,7 +1658,67 @@ std::vector<float> resample_sinc(std::span<const float> in, int sr_in, int sr_ou
     const double ratio = static_cast<double>(sr_out) / static_cast<double>(sr_in);
     const double cutoff = std::min(1.0, ratio) * 0.96;
     constexpr int kHalfTaps = 16;
+    constexpr int kTaps = 2 * kHalfTaps + 1; // 33 taps
     const double scale = cutoff;
+
+    const int g = std::gcd(sr_in, sr_out);
+    const int L = sr_out / g;
+    const int M = sr_in / g;
+
+    if (L <= 512) {
+        // Precompute exact normalized & raw polyphase tap tables for all L phases (tiny: <= 68 KB)
+        std::vector<float> tbl_norm(static_cast<size_t>(L) * kTaps, 0.0f);
+        std::vector<float> tbl_raw(static_cast<size_t>(L) * kTaps, 0.0f);
+        for (int p = 0; p < L; ++p) {
+            const double frac = static_cast<double>(p) / static_cast<double>(L);
+            double wsum = 0.0;
+            double tmp[kTaps];
+            for (int k = -kHalfTaps; k <= kHalfTaps; ++k) {
+                const double d = frac - static_cast<double>(k);
+                const double ad = std::fabs(d);
+                double w = 0.0;
+                if (ad < static_cast<double>(kHalfTaps)) {
+                    const double x = kPi * d * cutoff;
+                    const double sinc = (std::fabs(x) < 1e-9) ? 1.0 : (std::sin(x) / x);
+                    const double hann = 0.5 * (1.0 + std::cos(kPi * d / static_cast<double>(kHalfTaps)));
+                    w = sinc * hann * scale;
+                }
+                tmp[k + kHalfTaps] = w;
+                wsum += w;
+            }
+            const double inv_w = wsum > 1e-12 ? (1.0 / wsum) : 0.0;
+            float * wn = tbl_norm.data() + static_cast<size_t>(p) * kTaps;
+            float * wr = tbl_raw.data()  + static_cast<size_t>(p) * kTaps;
+            for (int t = 0; t < kTaps; ++t) {
+                wr[t] = static_cast<float>(tmp[t]);
+                wn[t] = static_cast<float>(tmp[t] * inv_w);
+            }
+        }
+
+        const float * in_ptr = in.data();
+        int64_t num = 0;
+        for (int i = 0; i < n_out; ++i) {
+            const int center = static_cast<int>(num / L);
+            const int phase  = static_cast<int>(num % L);
+            num += M;
+            const int start = center - kHalfTaps;
+            if (start >= 0 && start + kTaps <= n_in) {
+                out[i] = dot_f32(tbl_norm.data() + static_cast<size_t>(phase) * kTaps, in_ptr + start, kTaps);
+            } else {
+                const float * wr = tbl_raw.data() + static_cast<size_t>(phase) * kTaps;
+                float acc = 0.0f, wsum = 0.0f;
+                for (int t = 0; t < kTaps; ++t) {
+                    const int idx = start + t;
+                    if (idx < 0 || idx >= n_in) continue;
+                    const float w = wr[t];
+                    acc  += w * in_ptr[idx];
+                    wsum += w;
+                }
+                out[i] = wsum > 1e-12f ? (acc / wsum) : 0.0f;
+            }
+        }
+        return out;
+    }
 
     for (int i = 0; i < n_out; ++i) {
         const double src = static_cast<double>(i) / ratio;
@@ -1533,9 +1797,10 @@ struct DpdfNetModel::State {
     std::vector<float> stream_model_buf; // model-SR unframed tail
     std::vector<float> stream_ola_tail;  // [hop_length] overlap-add carry
     std::vector<float> stream_out_model; // enhanced samples at model SR
-    int                stream_frames_done = 0;
-    bool               stream_started     = false;
-    double             stream_infer_ms    = 0.0;
+    int                stream_frames_done    = 0;
+    size_t             stream_popped_samples = 0;
+    bool               stream_started        = false;
+    double             stream_infer_ms       = 0.0;
 };
 
 struct DpdfNetModel::Impl {
@@ -1699,10 +1964,20 @@ struct DpdfNetModel::Impl {
         const int R = m.rows;
         const int C = m.cols;
         const int nb = C >> 5;
-        m.row_q8.resize(static_cast<size_t>(R) * C);
+        const bool do_pack16 = ((R % 16) == 0) && env_flag_enabled("GGML_ARIFI_DPDFNET_PACK16", true);
+        if (do_pack16) {
+            m.pack16_q8.resize(static_cast<size_t>(R) * C);
+            m.row_q8.clear();
+        } else {
+            m.row_q8.resize(static_cast<size_t>(R) * C);
+            m.pack16_q8.clear();
+        }
         m.row_d.resize(R);
         m.row_c.resize(R);
         std::vector<float> row_f(static_cast<size_t>(C));
+        std::vector<int8_t> row_tmp(static_cast<size_t>(C));
+        const int nk = C >> 2;
+        const size_t blk_stride = static_cast<size_t>(16) * C;
         for (int r = 0; r < R; ++r) {
             const int8_t * qr = m.q8.data() + static_cast<size_t>(r) * C;
             const float *  dr = m.d8.data() + static_cast<size_t>(r) * nb;
@@ -1720,7 +1995,7 @@ struct DpdfNetModel::Impl {
             const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
             m.row_d[r] = d;
             int32_t sum_q = 0;
-            int8_t * dst = m.row_q8.data() + static_cast<size_t>(r) * C;
+            int8_t * dst = do_pack16 ? row_tmp.data() : (m.row_q8.data() + static_cast<size_t>(r) * C);
             for (int c = 0; c < C; ++c) {
                 int q = static_cast<int>(std::lrintf(row_f[c] * inv));
                 if (q > 127) q = 127;
@@ -1729,6 +2004,18 @@ struct DpdfNetModel::Impl {
                 sum_q += q;
             }
             m.row_c[r] = -128.0f * static_cast<float>(sum_q) * d;
+            if (do_pack16) {
+                const size_t rb = static_cast<size_t>(r >> 4);
+                const size_t lane = static_cast<size_t>(r & 15);
+                int8_t * pb = m.pack16_q8.data() + rb * blk_stride;
+                for (int kb = 0; kb < nk; ++kb) {
+                    int8_t * dst4 = pb + (static_cast<size_t>(kb) << 6) + (lane << 2);
+                    dst4[0] = dst[(kb << 2) + 0];
+                    dst4[1] = dst[(kb << 2) + 1];
+                    dst4[2] = dst[(kb << 2) + 2];
+                    dst4[3] = dst[(kb << 2) + 3];
+                }
+            }
         }
     }
 
@@ -1888,7 +2175,11 @@ struct DpdfNetModel::Impl {
             gemm_nt_add(blk.intra_fwd.w_ih, out, TF, nullptr, st.dprnn_ih.data(), use_vnni, use_row_q8);
             std::memset(st.dprnn_h_t.data(), 0, static_cast<size_t>(T) * C * sizeof(float));
             for (int f = 0; f < F; ++f) {
-                gemm_nt_add(blk.intra_fwd.w_hh, st.dprnn_h_t.data(), T, nullptr, st.dprnn_hh_t.data(), use_vnni, use_row_q8);
+                if (f == 0) {
+                    std::memset(st.dprnn_hh_t.data(), 0, static_cast<size_t>(T) * (3 * C) * sizeof(float));
+                } else {
+                    gemm_nt_add(blk.intra_fwd.w_hh, st.dprnn_h_t.data(), T, nullptr, st.dprnn_hh_t.data(), use_vnni, use_row_q8);
+                }
                 for (int t = 0; t < T; ++t) {
                     const size_t tf = static_cast<size_t>(t) * F + static_cast<size_t>(f);
                     float * ht = st.dprnn_h_t.data() + static_cast<size_t>(t) * C;
@@ -1905,7 +2196,11 @@ struct DpdfNetModel::Impl {
             gemm_nt_add(blk.intra_bwd.w_ih, out, TF, nullptr, st.dprnn_ih.data(), use_vnni, use_row_q8);
             std::memset(st.dprnn_h_t.data(), 0, static_cast<size_t>(T) * C * sizeof(float));
             for (int f = F - 1; f >= 0; --f) {
-                gemm_nt_add(blk.intra_bwd.w_hh, st.dprnn_h_t.data(), T, nullptr, st.dprnn_hh_t.data(), use_vnni, use_row_q8);
+                if (f == F - 1) {
+                    std::memset(st.dprnn_hh_t.data(), 0, static_cast<size_t>(T) * (3 * C) * sizeof(float));
+                } else {
+                    gemm_nt_add(blk.intra_bwd.w_hh, st.dprnn_h_t.data(), T, nullptr, st.dprnn_hh_t.data(), use_vnni, use_row_q8);
+                }
                 for (int t = 0; t < T; ++t) {
                     const size_t tf = static_cast<size_t>(t) * F + static_cast<size_t>(f);
                     float * ht = st.dprnn_h_t.data() + static_cast<size_t>(t) * C;
@@ -2658,10 +2953,11 @@ bool DpdfNetModel::load(const std::string & gguf_path, std::string * err) {
     impl_->use_vnni       = env_flag_enabled("GGML_ARIFI_DPDFNET_VNNI", true);
     impl_->use_row_q8     = env_flag_enabled("GGML_ARIFI_DPDFNET_ROW_Q8", true);
     impl_->profile_stages = env_flag_enabled("GGML_ARIFI_DPDFNET_PROFILE", false);
-    impl_->chunk_frames   = std::clamp(env_int_or("GGML_ARIFI_DPDFNET_CHUNK", 4), 1, 32);
+    impl_->chunk_frames   = std::clamp(env_int_or("GGML_ARIFI_DPDFNET_CHUNK", 8), 1, 32);
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    impl_->backend = impl_->use_vnni ? (impl_->use_row_q8 ? "CPU-AVX512-VNNI512" : "CPU-AVX512-VNNI") : "CPU-AVX512F";
+    const bool use_pack16 = env_flag_enabled("GGML_ARIFI_DPDFNET_PACK16", true);
+    impl_->backend = impl_->use_vnni ? (impl_->use_row_q8 ? (use_pack16 ? "CPU-AVX512-VNNI512-P16" : "CPU-AVX512-VNNI512") : "CPU-AVX512-VNNI") : "CPU-AVX512F";
 #elif defined(__AVX512F__)
     impl_->backend = "CPU-AVX512F";
 #elif defined(__AVX2__)
@@ -2795,9 +3091,10 @@ void DpdfNetModel::reset_state(State & st) const {
     st.stream_raw_in.clear();
     st.stream_model_buf.clear();
     st.stream_out_model.clear();
-    st.stream_frames_done = 0;
-    st.stream_started     = false;
-    st.stream_infer_ms    = 0.0;
+    st.stream_frames_done    = 0;
+    st.stream_popped_samples = 0;
+    st.stream_started        = false;
+    st.stream_infer_ms       = 0.0;
 }
 
 void DpdfNetModel::process_spec_frames(
@@ -3140,6 +3437,125 @@ std::vector<int16_t> DpdfNetModel::stream_finish_pcm16(
         stats->n_frames = st.stream_frames_done;
         stats->infer_ms = st.stream_infer_ms + eos_ms;
         stats->total_ms = eos_ms; // EOS tail latency!
+    }
+    return out;
+}
+
+std::vector<float> DpdfNetModel::stream_push_and_pop_f32(
+    std::span<const int16_t> pcm16,
+    State &                  st,
+    float                    blend_strength) const {
+    if (!is_loaded() || pcm16.empty()) return {};
+    stream_push_pcm16(pcm16, st);
+    const auto & cfg = impl_->cfg;
+    if (st.stream_in_sr != cfg.sample_rate) {
+        // When resampling is required, emit full resampled output cleanly at finish().
+        return {};
+    }
+    const size_t shift = static_cast<size_t>(cfg.hop_length + 2 * cfg.n_fft);
+    const size_t ready_total = (st.stream_out_model.size() > shift)
+        ? std::min(st.stream_raw_in.size(), st.stream_out_model.size() - shift)
+        : 0;
+    if (ready_total <= st.stream_popped_samples) return {};
+
+    const float b = std::clamp(blend_strength, 0.0f, 1.0f);
+    const float one_m_b = 1.0f - b;
+    const size_t n_new = ready_total - st.stream_popped_samples;
+    std::vector<float> out(n_new);
+    for (size_t k = 0; k < n_new; ++k) {
+        const size_t i = st.stream_popped_samples + k;
+        out[k] = std::clamp(b * st.stream_out_model[i + shift] + one_m_b * st.stream_raw_in[i], -1.0f, 1.0f);
+    }
+    st.stream_popped_samples = ready_total;
+    return out;
+}
+
+std::vector<float> DpdfNetModel::stream_finish_pop_f32(
+    State &        st,
+    float          blend_strength,
+    DpdfNetStats * stats) const {
+    if (!is_loaded()) throw std::runtime_error("DpdfNetModel::stream_finish_pop_f32 called before load()");
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+
+    const auto & cfg = impl_->cfg;
+    const int n_fft  = cfg.n_fft;
+    const int hop    = cfg.hop_length;
+    const int F_bins = cfg.freq_bins;
+
+    const size_t flush_zeros = static_cast<size_t>(2 * n_fft + hop);
+    if (!st.stream_started) {
+        st.stream_model_buf.assign(static_cast<size_t>(hop), 0.0f);
+        st.stream_started = true;
+    }
+    st.stream_model_buf.insert(st.stream_model_buf.end(), flush_zeros, 0.0f);
+
+    const int tail_frames = st.stream_model_buf.size() >= static_cast<size_t>(n_fft)
+        ? static_cast<int>((st.stream_model_buf.size() - static_cast<size_t>(n_fft)) / static_cast<size_t>(hop)) + 1
+        : 0;
+    if (tail_frames > 0) {
+        std::vector<float> spec_in(static_cast<size_t>(tail_frames) * F_bins * 2);
+        std::vector<float> spec_out(static_cast<size_t>(tail_frames) * F_bins * 2);
+        const float * win = impl_->fft.win.data();
+        for (int f = 0; f < tail_frames; ++f) {
+            const float * seg = st.stream_model_buf.data() + static_cast<size_t>(f) * hop;
+            for (int i = 0; i < n_fft; ++i) st.fft_win_in[i] = seg[i] * win[i];
+            impl_->fft.rfft(st.fft_win_in.data(),
+                            spec_in.data() + static_cast<size_t>(f) * F_bins * 2,
+                            st.fft_scr_re.data(), st.fft_scr_im.data());
+        }
+        process_spec_frames(spec_in.data(), tail_frames, spec_out.data(), st);
+        for (int f = 0; f < tail_frames; ++f) {
+            impl_->fft.irfft(spec_out.data() + static_cast<size_t>(f) * F_bins * 2,
+                             st.fft_out_t.data(),
+                             st.fft_full_re.data(), st.fft_full_im.data(),
+                             st.fft_scr_re.data(),  st.fft_scr_im.data());
+            for (int i = 0; i < hop; ++i) {
+                st.stream_out_model.push_back(st.stream_ola_tail[i] + st.fft_out_t[i] * win[i]);
+                st.stream_ola_tail[i] = st.fft_out_t[hop + i] * win[hop + i];
+            }
+        }
+        st.stream_frames_done += tail_frames;
+    }
+
+    const size_t shift = static_cast<size_t>(hop + 2 * n_fft);
+    const float b = std::clamp(blend_strength, 0.0f, 1.0f);
+    const float one_m_b = 1.0f - b;
+    std::vector<float> out;
+
+    if (st.stream_in_sr == cfg.sample_rate) {
+        const size_t rem = st.stream_raw_in.size() > st.stream_popped_samples
+            ? (st.stream_raw_in.size() - st.stream_popped_samples)
+            : 0;
+        out.resize(rem, 0.0f);
+        for (size_t k = 0; k < rem; ++k) {
+            const size_t i = st.stream_popped_samples + k;
+            const float c = (i + shift < st.stream_out_model.size()) ? st.stream_out_model[i + shift] : 0.0f;
+            out[k] = std::clamp(b * c + one_m_b * st.stream_raw_in[i], -1.0f, 1.0f);
+        }
+        st.stream_popped_samples = st.stream_raw_in.size();
+    } else {
+        const size_t target_model_len = static_cast<size_t>(std::llround(
+            static_cast<double>(st.stream_raw_in.size()) * cfg.sample_rate / st.stream_in_sr));
+        std::vector<float> aligned(target_model_len, 0.0f);
+        for (size_t i = 0; i < target_model_len; ++i) {
+            if (i + shift < st.stream_out_model.size()) aligned[i] = st.stream_out_model[i + shift];
+        }
+        auto clean = resample_sinc(aligned, cfg.sample_rate, st.stream_in_sr);
+        clean.resize(st.stream_raw_in.size(), 0.0f);
+        out.resize(st.stream_raw_in.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+            out[i] = std::clamp(b * clean[i] + one_m_b * st.stream_raw_in[i], -1.0f, 1.0f);
+        }
+        st.stream_popped_samples = st.stream_raw_in.size();
+    }
+
+    const double eos_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    if (stats) {
+        stats->audio_s  = static_cast<double>(st.stream_raw_in.size()) / static_cast<double>(st.stream_in_sr);
+        stats->n_frames = st.stream_frames_done;
+        stats->infer_ms = st.stream_infer_ms + eos_ms;
+        stats->total_ms = eos_ms;
     }
     return out;
 }
