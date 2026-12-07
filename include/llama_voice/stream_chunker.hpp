@@ -185,6 +185,69 @@ public:
         if (has_speech_chars(group)) out.push_back(std::move(group));
         return out;
     }
+
+    // Adaptive Smart-EOS semantic completeness heuristic (zero external model, < 0.01 ms):
+    // Returns true when `text` looks like a finished command/utterance so server_vad can fire
+    // early (~320 ms silence instead of 700 ms!), and false on mid-thought pauses ("set the...",
+    // "turn on the", "and", "um") so the assistant waits patiently without cutting the user off!
+    static bool is_utterance_complete(const std::string & raw_text) {
+        const std::string s = trim(raw_text);
+        if (s.empty() || !has_speech_chars(s)) return false;
+
+        // Trailing comma, ellipsis, dash, colon, or semicolon strongly signals continuation
+        const char last_ch = s.back();
+        if (last_ch == ',' || last_ch == ';' || last_ch == ':' || last_ch == '-') return false;
+        if (s.size() >= 3 && s.compare(s.size() - 3, 3, "...") == 0) return false;
+
+        // Extract lowercase alphanumeric words
+        std::vector<std::string> words;
+        std::string cur;
+        for (unsigned char c : s) {
+            if (std::isalnum(c) || c == '\'') {
+                cur.push_back(static_cast<char>(std::tolower(c)));
+            } else if (!cur.empty()) {
+                words.push_back(std::move(cur));
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) words.push_back(std::move(cur));
+        if (words.empty()) return false;
+
+        const std::string & last_w = words.back();
+        // Single-word complete commands that should fire immediately
+        if (words.size() == 1) {
+            static const char * kCompleteSingles[] = {
+                "stop", "cancel", "pause", "resume", "quiet", "silence",
+                "yes", "no", "yeah", "nope", "okay", "ok", "thanks", "thank",
+                "help", "hello", "hi", "hey", "bye", "goodbye", "repeat", "next", "previous"
+            };
+            for (const char * w : kCompleteSingles) {
+                if (last_w == w) return true;
+            }
+            return false;
+        }
+
+        // Trailing dangling words (conjunctions, articles, prepositions, fillers, transitive command verbs)
+        static const char * kDangling[] = {
+            "and", "or", "but", "so", "if", "when", "while", "because", "although", "though",
+            "that", "which", "who", "where", "whether",
+            "the", "a", "an", "this", "these", "those", "my", "your", "our", "their", "his", "her",
+            "to", "for", "of", "in", "on", "at", "with", "from", "about", "into", "onto", "by", "as",
+            "um", "uh", "er", "erm", "like", "well",
+            "set", "turn", "switch", "play", "open", "close", "dim", "brighten", "adjust",
+            "change", "tell", "show", "give", "make", "put", "add", "remove", "remind", "schedule",
+            "is", "are", "was", "were", "be", "been", "have", "has", "had", "do", "does", "did",
+            "can", "could", "will", "would", "should", "may", "might", "please"
+        };
+        for (const char * w : kDangling) {
+            if (last_w == w) return false;
+        }
+
+        // Explicit terminal punctuation (. ? !) with non-dangling last word -> definitely complete!
+        if (last_ch == '.' || last_ch == '?' || last_ch == '!') return true;
+        // Multi-word utterance ending cleanly on a content noun/adjective/number/adverb -> complete!
+        return words.size() >= 2;
+    }
 };
 
 // Pure state machine for Wyoming TTS streaming vs. one-shot events (guards against Home Assistant's

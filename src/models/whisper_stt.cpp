@@ -167,11 +167,32 @@ struct WhisperSttModel::Impl {
     ggml_gallocr_t allocr_dec_pre = nullptr;
     ggml_gallocr_t allocr_dec_1   = nullptr;
 
-    // Host mel frontend tables (precomputed 400-pt Hann + 201x400 DFT + Slaney mel filterbank)
+    // Static-shape cached Encoder graph (always [2*n_audio_ctx, n_mels])
+    std::vector<uint8_t> enc_cache_buf;
+    ggml_context *       enc_cache_ctx  = nullptr;
+    ggml_cgraph *        enc_cache_gf   = nullptr;
+    ggml_tensor *        enc_cache_mel  = nullptr;
+
+    // Static-shape cached 1-Token Decoder graph (ggml_set_rows + bucketed win_len, zero per-token alloc!)
+    std::vector<uint8_t> dec1_cache_buf;
+    ggml_context *       dec1_cache_ctx    = nullptr;
+    ggml_cgraph *        dec1_cache_gf     = nullptr;
+    ggml_tensor *        dec1_cache_tok    = nullptr;
+    ggml_tensor *        dec1_cache_pos    = nullptr;
+    ggml_tensor *        dec1_cache_mask   = nullptr;
+    ggml_tensor *        dec1_cache_logits = nullptr;
+    int64_t              dec1_cache_win    = 0;
+
+    // Host mel frontend tables (400-pt Hann + exact mixed-radix 400=16x5x5 FFT twiddles + Slaney mel filterbank)
     std::vector<float> mel_filters; // [n_mels * 201]
     std::array<float, 400> hann400{};
-    std::vector<float> dft_cos;     // [201 * 400]
+    std::vector<float> dft_cos;     // [201 * 400] (used only if GGML_ARIFI_WHISPER_FAST_MEL=0)
     std::vector<float> dft_sin;     // [201 * 400]
+    // Mixed-radix 400 = 16 x 25 (25 = 5 x 5) FFT precomputed twiddles:
+    float tw16_re[8]{}, tw16_im[8]{};
+    float tw400_re[25][16]{}, tw400_im[25][16]{};
+    float tw25_re[5][5]{}, tw25_im[5][5]{};
+    float w5_re[5][5]{}, w5_im[5][5]{};
 
     // Tokenizer
     std::vector<std::string>              vocab_raw;
@@ -191,23 +212,145 @@ struct WhisperSttModel::Impl {
 
     ~Impl() { reset(); }
 
+    static bool use_fast_mel_fft() {
+        static const bool en = []() {
+            const char * e = std::getenv("GGML_ARIFI_WHISPER_FAST_MEL");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        return en;
+    }
+
+    static bool use_cached_graphs() {
+        static const bool en = []() {
+            const char * e = std::getenv("GGML_ARIFI_WHISPER_CACHED_GRAPH");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        return en;
+    }
+
     void init_dft_tables() {
         for (int n = 0; n < 400; ++n) {
             hann400[static_cast<size_t>(n)] = static_cast<float>(0.5 * (1.0 - std::cos(2.0 * kPi * n / 400.0)));
         }
-        dft_cos.resize(201u * 400u);
-        dft_sin.resize(201u * 400u);
-        for (int k = 0; k < 201; ++k) {
-            for (int n = 0; n < 400; ++n) {
-                const double ang = -2.0 * kPi * static_cast<double>(k * n) / 400.0;
-                dft_cos[static_cast<size_t>(k) * 400u + static_cast<size_t>(n)] = static_cast<float>(std::cos(ang));
-                dft_sin[static_cast<size_t>(k) * 400u + static_cast<size_t>(n)] = static_cast<float>(std::sin(ang));
+        // Mixed-radix 400 = 16 x 25 (25 = 5 x 5) twiddles
+        for (int k = 0; k < 8; ++k) {
+            const double a = -2.0 * kPi * static_cast<double>(k) / 16.0;
+            tw16_re[k] = static_cast<float>(std::cos(a));
+            tw16_im[k] = static_cast<float>(std::sin(a));
+        }
+        for (int r = 0; r < 25; ++r) {
+            for (int k1 = 0; k1 < 16; ++k1) {
+                const double a = -2.0 * kPi * static_cast<double>(r * k1) / 400.0;
+                tw400_re[r][k1] = static_cast<float>(std::cos(a));
+                tw400_im[r][k1] = static_cast<float>(std::sin(a));
+            }
+        }
+        for (int r = 0; r < 5; ++r) {
+            for (int k = 0; k < 5; ++k) {
+                const double a25 = -2.0 * kPi * static_cast<double>(r * k) / 25.0;
+                tw25_re[r][k] = static_cast<float>(std::cos(a25));
+                tw25_im[r][k] = static_cast<float>(std::sin(a25));
+                const double a5  = -2.0 * kPi * static_cast<double>(r * k) / 5.0;
+                w5_re[r][k]   = static_cast<float>(std::cos(a5));
+                w5_im[r][k]   = static_cast<float>(std::sin(a5));
+            }
+        }
+        if (!use_fast_mel_fft()) {
+            dft_cos.resize(201u * 400u);
+            dft_sin.resize(201u * 400u);
+            for (int k = 0; k < 201; ++k) {
+                for (int n = 0; n < 400; ++n) {
+                    const double ang = -2.0 * kPi * static_cast<double>(k * n) / 400.0;
+                    dft_cos[static_cast<size_t>(k) * 400u + static_cast<size_t>(n)] = static_cast<float>(std::cos(ang));
+                    dft_sin[static_cast<size_t>(k) * 400u + static_cast<size_t>(n)] = static_cast<float>(std::sin(ang));
+                }
+            }
+        }
+    }
+
+    // Exact 400-point real-input Cooley-Tukey FFT (400 = 16 x 5 x 5) -> mag2[0..200] (~30x fewer FLOPs than O(N^2) DFT!)
+    void fft400_mag2(const float * x, float * mag2) const {
+        // Cooley-Tukey decomposition: n = 25*n1 + n2 (n1 in 0..15, n2 in 0..24), k = k1 + 16*k2 (k1 in 0..15, k2 in 0..24)
+        // Step 1: 25 independent 16-pt radix-2 FFTs over n1 (stride 25) -> U[n2][k1]
+        float u_re[25][16], u_im[25][16];
+        static constexpr int bitrev16[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+        for (int n2 = 0; n2 < 25; ++n2) {
+            float r[16], im[16];
+            for (int j = 0; j < 16; ++j) {
+                r[j]  = x[25 * bitrev16[j] + n2];
+                im[j] = 0.0f;
+            }
+            // len = 2
+            for (int i = 0; i < 16; i += 2) {
+                const float a = r[i], b = r[i + 1];
+                r[i] = a + b; r[i + 1] = a - b;
+            }
+            // len = 4, 8, 16
+            for (int len = 4; len <= 16; len <<= 1) {
+                const int half = len >> 1;
+                const int step = 16 / len;
+                for (int i = 0; i < 16; i += len) {
+                    for (int j = 0; j < half; ++j) {
+                        const float wr = tw16_re[j * step];
+                        const float wi = tw16_im[j * step];
+                        const float tr = wr * r[i + j + half] - wi * im[i + j + half];
+                        const float ti = wr * im[i + j + half] + wi * r[i + j + half];
+                        const float ur = r[i + j], ui = im[i + j];
+                        r[i + j]        = ur + tr; im[i + j]        = ui + ti;
+                        r[i + j + half] = ur - tr; im[i + j + half] = ui - ti;
+                    }
+                }
+            }
+            // Step 2: Multiply by W_400^(n2 * k1)
+            for (int k1 = 0; k1 < 16; ++k1) {
+                const float wr = tw400_re[n2][k1], wi = tw400_im[n2][k1];
+                u_re[n2][k1] = r[k1] * wr - im[k1] * wi;
+                u_im[n2][k1] = r[k1] * wi + im[k1] * wr;
+            }
+        }
+        // Step 3: 16 independent 25-pt (5 x 5) FFTs over n2 -> X[k1 + 16*k2] (only bins 0..200 needed!)
+        for (int k1 = 0; k1 < 16; ++k1) {
+            // n2 = 5*a + b (a,b in 0..4), k2 = c + 5*d (c,d in 0..4)
+            float t_re[5][5], t_im[5][5];
+            for (int b = 0; b < 5; ++b) {
+                for (int c = 0; c < 5; ++c) {
+                    float sr = 0.0f, si = 0.0f;
+                    for (int a = 0; a < 5; ++a) {
+                        const float xr = u_re[5 * a + b][k1];
+                        const float xi = u_im[5 * a + b][k1];
+                        const float wr = w5_re[a][c], wi = w5_im[a][c];
+                        sr += xr * wr - xi * wi;
+                        si += xr * wi + xi * wr;
+                    }
+                    const float tr = tw25_re[b][c], ti = tw25_im[b][c];
+                    t_re[b][c] = sr * tr - si * ti;
+                    t_im[b][c] = sr * ti + si * tr;
+                }
+            }
+            for (int c = 0; c < 5; ++c) {
+                for (int d = 0; d < 5; ++d) {
+                    const int k2 = c + 5 * d;
+                    const int bin = k1 + 16 * k2;
+                    if (bin > 200) continue;
+                    float sr = 0.0f, si = 0.0f;
+                    for (int b = 0; b < 5; ++b) {
+                        const float wr = w5_re[b][d], wi = w5_im[b][d];
+                        sr += t_re[b][c] * wr - t_im[b][c] * wi;
+                        si += t_re[b][c] * wi + t_im[b][c] * wr;
+                    }
+                    mag2[bin] = sr * sr + si * si;
+                }
             }
         }
     }
 
     void reset() {
         auto free_a = [](ggml_gallocr_t & a) { if (a) { ggml_gallocr_free(a); a = nullptr; } };
+        if (enc_cache_ctx)  { ggml_free(enc_cache_ctx);  enc_cache_ctx  = nullptr; }
+        enc_cache_gf = nullptr; enc_cache_mel = nullptr;
+        if (dec1_cache_ctx) { ggml_free(dec1_cache_ctx); dec1_cache_ctx = nullptr; }
+        dec1_cache_gf = nullptr; dec1_cache_tok = nullptr; dec1_cache_pos = nullptr;
+        dec1_cache_mask = nullptr; dec1_cache_logits = nullptr; dec1_cache_win = 0;
         free_a(allocr_enc);
         free_a(allocr_dec_pre);
         free_a(allocr_dec_1);
@@ -271,15 +414,19 @@ struct WhisperSttModel::Impl {
                 for (int n = 0; n < kNfft; ++n) {
                     win_x[static_cast<size_t>(n)] = src[n] * hann400[static_cast<size_t>(n)];
                 }
-                for (int k = 0; k < kBins; ++k) {
-                    const float * c_row = dft_cos.data() + static_cast<size_t>(k) * kNfft;
-                    const float * s_row = dft_sin.data() + static_cast<size_t>(k) * kNfft;
-                    float re = 0.0f, im = 0.0f;
-                    for (int n = 0; n < kNfft; ++n) {
-                        re += win_x[static_cast<size_t>(n)] * c_row[n];
-                        im += win_x[static_cast<size_t>(n)] * s_row[n];
+                if (use_fast_mel_fft()) {
+                    fft400_mag2(win_x.data(), mag2.data());
+                } else {
+                    for (int k = 0; k < kBins; ++k) {
+                        const float * c_row = dft_cos.data() + static_cast<size_t>(k) * kNfft;
+                        const float * s_row = dft_sin.data() + static_cast<size_t>(k) * kNfft;
+                        float re = 0.0f, im = 0.0f;
+                        for (int n = 0; n < kNfft; ++n) {
+                            re += win_x[static_cast<size_t>(n)] * c_row[n];
+                            im += win_x[static_cast<size_t>(n)] * s_row[n];
+                        }
+                        mag2[static_cast<size_t>(k)] = re * re + im * im;
                     }
-                    mag2[static_cast<size_t>(k)] = re * re + im * im;
                 }
                 for (int m = 0; m < n_mels; ++m) {
                     const float * mf = mel_filters.data() + static_cast<size_t>(m) * kBins;
@@ -310,8 +457,86 @@ struct WhisperSttModel::Impl {
         return mel;
     }
 
+    // Build & allocate the fixed-shape [2*n_audio_ctx, n_mels] Whisper encoder graph ONCE!
+    void ensure_enc_graph_cached() {
+        if (enc_cache_gf) return;
+        const int64_t T_mel = static_cast<int64_t>(cfg.n_audio_ctx * 2); // 3000
+        const int64_t T_ctx = static_cast<int64_t>(cfg.n_audio_ctx);     // 1500
+        const int64_t M     = static_cast<int64_t>(cfg.n_mels);
+        const int64_t D     = static_cast<int64_t>(cfg.n_audio_state);
+        const int64_t H     = static_cast<int64_t>(cfg.n_audio_head);
+        const int64_t Dh    = D / H;
+        const float   scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+
+        const size_t max_nodes = 2048;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        enc_cache_buf.resize(ctx_size);
+        enc_cache_ctx = ggml_init({ctx_size, enc_cache_buf.data(), true});
+        ggml_context * ctx = enc_cache_ctx;
+
+        ggml_tensor * t_mel = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, M);
+        ggml_set_input(t_mel);
+
+        ggml_tensor * im1 = ggml_im2col(ctx, enc_conv1_w, ggml_reshape_3d(ctx, t_mel, T_mel, M, 1), 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
+        ggml_tensor * c1  = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, enc_conv1_w, 3 * M, D), ggml_reshape_2d(ctx, im1, 3 * M, T_mel));
+        c1 = ggml_gelu_erf(ctx, ggml_add(ctx, c1, ggml_reshape_2d(ctx, enc_conv1_b, D, 1))); // [D, 3000]
+        ggml_tensor * c1_t = ggml_cont(ctx, ggml_transpose(ctx, c1)); // [3000, D]
+
+        ggml_tensor * im2 = ggml_im2col(ctx, enc_conv2_w, ggml_reshape_3d(ctx, c1_t, T_mel, D, 1), 2, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x   = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, enc_conv2_w, 3 * D, D), ggml_reshape_2d(ctx, im2, 3 * D, T_ctx));
+        x = ggml_gelu_erf(ctx, ggml_add(ctx, x, ggml_reshape_2d(ctx, enc_conv2_b, D, 1))); // [D, 1500]
+        x = ggml_add(ctx, x, enc_pos_emb); // [D, 1500]
+
+        for (size_t l = 0; l < enc_layers.size(); ++l) {
+            const auto & lw = enc_layers[l];
+            ggml_tensor * h = ln_2d(ctx, x, lw.ln1_w, lw.ln1_b);
+            ggml_tensor * q = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.q_w, lw.q_b), Dh, H, T_ctx);
+            ggml_tensor * k = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.k_w, nullptr), Dh, H, T_ctx);
+            ggml_tensor * v = ggml_reshape_3d(ctx, lin_2d(ctx, h, lw.v_w, lw.v_b), Dh, H, T_ctx);
+
+            ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
+            ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Dh, T_ctx, H));
+            ggml_tensor * vp = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Dh, T_ctx, H));
+            ggml_tensor * ao = ggml_flash_attn_ext(ctx, qp, kp, vp, nullptr, scale, 0.0f, 0.0f);
+            ao = ggml_reshape_2d(ctx, ao, D, T_ctx);
+            x  = ggml_add(ctx, x, lin_2d(ctx, ao, lw.o_w, lw.o_b));
+
+            ggml_tensor * h2 = ln_2d(ctx, x, lw.ln2_w, lw.ln2_b);
+            ggml_tensor * ff = ggml_gelu_erf(ctx, lin_2d(ctx, h2, lw.fc1_w, lw.fc1_b));
+            x  = ggml_add(ctx, x, lin_2d(ctx, ff, lw.fc2_w, lw.fc2_b));
+        }
+        ggml_tensor * enc_out = ln_2d(ctx, x, enc_ln_w, enc_ln_b); // [D, 1500]
+
+        const int64_t DH  = static_cast<int64_t>(cfg.n_text_head);
+        const int64_t DDh = static_cast<int64_t>(cfg.n_text_state) / DH;
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        for (size_t l = 0; l < dec_layers.size(); ++l) {
+            const auto & dl = dec_layers[l];
+            ggml_tensor * xk = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xk_w, nullptr), DDh, DH, T_ctx);
+            ggml_tensor * xv = ggml_reshape_3d(ctx, lin_2d(ctx, enc_out, dl.xv_w, dl.xv_b), DDh, DH, T_ctx);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, xk, 0, 2, 1, 3), cross_k[l]));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, xv, 0, 2, 1, 3), cross_v[l]));
+        }
+        if (!ggml_gallocr_alloc_graph(allocr_enc, gf)) {
+            ggml_free(enc_cache_ctx);
+            enc_cache_ctx = nullptr;
+            throw std::runtime_error("WhisperSttModel: cached encoder gallocr failed");
+        }
+        enc_cache_gf  = gf;
+        enc_cache_mel = t_mel;
+    }
+
     // Run Whisper encoder + precompute all decoder Cross-Attention K & V directly into GPU buf_kv!
     void run_encoder(const std::vector<float> & mel) {
+        if (use_cached_graphs()) {
+            ensure_enc_graph_cached();
+            ggml_backend_tensor_set(enc_cache_mel, mel.data(), 0, mel.size() * sizeof(float));
+            const ggml_status st = ggml_backend_graph_compute(backend, enc_cache_gf);
+            if (st != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("WhisperSttModel: cached encoder graph_compute failed");
+            }
+            return;
+        }
         const int64_t T_mel = static_cast<int64_t>(cfg.n_audio_ctx * 2); // 3000
         const int64_t T_ctx = static_cast<int64_t>(cfg.n_audio_ctx);     // 1500
         const int64_t M     = static_cast<int64_t>(cfg.n_mels);
@@ -387,10 +612,110 @@ struct WhisperSttModel::Impl {
         ggml_free(ctx);
     }
 
+    // Build & cache bucketed static-shape 1-token Whisper decoder graph (zero per-token ggml_init/gallocr!)
+    void ensure_dec1_graph_cached(int64_t min_kv) {
+        int64_t want_win = 64;
+        if (min_kv > 256)      want_win = static_cast<int64_t>(cfg.n_text_ctx);
+        else if (min_kv > 128) want_win = std::min<int64_t>(256, cfg.n_text_ctx);
+        else if (min_kv > 64)  want_win = std::min<int64_t>(128, cfg.n_text_ctx);
+        else                   want_win = std::min<int64_t>(64,  cfg.n_text_ctx);
+        if (dec1_cache_gf && dec1_cache_win == want_win) return;
+
+        if (dec1_cache_ctx) { ggml_free(dec1_cache_ctx); dec1_cache_ctx = nullptr; }
+        dec1_cache_gf = nullptr;
+
+        const int64_t D     = static_cast<int64_t>(cfg.n_text_state);
+        const int64_t H     = static_cast<int64_t>(cfg.n_text_head);
+        const int64_t Dh    = D / H;
+        const float   scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+        const size_t  max_nodes = 2048;
+        const size_t  ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        dec1_cache_buf.resize(ctx_size);
+        dec1_cache_ctx = ggml_init({ctx_size, dec1_cache_buf.data(), true});
+        ggml_context * ctx = dec1_cache_ctx;
+
+        ggml_tensor * t_tok  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * t_pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * t_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, want_win, 64, 1, 1);
+        ggml_set_input(t_tok);
+        ggml_set_input(t_pos);
+        ggml_set_input(t_mask);
+
+        ggml_tensor * tok_e = ggml_get_rows(ctx, dec_tok_emb, t_tok); // [D, 1]
+        ggml_tensor * pos_e = ggml_get_rows(ctx, dec_pos_emb, t_pos); // [D, 1]
+        ggml_tensor * x     = ggml_add(ctx, tok_e, pos_e);            // [D, 1]
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        for (size_t l = 0; l < dec_layers.size(); ++l) {
+            const auto & dl = dec_layers[l];
+            ggml_tensor * h  = ln_2d(ctx, x, dl.ln1_w, dl.ln1_b);
+            ggml_tensor * sq = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sq_w, dl.sq_b), Dh, 1, H);
+            ggml_tensor * sk = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sk_w, nullptr), Dh, 1, H);
+            ggml_tensor * sv = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sv_w, dl.sv_b), Dh, 1, H);
+
+            ggml_tensor * sk_win = ggml_view_3d(ctx, self_k[l], Dh, want_win, H, self_k[l]->nb[1], self_k[l]->nb[2], 0);
+            ggml_tensor * sv_win = ggml_view_3d(ctx, self_v[l], Dh, want_win, H, self_v[l]->nb[1], self_v[l]->nb[2], 0);
+            ggml_tensor * sk_upd = ggml_set_rows(ctx, sk_win, sk, t_pos);
+            ggml_tensor * sv_upd = ggml_set_rows(ctx, sv_win, sv, t_pos);
+            ggml_build_forward_expand(gf, sk_upd);
+            ggml_build_forward_expand(gf, sv_upd);
+
+            ggml_tensor * sao = ggml_flash_attn_ext(ctx, sq, sk_upd, sv_upd, t_mask, scale, 0.0f, 0.0f); // [Dh, H, 1]
+            sao = ggml_reshape_2d(ctx, sao, D, 1);
+            x   = ggml_add(ctx, x, lin_2d(ctx, sao, dl.so_w, dl.so_b));
+
+            ggml_tensor * hx  = ln_2d(ctx, x, dl.ln_x_w, dl.ln_x_b);
+            ggml_tensor * xq  = ggml_reshape_3d(ctx, lin_2d(ctx, hx, dl.xq_w, dl.xq_b), Dh, 1, H);
+            ggml_tensor * xao = ggml_flash_attn_ext(ctx, xq, cross_k[l], cross_v[l], nullptr, scale, 0.0f, 0.0f);
+            xao = ggml_reshape_2d(ctx, xao, D, 1);
+            x   = ggml_add(ctx, x, lin_2d(ctx, xao, dl.xo_w, dl.xo_b));
+
+            ggml_tensor * h2 = ln_2d(ctx, x, dl.ln2_w, dl.ln2_b);
+            ggml_tensor * ff = ggml_gelu_erf(ctx, lin_2d(ctx, h2, dl.fc1_w, dl.fc1_b));
+            x   = ggml_add(ctx, x, lin_2d(ctx, ff, dl.fc2_w, dl.fc2_b));
+        }
+
+        x = ln_2d(ctx, x, dec_ln_w, dec_ln_b);
+        ggml_tensor * logits = ggml_mul_mat(ctx, dec_tok_emb, x); // [n_vocab, 1]
+        ggml_set_output(logits);
+        ggml_build_forward_expand(gf, logits);
+
+        if (!ggml_gallocr_alloc_graph(allocr_dec_1, gf)) {
+            ggml_free(dec1_cache_ctx);
+            dec1_cache_ctx = nullptr;
+            throw std::runtime_error("WhisperSttModel: cached dec1 gallocr failed");
+        }
+        dec1_cache_gf     = gf;
+        dec1_cache_tok    = t_tok;
+        dec1_cache_pos    = t_pos;
+        dec1_cache_mask   = t_mask;
+        dec1_cache_logits = logits;
+        dec1_cache_win    = want_win;
+    }
+
     // Run one decoder step (prefill n_tok > 1 or incremental 1-token decode) -> logits [n_vocab]
     std::vector<float> run_decoder_step(const std::vector<int32_t> & tokens, int n_past) {
         const int64_t N     = static_cast<int64_t>(tokens.size());
         const int64_t N_kv  = static_cast<int64_t>(n_past) + N;
+        if (N == 1 && use_cached_graphs()) {
+            ensure_dec1_graph_cached(N_kv);
+            const int32_t tok_id = tokens[0];
+            const int32_t pos_id = static_cast<int32_t>(n_past);
+            ggml_backend_tensor_set(dec1_cache_tok, &tok_id, 0, sizeof(int32_t));
+            ggml_backend_tensor_set(dec1_cache_pos, &pos_id, 0, sizeof(int32_t));
+            // Update only row 0 of [win_len, 64] mask (win_len * 2 bytes = 128 bytes for win=64!)
+            std::vector<ggml_fp16_t> mrow(static_cast<size_t>(dec1_cache_win), ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity()));
+            const ggml_fp16_t zero_f16 = ggml_fp32_to_fp16(0.0f);
+            for (int64_t j = 0; j < N_kv; ++j) mrow[static_cast<size_t>(j)] = zero_f16;
+            ggml_backend_tensor_set(dec1_cache_mask, mrow.data(), 0, mrow.size() * sizeof(ggml_fp16_t));
+            const ggml_status st = ggml_backend_graph_compute(backend, dec1_cache_gf);
+            if (st != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("WhisperSttModel: cached dec1 graph_compute failed");
+            }
+            std::vector<float> out(cfg.n_vocab);
+            ggml_backend_tensor_get(dec1_cache_logits, out.data(), 0, out.size() * sizeof(float));
+            return out;
+        }
         const int64_t D     = static_cast<int64_t>(cfg.n_text_state);
         const int64_t H     = static_cast<int64_t>(cfg.n_text_head);
         const int64_t Dh    = D / H;

@@ -13,7 +13,7 @@ struct AecConfig {
     int   tail_ms       = 160;   // Adaptive filter tail length (ms); rounded up to 16 ms partitions
     int   delay_ms      = 0;     // Known fixed playback-to-mic acoustic delay (ms)
     bool  auto_delay    = true;  // Automatically estimate bulk delay via GCC-PHAT when delay_ms == 0
-    int   max_delay_ms  = 320;   // Maximum bulk delay search window (ms)
+    int   max_delay_ms  = 1000;  // Maximum bulk delay search window (ms; covers wired + Bluetooth + HA buffer)
     float step_size     = 0.50f; // Normalized PBFDAF shadow filter step size (0.1..0.8)
     float leakage       = 0.9995f;
     bool  post_filter   = false; // Optional mild Wiener residual echo suppressor (off when feeding DPDFNet)
@@ -82,26 +82,29 @@ private:
 // Wyoming Wake / STT pull time-aligned reference chunks for live AEC barge-in!
 class PlaybackRefRing {
 public:
-    explicit PlaybackRefRing(size_t capacity_samples = 16000 * 10);
+    explicit PlaybackRefRing(size_t capacity_samples = 16000 * 12);
 
     // Push mono float32 TTS audio at `sample_rate` (automatically resampled to 16 kHz).
     void push_audio(std::span<const float> audio, uint32_t sample_rate, int64_t now_ms);
 
-    // Pop `n_samples` of 16 kHz reference audio for the active mic chunk (pads zeros if idle).
+    // Multi-consumer broadcast read: each session tracks its own monotonic `cursor` so concurrent
+    // Wyoming Wake, Wyoming STT, and /v1/realtime sessions all receive identical reference audio!
+    void read_reference(uint64_t & cursor, size_t n_samples, int64_t now_ms, std::vector<float> & out_ref) const;
+
+    // Backwards-compatible single-consumer pop wrapper (uses internal cursor).
     void pop_reference(size_t n_samples, int64_t now_ms, std::vector<float> & out_ref);
 
     // True if non-silent reference playback is queued or finished within `hold_ms`.
-    bool is_playing(int64_t now_ms, int64_t hold_ms = 600) const;
+    bool is_playing(int64_t now_ms, int64_t hold_ms = 1200) const;
 
     void clear();
 
 private:
     mutable std::mutex mu_;
     std::vector<float> ring_;
-    size_t             head_         = 0; // read index
-    size_t             tail_         = 0; // write index
-    size_t             count_        = 0;
-    int64_t            last_push_ms_ = 0;
+    uint64_t           total_written_ = 0;
+    uint64_t           legacy_cursor_ = 0;
+    int64_t            last_push_ms_  = 0;
 };
 
 } // namespace llama_voice::dsp

@@ -431,11 +431,18 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
             const int rpad  = 3 * d;
 
             ggml_tensor * h = apply_snake_lc(ctx, x, ru.snake1);                  // [cur_L, OC] (fused SNAKE)
-            if (block_lc && ru.conv1_w->type == GGML_TYPE_F32) {
+            if (block_lc && (ru.conv1_w->type == GGML_TYPE_F32 || ru.conv1_w->type == GGML_TYPE_F16)) {
                 h = conv1d_lc_to_lc(ctx, h, ru.conv1_w, ru.conv1_b, rpad, d);     // [cur_L, OC]
                 h = apply_snake_lc(ctx, h, ru.snake2);                            // [cur_L, OC]
-                ggml_tensor * ht = ggml_cont(ctx, ggml_transpose(ctx, h));        // [OC, cur_L]
-                h = ggml_mul_mat(ctx, ht, ru.conv2_w);                            // [cur_L, OC] directly!
+                if (ru.conv2_w->type == GGML_TYPE_F16) {
+                    // Fuse transpose + F32->F16 cast into one half-size copy so F16xF16 outputs [cur_L, OC] directly!
+                    ggml_tensor * ht_dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, OC, cur_L);
+                    ggml_tensor * ht = ggml_cpy(ctx, ggml_transpose(ctx, h), ht_dst); // [OC, cur_L] F16
+                    h = ggml_mul_mat(ctx, ht, ru.conv2_w);                        // [cur_L, OC] directly!
+                } else {
+                    ggml_tensor * ht = ggml_cont(ctx, ggml_transpose(ctx, h));    // [OC, cur_L] F32
+                    h = ggml_mul_mat(ctx, ht, ru.conv2_w);                        // [cur_L, OC] directly!
+                }
                 h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, 1, OC));    // [cur_L, OC]
                 x = ggml_add(ctx, x, h);                                          // [cur_L, OC]
             } else {

@@ -575,7 +575,7 @@ std::vector<float> AcousticEchoCanceller::cancel_offline(
 }
 
 // ============================================================================
-// PlaybackRefRing
+// PlaybackRefRing (Multi-Consumer Broadcast Reference Ring)
 // ============================================================================
 
 PlaybackRefRing::PlaybackRefRing(size_t capacity_samples)
@@ -590,47 +590,66 @@ void PlaybackRefRing::push_audio(std::span<const float> audio, uint32_t sample_r
         src = resamp;
     }
     std::lock_guard<std::mutex> lk(mu_);
+    // If playback was idle > 3 seconds, reset ring epoch cleanly so new playback starts fresh
+    if (last_push_ms_ > 0 && (now_ms - last_push_ms_) > 3000) {
+        legacy_cursor_ = total_written_;
+    }
     const size_t cap = ring_.size();
     for (float v : src) {
-        ring_[tail_] = v;
-        tail_ = (tail_ + 1 == cap) ? 0 : (tail_ + 1);
-        if (count_ == cap) {
-            head_ = (head_ + 1 == cap) ? 0 : (head_ + 1);
-        } else {
-            ++count_;
-        }
+        ring_[static_cast<size_t>(total_written_ % cap)] = v;
+        ++total_written_;
     }
     last_push_ms_ = now_ms;
 }
 
-void PlaybackRefRing::pop_reference(size_t n_samples, int64_t now_ms, std::vector<float> & out_ref) {
+void PlaybackRefRing::read_reference(uint64_t & cursor, size_t n_samples, int64_t now_ms, std::vector<float> & out_ref) const {
     out_ref.assign(n_samples, 0.0f);
     if (n_samples == 0) return;
     std::lock_guard<std::mutex> lk(mu_);
     // Discard stale reference audio if playback stopped > 3 seconds ago
     if (last_push_ms_ > 0 && (now_ms - last_push_ms_) > 3000) {
-        head_ = tail_ = count_ = 0;
+        cursor = total_written_;
         return;
     }
-    const size_t take = std::min(n_samples, count_);
-    const size_t cap  = ring_.size();
-    for (size_t i = 0; i < take; ++i) {
-        out_ref[i] = ring_[head_];
-        head_ = (head_ + 1 == cap) ? 0 : (head_ + 1);
+    const uint64_t cap = static_cast<uint64_t>(ring_.size());
+    const uint64_t earliest = (total_written_ > cap) ? (total_written_ - cap) : 0;
+    if (cursor < earliest) {
+        cursor = earliest;
     }
-    count_ -= take;
+    if (cursor >= total_written_) {
+        return;
+    }
+    const uint64_t avail = total_written_ - cursor;
+    const size_t take = static_cast<size_t>(std::min<uint64_t>(n_samples, avail));
+    for (size_t i = 0; i < take; ++i) {
+        out_ref[i] = ring_[static_cast<size_t>((cursor + i) % cap)];
+    }
+    cursor += take;
+}
+
+void PlaybackRefRing::pop_reference(size_t n_samples, int64_t now_ms, std::vector<float> & out_ref) {
+    uint64_t cur = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cur = legacy_cursor_;
+    }
+    read_reference(cur, n_samples, now_ms, out_ref);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        legacy_cursor_ = cur;
+    }
 }
 
 bool PlaybackRefRing::is_playing(int64_t now_ms, int64_t hold_ms) const {
     std::lock_guard<std::mutex> lk(mu_);
-    if (count_ > 0) return true;
     return (last_push_ms_ > 0 && (now_ms - last_push_ms_) <= hold_ms);
 }
 
 void PlaybackRefRing::clear() {
     std::lock_guard<std::mutex> lk(mu_);
-    head_ = tail_ = count_ = 0;
-    last_push_ms_ = 0;
+    std::fill(ring_.begin(), ring_.end(), 0.0f);
+    legacy_cursor_ = total_written_;
+    last_push_ms_  = 0;
 }
 
 } // namespace llama_voice::dsp

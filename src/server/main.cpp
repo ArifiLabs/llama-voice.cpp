@@ -1723,8 +1723,11 @@ void handle_realtime_websocket(
     float  vad_threshold      = 0.015f;
     float  vad_prob_threshold = state.has_vad() ? state.vad_threshold : 0.45f;
     double vad_silence_ms     = 600.0;
+    double vad_eff_silence_ms = 600.0;
     double vad_min_speech_ms  = 200.0;
     bool   vad_auto_respond   = true;
+    bool   vad_smart_eos      = true;
+    bool   vad_smart_checked  = false;
     bool   vad_in_speech      = false;
     double vad_speech_ms      = 0.0;
     double vad_silence_acc_ms = 0.0;
@@ -1764,7 +1767,8 @@ void handle_realtime_websocket(
            << ",\"turn_detection\":" << (server_vad_enabled
                 ? ("{\"type\":\"server_vad\",\"engine\":\"" + std::string(state.has_vad() ? "silero-vad-v5" : "rms") +
                    "\",\"threshold\":" + std::to_string(state.has_vad() ? vad_prob_threshold : vad_threshold) +
-                   ",\"silence_duration_ms\":" + std::to_string(static_cast<int>(vad_silence_ms)) + "}")
+                   ",\"silence_duration_ms\":" + std::to_string(static_cast<int>(vad_silence_ms)) +
+                   ",\"smart_eos\":" + std::string(vad_smart_eos ? "true" : "false") + "}")
                 : std::string("null"))
            << ",\"capabilities\":{\"stt\":" << (state.has_stt() ? "true" : "false")
            << ",\"tts\":" << (state.has_tts() ? "true" : "false")
@@ -2032,7 +2036,7 @@ void handle_realtime_websocket(
         });
     };
 
-    auto commit_input_audio = [&]() -> bool {
+    auto commit_input_audio = [&](const llama_voice::MoonshineResult * pre_res = nullptr) -> bool {
         if (!state.has_stt()) {
             input_pcm.clear();
             release_stt_stream();
@@ -2044,7 +2048,10 @@ void handle_realtime_websocket(
 
         llama_voice::MoonshineResult res;
         uint32_t spk_sr = static_cast<uint32_t>(input_sr);
-        if (iso_streaming) {
+        if (pre_res) {
+            res = *pre_res;
+            release_stt_stream();
+        } else if (iso_streaming) {
             auto denoised = state.iso_stream_finish_locked();
             iso_streaming = false;
             if (!denoised.empty()) {
@@ -2151,7 +2158,11 @@ void handle_realtime_websocket(
                 }
             }
             if (json_get_number(payload, "silence_duration_ms", d) && d >= 100.0 && d <= 5000.0) {
-                vad_silence_ms = d;
+                vad_silence_ms     = d;
+                vad_eff_silence_ms = d;
+            }
+            if (json_get_bool(payload, "smart_eos", b)) {
+                vad_smart_eos = b;
             }
             if (json_get_bool(payload, "create_response", b)) {
                 vad_auto_respond = b;
@@ -2204,6 +2215,8 @@ void handle_realtime_websocket(
                         if (is_speech) {
                             vad_speech_ms      += step_ms;
                             vad_silence_acc_ms  = 0.0;
+                            vad_smart_checked   = false;
+                            vad_eff_silence_ms  = vad_silence_ms;
                             if (!vad_in_speech && vad_speech_ms >= 60.0) {
                                 vad_in_speech = true;
                                 if (resp_active.load()) {
@@ -2214,16 +2227,34 @@ void handle_realtime_websocket(
                             }
                         } else if (vad_in_speech) {
                             vad_silence_acc_ms += step_ms;
-                            if (vad_silence_acc_ms >= vad_silence_ms) {
+                            // Adaptive Smart-EOS: peek at ~320 ms silence; finalize immediately if semantically complete,
+                            // or extend patience +300 ms if the user paused mid-thought ("set the thermostat to...")!
+                            bool smart_triggered = false;
+                            llama_voice::MoonshineResult smart_peek;
+                            if (vad_smart_eos && !vad_smart_checked && state.has_stt() && !state.stt_is_whisper &&
+                                !iso_streaming && vad_silence_ms >= 450.0 && vad_speech_ms >= 350.0 &&
+                                vad_silence_acc_ms >= std::min(320.0, vad_silence_ms * 0.55) && !input_pcm.empty()) {
+                                vad_smart_checked = true;
+                                smart_peek = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
+                                if (llama_voice::StreamChunker::is_utterance_complete(smart_peek.text)) {
+                                    smart_triggered = true;
+                                } else if (!smart_peek.text.empty()) {
+                                    vad_eff_silence_ms = std::min(2000.0, vad_silence_ms + 300.0);
+                                }
+                            }
+                            if (smart_triggered || vad_silence_acc_ms >= vad_eff_silence_ms) {
                                 const bool enough = (vad_speech_ms >= vad_min_speech_ms);
                                 vad_in_speech      = false;
                                 vad_speech_ms      = 0.0;
                                 vad_silence_acc_ms = 0.0;
+                                vad_smart_checked  = false;
+                                vad_eff_silence_ms = vad_silence_ms;
                                 neural_vad_state.reset();
                                 (void) send_event("input_audio_buffer.speech_stopped",
-                                                  "\"audio_end_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
+                                                  "\"audio_end_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)) +
+                                                  ",\"smart_eos\":" + std::string(smart_triggered ? "true" : "false"));
                                 if (enough) {
-                                    if (!commit_input_audio()) return false;
+                                    if (!commit_input_audio(smart_triggered ? &smart_peek : nullptr)) return false;
                                     if (vad_auto_respond && !last_user_text.empty() && state.has_tts()) {
                                         launch_response(state.has_llm() ? std::string{} : last_user_text,
                                                         sess_voice, sess_model, state.has_llm());
@@ -2287,6 +2318,8 @@ void handle_realtime_websocket(
             vad_in_speech = false;
             vad_speech_ms = 0.0;
             vad_silence_acc_ms = 0.0;
+            vad_smart_checked = false;
+            vad_eff_silence_ms = vad_silence_ms;
             release_stt_stream();
             if (!send_event("input_audio_buffer.cleared")) break;
         } else if (ev_type == "input_audio_buffer.commit") {
@@ -3711,6 +3744,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::unique_ptr<llama_voice::WakeWordSession> wake_sess;
     std::unique_ptr<llama_voice::dsp::AcousticEchoCanceller> wyo_wake_aec;
     std::unique_ptr<llama_voice::dsp::AcousticEchoCanceller> wyo_asr_aec;
+    uint64_t wyo_wake_aec_cursor = 0;
+    uint64_t wyo_asr_aec_cursor  = 0;
     if (state.aec_enabled) {
         wyo_wake_aec = std::make_unique<llama_voice::dsp::AcousticEchoCanceller>(state.aec_cfg);
         wyo_asr_aec  = std::make_unique<llama_voice::dsp::AcousticEchoCanceller>(state.aec_cfg);
@@ -3760,7 +3795,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     asr_vad_preroll.clear();
                 }
                 asr_vad_in_speech = true;
-                asr_vad_hangover  = 25; // 800 ms hangover
+                asr_vad_hangover  = 16; // 512 ms trailing silence tail (trims dead silence from Moonshine encoder!)
                 ++asr_vad_speech_cnt;
                 state.stt_stream_push_locked(frame);
                 asr_stt_pushed += kWin;
@@ -3930,7 +3965,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 std::vector<int16_t> aec_wake_pcm;
                 if (wyo_wake_aec && state.playback_ref_ring.is_playing(ServerState::now_ms())) {
                     std::vector<float> ref_f;
-                    state.playback_ref_ring.pop_reference(feed_span.size(), ServerState::now_ms(), ref_f);
+                    state.playback_ref_ring.read_reference(wyo_wake_aec_cursor, feed_span.size(), ServerState::now_ms(), ref_f);
                     std::vector<int16_t> ref_pcm(ref_f.size());
                     for (size_t i = 0; i < ref_f.size(); ++i) {
                         ref_pcm[i] = static_cast<int16_t>(std::lround(std::clamp(ref_f[i] * 32767.0f, -32768.0f, 32767.0f)));
@@ -4061,7 +4096,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
                 if (wyo_asr_aec && asr_rate == 16000 && state.playback_ref_ring.is_playing(ServerState::now_ms()) && !chunk_mono.empty()) {
                     std::vector<float> ref_f;
-                    state.playback_ref_ring.pop_reference(chunk_mono.size(), ServerState::now_ms(), ref_f);
+                    state.playback_ref_ring.read_reference(wyo_asr_aec_cursor, chunk_mono.size(), ServerState::now_ms(), ref_f);
                     std::vector<int16_t> ref_pcm(ref_f.size());
                     for (size_t i = 0; i < ref_f.size(); ++i) {
                         ref_pcm[i] = static_cast<int16_t>(std::lround(std::clamp(ref_f[i] * 32767.0f, -32768.0f, 32767.0f)));
@@ -4950,7 +4985,9 @@ int main(int argc, char ** argv) {
     if (want_kokoro && state.kokoro.is_loaded()) {
         llama_voice::KokoroSynthOptions kopts;
         kopts.voice = state.kokoro.resolve_voice("af_heart");
+        // Dual-bucket warmup (short L<=16 + medium L>32) so first real sentence hits ~250ms with zero Vulkan JIT stall!
         (void) state.synthesize_kokoro_locked("Ready.", kopts);
+        (void) state.synthesize_kokoro_locked("The quick brown fox jumps over the lazy dog and settles quietly.", kopts);
     }
     if (want_stt) {
         std::vector<float> z(24000, 0.0f);

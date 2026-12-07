@@ -82,13 +82,13 @@ int main() {
     using namespace llama_voice::dsp;
     constexpr int kSr = 16000;
 
-    // 1. Test GCC-PHAT delay estimation across 0 ms, 42 ms, and 185 ms (Bluetooth Pebble X delay!)
+    // 1. Test GCC-PHAT delay estimation across wired (0ms, 42ms), BT (185ms), and HA+BT (620ms) delays!
     {
         auto ref = make_speech_like(kSr * 3, kSr, 42, 130.0f);
-        for (int true_delay : {0, 672, 2960}) {
+        for (int true_delay : {0, 672, 2960, 9920}) {
             auto mic = apply_room_echo(ref, true_delay);
             float conf = 0.0f;
-            const int est = AcousticEchoCanceller::estimate_delay_samples(mic, ref, 4000, &conf);
+            const int est = AcousticEchoCanceller::estimate_delay_samples(mic, ref, 16000, &conf);
             std::printf("[AEC Delay] true=%d est=%d diff=%d conf=%.3f\n",
                         true_delay, est, std::abs(est - true_delay), conf);
             if (std::abs(est - true_delay) > 4 || conf < 0.5f) {
@@ -97,6 +97,29 @@ int main() {
                 return EXIT_FAILURE;
             }
         }
+    }
+
+    // 1b. Test multi-consumer broadcast PlaybackRefRing (Wake & STT read identical stream without stealing!)
+    {
+        PlaybackRefRing ring(16000 * 4);
+        std::vector<float> ref_24k(2400);
+        for (size_t i = 0; i < ref_24k.size(); ++i) ref_24k[i] = std::sin(static_cast<float>(i) * 0.05f);
+        ring.push_audio(ref_24k, 24000, 1000);
+        uint64_t cur_wake = 0, cur_stt = 0;
+        std::vector<float> out_wake, out_stt;
+        ring.read_reference(cur_wake, 1600, 1050, out_wake);
+        ring.read_reference(cur_stt,  1600, 1050, out_stt);
+        if (out_wake.size() != 1600 || out_stt.size() != 1600 || cur_wake != 1600 || cur_stt != 1600) {
+            std::fprintf(stderr, "FAIL: broadcast PlaybackRefRing size/cursor mismatch\n");
+            return EXIT_FAILURE;
+        }
+        double max_d = 0.0;
+        for (size_t i = 0; i < 1600; ++i) max_d = std::max(max_d, static_cast<double>(std::abs(out_wake[i] - out_stt[i])));
+        if (max_d > 1e-6) {
+            std::fprintf(stderr, "FAIL: broadcast readers received mismatched samples (max_d=%.6f)\n", max_d);
+            return EXIT_FAILURE;
+        }
+        std::printf("[AEC Broadcast Ring] dual-consumer match exact (max_diff=%.2e)\n", max_d);
     }
 
     // 2. Test pure far-end echo cancellation with 110 ms bulk delay + multi-reflection RIR

@@ -86,6 +86,20 @@ int main() {
         CHECK(prog[0] == "Good evening everyone,", "expected short opening clause");
     }
 
-    std::printf("PASS: test_stream_chunker (all Wyoming guard & low-TTFA streaming checks passed)\n");
+    // 5. Adaptive Smart-EOS semantic completeness checks
+    {
+        CHECK(StreamChunker::is_utterance_complete("Turn off the kitchen lights."), "complete command should trigger early EOS");
+        CHECK(StreamChunker::is_utterance_complete("What is the weather tomorrow?"), "complete question should trigger early EOS");
+        CHECK(StreamChunker::is_utterance_complete("Set the thermostat to seventy two degrees"), "complete unpunctuated command");
+        CHECK(StreamChunker::is_utterance_complete("Stop."), "complete single-word stop command");
+        CHECK(!StreamChunker::is_utterance_complete("Turn off the"), "dangling article must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Set the thermostat to"), "dangling preposition must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Turn off the lights and"), "dangling conjunction must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Play something, um"), "dangling filler must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Wait..."), "ellipsis must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Kitchen"), "ambiguous single noun must wait");
+    }
+
+    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }
