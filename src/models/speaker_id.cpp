@@ -92,24 +92,41 @@ struct BasicBlockW {
 };
 
 // Conv2D helper on GGML tensor layout [W (time), H (freq), C, 1] with weight [KW, KH, IC, OC]
+// On GPU/F16/F32, uses zero-transpose LC-GEMM: im2col(F16) + mul_mat(im2d, w2d) -> [OW*OH, OC] directly!
+static bool use_speaker_lc_gemm() {
+    static const bool en = []() {
+        const char * e = std::getenv("GGML_ARIFI_SPEAKER_LC_GEMM");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return en;
+}
+
 ggml_tensor * conv2d_bias(
     ggml_context * ctx,
     ggml_tensor *  x,
     ggml_tensor *  w,
     ggml_tensor *  b,
     int            stride,
-    int            pad) {
-    // ggml_im2col expects kernel [KW, KH, IC, OC] and input [W, H, IC, N]
-    // Convert kernel to F16 if needed or keep F32; ggml_im2col works with F16 kernel + F32 input -> F32 output!
-    ggml_tensor * im = ggml_im2col(ctx, w, x, stride, stride, pad, pad, 1, 1, true, GGML_TYPE_F32);
-    // im: [KW*KH*IC, OW, OH, 1], w: [KW, KH, IC, OC] -> reshape w to [KW*KH*IC, OC]
+    int            pad,
+    bool           allow_lc_gemm = true) {
+    const bool use_lc = allow_lc_gemm && use_speaker_lc_gemm() &&
+                        (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32);
+    const ggml_type im_type = (use_lc && w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    ggml_tensor * im = ggml_im2col(ctx, w, x, stride, stride, pad, pad, 1, 1, true, im_type);
     const int64_t K  = w->ne[0] * w->ne[1] * w->ne[2];
     const int64_t OC = w->ne[3];
     const int64_t OW = im->ne[1];
     const int64_t OH = im->ne[2];
     ggml_tensor * w2d  = ggml_reshape_2d(ctx, w, K, OC);
     ggml_tensor * im2d = ggml_reshape_2d(ctx, im, K, OW * OH);
-    ggml_tensor * y    = ggml_mul_mat(ctx, w2d, im2d); // [OC, OW*OH]
+    if (use_lc && im_type == w->type) {
+        ggml_tensor * y_lc = ggml_mul_mat(ctx, im2d, w2d); // [OW*OH, OC] directly (0 transpose!)
+        if (b) {
+            y_lc = ggml_add(ctx, y_lc, ggml_reshape_2d(ctx, b, 1, OC));
+        }
+        return ggml_reshape_4d(ctx, y_lc, OW, OH, OC, 1);
+    }
+    ggml_tensor * y = ggml_mul_mat(ctx, w2d, im2d); // [OC, OW*OH]
     if (b) {
         y = ggml_add(ctx, y, ggml_reshape_2d(ctx, b, OC, 1));
     }
@@ -143,6 +160,9 @@ struct SpeakerIdModel::Impl {
     ggml_tensor * stem_w = nullptr, * stem_b = nullptr;
     std::vector<BasicBlockW> stages[4]; // (3, 4, 6, 3)
     ggml_tensor * head_w = nullptr, * head_b = nullptr;
+    std::vector<float> head_w_cpu;      // Cached host copy [emb_dim * 5120] -> eliminates 2nd GPU submit!
+    std::vector<float> head_b_cpu;      // [emb_dim]
+    bool               is_gpu = false;
 
     std::vector<SpeakerProfile> gallery;
 
@@ -159,6 +179,9 @@ struct SpeakerIdModel::Impl {
         }
         for (auto & s : stages) s.clear();
         stem_w = stem_b = head_w = head_b = nullptr;
+        head_w_cpu.clear();
+        head_b_cpu.clear();
+        is_gpu = false;
     }
 
     // Run full ResNet34-LM + TSTP + Head on [T, 80] Kaldi Fbank -> raw 256-dim embedding
@@ -183,16 +206,16 @@ struct SpeakerIdModel::Impl {
         ggml_set_input(t_in);
 
         // Stem: Conv2d(1 -> 32, k=3, s=1, p=1) + ReLU
-        ggml_tensor * x = ggml_relu(ctx, conv2d_bias(ctx, t_in, stem_w, stem_b, 1, 1));
+        ggml_tensor * x = ggml_relu(ctx, conv2d_bias(ctx, t_in, stem_w, stem_b, 1, 1, is_gpu));
 
         // 4 ResNet stages (3, 4, 6, 3)
         for (int si = 0; si < 4; ++si) {
             for (size_t bi = 0; bi < stages[si].size(); ++bi) {
                 const auto & blk = stages[si][bi];
                 const int s1 = (si > 0 && bi == 0) ? 2 : 1;
-                ggml_tensor * h = ggml_relu(ctx, conv2d_bias(ctx, x, blk.c1_w, blk.c1_b, s1, 1));
-                h = conv2d_bias(ctx, h, blk.c2_w, blk.c2_b, 1, 1);
-                ggml_tensor * sc = blk.ds_w ? conv2d_bias(ctx, x, blk.ds_w, blk.ds_b, s1, 0) : x;
+                ggml_tensor * h = ggml_relu(ctx, conv2d_bias(ctx, x, blk.c1_w, blk.c1_b, s1, 1, is_gpu));
+                h = conv2d_bias(ctx, h, blk.c2_w, blk.c2_b, 1, 1, is_gpu);
+                ggml_tensor * sc = blk.ds_w ? conv2d_bias(ctx, x, blk.ds_w, blk.ds_b, s1, 0, is_gpu) : x;
                 x = ggml_relu(ctx, ggml_add(ctx, h, sc));
             }
         }
@@ -242,7 +265,29 @@ struct SpeakerIdModel::Impl {
             }
         }
 
-        // Run final linear projection head on backend (supports F16 or F32 head_w cleanly!)
+        // Run final 5120 -> 256 linear projection head directly on CPU (<0.15 ms, zero 2nd GPU submit/gallocr!)
+        if (head_w_cpu.size() == static_cast<size_t>(emb_dim) * stats.size() && head_b_cpu.size() == emb_dim) {
+            std::vector<float> emb(emb_dim, 0.0f);
+            const size_t K = stats.size();
+            const float * sp = stats.data();
+            for (uint32_t o = 0; o < emb_dim; ++o) {
+                const float * wp = head_w_cpu.data() + static_cast<size_t>(o) * K;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                size_t k = 0;
+                for (; k + 4 <= K; k += 4) {
+                    s0 += wp[k + 0] * sp[k + 0];
+                    s1 += wp[k + 1] * sp[k + 1];
+                    s2 += wp[k + 2] * sp[k + 2];
+                    s3 += wp[k + 3] * sp[k + 3];
+                }
+                float sum = head_b_cpu[o] + (s0 + s1) + (s2 + s3);
+                for (; k < K; ++k) sum += wp[k] * sp[k];
+                emb[o] = sum;
+            }
+            return emb;
+        }
+
+        // Fallback: Run final linear projection head on backend
         const size_t h_ctx_sz = ggml_tensor_overhead() * 32 + ggml_graph_overhead_custom(32, false);
         std::vector<uint8_t> h_buf(h_ctx_sz);
         ggml_context * hctx = ggml_init({h_ctx_sz, h_buf.data(), true});
@@ -311,6 +356,7 @@ bool SpeakerIdModel::load(const std::string & gguf_path, SpeakerIdLoadOptions op
         return false;
     }
     impl_->backend_name_str = ggml_backend_name(impl_->backend);
+    impl_->is_gpu = (impl_->backend_name_str != "CPU");
 
     ggml_context * ctx_meta = nullptr;
     gguf_init_params gp{true, &ctx_meta};
@@ -357,6 +403,19 @@ bool SpeakerIdModel::load(const std::string & gguf_path, SpeakerIdLoadOptions op
             gguf_free(gctx);
             impl_->reset();
             return false;
+        }
+        if (std::strcmp(cname, "head.w") == 0) {
+            const int64_t nel = ggml_nelements(t);
+            impl_->head_w_cpu.resize(static_cast<size_t>(nel));
+            if (t->type == GGML_TYPE_F32) {
+                std::memcpy(impl_->head_w_cpu.data(), staging.data(), nbytes);
+            } else {
+                const auto * tr = ggml_get_type_traits(t->type);
+                if (tr && tr->to_float) tr->to_float(staging.data(), impl_->head_w_cpu.data(), nel);
+            }
+        } else if (std::strcmp(cname, "head.b") == 0 && t->type == GGML_TYPE_F32) {
+            impl_->head_b_cpu.resize(nbytes / sizeof(float));
+            std::memcpy(impl_->head_b_cpu.data(), staging.data(), nbytes);
         }
         ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
     }

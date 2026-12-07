@@ -3041,7 +3041,11 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         std::fprintf(stderr, "[HTTP] /v1/audio/aec sr=%u audio=%.2fs ERLE=%.2fdB delay=%.1fms in %.1f ms\n",
                      mic_sr, ast.audio_s, ast.erle_db, ast.detected_delay_ms, ast.total_ms);
-        send_http_response(fd, 200, "OK", "audio/wav", reinterpret_cast<const char *>(encoded.data()), encoded.size());
+        char aec_hdr[192];
+        std::snprintf(aec_hdr, sizeof(aec_hdr),
+                      "X-AEC-ERLE-dB: %.2f\r\nX-AEC-Delay-Ms: %.1f\r\nX-AEC-Ms: %.1f\r\n",
+                      ast.erle_db, ast.detected_delay_ms, ast.total_ms);
+        send_http_response(fd, 200, "OK", "audio/wav", reinterpret_cast<const char *>(encoded.data()), encoded.size(), aec_hdr);
         close_socket(fd);
         return;
     }
@@ -3138,11 +3142,13 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
         const char * mime = llama_voice::io::audio_format_mime(use_fmt);
+        const char * den_eng = state.isolator_is_dpdfnet ? "dpdfnet" : "voice_isolator";
         std::fprintf(stderr, "[HTTP] /v1/audio/denoise engine=%s sr=%u fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                     state.isolator_is_dpdfnet ? "dpdfnet" : "voice_isolator",
-                     sr, out_fmt.c_str(), audio_s, infer_ms,
+                     den_eng, sr, out_fmt.c_str(), audio_s, infer_ms,
                      (infer_ms / 1000.0) / std::max(1e-6, audio_s));
-        send_http_response(fd, 200, "OK", mime, reinterpret_cast<const char *>(encoded.data()), encoded.size());
+        char den_hdr[160];
+        std::snprintf(den_hdr, sizeof(den_hdr), "X-Engine: %s\r\nX-Denoise-Ms: %.1f\r\n", den_eng, infer_ms);
+        send_http_response(fd, 200, "OK", mime, reinterpret_cast<const char *>(encoded.data()), encoded.size(), den_hdr);
         close_socket(fd);
         return;
     }
@@ -4568,7 +4574,7 @@ int main(int argc, char ** argv) {
         else if (a == "--voice-context-file" && i + 1 < argc) voice_context_file = argv[++i];
         else if (a == "--aec") aec_enabled = true;
         else if (a == "--aec-tail-ms" && i + 1 < argc) { aec_cfg.tail_ms = std::clamp(std::atoi(argv[++i]), 32, 480); aec_enabled = true; }
-        else if (a == "--aec-delay-ms" && i + 1 < argc) { aec_cfg.delay_ms = std::clamp(std::atoi(argv[++i]), 0, 500); aec_cfg.auto_delay = (aec_cfg.delay_ms == 0); aec_enabled = true; }
+        else if (a == "--aec-delay-ms" && i + 1 < argc) { aec_cfg.delay_ms = std::clamp(std::atoi(argv[++i]), 0, 1000); aec_cfg.auto_delay = (aec_cfg.delay_ms == 0); aec_enabled = true; }
         else if (a == "--no-wake-room-filter") wake_cfg.enable_room_filter = false;
         else if (a == "--voice" && i + 1 < argc) voice_specs.push_back(argv[++i]);
         else if (a == "--voices-dir" && i + 1 < argc) voices_dir = argv[++i];
@@ -4670,6 +4676,10 @@ int main(int argc, char ** argv) {
     state.wake_log_dir            = wake_log_dir;
     state.wake_preroll_ms         = wake_preroll_ms;
     state.voice_context_file      = voice_context_file;
+    if (!state.voice_context_file.empty()) {
+        std::lock_guard<std::mutex> lk(state.last_wake_mu);
+        state.flush_voice_context_file_locked();
+    }
     state.aec_enabled             = aec_enabled;
     state.aec_cfg                 = aec_cfg;
     state.wake_verify             = wake_verify;

@@ -113,6 +113,7 @@ audio{width:100%;margin-top:10px}
     <button class="tab" data-tab="live">Live Voice Chat</button>
     <button class="tab" data-tab="tts">TTS Studio</button>
     <button class="tab" data-tab="stt">Transcribe &amp; Diarize</button>
+    <button class="tab" data-tab="lab">Denoise &amp; Echo Lab</button>
   </nav>
 
   <!-- TAB 1: GUIDED VOICE ENROLLMENT WIZARD -->
@@ -199,6 +200,11 @@ audio{width:100%;margin-top:10px}
         <div>
           <label>VAD Sensitivity (0.1–0.9)</label>
           <input id="liveThresh" type="number" value="0.45" min="0.1" max="0.9" step="0.05">
+        </div>
+        <div class="fit" style="padding-top:22px">
+          <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer">
+            <input id="liveSmartEos" type="checkbox" checked> Smart-EOS
+          </label>
         </div>
       </div>
 
@@ -300,6 +306,74 @@ audio{width:100%;margin-top:10px}
       </div>
 
       <div id="sttOut" class="mono-out">Transcription output will appear here...</div>
+    </div>
+  </section>
+
+  <!-- TAB 5: DENOISE, SOFTWARE AEC & SMART-HOME CONTEXT LAB -->
+  <section id="tab-lab" class="pane">
+    <div class="grid2">
+      <div class="card">
+        <h2>Neural Speech Denoiser (<code>/v1/audio/denoise</code>)</h2>
+        <p class="sub">Pure C++20 SIMD DPDFNet (8/16/48 kHz HR, 0 VRAM) or Voice Isolator. Compare noisy original vs cleaned speech side by side.</p>
+        <div class="row">
+          <div>
+            <label>Noisy Audio File</label>
+            <input id="denFile" type="file" accept="audio/*">
+          </div>
+          <div>
+            <label>Blend (<span id="denBlendVal">1.00</span>)</label>
+            <input id="denBlend" type="range" min="0.1" max="1.0" step="0.05" value="1.0" style="width:100%">
+          </div>
+          <div>
+            <label>Attn Limit</label>
+            <select id="denAttn">
+              <option value="">Unlimited</option>
+              <option value="18">18 dB</option>
+              <option value="12">12 dB (Natural)</option>
+            </select>
+          </div>
+        </div>
+        <div class="row" style="margin:12px 0">
+          <button class="btn fit" id="btnDenRun">Denoise File</button>
+          <button class="sec fit" id="btnDenRec">Record Mic &amp; Denoise</button>
+          <span id="denStats" class="pill">Ready</span>
+        </div>
+        <label>Original Audio</label>
+        <audio id="denOrigAudio" controls></audio>
+        <label style="margin-top:8px">Cleaned Audio</label>
+        <audio id="denCleanAudio" controls></audio>
+      </div>
+
+      <div class="card">
+        <h2>Software Echo Cancellation (<code>/v1/audio/aec</code>)</h2>
+        <p class="sub">Zero-VRAM C++20 PBFDAF AEC with GCC-PHAT delay lock (up to 1000 ms for Bluetooth speakers).</p>
+        <div class="row">
+          <div>
+            <label>Mic Recording (Echo + Voice)</label>
+            <input id="aecMicFile" type="file" accept="audio/*">
+          </div>
+          <div>
+            <label>Speaker Reference Audio</label>
+            <input id="aecRefFile" type="file" accept="audio/*">
+          </div>
+        </div>
+        <div class="row" style="margin:12px 0">
+          <label class="fit" style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer">
+            <input id="aecCascade" type="checkbox"> Cascade DPDFNet Denoise
+          </label>
+          <button class="btn fit" id="btnAecRun">Cancel Echo</button>
+          <span id="aecStats" class="pill">Ready</span>
+        </div>
+        <audio id="aecOutAudio" controls></audio>
+
+        <div style="margin-top:18px;border-top:1px solid var(--border);padding-top:14px">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+            <h2 style="margin:0">Live Wake &amp; Speaker Context</h2>
+            <button class="sec fit" id="btnCtxRefresh">Refresh</button>
+          </div>
+          <div id="ctxOut" class="mono-out" style="min-height:90px">Polling /v1/voice/context...</div>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -622,10 +696,11 @@ audio{width:100%;margin-top:10px}
           type: 'server_vad',
           threshold: parseFloat($('liveThresh').value) || 0.45,
           silence_duration_ms: parseInt($('liveSilence').value, 10) || 650,
+          smart_eos: $('liveSmartEos').checked,
           create_response: true
         }
       }));
-      addChat('sys', 'Connected to /v1/realtime with server VAD & barge-in.');
+      addChat('sys', 'Connected to /v1/realtime with server VAD' + ($('liveSmartEos').checked ? ' + Adaptive Smart-EOS' : '') + ' & barge-in.');
       try {
         liveStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
         liveCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -657,6 +732,8 @@ audio{width:100%;margin-top:10px}
       const m = JSON.parse(ev.data);
       if (m.type === 'input_audio_buffer.speech_started') {
         stopPlayback();
+      } else if (m.type === 'input_audio_buffer.speech_stopped' && m.smart_eos) {
+        addChat('sys', 'Smart-EOS committed early (~320 ms silence).');
       } else if (m.type === 'conversation.item.input_audio_transcription.completed') {
         const spk = (m.speaker && m.speaker !== 'unknown') ? `<span class="badge">${m.speaker} · ${Math.round((m.speaker_score || 0) * 100)}%</span>` : '';
         addChat('user', spk + (m.transcript || '<em>(empty)</em>'));
@@ -767,8 +844,67 @@ audio{width:100%;margin-top:10px}
     }
   };
 
-  refreshHealth(); refreshSpeakers();
-  setInterval(refreshHealth, 4000);
+  // TAB 5: DENOISE, SOFTWARE AEC & SMART-HOME CONTEXT LAB
+  $('denBlend').oninput = e => { $('denBlendVal').textContent = parseFloat(e.target.value).toFixed(2); };
+  async function runDenoise(blob) {
+    $('denStats').textContent = 'Denoising...';
+    $('denOrigAudio').src = URL.createObjectURL(blob);
+    const blend = parseFloat($('denBlend').value).toFixed(2);
+    const attn = $('denAttn').value;
+    const q = `blend=${encodeURIComponent(blend)}` + (attn ? `&attn_limit_db=${encodeURIComponent(attn)}` : '');
+    try {
+      const t0 = performance.now();
+      const resp = await fetch('/v1/audio/denoise?' + q, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: blob });
+      if (!resp.ok) throw new Error(await resp.text());
+      const outBlob = await resp.blob();
+      $('denCleanAudio').src = URL.createObjectURL(outBlob);
+      const ms = resp.headers.get('X-Denoise-Ms') || (performance.now() - t0).toFixed(1);
+      const eng = resp.headers.get('X-Engine') || 'dpdfnet';
+      $('denStats').textContent = `${eng} · done in ${ms} ms`;
+    } catch (e) { $('denStats').textContent = 'Error: ' + e.message; }
+  }
+  $('btnDenRun').onclick = () => { const f = $('denFile').files[0]; if (f) runDenoise(f); };
+  const denMic = createMicRecorder((_, sec) => { $('denStats').textContent = `Recording ${sec.toFixed(1)}s...`; });
+  $('btnDenRec').onclick = async () => {
+    if (!denMic.active) {
+      await denMic.start(); $('btnDenRec').textContent = 'Stop & Denoise';
+    } else {
+      $('btnDenRec').textContent = 'Record Mic & Denoise';
+      const wav = await denMic.stop();
+      await runDenoise(wav);
+    }
+  };
+  $('btnAecRun').onclick = async () => {
+    const fm = $('aecMicFile').files[0], fr = $('aecRefFile').files[0];
+    if (!fm || !fr) { $('aecStats').textContent = 'Select both mic & ref files'; return; }
+    $('aecStats').textContent = 'Cancelling echo...';
+    try {
+      const fd = new FormData();
+      fd.append('mic', fm);
+      fd.append('ref', fr);
+      const q = $('aecCascade').checked ? '?denoise=1' : '';
+      const t0 = performance.now();
+      const resp = await fetch('/v1/audio/aec' + q, { method: 'POST', body: fd });
+      if (!resp.ok) throw new Error(await resp.text());
+      const outBlob = await resp.blob();
+      $('aecOutAudio').src = URL.createObjectURL(outBlob);
+      const ms = (performance.now() - t0).toFixed(1);
+      const erle = resp.headers.get('X-AEC-ERLE-dB');
+      $('aecStats').textContent = `Done in ${ms} ms` + (erle ? ` · ERLE ${erle} dB` : '');
+    } catch (e) { $('aecStats').textContent = 'Error: ' + e.message; }
+  };
+  async function refreshVoiceContext() {
+    try {
+      const r = await fetch('/v1/voice/context');
+      if (!r.ok) return;
+      const d = await r.json();
+      $('ctxOut').textContent = JSON.stringify(d, null, 2);
+    } catch {}
+  }
+  $('btnCtxRefresh').onclick = refreshVoiceContext;
+
+  refreshHealth(); refreshSpeakers(); refreshVoiceContext();
+  setInterval(() => { refreshHealth(); if ($('tab-lab').classList.contains('active')) refreshVoiceContext(); }, 4000);
 })();
 </script>
 </body>
