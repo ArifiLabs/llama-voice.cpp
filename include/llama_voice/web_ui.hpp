@@ -973,11 +973,14 @@ audio{width:100%;margin-top:10px}
       const r2 = await fetch('/v1/wake/events?limit=15');
       if (r2.ok) {
         const d2 = await r2.json();
+        const nmHdr = (d2.nearmiss_checked || d2.nearmiss_rescued)
+          ? `Near-miss rescue: ${d2.nearmiss_rescued || 0} rescued / ${d2.nearmiss_checked || 0} checked\n`
+          : '';
         if (!d2.events || !d2.events.length) {
-          $('wakeEvOut').textContent = 'No wake events recorded yet.';
+          $('wakeEvOut').textContent = nmHdr + 'No wake events recorded yet.';
         } else {
-          $('wakeEvOut').textContent = d2.events.map(ev => {
-            const st = ev.detected ? 'HIT' : 'REJ';
+          $('wakeEvOut').textContent = nmHdr + d2.events.map(ev => {
+            const st = ev.detected ? (ev.nearmiss ? 'RESCUE' : 'HIT') : 'REJ';
             const src = ev.filtered ? 'DPDFNet' : 'RAW';
             const pk = typeof ev.peak === 'number' ? ev.peak.toFixed(2) : '?';
             const spk = ev.speaker ? ` spk=${ev.speaker}(${(ev.owner_cos||0).toFixed(2)})` : '';

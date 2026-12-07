@@ -59,6 +59,10 @@ int main(int argc, char ** argv) {
         wcfg.dpdfnet_model     = &dpdf;
         wcfg.dpdfnet_threshold = 0.35f;
         wcfg.dpdfnet_blend     = 1.00f;
+        wcfg.dpdfnet_agc       = true;
+        wcfg.dpdfnet_agc_max_gain_db = 15.0f;
+        wcfg.nearmiss_threshold = 0.15f;
+        wcfg.nearmiss_cooldown_s = 1.5f;
         wcfg.peak_settle_strong = 0.62f;
         wcfg.peak_settle_max_frames = 2;
         llama_voice::WakeWordSession sess(eng, {first_model}, wcfg);
@@ -71,7 +75,8 @@ int main(int argc, char ** argv) {
         for (size_t off = 0; off < 32000; off += 1280) {
             auto hits = sess.process(std::span<const int16_t>(silence.data() + off, 1280));
             if (!hits.empty()) {
-                std::fprintf(stderr, "FAIL: unexpected DPDFNet wake hit on silence: %.4f\n", hits[0].probability);
+                std::fprintf(stderr, "FAIL: unexpected DPDFNet+AGC wake hit on silence: %.4f (nearmiss=%d)\n",
+                             hits[0].probability, hits[0].is_nearmiss ? 1 : 0);
                 return EXIT_FAILURE;
             }
         }
@@ -81,8 +86,9 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "FAIL: recent_dpdfnet_audio_16k returned too few samples (%zu)\n", clean_ring.size());
             return EXIT_FAILURE;
         }
+        sess.mark_triggered(first_model);
         sess.clear_refractory(first_model);
-        std::printf("[PASS] DPDFNet dual-path wake session (2.0s stream in %.2f ms, %.1fx RT, ring=%zu)\n",
+        std::printf("[PASS] DPDFNet+AGC+NearMiss wake session (2.0s stream in %.2f ms, %.1fx RT, ring=%zu)\n",
                     dms, 2000.0 / std::max(dms, 0.01), clean_ring.size());
     }
 

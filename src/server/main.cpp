@@ -380,6 +380,34 @@ bool matches_wake_phrase_stt(const std::string & model_name, const std::string &
     return false;
 }
 
+// High-precision speaker-agnostic phonetic wake matcher used for soft-ear near-miss rescue
+// (prob in [nearmiss_threshold, eff_thresh)): excludes common unrelated English phrases
+// like "jar of" or "our bus" so TV/radio dialogue stays at ~0% false alarms.
+bool matches_wake_phrase_stt_strict(const std::string & model_name, const std::string & transcript) {
+    if (transcript.empty()) return false;
+    std::string norm;
+    norm.reserve(transcript.size() + 2);
+    norm.push_back(' ');
+    for (unsigned char c : transcript) {
+        if (std::isalnum(c)) norm.push_back(static_cast<char>(std::tolower(c)));
+        else if (!norm.empty() && norm.back() != ' ') norm.push_back(' ');
+    }
+    if (norm.back() != ' ') norm.push_back(' ');
+
+    const std::string ml = to_lower_ascii(model_name);
+    if (ml.find("jarvis") != std::string::npos) {
+        static const char * const kStrictJarvis[] = {
+            " jarvis ", " jervis ", " jarves ", " jarvas ", " charvis ", " darvis ", " garvis ",
+            " hey jarv", " jarvis", " jervis",
+        };
+        for (const char * v : kStrictJarvis) {
+            if (norm.find(v) != std::string::npos) return true;
+        }
+        return false;
+    }
+    return matches_wake_phrase_stt(model_name, transcript);
+}
+
 struct WakeVerifyResult {
     bool        accepted       = true;
     std::string reason         = "pass";
@@ -445,10 +473,13 @@ struct ServerState {
     std::string                        wake_flag_file;
     std::string                        wake_log_dir;
     std::deque<std::string>            recent_wake_events; // newest at back (capped at 50)
-    bool                               wake_verify          = false;
-    float                              wake_strong_thresh   = 0.62f;
-    float                              wake_owner_min_cos   = 0.36f;
-    float                              wake_block_min_cos   = 0.48f;
+    bool                               wake_verify              = false;
+    float                              wake_strong_thresh       = 0.62f;
+    float                              wake_owner_min_cos       = 0.36f;
+    float                              wake_block_min_cos       = 0.48f;
+    float                              wake_nearmiss_min_logprob = -0.55f;
+    std::atomic<uint64_t>              wake_nearmiss_checked{0};
+    std::atomic<uint64_t>              wake_nearmiss_rescued{0};
     std::vector<std::string>           wake_block_speakers;
     std::string                        wake_playback_flag_file;
     float                              wake_playback_floor  = 0.60f;
@@ -885,24 +916,27 @@ struct ServerState {
             return out;
         };
 
-        // Hard self-voice block (ALWAYS enforced, even on high wake probability!)
+        // Hard self-voice block (ALWAYS enforced, even on high wake probability or near-miss!)
         if (!best_self_name.empty() && best_self_cos >= wake_block_min_cos && best_self_cos > best_owner_cos + 0.08f) {
             return finish(false, "self_voice:" + best_self_name, false);
         }
 
         bool owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
 
-        // Strong Stage-1 wake passes immediately (when not during active external playback)
-        if (det.probability >= wake_strong_thresh && !playback_on) {
-            return finish(true, owner_ok ? "strong+owner" : "strong", owner_ok);
+        // Normal (non-nearmiss) fast paths:
+        if (!det.is_nearmiss) {
+            // Strong Stage-1 wake passes immediately (when not during active external playback)
+            if (det.probability >= wake_strong_thresh && !playback_on) {
+                return finish(true, owner_ok ? "strong+owner" : "strong", owner_ok);
+            }
+
+            // Weak wake or playback barge-in: enrolled household speaker passes immediately
+            if (owner_ok) {
+                return finish(true, playback_on ? "playback+owner" : "owner", true);
+            }
         }
 
-        // Weak wake or playback barge-in: enrolled household speaker passes immediately
-        if (owner_ok) {
-            return finish(true, playback_on ? "playback+owner" : "owner", true);
-        }
-
-        // Noisy / far-field / playback fallback: reuse already-computed always-on DPDFNet rolling buffer
+        // Noisy / far-field / playback fallback: reuse already-computed always-on DPDFNet(+AGC) rolling buffer
         // (0.0 ms!) if available, otherwise run isolated CPU DPDFNet on the wake clip (~35 ms, 0 GPU contention)!
         std::vector<float> clean_wake_f32;
         if (precomputed_clean_16k.size() >= 6400) {
@@ -951,9 +985,41 @@ struct ServerState {
                     return finish(false, "self_voice_clean:" + best_self_name, false);
                 }
                 owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
-                if (owner_ok) {
+                if (!det.is_nearmiss && owner_ok) {
                     return finish(true, playback_on ? "playback+owner_clean" : "owner_clean", true);
                 }
+            }
+        }
+
+        // 100% Speaker-Agnostic Phonetic Near-Miss Rescue:
+        // NEVER cheats with enrolled owner voice; requires crisp Moonshine phonetic match + high
+        // token logprob on clean DPDFNet+AGC audio (and rejects uncancelled speaker playback).
+        if (det.is_nearmiss) {
+            if (playback_on && !aec_enabled) {
+                return finish(false, "nearmiss_playback", false);
+            }
+            if (!has_stt() || audio_f32.size() < 6400) {
+                return finish(false, "nearmiss_no_stt", false);
+            }
+            try {
+                const auto & stt_clip = !clean_wake_f32.empty() ? clean_wake_f32 : audio_f32;
+                auto mres = transcribe_locked(stt_clip, 16000, /*max_tokens=*/16);
+                out.stt_text    = mres.text;
+                out.stt_logprob = mres.avg_logprob;
+                if (matches_wake_phrase_stt_strict(det.model, mres.text)) {
+                    const float min_lp = wake_nearmiss_min_logprob;
+                    // Whisper GGUF does not populate avg_logprob (0.0); Moonshine populates negative logprobs.
+                    const bool conf_ok = stt_is_whisper || (mres.avg_logprob >= min_lp);
+                    if (conf_ok) {
+                        return finish(true,
+                                      !clean_wake_f32.empty() ? "nearmiss_stt_rescue_clean" : "nearmiss_stt_rescue",
+                                      owner_ok);
+                    }
+                    return finish(false, "nearmiss_low_conf", false);
+                }
+                return finish(false, "nearmiss_stt_mismatch", false);
+            } catch (...) {
+                return finish(false, "nearmiss_stt_error", false);
             }
         }
 
@@ -1009,7 +1075,10 @@ struct ServerState {
         std::lock_guard<std::mutex> lk(wake_log_mu);
         const size_t n = std::min(limit, recent_wake_events.size());
         std::ostringstream out;
-        out << "{\"count\":" << n << ",\"total_buffered\":" << recent_wake_events.size() << ",\"events\":[";
+        out << "{\"count\":" << n << ",\"total_buffered\":" << recent_wake_events.size()
+            << ",\"nearmiss_checked\":" << wake_nearmiss_checked.load()
+            << ",\"nearmiss_rescued\":" << wake_nearmiss_rescued.load()
+            << ",\"events\":[";
         // Return newest first for convenient live diagnostics display
         for (size_t i = 0; i < n; ++i) {
             if (i > 0) out << ",";
@@ -1033,7 +1102,7 @@ struct ServerState {
 
         const bool accepted = (ver == nullptr) ? true : ver->accepted;
         std::string clip_name;
-        if (!wake_log_dir.empty()) {
+        if (!wake_log_dir.empty() && (accepted || !det.is_nearmiss)) {
             std::error_code ec;
             std::filesystem::create_directories(wake_log_dir, ec);
             if (!recent_pcm16.empty()) {
@@ -1051,7 +1120,8 @@ struct ServerState {
            << "\",\"model\":\"" << json_escape(det.model)
            << "\",\"peak\":" << det.probability
            << ",\"detected\":" << (accepted ? "true" : "false")
-           << ",\"filtered\":" << (det.from_filtered ? "true" : "false");
+           << ",\"filtered\":" << (det.from_filtered ? "true" : "false")
+           << ",\"nearmiss\":" << (det.is_nearmiss ? "true" : "false");
         if (ver != nullptr) {
             ls << ",\"reason\":\"" << json_escape(ver->reason)
                << "\",\"speaker\":\"" << json_escape(ver->speaker)
@@ -3309,18 +3379,36 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         std::vector<llama_voice::WakeWordDetection> hits;
         std::vector<int16_t> hit_window;
         std::vector<float>   hit_clean_window;
+        bool                                        has_nm = false;
+        llama_voice::WakeWordDetection              best_nm;
+        std::vector<int16_t>                        nm_window;
+        std::vector<float>                          nm_clean_window;
         for (size_t off = 0; off < scan_pcm.size(); off += 1280) {
             const size_t n = std::min<size_t>(1280, scan_pcm.size() - off);
             auto h = sess.process(std::span<const int16_t>(scan_pcm.data() + off, n), floor_v);
-            if (!h.empty() && hits.empty()) {
-                hits             = std::move(h);
-                hit_window       = sess.recent_audio_16k(40000);
-                if (state.wake_cfg.dpdfnet_blend >= 0.98f) {
-                    hit_clean_window = sess.recent_dpdfnet_audio_16k(40000);
+            for (const auto & det : h) {
+                if (!det.is_nearmiss && hits.empty()) {
+                    hits.push_back(det);
+                    hit_window = sess.recent_audio_16k(40000);
+                    if (state.wake_cfg.dpdfnet_blend >= 0.98f) {
+                        hit_clean_window = sess.recent_dpdfnet_audio_16k(40000);
+                    }
+                } else if (det.is_nearmiss && (!has_nm || det.probability > best_nm.probability)) {
+                    has_nm  = true;
+                    best_nm = det;
+                    nm_window = sess.recent_audio_16k(40000);
+                    if (state.wake_cfg.dpdfnet_blend >= 0.98f) {
+                        nm_clean_window = sess.recent_dpdfnet_audio_16k(40000);
+                    }
                 }
             }
         }
         const float peak = sess.peak_score(req_model);
+        if (hits.empty() && has_nm) {
+            hits.push_back(best_nm);
+            hit_window       = std::move(nm_window);
+            hit_clean_window = std::move(nm_clean_window);
+        }
         const bool stage1_hit = !hits.empty();
         WakeVerifyResult ver;
         if (stage1_hit) {
@@ -3340,6 +3428,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"hit_prob\":" << (stage1_hit ? hits.front().probability : 0.0f)
            << ",\"filtered\":" << (stage1_hit && hits.front().from_filtered ? "true" : "false")
            << ",\"from_dpdfnet\":" << (stage1_hit && hits.front().from_dpdfnet ? "true" : "false")
+           << ",\"is_nearmiss\":" << (stage1_hit && hits.front().is_nearmiss ? "true" : "false")
            << ",\"accepted\":" << (ver.accepted ? "true" : "false")
            << ",\"reason\":\"" << json_escape(ver.reason)
            << "\",\"verified_owner\":" << (ver.verified_owner ? "true" : "false")
@@ -4371,25 +4460,39 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 wake_batch_pcm.erase(wake_batch_pcm.begin(), wake_batch_pcm.begin() + static_cast<std::ptrdiff_t>(run_n));
                 bool write_ok = true;
                 for (const auto & h : hits) {
+                    if (h.is_nearmiss && !state.wake_verify) {
+                        continue; // Never fire unverified soft-ear near-misses
+                    }
                     auto recent_pcm       = wake_sess->recent_audio_16k(40000); // last 2.5 s @ 16 kHz
                     auto recent_clean_f32 = (state.wake_cfg.dpdfnet_blend >= 0.98f)
                         ? wake_sess->recent_dpdfnet_audio_16k(40000)
                         : std::vector<float>{};
-                    const std::string wake_src = h.from_dpdfnet ? "dpdfnet" : (h.from_filtered ? "room_filter" : "raw");
+                    const std::string wake_src = std::string(h.from_dpdfnet ? "dpdfnet" : (h.from_filtered ? "room_filter" : "raw")) +
+                                                 (h.is_nearmiss ? "+nearmiss" : "");
                     WakeVerifyResult ver;
                     if (state.wake_verify) {
+                        if (h.is_nearmiss) state.wake_nearmiss_checked.fetch_add(1);
                         ver = state.verify_wake_stage2(h, recent_pcm, playback_on, recent_clean_f32);
-                        state.log_wake_detection(h, recent_pcm, &ver);
                         if (!ver.accepted) {
-                            wake_sess->clear_refractory(h.model);
+                            if (!h.is_nearmiss) {
+                                state.log_wake_detection(h, recent_pcm, &ver);
+                                wake_sess->clear_refractory(h.model);
+                            }
                             std::fprintf(stderr,
-                                         "[Wyoming Wake] REJECTED %s prob=%.3f (src=%s, floor=%.2f, pb=%d, reason=%s, spk=%s:%.2f, self=%.2f, stt=%s, %.1f ms)\n",
+                                         "[Wyoming Wake] %s %s prob=%.3f (src=%s, floor=%.2f, pb=%d, reason=%s, spk=%s:%.2f, self=%.2f, lp=%.2f, stt=%s, %.1f ms)\n",
+                                         h.is_nearmiss ? "NEARMISS-DROP" : "REJECTED",
                                          h.model.c_str(), h.probability, wake_src.c_str(),
                                          floor_v, playback_on ? 1 : 0, ver.reason.c_str(),
                                          ver.speaker.c_str(), ver.speaker_cos, ver.self_cos,
+                                         ver.stt_logprob,
                                          ver.stt_text.empty() ? "-" : ver.stt_text.c_str(), ver.ms);
                             continue;
                         }
+                        if (h.is_nearmiss) {
+                            state.wake_nearmiss_rescued.fetch_add(1);
+                            wake_sess->mark_triggered(h.model);
+                        }
+                        state.log_wake_detection(h, recent_pcm, &ver);
                         state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos, h.model, wake_src);
                     } else {
                         state.log_wake_detection(h, recent_pcm, nullptr);
@@ -4802,7 +4905,12 @@ void print_usage(const char * prog) {
         "  --wake-denoise             Run always-on CPU DPDFNet dual-path inside Wyoming Wake (0 VRAM)\n"
         "  --wake-denoise-model <p>   Optional dedicated 16 kHz DPDFNet GGUF for wake (defaults to --audio-filter-model)\n"
         "  --wake-denoise-threshold <f> DPDFNet wake-word probability threshold (default: 0.40)\n"
-        "  --wake-denoise-blend <f>   DPDFNet wet blend for wake branch 0..1 (default: 0.85)\n"
+        "  --wake-denoise-blend <f>   DPDFNet wet blend for wake branch 0..1 (default: 1.00)\n"
+        "  --no-wake-agc              Disable post-DPDFNet Speech-Gated AGC on wake stream\n"
+        "  --wake-agc-max-gain-db <f> Max post-DPDFNet AGC boost in dB for far-field voices (default: 15.0)\n"
+        "  --wake-nearmiss-threshold <f> Speaker-agnostic soft-ear near-miss threshold (0 = off; e.g. 0.15)\n"
+        "  --wake-nearmiss-min-logprob <f> Min Moonshine avg_logprob for near-miss rescue (default: -0.55)\n"
+        "  --wake-nearmiss-cooldown-s <f> Cooldown in seconds between near-miss checks (default: 1.5)\n"
         "  --wake-preroll-ms <ms>     One-breath wake-to-STT post-wake capture buffer in ms (default: 0)\n"
         "  --voice-context-file <p>   Atomically write latest speaker/wake/transcript JSON for HA sensors\n"
         "  --aec                      Enable native C++20 PBFDAF acoustic echo cancellation on live TTS playback\n"
@@ -4876,8 +4984,9 @@ int main(int argc, char ** argv) {
     llama_voice::dsp::AecConfig aec_cfg;
     bool        wake_verify        = false;
     float       wake_strong_thresh = 0.62f;
-    float       wake_owner_min_cos = 0.36f;
-    float       wake_block_min_cos = 0.48f;
+    float       wake_owner_min_cos       = 0.36f;
+    float       wake_block_min_cos       = 0.48f;
+    float       wake_nearmiss_min_logprob = -0.55f;
     std::vector<std::string> wake_block_speakers;
     std::string wake_playback_flag_file;
     float       wake_playback_floor = 0.60f;
@@ -4955,6 +5064,11 @@ int main(int argc, char ** argv) {
         else if (a == "--wake-denoise-model" && i + 1 < argc) { wake_denoise_model = argv[++i]; wake_denoise = true; }
         else if (a == "--wake-denoise-threshold" && i + 1 < argc) wake_cfg.dpdfnet_threshold = std::strtof(argv[++i], nullptr);
         else if (a == "--wake-denoise-blend" && i + 1 < argc) wake_cfg.dpdfnet_blend = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 1.0f);
+        else if (a == "--no-wake-agc") wake_cfg.dpdfnet_agc = false;
+        else if (a == "--wake-agc-max-gain-db" && i + 1 < argc) wake_cfg.dpdfnet_agc_max_gain_db = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 24.0f);
+        else if (a == "--wake-nearmiss-threshold" && i + 1 < argc) wake_cfg.nearmiss_threshold = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 0.95f);
+        else if (a == "--wake-nearmiss-min-logprob" && i + 1 < argc) wake_nearmiss_min_logprob = std::clamp(std::strtof(argv[++i], nullptr), -2.5f, 0.0f);
+        else if (a == "--wake-nearmiss-cooldown-s" && i + 1 < argc) wake_cfg.nearmiss_cooldown_s = std::clamp(std::strtof(argv[++i], nullptr), 0.2f, 10.0f);
         else if (a == "--wake-keep-room-filter") wake_cfg.keep_room_filter_with_dpdfnet = true;
         else if (a == "--wake-preroll-ms" && i + 1 < argc) wake_preroll_ms = std::clamp(std::atoi(argv[++i]), 0, 2000);
         else if (a == "--voice-context-file" && i + 1 < argc) voice_context_file = argv[++i];
@@ -5080,8 +5194,9 @@ int main(int argc, char ** argv) {
     state.aec_cfg                 = aec_cfg;
     state.wake_verify             = wake_verify;
     state.wake_strong_thresh      = wake_strong_thresh;
-    state.wake_owner_min_cos      = wake_owner_min_cos;
-    state.wake_block_min_cos      = wake_block_min_cos;
+    state.wake_owner_min_cos        = wake_owner_min_cos;
+    state.wake_block_min_cos        = wake_block_min_cos;
+    state.wake_nearmiss_min_logprob = wake_nearmiss_min_logprob;
     state.wake_block_speakers     = wake_block_speakers;
     state.wake_playback_flag_file = wake_playback_flag_file;
     state.wake_playback_floor     = wake_playback_floor;

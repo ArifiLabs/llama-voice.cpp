@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama_voice/agc.hpp"
 #include "llama_voice/dpdfnet.hpp"
 #include "llama_voice/stft_blend.hpp"
 
@@ -29,6 +30,7 @@ struct WakeWordDetection {
     int64_t     timestamp_ms  = 0;
     bool        from_filtered = false;
     bool        from_dpdfnet  = false;
+    bool        is_nearmiss   = false;
 };
 
 // Pure C++20 openWakeWord engine loaded from ONE self-contained GGUF bundle (zero Python, zero TFLite, 0 VRAM).
@@ -66,7 +68,8 @@ public:
         std::span<const int16_t> pcm16,
         const DpdfNetModel *     dpdfnet_model,
         float                    dpdfnet_blend = 0.85f,
-        bool                     keep_room_filter = false) const;
+        bool                     keep_room_filter = false,
+        bool                     enable_agc = true) const;
 
 private:
     friend class WakeWordSession;
@@ -88,6 +91,11 @@ struct WakeWordConfig {
     float                dpdfnet_threshold             = 0.40f;
     float                dpdfnet_blend                 = 1.00f;
     bool                 keep_room_filter_with_dpdfnet = false;
+    // Post-DPDFNet Speech-Gated AGC (0 VRAM, <0.02 ms/80ms): lifts quiet/far-field denoised
+    // voices toward -18 dBFS without amplifying room silence. Override via GGML_ARIFI_WAKE_AGC=0|1.
+    bool                 dpdfnet_agc                   = true;
+    float                dpdfnet_agc_max_gain_db       = 15.0f;
+    float                dpdfnet_agc_target_db         = -18.0f;
     // Rising-edge peak-settling: when a frame crosses threshold with prob < peak_settle_strong,
     // wait up to `peak_settle_max_frames` (80 ms each) while probability is still climbing so we
     // trigger on the true full-word peak (e.g. 0.98 instead of mid-word 0.31!) and hand the
@@ -95,6 +103,11 @@ struct WakeWordConfig {
     // still fire immediately with 0 ms extra latency!
     float                peak_settle_strong            = 0.62f;
     int                  peak_settle_max_frames        = 2;
+    // Speaker-agnostic soft-ear near-miss band: when > 0, local peaks in [nearmiss_threshold, eff_thresh)
+    // emit `WakeWordDetection{is_nearmiss=true}` after settling so Stage-2 high-confidence STT can
+    // rescue quiet/fast/accented wakes for any human speaker with zero speaker bias.
+    float                nearmiss_threshold            = 0.0f;
+    float                nearmiss_cooldown_s           = 1.5f;
 };
 
 // Per-client streaming wake-word session supporting one or more active wake words + optional RoomNoiseFilter / DPDFNet dual-path.
@@ -111,6 +124,9 @@ public:
 
     // Clear refractory lockout for a model (used when Stage-2 rejects an early weak spike so a real wake immediately after is not blocked).
     void clear_refractory(const std::string & model_name);
+
+    // Engage refractory lockout for a model (used when Stage-2 accepts a near-miss rescue so subsequent frames do not double-fire).
+    void mark_triggered(const std::string & model_name);
 
     // Highest score seen on a given model since last reset.
     float peak_score(const std::string & model_name) const;
@@ -159,6 +175,7 @@ private:
         int                trig_dpdf = 1;
 
         int64_t            last_trig_ms = -1000000;
+        int64_t            last_nm_ms   = -1000000;
         float              peak         = 0.0f;
 
         // Rising-edge peak settling state (tracks best peak across <= peak_settle_max_frames)
@@ -168,6 +185,14 @@ private:
         bool               pending_from_flt     = false;
         bool               pending_from_dpdf    = false;
         int                pending_frames_waited = 0;
+
+        // Soft-ear near-miss local peak tracker (never interferes with normal hits)
+        bool               nm_pending           = false;
+        float              nm_prob              = 0.0f;
+        int64_t            nm_ts_ms             = 0;
+        bool               nm_from_flt          = false;
+        bool               nm_from_dpdf         = false;
+        int                nm_frames_waited     = 0;
     };
 
     const WakeWordEngine &     engine_;
@@ -177,6 +202,8 @@ private:
     FeaturePipe                pipe_dpdf_;
     dsp::RoomNoiseFilter       room_filter_;
     DpdfNetModel::StatePtr     dpdf_state_;
+    dsp::SpeechGatedAgc        dpdf_agc_;
+    bool                       dpdf_agc_active_ = false;
     size_t                     total_dpdf_samples_ = 0;
     std::vector<DetectorState> detectors_;
     int64_t                    audio_ms_ = 0;
