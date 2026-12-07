@@ -524,21 +524,259 @@ struct BiLstmW {
     int hid    = 0; // per direction (output = 2 * hid)
     std::vector<float> f_wih, f_whh, f_b; // [4*hid, in_dim], [4*hid, hid], [4*hid]
     std::vector<float> r_wih, r_whh, r_b;
+    std::vector<ggml_fp16_t> f_whh_f16, r_whh_f16; // compact L2-resident F16 recurrent weights (512 KB)
 };
 
-static void run_bilstm(const BiLstmW & w, const float * x, int L, float * out) {
+static inline void dot4_f32_f32(
+    const float * r0, const float * r1, const float * r2, const float * r3,
+    const float * x, int n, float & o0, float & o1, float & o2, float & o3) {
+    int i = 0;
+#if defined(__AVX512F__)
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        const __m512 xv = _mm512_loadu_ps(x + i);
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(r0 + i), xv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(r1 + i), xv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(r2 + i), xv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(r3 + i), xv, a3);
+    }
+    o0 = _mm512_reduce_add_ps(a0); o1 = _mm512_reduce_add_ps(a1);
+    o2 = _mm512_reduce_add_ps(a2); o3 = _mm512_reduce_add_ps(a3);
+#elif defined(__AVX2__)
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        const __m256 xv = _mm256_loadu_ps(x + i);
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + i), xv, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + i), xv, a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + i), xv, a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r3 + i), xv, a3);
+    }
+    auto hsum8 = [](__m256 v) -> float {
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+    o0 = hsum8(a0); o1 = hsum8(a1); o2 = hsum8(a2); o3 = hsum8(a3);
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t xv = vld1q_f32(x + i);
+        a0 = vfmaq_f32(a0, vld1q_f32(r0 + i), xv);
+        a1 = vfmaq_f32(a1, vld1q_f32(r1 + i), xv);
+        a2 = vfmaq_f32(a2, vld1q_f32(r2 + i), xv);
+        a3 = vfmaq_f32(a3, vld1q_f32(r3 + i), xv);
+    }
+    o0 = vaddvq_f32(a0); o1 = vaddvq_f32(a1); o2 = vaddvq_f32(a2); o3 = vaddvq_f32(a3);
+#else
+    o0 = o1 = o2 = o3 = 0.0f;
+#endif
+    for (; i < n; ++i) {
+        const float xv = x[i];
+        o0 += r0[i] * xv; o1 += r1[i] * xv; o2 += r2[i] * xv; o3 += r3[i] * xv;
+    }
+}
+
+static inline void dot4_f16_f32(
+    const ggml_fp16_t * r0, const ggml_fp16_t * r1, const ggml_fp16_t * r2, const ggml_fp16_t * r3,
+    const float * x, int n, float & o0, float & o1, float & o2, float & o3) {
+    int i = 0;
+#if defined(__AVX512F__)
+    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+    for (; i + 16 <= n; i += 16) {
+        const __m512 xv = _mm512_loadu_ps(x + i);
+        a0 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r0 + i))), xv, a0);
+        a1 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r1 + i))), xv, a1);
+        a2 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r2 + i))), xv, a2);
+        a3 = _mm512_fmadd_ps(_mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(r3 + i))), xv, a3);
+    }
+    o0 = _mm512_reduce_add_ps(a0); o1 = _mm512_reduce_add_ps(a1);
+    o2 = _mm512_reduce_add_ps(a2); o3 = _mm512_reduce_add_ps(a3);
+#elif defined(__AVX2__) && defined(__F16C__)
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        const __m256 xv = _mm256_loadu_ps(x + i);
+        a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(r0 + i))), xv, a0);
+        a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(r1 + i))), xv, a1);
+        a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(r2 + i))), xv, a2);
+        a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(r3 + i))), xv, a3);
+    }
+    auto hsum8 = [](__m256 v) -> float {
+        __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+        s = _mm_hadd_ps(s, s);
+        s = _mm_hadd_ps(s, s);
+        return _mm_cvtss_f32(s);
+    };
+    o0 = hsum8(a0); o1 = hsum8(a1); o2 = hsum8(a2); o3 = hsum8(a3);
+#else
+    o0 = o1 = o2 = o3 = 0.0f;
+#endif
+    for (; i < n; ++i) {
+        const float xv = x[i];
+        o0 += ggml_fp16_to_fp32(r0[i]) * xv;
+        o1 += ggml_fp16_to_fp32(r1[i]) * xv;
+        o2 += ggml_fp16_to_fp32(r2[i]) * xv;
+        o3 += ggml_fp16_to_fp32(r3[i]) * xv;
+    }
+}
+
+static bool use_fast_bilstm() {
+    static const bool enabled = []() {
+        const char * e = std::getenv("GGML_ARIFI_KOKORO_FAST_LSTM");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    return enabled;
+}
+
+static void run_bilstm(const BiLstmW & w, const float * x, int L, float * out, int n_threads = 4) {
     const int H  = w.hid;
     const int D  = w.in_dim;
     const int H4 = 4 * H;
-    auto run_dir = [&](const std::vector<float> & wih, const std::vector<float> & whh,
-                       const std::vector<float> & b, bool rev, int out_off) {
+    if (!use_fast_bilstm()) {
+        auto run_dir = [&](const std::vector<float> & wih, const std::vector<float> & whh,
+                           const std::vector<float> & b, bool rev, int out_off) {
+            std::vector<float> h(H, 0.0f), c(H, 0.0f), g(H4, 0.0f);
+            for (int step = 0; step < L; ++step) {
+                const int t = rev ? (L - 1 - step) : step;
+                const float * xt = x + static_cast<size_t>(t) * D;
+                for (int k = 0; k < H4; ++k) {
+                    g[k] = b[k] + dot_f(&wih[static_cast<size_t>(k) * D], xt, D) +
+                           dot_f(&whh[static_cast<size_t>(k) * H], h.data(), H);
+                }
+                float * yt = out + static_cast<size_t>(t) * (2 * H) + out_off;
+                for (int k = 0; k < H; ++k) {
+                    const float gi = sigmoid_f(g[k]);
+                    const float gf = sigmoid_f(g[H + k]);
+                    const float gg = std::tanh(g[2 * H + k]);
+                    const float go = sigmoid_f(g[3 * H + k]);
+                    c[k] = gf * c[k] + gi * gg;
+                    h[k] = go * std::tanh(c[k]);
+                    yt[k] = h[k];
+                }
+            }
+        };
+        if (L >= 16) {
+            std::thread th([&]() { run_dir(w.r_wih, w.r_whh, w.r_b, true, H); });
+            run_dir(w.f_wih, w.f_whh, w.f_b, false, 0);
+            th.join();
+        } else {
+            run_dir(w.f_wih, w.f_whh, w.f_b, false, 0);
+            run_dir(w.r_wih, w.r_whh, w.r_b, true, H);
+        }
+        return;
+    }
+
+    // Fast Path:
+    // 1. Precompute ih_f[L, H4] and ih_r[L, H4] with L1-tiled 4-row weight reuse across all L timesteps
+    //    (reads W_ih ONCE per synthesis instead of L times!) in parallel across CPU threads.
+    // 2. Run forward & backward recurrences in parallel with 4-row simultaneous F16 (L2-resident!) W_hh matvec.
+    std::vector<float> ih_f(static_cast<size_t>(L) * H4);
+    std::vector<float> ih_r(static_cast<size_t>(L) * H4);
+
+    auto compute_ih_range = [&](const float * wih, const float * b, float * dst, int k0, int k1) {
+        int k = k0;
+        for (; k + 4 <= k1; k += 4) {
+            const float * r0 = wih + static_cast<size_t>(k + 0) * D;
+            const float * r1 = wih + static_cast<size_t>(k + 1) * D;
+            const float * r2 = wih + static_cast<size_t>(k + 2) * D;
+            const float * r3 = wih + static_cast<size_t>(k + 3) * D;
+            const float b0 = b[k + 0], b1 = b[k + 1], b2 = b[k + 2], b3 = b[k + 3];
+            for (int t = 0; t < L; ++t) {
+                float o0, o1, o2, o3;
+                dot4_f32_f32(r0, r1, r2, r3, x + static_cast<size_t>(t) * D, D, o0, o1, o2, o3);
+                float * dt = dst + static_cast<size_t>(t) * H4 + k;
+                dt[0] = b0 + o0; dt[1] = b1 + o1; dt[2] = b2 + o2; dt[3] = b3 + o3;
+            }
+        }
+        for (; k < k1; ++k) {
+            const float * rk = wih + static_cast<size_t>(k) * D;
+            const float bk = b[k];
+            for (int t = 0; t < L; ++t) {
+                dst[static_cast<size_t>(t) * H4 + k] = bk + dot_f(rk, x + static_cast<size_t>(t) * D, D);
+            }
+        }
+    };
+
+    const int nt = (L >= 16) ? std::clamp(n_threads, 2, 8) : 1;
+    if (nt <= 1) {
+        compute_ih_range(w.f_wih.data(), w.f_b.data(), ih_f.data(), 0, H4);
+        compute_ih_range(w.r_wih.data(), w.r_b.data(), ih_r.data(), 0, H4);
+    } else {
+        // Split 2 * H4 rows across nt threads (even split between fwd and rev)
+        const int total_rows = 2 * H4;
+        const int chunk = ((total_rows + nt - 1) / nt + 3) & ~3;
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(nt - 1));
+        auto work_slice = [&](int r_begin, int r_end) {
+            const int f_b = std::min(r_begin, H4), f_e = std::min(r_end, H4);
+            if (f_b < f_e) compute_ih_range(w.f_wih.data(), w.f_b.data(), ih_f.data(), f_b, f_e);
+            const int rv_b = std::max(0, r_begin - H4), rv_e = std::max(0, r_end - H4);
+            if (rv_b < rv_e) compute_ih_range(w.r_wih.data(), w.r_b.data(), ih_r.data(), rv_b, rv_e);
+        };
+        for (int ti = 1; ti < nt; ++ti) {
+            const int rb = ti * chunk;
+            const int re = std::min(total_rows, rb + chunk);
+            if (rb < re) workers.emplace_back(work_slice, rb, re);
+        }
+        work_slice(0, std::min(total_rows, chunk));
+        for (auto & th : workers) th.join();
+    }
+
+    auto run_rec = [&](const std::vector<float> & ih,
+                       const std::vector<float> & whh,
+                       const std::vector<ggml_fp16_t> & whh_f16,
+                       bool rev, int out_off) {
         std::vector<float> h(H, 0.0f), c(H, 0.0f), g(H4, 0.0f);
+#if defined(__AVX512F__) || (defined(__AVX2__) && defined(__F16C__))
+        const bool use_f16 = (whh_f16.size() == whh.size());
+#else
+        const bool use_f16 = false;
+        (void) whh_f16;
+#endif
         for (int step = 0; step < L; ++step) {
             const int t = rev ? (L - 1 - step) : step;
-            const float * xt = x + static_cast<size_t>(t) * D;
-            for (int k = 0; k < H4; ++k) {
-                g[k] = b[k] + dot_f(&wih[static_cast<size_t>(k) * D], xt, D) +
-                       dot_f(&whh[static_cast<size_t>(k) * H], h.data(), H);
+            const float * iht = ih.data() + static_cast<size_t>(t) * H4;
+            if (step == 0) {
+                std::memcpy(g.data(), iht, static_cast<size_t>(H4) * sizeof(float));
+            } else {
+                int k = 0;
+                if (use_f16) {
+                    const ggml_fp16_t * wp = whh_f16.data();
+                    for (; k + 4 <= H4; k += 4) {
+                        float o0, o1, o2, o3;
+                        dot4_f16_f32(wp + static_cast<size_t>(k + 0) * H,
+                                     wp + static_cast<size_t>(k + 1) * H,
+                                     wp + static_cast<size_t>(k + 2) * H,
+                                     wp + static_cast<size_t>(k + 3) * H,
+                                     h.data(), H, o0, o1, o2, o3);
+                        g[k + 0] = iht[k + 0] + o0;
+                        g[k + 1] = iht[k + 1] + o1;
+                        g[k + 2] = iht[k + 2] + o2;
+                        g[k + 3] = iht[k + 3] + o3;
+                    }
+                } else {
+                    const float * wp = whh.data();
+                    for (; k + 4 <= H4; k += 4) {
+                        float o0, o1, o2, o3;
+                        dot4_f32_f32(wp + static_cast<size_t>(k + 0) * H,
+                                     wp + static_cast<size_t>(k + 1) * H,
+                                     wp + static_cast<size_t>(k + 2) * H,
+                                     wp + static_cast<size_t>(k + 3) * H,
+                                     h.data(), H, o0, o1, o2, o3);
+                        g[k + 0] = iht[k + 0] + o0;
+                        g[k + 1] = iht[k + 1] + o1;
+                        g[k + 2] = iht[k + 2] + o2;
+                        g[k + 3] = iht[k + 3] + o3;
+                    }
+                }
+                for (; k < H4; ++k) {
+                    g[k] = iht[k] + dot_f(&whh[static_cast<size_t>(k) * H], h.data(), H);
+                }
             }
             float * yt = out + static_cast<size_t>(t) * (2 * H) + out_off;
             for (int k = 0; k < H; ++k) {
@@ -552,13 +790,14 @@ static void run_bilstm(const BiLstmW & w, const float * x, int L, float * out) {
             }
         }
     };
-    if (L >= 16) {
-        std::thread th([&]() { run_dir(w.r_wih, w.r_whh, w.r_b, true, H); });
-        run_dir(w.f_wih, w.f_whh, w.f_b, false, 0);
+
+    if (L >= 8) {
+        std::thread th([&]() { run_rec(ih_r, w.r_whh, w.r_whh_f16, true, H); });
+        run_rec(ih_f, w.f_whh, w.f_whh_f16, false, 0);
         th.join();
     } else {
-        run_dir(w.f_wih, w.f_whh, w.f_b, false, 0);
-        run_dir(w.r_wih, w.r_whh, w.r_b, true, H);
+        run_rec(ih_f, w.f_whh, w.f_whh_f16, false, 0);
+        run_rec(ih_r, w.r_whh, w.r_whh_f16, true, H);
     }
 }
 
@@ -904,8 +1143,8 @@ struct GenResBlkW {
     ggml_tensor * al2[3]{}, * inv_al2[3]{};
 };
 
-// Helper to copy a GGUF tensor directly to host float vector (supports F32 and F16)
-std::vector<float> read_tensor_f32(std::ifstream & f, uint64_t data_off, gguf_context * gctx, const std::string & name, int64_t * out_ne = nullptr) {
+// Helper to copy a GGUF tensor directly to host float vector (supports F32, F16, BF16, Q8_0, Q5_0, Q4_0, K-quants)
+std::vector<float> read_tensor_f32(std::ifstream & f, uint64_t data_off, gguf_context * gctx, ggml_context * meta_ctx, const std::string & name, int64_t * out_ne = nullptr) {
     const int64_t tid = gguf_find_tensor(gctx, name.c_str());
     if (tid < 0) throw std::runtime_error("Kokoro GGUF missing tensor: " + name);
     const ggml_type tp = gguf_get_tensor_type(gctx, tid);
@@ -923,6 +1162,17 @@ std::vector<float> read_tensor_f32(std::ifstream & f, uint64_t data_off, gguf_co
         std::vector<float> out(tmp.size());
         for (size_t i = 0; i < tmp.size(); ++i) out[i] = ggml_fp16_to_fp32(tmp[i]);
         if (out_ne) *out_ne = static_cast<int64_t>(out.size());
+        return out;
+    }
+    const ggml_type_traits * traits = ggml_get_type_traits(tp);
+    ggml_tensor * mt = meta_ctx ? ggml_get_tensor(meta_ctx, name.c_str()) : nullptr;
+    if (traits && traits->to_float && mt) {
+        const int64_t nel = ggml_nelements(mt);
+        std::vector<uint8_t> raw(nbytes);
+        f.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(nbytes));
+        std::vector<float> out(static_cast<size_t>(nel));
+        traits->to_float(raw.data(), out.data(), nel);
+        if (out_ne) *out_ne = nel;
         return out;
     }
     throw std::runtime_error("Unsupported tensor dtype for host read: " + name);
@@ -1008,7 +1258,9 @@ struct KokoroTtsModel::Impl {
     AdainResBlkW  dec_enc, dec_d[4];
 
     // Backend tensors: Generator
-    ggml_tensor * gen_ups_w[2]{}, * gen_ups_b[2]{};
+    bool          use_col2im_ups   = true;
+    ggml_tensor * gen_ups_w[2]{}, * gen_ups_w_gemm[2]{}, * gen_ups_b[2]{};
+    int           gen_ups_oc[2]{256, 128};
     ggml_tensor * gen_nconv_w[2]{}, * gen_nconv_b[2]{};
     GenResBlkW    gen_nres[2];
     GenResBlkW    gen_res[6];
@@ -1185,7 +1437,7 @@ struct KokoroTtsModel::Impl {
         ggml_set_input(tt_in);
         ggml_tensor * tx = tt_in; // [L, 512]
         for (int i = 0; i < 3; ++i) {
-            tx = conv1d_lc(ctx, tx, tenc_c_w[i], tenc_c_b[i], 1, 2, 1); // [L, 512]
+            tx = conv1d_lc(ctx, tx, tenc_c_w[i], tenc_c_b[i], 1, 2, 1, is_gpu); // [L, 512]
             // Channel LayerNorm over C=512: transpose to [512, L], norm(1e-5), affine, LeakyReLU(0.2)
             ggml_tensor * tcl = ggml_cont(ctx, ggml_transpose(ctx, tx)); // [512, L]
             tcl = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, tcl, 1e-5f), tenc_ln_w[i]), tenc_ln_b[i]);
@@ -1327,12 +1579,25 @@ struct KokoroTtsModel::Impl {
         }
         // Now x is [2T, 512]
 
+        auto run_upsample = [&](ggml_tensor * in_lc, int idx, int stride, int pad) -> ggml_tensor * {
+            if (use_col2im_ups && gen_ups_w_gemm[idx]) {
+                ggml_tensor * xt  = ggml_cont(ctx, ggml_transpose(ctx, in_lc));          // [IC, L]
+                ggml_tensor * col = ggml_mul_mat(ctx, gen_ups_w_gemm[idx], xt);          // [OC*K, L]
+                ggml_tensor * up  = ggml_col2im_1d(ctx, col, stride, gen_ups_oc[idx], pad); // [L*stride, OC]
+                if (gen_ups_b[idx]) {
+                    up = ggml_add(ctx, up, ggml_reshape_2d(ctx, gen_ups_b[idx], 1, gen_ups_oc[idx]));
+                }
+                return up;
+            }
+            return conv_transpose1d_lc(ctx, in_lc, gen_ups_w[idx], gen_ups_b[idx], stride, pad);
+        };
+
         // Generator Stage 0 (u=10, k=20, pad=5, C=256)
         {
             x = ggml_leaky_relu(ctx, x, 0.1f, false);
             ggml_tensor * xs = conv1d_lc(ctx, t_har, gen_nconv_w[0], gen_nconv_b[0], 6, 3, 1, is_gpu); // [20T, 256]
             xs = build_gen_resblk(ctx, xs, gen_nres[0], s_dec128, uploads);
-            x  = conv_transpose1d_lc(ctx, x, gen_ups_w[0], gen_ups_b[0], 10, 5); // [20T, 256]
+            x  = run_upsample(x, 0, 10, 5); // [20T, 256]
             x  = ggml_add(ctx, x, xs);
 
             ggml_tensor * r0 = build_gen_resblk(ctx, x, gen_res[0], s_dec128, uploads);
@@ -1346,7 +1611,7 @@ struct KokoroTtsModel::Impl {
             x = ggml_leaky_relu(ctx, x, 0.1f, false);
             ggml_tensor * xs = conv1d_lc(ctx, t_har, gen_nconv_w[1], gen_nconv_b[1], 1, 0, 1, is_gpu); // [120T+1, 128]
             xs = build_gen_resblk(ctx, xs, gen_nres[1], s_dec128, uploads);
-            x  = conv_transpose1d_lc(ctx, x, gen_ups_w[1], gen_ups_b[1], 6, 3); // [120T, 128]
+            x  = run_upsample(x, 1, 6, 3); // [120T, 128]
             x  = ggml_pad_reflect_1d(ctx, x, 1, 0); // [120T+1, 128]
             x  = ggml_add(ctx, x, xs);
 
@@ -1509,8 +1774,14 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
     }
     const uint64_t data_off = gguf_get_data_offset(gctx);
 
+    // ABBA kill-switch for GEMM + COL2IM_1D upsampler (GGML_ARIFI_KOKORO_COL2IM=0 -> legacy conv_transpose_1d)
+    {
+        const char * env_c2i = std::getenv("GGML_ARIFI_KOKORO_COL2IM");
+        impl_->use_col2im_ups = !(env_c2i && std::strcmp(env_c2i, "0") == 0);
+    }
+
     // Helper: check if tensor belongs on GPU backend vs host RAM
-    auto is_backend_tensor = [](const std::string & nm) -> bool {
+    auto is_backend_tensor = [&](const std::string & nm) -> bool {
         if (nm.rfind("voice.", 0) == 0) return false;
         if (nm.rfind("frontend.", 0) == 0) return false;
         if (nm.rfind("bert.emb.", 0) == 0) return false;
@@ -1521,6 +1792,8 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
         if (nm.rfind("pred.shared.", 0) == 0) return false;
         if (nm.rfind("pred.f0_proj.", 0) == 0 || nm.rfind("pred.n_proj.", 0) == 0) return false;
         if (nm == "gen.src_w" || nm == "gen.src_b") return false;
+        // When GEMM+COL2IM_1D is enabled, repack gen.ups.*.w directly into F16/F32 weight_gemm (saves 6 MiB VRAM!)
+        if (impl_->use_col2im_ups && (nm == "gen.ups.0.w" || nm == "gen.ups.1.w")) return false;
         // AdaIN FC weights & depthwise pool weights are evaluated/split on host
         if (nm.find(".n1_") != std::string::npos || nm.find(".n2_") != std::string::npos) return false;
         if (nm.find(".a1.") != std::string::npos || nm.find(".a2.") != std::string::npos) return false;
@@ -1530,30 +1803,37 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
     };
 
     try {
+        auto read_f32 = [&](const std::string & nm) -> std::vector<float> {
+            return read_tensor_f32(file, data_off, gctx, meta_ctx, nm);
+        };
         // 1. Load host-side tables (embeddings, BiLSTMs, AdaIN FCs, voices, frontend lexicons/G2P)
-        impl_->bert_emb_word = read_tensor_f32(file, data_off, gctx, "bert.emb.word");
-        impl_->bert_emb_pos  = read_tensor_f32(file, data_off, gctx, "bert.emb.pos");
-        impl_->bert_emb_type = read_tensor_f32(file, data_off, gctx, "bert.emb.type");
-        impl_->bert_emb_ln_w = read_tensor_f32(file, data_off, gctx, "bert.emb.ln_w");
-        impl_->bert_emb_ln_b = read_tensor_f32(file, data_off, gctx, "bert.emb.ln_b");
-        impl_->tenc_emb      = read_tensor_f32(file, data_off, gctx, "tenc.emb");
+        impl_->bert_emb_word = read_f32("bert.emb.word");
+        impl_->bert_emb_pos  = read_f32("bert.emb.pos");
+        impl_->bert_emb_type = read_f32("bert.emb.type");
+        impl_->bert_emb_ln_w = read_f32("bert.emb.ln_w");
+        impl_->bert_emb_ln_b = read_f32("bert.emb.ln_b");
+        impl_->tenc_emb      = read_f32("tenc.emb");
 
         auto load_lstm = [&](const std::string & pref, int in_d, int hid) -> BiLstmW {
             BiLstmW l;
             l.in_dim = in_d; l.hid = hid;
-            l.f_wih = read_tensor_f32(file, data_off, gctx, pref + ".f.w_ih");
-            l.f_whh = read_tensor_f32(file, data_off, gctx, pref + ".f.w_hh");
-            l.f_b   = read_tensor_f32(file, data_off, gctx, pref + ".f.b");
-            l.r_wih = read_tensor_f32(file, data_off, gctx, pref + ".r.w_ih");
-            l.r_whh = read_tensor_f32(file, data_off, gctx, pref + ".r.w_hh");
-            l.r_b   = read_tensor_f32(file, data_off, gctx, pref + ".r.b");
+            l.f_wih = read_f32(pref + ".f.w_ih");
+            l.f_whh = read_f32(pref + ".f.w_hh");
+            l.f_b   = read_f32(pref + ".f.b");
+            l.r_wih = read_f32(pref + ".r.w_ih");
+            l.r_whh = read_f32(pref + ".r.w_hh");
+            l.r_b   = read_f32(pref + ".r.b");
+            l.f_whh_f16.resize(l.f_whh.size());
+            l.r_whh_f16.resize(l.r_whh.size());
+            for (size_t i = 0; i < l.f_whh.size(); ++i) l.f_whh_f16[i] = ggml_fp32_to_fp16(l.f_whh[i]);
+            for (size_t i = 0; i < l.r_whh.size(); ++i) l.r_whh_f16[i] = ggml_fp32_to_fp16(l.r_whh[i]);
             return l;
         };
         auto load_lin = [&](const std::string & w_nm, const std::string & b_nm, int out_d, int in_d) -> LinearCpu {
             LinearCpu l;
             l.out_dim = out_d; l.in_dim = in_d;
-            l.w = read_tensor_f32(file, data_off, gctx, w_nm);
-            l.b = read_tensor_f32(file, data_off, gctx, b_nm);
+            l.w = read_f32(w_nm);
+            l.b = read_f32(b_nm);
             return l;
         };
 
@@ -1566,15 +1846,15 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
         impl_->dur_lstm    = load_lstm("pred.dur_lstm", 640, 256);
         impl_->dur_proj    = load_lin("pred.dur_proj.w", "pred.dur_proj.b", 50, 512);
         impl_->shared_lstm = load_lstm("pred.shared", 640, 256);
-        impl_->f0_proj_w   = read_tensor_f32(file, data_off, gctx, "pred.f0_proj.w");
-        impl_->f0_proj_b   = read_tensor_f32(file, data_off, gctx, "pred.f0_proj.b");
-        impl_->n_proj_w    = read_tensor_f32(file, data_off, gctx, "pred.n_proj.w");
-        impl_->n_proj_b    = read_tensor_f32(file, data_off, gctx, "pred.n_proj.b");
-        impl_->gen_src_w   = read_tensor_f32(file, data_off, gctx, "gen.src_w");
-        impl_->gen_src_b   = read_tensor_f32(file, data_off, gctx, "gen.src_b");
+        impl_->f0_proj_w   = read_f32("pred.f0_proj.w");
+        impl_->f0_proj_b   = read_f32("pred.f0_proj.b");
+        impl_->n_proj_w    = read_f32("pred.n_proj.w");
+        impl_->n_proj_b    = read_f32("pred.n_proj.b");
+        impl_->gen_src_w   = read_f32("gen.src_w");
+        impl_->gen_src_b   = read_f32("gen.src_b");
 
         for (const auto & vi : impl_->voice_list) {
-            impl_->voice_packs[to_lower_ascii(vi.id)] = read_tensor_f32(file, data_off, gctx, "voice." + vi.id);
+            impl_->voice_packs[to_lower_ascii(vi.id)] = read_f32("voice." + vi.id);
         }
 
         // Optional embedded English US/GB CMUdict + KG2P frontend tables
@@ -1617,9 +1897,11 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
             ggml_backend_tensor_set(dst, io_buf.data(), 0, nbytes);
         }
 
-        // 3. Derived small backend tensors: [1, C] alpha + inv_alpha for Snake1D, and [1, C] pool_w0/w1/w2/b
+        // 3. Derived small backend tensors: [1, C] alpha + inv_alpha for Snake1D, [1, C] pool_w0/w1/w2/b,
+        //    and optional F16 GEMM-packed ConvTranspose1d weights for ggml_col2im_1d!
         impl_->ctx_derived = ggml_init({ggml_tensor_overhead() * 256, nullptr, true});
         std::vector<std::pair<ggml_tensor *, std::vector<float>>> derived_uploads;
+        std::vector<std::pair<ggml_tensor *, std::vector<ggml_fp16_t>>> derived_uploads_f16;
         auto make_1c = [&](const std::vector<float> & v) -> ggml_tensor * {
             ggml_tensor * t = ggml_new_tensor_2d(impl_->ctx_derived, GGML_TYPE_F32, 1, static_cast<int64_t>(v.size()));
             derived_uploads.push_back({t, v});
@@ -1658,8 +1940,8 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
             dst.n2_fc = load_lin(p + ".n2_w", p + ".n2_b", 2 * c_out, 128);
             dst.upsample = has_pool;
             if (has_pool) {
-                auto pw = read_tensor_f32(file, data_off, gctx, p + ".pool_w"); // [C, 3]
-                auto pb = read_tensor_f32(file, data_off, gctx, p + ".pool_b"); // [C]
+                auto pw = read_f32(p + ".pool_w"); // [C, 3]
+                auto pb = read_f32(p + ".pool_b"); // [C]
                 std::vector<float> w0(c_in), w1(c_in), w2(c_in);
                 for (int c = 0; c < c_in; ++c) {
                     w0[c] = pw[static_cast<size_t>(c) * 3 + 0];
@@ -1682,8 +1964,8 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
 
         // Decoder
         // Note: dec.f0_conv.w and dec.n_conv.w are [3] -> reshape to [3, 1, 1] via derived 3D tensor
-        auto f0_cw = read_tensor_f32(file, data_off, gctx, "dec.f0_conv.w");
-        auto n_cw  = read_tensor_f32(file, data_off, gctx, "dec.n_conv.w");
+        auto f0_cw = read_f32("dec.f0_conv.w");
+        auto n_cw  = read_f32("dec.n_conv.w");
         impl_->dec_f0_w = ggml_new_tensor_3d(impl_->ctx_derived, GGML_TYPE_F32, 3, 1, 1);
         derived_uploads.push_back({impl_->dec_f0_w, f0_cw});
         impl_->dec_f0_b = req("dec.f0_conv.b");
@@ -1707,8 +1989,8 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
                 dst.c2_w[j] = req(p + ".c2." + js + ".w"); dst.c2_b[j] = req(p + ".c2." + js + ".b");
                 dst.a1_fc[j] = load_lin(p + ".a1." + js + ".w", p + ".a1." + js + ".b", 2 * C, 128);
                 dst.a2_fc[j] = load_lin(p + ".a2." + js + ".w", p + ".a2." + js + ".b", 2 * C, 128);
-                auto al1 = read_tensor_f32(file, data_off, gctx, p + ".al1." + js);
-                auto al2 = read_tensor_f32(file, data_off, gctx, p + ".al2." + js);
+                auto al1 = read_f32(p + ".al1." + js);
+                auto al2 = read_f32(p + ".al2." + js);
                 std::vector<float> inv1(C), inv2(C);
                 for (int c = 0; c < C; ++c) {
                     inv1[c] = 1.0f / (al1[c] == 0.0f ? 1e-9f : al1[c]);
@@ -1723,7 +2005,45 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
 
         for (int i = 0; i < 2; ++i) {
             const std::string is = std::to_string(i);
-            impl_->gen_ups_w[i]   = req("gen.ups." + is + ".w");
+            const std::string wn = "gen.ups." + is + ".w";
+            if (impl_->use_col2im_ups) {
+                ggml_tensor * mt = ggml_get_tensor(meta_ctx, wn.c_str());
+                if (!mt) throw std::runtime_error("Missing Kokoro tensor: " + wn);
+                const int64_t K  = mt->ne[0];
+                const int64_t OC = mt->ne[1];
+                const int64_t IC = mt->ne[2];
+                impl_->gen_ups_oc[i] = static_cast<int>(OC);
+                const auto wf = read_f32(wn); // flat [IC, OC, K]
+                if (impl_->is_gpu) {
+                    std::vector<ggml_fp16_t> w_gemm(static_cast<size_t>(OC * K * IC));
+                    for (int64_t oc = 0; oc < OC; ++oc) {
+                        for (int64_t k = 0; k < K; ++k) {
+                            ggml_fp16_t * dst_row = &w_gemm[static_cast<size_t>(oc * K + k) * IC];
+                            for (int64_t ic = 0; ic < IC; ++ic) {
+                                dst_row[ic] = ggml_fp32_to_fp16(wf[static_cast<size_t>(ic * OC + oc) * K + k]);
+                            }
+                        }
+                    }
+                    impl_->gen_ups_w_gemm[i] = ggml_new_tensor_2d(impl_->ctx_derived, GGML_TYPE_F16, IC, OC * K);
+                    derived_uploads_f16.push_back({impl_->gen_ups_w_gemm[i], std::move(w_gemm)});
+                } else {
+                    std::vector<float> w_gemm(static_cast<size_t>(OC * K * IC));
+                    for (int64_t oc = 0; oc < OC; ++oc) {
+                        for (int64_t k = 0; k < K; ++k) {
+                            float * dst_row = &w_gemm[static_cast<size_t>(oc * K + k) * IC];
+                            for (int64_t ic = 0; ic < IC; ++ic) {
+                                dst_row[ic] = wf[static_cast<size_t>(ic * OC + oc) * K + k];
+                            }
+                        }
+                    }
+                    impl_->gen_ups_w_gemm[i] = ggml_new_tensor_2d(impl_->ctx_derived, GGML_TYPE_F32, IC, OC * K);
+                    derived_uploads.push_back({impl_->gen_ups_w_gemm[i], std::move(w_gemm)});
+                }
+                impl_->gen_ups_w[i] = nullptr;
+            } else {
+                impl_->gen_ups_w[i] = req(wn);
+                impl_->gen_ups_w_gemm[i] = nullptr;
+            }
             impl_->gen_ups_b[i]   = req("gen.ups." + is + ".b");
             impl_->gen_nconv_w[i] = req("gen.nconv." + is + ".w");
             impl_->gen_nconv_b[i] = req("gen.nconv." + is + ".b");
@@ -1740,6 +2060,9 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
         if (!impl_->buf_derived) throw std::runtime_error("Failed to allocate Kokoro derived buffer");
         for (const auto & kv : derived_uploads) {
             ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size() * sizeof(float));
+        }
+        for (const auto & kv : derived_uploads_f16) {
+            ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size() * sizeof(ggml_fp16_t));
         }
     } catch (const std::exception & ex) {
         if (err) *err = ex.what();
@@ -1815,14 +2138,25 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
     const auto t1 = std::chrono::steady_clock::now();
 
     // Stage B: DurationEncoder (3x BiLSTM + AdaLayerNorm) + Dur head + TextEncoder BiLSTM + Shared BiLSTM
+    // Note: tenc_lstm depends only on tenc_cnn (independent of denc_lstm[0..2] + dur_lstm) -> overlap in parallel!
+    std::vector<float> t_en(static_cast<size_t>(L) * 512);
+    const int lstm_threads = impl_->cpu_threads;
+    std::thread tenc_thread;
+    if (use_fast_bilstm() && L >= 16) {
+        tenc_thread = std::thread([&]() {
+            run_bilstm(impl_->tenc_lstm, tenc_cnn.data(), L, t_en.data(), std::max(2, lstm_threads / 2));
+        });
+    }
+
     std::vector<float> cur(static_cast<size_t>(L) * 640);
     for (int t = 0; t < L; ++t) {
         std::memcpy(&cur[static_cast<size_t>(t) * 640], &d_en[static_cast<size_t>(t) * 512], 512 * sizeof(float));
         std::memcpy(&cur[static_cast<size_t>(t) * 640 + 512], s_pro, 128 * sizeof(float));
     }
     std::vector<float> h512(static_cast<size_t>(L) * 512);
+    const int denc_threads = tenc_thread.joinable() ? std::max(2, lstm_threads / 2) : lstm_threads;
     for (int i = 0; i < 3; ++i) {
-        run_bilstm(impl_->denc_lstm[i], cur.data(), L, h512.data());
+        run_bilstm(impl_->denc_lstm[i], cur.data(), L, h512.data(), denc_threads);
         apply_ada_layernorm_cpu(h512.data(), L, 512, impl_->denc_norm[i], s_pro);
         for (int t = 0; t < L; ++t) {
             std::memcpy(&cur[static_cast<size_t>(t) * 640], &h512[static_cast<size_t>(t) * 512], 512 * sizeof(float));
@@ -1831,7 +2165,7 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
     }
     // Duration LSTM + projection
     std::vector<float> dur_h(static_cast<size_t>(L) * 512);
-    run_bilstm(impl_->dur_lstm, cur.data(), L, dur_h.data());
+    run_bilstm(impl_->dur_lstm, cur.data(), L, dur_h.data(), denc_threads);
     const float spd = std::clamp(opts.speed, 0.25f, 4.0f);
     std::vector<int> pred_dur(L, 1);
     int T = 0;
@@ -1845,9 +2179,12 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
         T += d;
     }
 
-    // TextEncoder BiLSTM
-    std::vector<float> t_en(static_cast<size_t>(L) * 512);
-    run_bilstm(impl_->tenc_lstm, tenc_cnn.data(), L, t_en.data());
+    // Wait for parallel TextEncoder BiLSTM (or run sequentially when L < 16 / legacy mode)
+    if (tenc_thread.joinable()) {
+        tenc_thread.join();
+    } else {
+        run_bilstm(impl_->tenc_lstm, tenc_cnn.data(), L, t_en.data(), lstm_threads);
+    }
 
     // Expand cur [L, 640] -> en [T, 640] and t_en [L, 512] -> asr_lc [T, 512] (GGML [T, 512])
     std::vector<float> en(static_cast<size_t>(T) * 640);
@@ -1865,7 +2202,7 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
 
     // Shared BiLSTM -> sh [T, 512]
     std::vector<float> sh(static_cast<size_t>(T) * 512);
-    run_bilstm(impl_->shared_lstm, en.data(), T, sh.data());
+    run_bilstm(impl_->shared_lstm, en.data(), T, sh.data(), lstm_threads);
 
     // Stage C: F0 & N AdainResBlk1d on Backend
     std::vector<float> f0_pred, n_pred;

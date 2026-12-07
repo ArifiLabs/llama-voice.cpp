@@ -126,6 +126,7 @@ add_library(llama_voice_dsp STATIC
     src/dsp/stft_blend.cpp
     src/dsp/vad.cpp
     src/dsp/audio_codecs.cpp
+    src/dsp/aec.cpp
 )
 target_include_directories(llama_voice_dsp PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -161,6 +162,7 @@ add_library(llama_voice_models STATIC
     src/models/kokoro_tts.cpp
     src/models/silero_vad.cpp
     src/models/dpdfnet.cpp
+    src/models/gguf_quantize.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -219,6 +221,10 @@ if(LLAMA_VOICE_BUILD_TESTS)
     add_executable(test_stft_blend tests/test_stft_blend.cpp)
     target_link_libraries(test_stft_blend PRIVATE llama_voice_dsp)
     add_test(NAME test_stft_blend COMMAND test_stft_blend)
+
+    add_executable(test_aec tests/test_aec.cpp)
+    target_link_libraries(test_aec PRIVATE llama_voice_dsp)
+    add_test(NAME test_aec COMMAND test_aec)
 
     add_executable(test_text_normalizer tests/test_text_normalizer.cpp)
     target_link_libraries(test_text_normalizer PRIVATE llama_voice_models)
@@ -375,4 +381,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_dpdfnet COMMAND test_dpdfnet WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_gguf_quantize tests/test_gguf_quantize.cpp)
+    target_link_libraries(test_gguf_quantize PRIVATE llama_voice_models)
+    target_compile_options(test_gguf_quantize PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_gguf_quantize COMMAND test_gguf_quantize WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

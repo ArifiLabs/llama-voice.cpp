@@ -10,6 +10,7 @@
 #include "llama_voice/vad.hpp"
 #include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/dpdfnet.hpp"
+#include "llama_voice/aec.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/llm_client.hpp"
@@ -412,6 +413,7 @@ struct ServerState {
     llama_voice::VoiceIsolatorModel                 voice_isolator;
     llama_voice::DpdfNetModel                       dpdfnet;
     llama_voice::DpdfNetModel::StatePtr             dpdfnet_stream_state;
+    llama_voice::DpdfNetModel                       wake_dpdfnet;
     bool                                            isolator_is_dpdfnet = false;
     llama_voice::WakeWordEngine                     wake;
     std::unique_ptr<llama_voice::StreamingAudioFilter> audio_filter;
@@ -431,6 +433,9 @@ struct ServerState {
     std::string                        isolator_path;
     float                              audio_filter_blend = 0.35f;
     float                              audio_filter_attn_limit_db = -1.0f;
+    bool                               aec_enabled = false;
+    llama_voice::dsp::AecConfig        aec_cfg;
+    llama_voice::dsp::PlaybackRefRing  playback_ref_ring;
     std::string                        wake_path;
     llama_voice::WakeWordConfig        wake_cfg;
     std::string                        wake_flag_file;
@@ -451,8 +456,19 @@ struct ServerState {
     int64_t                            last_wake_ms             = 0;
     float                              last_wake_peak           = 0.0f;
     bool                               last_wake_verified_owner = false;
+    std::string                        last_wake_model;
+    std::string                        last_wake_source;
     std::string                        last_wake_speaker;
     float                              last_wake_speaker_cos    = 0.0f;
+    int64_t                            last_stt_ms              = 0;
+    std::string                        last_stt_text;
+    std::string                        last_stt_speaker;
+    float                              last_stt_speaker_cos     = 0.0f;
+    std::string                        voice_context_file;
+    int                                wake_preroll_ms          = 0;
+    mutable std::mutex                 wake_handoff_mu;
+    std::vector<int16_t>               wake_handoff_pcm16;
+    int64_t                            wake_handoff_ts_ms       = 0;
     std::mutex                         wake_log_mu;
     llama_voice::ReverbLoadOptions     load_opts;
     void *                             gpu_backend = nullptr;
@@ -474,6 +490,7 @@ struct ServerState {
         voice_isolator.unload();
         dpdfnet_stream_state.reset();
         dpdfnet.unload();
+        wake_dpdfnet.unload();
         omni.unload();
         stt.unload();
         whisper_stt.unload();
@@ -593,13 +610,136 @@ struct ServerState {
         return std::max(tv_floor, pb_floor);
     }
 
-    void record_wake_state(float peak, bool verified_owner, const std::string & spk, float spk_cos) {
+    std::string build_voice_context_json_locked() const {
+        const int64_t now = now_ms();
+        const int64_t wake_age = (last_wake_ms > 0) ? std::max<int64_t>(0, now - last_wake_ms) : -1;
+        const int64_t stt_age  = (last_stt_ms > 0)  ? std::max<int64_t>(0, now - last_stt_ms)  : -1;
+        const std::string active_spk = (!last_stt_speaker.empty() && stt_age >= 0 && stt_age <= 30000)
+            ? last_stt_speaker
+            : (!last_wake_speaker.empty() ? last_wake_speaker : "unknown");
+        const float active_cos = (!last_stt_speaker.empty() && stt_age >= 0 && stt_age <= 30000)
+            ? last_stt_speaker_cos
+            : last_wake_speaker_cos;
+        std::ostringstream js;
+        js << "{\"speaker\":\"" << json_escape(active_spk)
+           << "\",\"speaker_cos\":" << active_cos
+           << ",\"verified_owner\":" << (last_wake_verified_owner ? "true" : "false")
+           << ",\"wake_model\":\"" << json_escape(last_wake_model)
+           << "\",\"wake_prob\":" << last_wake_peak
+           << ",\"wake_source\":\"" << json_escape(last_wake_source)
+           << "\",\"wake_age_ms\":" << wake_age
+           << ",\"last_transcript\":\"" << json_escape(last_stt_text)
+           << "\",\"transcript_speaker\":\"" << json_escape(last_stt_speaker)
+           << "\",\"transcript_age_ms\":" << stt_age
+           << ",\"timestamp_ms\":" << now << "}";
+        return js.str();
+    }
+
+    void flush_voice_context_file_locked() const {
+        if (voice_context_file.empty()) return;
+        const std::string js = build_voice_context_json_locked();
+        const std::string tmp = voice_context_file + ".tmp";
+        std::error_code ec;
+        const auto parent = std::filesystem::path(voice_context_file).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs.write(js.data(), static_cast<std::streamsize>(js.size()));
+            ofs.close();
+            std::filesystem::rename(tmp, voice_context_file, ec);
+        }
+    }
+
+    std::string build_voice_context_json() const {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        return build_voice_context_json_locked();
+    }
+
+    void record_wake_state(
+        float               peak,
+        bool                verified_owner,
+        const std::string & spk,
+        float               spk_cos,
+        const std::string & model  = "",
+        const std::string & source = "raw") {
         std::lock_guard<std::mutex> lk(last_wake_mu);
         last_wake_ms             = now_ms();
         last_wake_peak           = peak;
         last_wake_verified_owner = verified_owner;
         last_wake_speaker        = spk;
         last_wake_speaker_cos    = spk_cos;
+        if (!model.empty()) last_wake_model = model;
+        last_wake_source         = source;
+        flush_voice_context_file_locked();
+    }
+
+    void record_stt_context(const std::string & text, const std::string & spk, float spk_cos) {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        last_stt_ms          = now_ms();
+        last_stt_text        = text;
+        last_stt_speaker     = spk;
+        last_stt_speaker_cos = spk_cos;
+        flush_voice_context_file_locked();
+    }
+
+    void begin_wake_handoff_capture() {
+        std::lock_guard<std::mutex> lk(wake_handoff_mu);
+        wake_handoff_pcm16.clear();
+        wake_handoff_ts_ms = now_ms();
+    }
+
+    void append_wake_handoff_pcm16(std::span<const int16_t> pcm16) {
+        if (pcm16.empty() || wake_preroll_ms <= 0) return;
+        const size_t max_samp = static_cast<size_t>(std::max(0, wake_preroll_ms)) * 16u;
+        std::lock_guard<std::mutex> lk(wake_handoff_mu);
+        if (wake_handoff_pcm16.size() >= max_samp) return;
+        const size_t take = std::min(pcm16.size(), max_samp - wake_handoff_pcm16.size());
+        wake_handoff_pcm16.insert(wake_handoff_pcm16.end(), pcm16.begin(), pcm16.begin() + static_cast<std::ptrdiff_t>(take));
+        wake_handoff_ts_ms = now_ms();
+    }
+
+    std::vector<int16_t> consume_wake_handoff_pcm16(int64_t max_age_ms = 2200) {
+        std::lock_guard<std::mutex> lk(wake_handoff_mu);
+        std::vector<int16_t> out;
+        if (wake_handoff_pcm16.empty() || wake_handoff_ts_ms <= 0) return out;
+        const int64_t age = now_ms() - wake_handoff_ts_ms;
+        if (age >= -500 && age <= max_age_ms) {
+            out = std::move(wake_handoff_pcm16);
+        }
+        wake_handoff_pcm16.clear();
+        wake_handoff_ts_ms = 0;
+        return out;
+    }
+
+    static std::vector<int16_t> dedup_preroll_overlap(
+        const std::vector<int16_t> & preroll,
+        std::span<const int16_t>     first_chunk) {
+        if (preroll.size() < 160 || first_chunk.size() < 160) return preroll;
+        const size_t max_ol = std::min({preroll.size(), first_chunk.size(), size_t(4800)});
+        size_t best_ol = 0;
+        double best_corr = 0.88;
+        for (size_t ol = 160; ol <= max_ol; ol += 32) {
+            const int16_t * a = preroll.data() + (preroll.size() - ol);
+            const int16_t * b = first_chunk.data();
+            double dot = 0.0, ea = 0.0, eb = 0.0;
+            for (size_t i = 0; i < ol; i += 4) {
+                const double va = static_cast<double>(a[i]);
+                const double vb = static_cast<double>(b[i]);
+                dot += va * vb;
+                ea  += va * va;
+                eb  += vb * vb;
+            }
+            const double min_e = 14400.0 * static_cast<double>(ol / 4); // RMS > ~120
+            if (ea > min_e && eb > min_e) {
+                const double corr = dot / std::sqrt(ea * eb);
+                if (corr > best_corr) {
+                    best_corr = corr;
+                    best_ol   = ol;
+                }
+            }
+        }
+        if (best_ol == 0) return preroll;
+        return std::vector<int16_t>(preroll.begin(), preroll.end() - static_cast<std::ptrdiff_t>(best_ol));
     }
 
     bool get_recent_wake_state(double window_s, float & out_peak, bool & out_verified_owner) const {
@@ -615,7 +755,8 @@ struct ServerState {
     WakeVerifyResult verify_wake_stage2(
         const llama_voice::WakeWordDetection & det,
         std::span<const int16_t>               recent_pcm16,
-        bool                                   playback_on) {
+        bool                                   playback_on,
+        std::span<const float>                 precomputed_clean_16k = {}) {
         const auto t0 = std::chrono::steady_clock::now();
         WakeVerifyResult out;
 
@@ -692,12 +833,18 @@ struct ServerState {
             return finish(true, playback_on ? "playback+owner" : "owner", true);
         }
 
-        // Noisy / far-field / playback fallback: if zero-VRAM CPU DPDFNet is loaded, denoise the
-        // wake clip on an isolated State (~35 ms, 0 GPU contention) and re-check WeSpeaker + STT!
+        // Noisy / far-field / playback fallback: reuse already-computed always-on DPDFNet rolling buffer
+        // (0.0 ms!) if available, otherwise run isolated CPU DPDFNet on the wake clip (~35 ms, 0 GPU contention)!
         std::vector<float> clean_wake_f32;
-        if (dpdfnet.is_loaded() && audio_f32.size() >= 6400) {
+        if (precomputed_clean_16k.size() >= 6400) {
+            clean_wake_f32.assign(precomputed_clean_16k.begin(), precomputed_clean_16k.end());
+        } else if (dpdfnet.is_loaded() && audio_f32.size() >= 6400) {
             clean_wake_f32 = dpdfnet.denoise(audio_f32, 16000);
-            if (has_enrolled_speakers() && clean_wake_f32.size() >= 6400) {
+        } else if (wake_dpdfnet.is_loaded() && audio_f32.size() >= 6400) {
+            clean_wake_f32 = wake_dpdfnet.denoise(audio_f32, 16000);
+        }
+        if (clean_wake_f32.size() >= 6400) {
+            if (has_enrolled_speakers()) {
                 auto qc = llama_voice::SpeakerIdModel::prepare_speech_clip(
                     clean_wake_f32, 16000, has_vad() ? &vad : nullptr, vad_threshold, 0.35);
                 std::span<const float> cclip = !qc.active_16k.empty()
@@ -2337,6 +2484,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.whisper_stt.is_loaded()) add_le("whisper");
             if (state.voice_isolator.is_loaded()) add_le("voice_isolator");
             if (state.dpdfnet.is_loaded()) add_le("dpdfnet");
+        if (state.aec_enabled) add_le("aec");
             if (state.speaker_id.is_loaded()) add_le("speaker_id");
             if (state.omni.is_loaded()) add_le("omni");
             if (state.wake.is_loaded()) add_le("wake");
@@ -2715,6 +2863,13 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return;
     }
 
+    if (method == "GET" && path == "/v1/voice/context") {
+        const std::string s = state.build_voice_context_json();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
     if (method == "POST" && path == "/v1/wake/verify") {
         if (!state.has_wake()) {
             const std::string e = "{\"error\":{\"message\":\"Wake word model not configured (pass --wake <openwakeword.gguf>)\"}}";
@@ -2756,19 +2911,27 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         const float floor_v = sim_playback ? state.wake_playback_floor : 0.0f;
         std::vector<llama_voice::WakeWordDetection> hits;
         std::vector<int16_t> hit_window;
+        std::vector<float>   hit_clean_window;
         for (size_t off = 0; off < scan_pcm.size(); off += 1280) {
             const size_t n = std::min<size_t>(1280, scan_pcm.size() - off);
             auto h = sess.process(std::span<const int16_t>(scan_pcm.data() + off, n), floor_v);
             if (!h.empty() && hits.empty()) {
-                hits = std::move(h);
-                hit_window = sess.recent_audio_16k(40000);
+                hits             = std::move(h);
+                hit_window       = sess.recent_audio_16k(40000);
+                if (state.wake_cfg.dpdfnet_blend >= 0.98f) {
+                    hit_clean_window = sess.recent_dpdfnet_audio_16k(40000);
+                }
             }
         }
         const float peak = sess.peak_score(req_model);
         const bool stage1_hit = !hits.empty();
         WakeVerifyResult ver;
         if (stage1_hit) {
-            ver = state.verify_wake_stage2(hits.front(), hit_window.empty() ? std::span<const int16_t>(pcm16) : std::span<const int16_t>(hit_window), sim_playback);
+            ver = state.verify_wake_stage2(
+                hits.front(),
+                hit_window.empty() ? std::span<const int16_t>(pcm16) : std::span<const int16_t>(hit_window),
+                sim_playback,
+                hit_clean_window);
         } else {
             ver.accepted = false;
             ver.reason   = "stage1_below_threshold";
@@ -2779,6 +2942,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"stage1_hit\":" << (stage1_hit ? "true" : "false")
            << ",\"hit_prob\":" << (stage1_hit ? hits.front().probability : 0.0f)
            << ",\"filtered\":" << (stage1_hit && hits.front().from_filtered ? "true" : "false")
+           << ",\"from_dpdfnet\":" << (stage1_hit && hits.front().from_dpdfnet ? "true" : "false")
            << ",\"accepted\":" << (ver.accepted ? "true" : "false")
            << ",\"reason\":\"" << json_escape(ver.reason)
            << "\",\"verified_owner\":" << (ver.verified_owner ? "true" : "false")
@@ -2790,6 +2954,61 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"verify_ms\":" << ver.ms << "}";
         const std::string s = js.str();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/audio/aec") {
+        auto extract_part = [&](const std::string & field, std::vector<float> & out_s, uint32_t & out_sr) -> bool {
+            const std::string needle = "name=\"" + field + "\"";
+            const size_t mp = body.find(needle);
+            if (mp == std::string::npos) return false;
+            const size_t hs = body.find("\r\n\r\n", mp);
+            if (hs == std::string::npos) return false;
+            const size_t vs = hs + 4;
+            size_t ve = body.find("\r\n--", vs);
+            if (ve == std::string::npos) ve = body.size();
+            const std::string_view part(body.data() + vs, ve - vs);
+            return llama_voice::io::decode_audio_bytes(
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(part.data()), part.size()),
+                out_s, out_sr);
+        };
+        std::vector<float> mic_s, ref_s;
+        uint32_t mic_sr = 16000, ref_sr = 16000;
+        const bool has_mic = extract_part("mic", mic_s, mic_sr) || extract_part("file", mic_s, mic_sr);
+        const bool has_ref = extract_part("ref", ref_s, ref_sr) || extract_part("reference", ref_s, ref_sr);
+        if (!has_mic || !has_ref) {
+            const std::string e = "{\"error\":{\"message\":\"multipart form requires 'mic' (or 'file') and 'ref' (or 'reference') audio fields\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        if (ref_sr != mic_sr && ref_sr > 0 && mic_sr > 0) {
+            ref_s = llama_voice::dsp::resample_sinc(ref_s, ref_sr, mic_sr);
+        }
+        llama_voice::dsp::AecConfig acfg = state.aec_cfg;
+        acfg.sample_rate = 16000;
+        llama_voice::dsp::AcousticEchoCanceller aec(acfg);
+        llama_voice::dsp::AecStats ast{};
+        auto clean_f = aec.cancel_offline(mic_s, ref_s, static_cast<int>(mic_sr), &ast);
+        if (query.find("denoise=1") != std::string::npos && state.isolator_is_dpdfnet && state.dpdfnet.is_loaded()) {
+            clean_f = state.dpdfnet.denoise(clean_f, static_cast<int>(mic_sr));
+        }
+        std::vector<int16_t> clean_pcm(clean_f.size());
+        for (size_t i = 0; i < clean_f.size(); ++i) {
+            clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(clean_f[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        std::vector<uint8_t> encoded;
+        std::string enc_err;
+        if (!llama_voice::io::encode_audio_pcm16(llama_voice::io::AudioFormat::Wav, clean_pcm, mic_sr, encoded, &enc_err)) {
+            const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+            send_http_response(fd, 500, "Internal Server Error", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::fprintf(stderr, "[HTTP] /v1/audio/aec sr=%u audio=%.2fs ERLE=%.2fdB delay=%.1fms in %.1f ms\n",
+                     mic_sr, ast.audio_s, ast.erle_db, ast.detected_delay_ms, ast.total_ms);
+        send_http_response(fd, 200, "OK", "audio/wav", reinterpret_cast<const char *>(encoded.data()), encoded.size());
         close_socket(fd);
         return;
     }
@@ -3479,13 +3698,23 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     float                               asr_vad_max_prob    = 0.0f;
     size_t                              asr_stt_pushed      = 0;
 
+    std::vector<int16_t> pending_wake_preroll;
+    bool                 asr_first_chunk = true;
+
     // Wake-word streaming state (Wyoming Detect -> AudioStart -> AudioChunk* -> Detection / NotDetected)
-    bool                                          wake_active   = false;
-    bool                                          wake_detected = false;
-    uint32_t                                      wake_rate     = 16000;
-    uint32_t                                      wake_width    = 2;
-    uint32_t                                      wake_ch       = 1;
+    bool                                          wake_active          = false;
+    bool                                          wake_detected        = false;
+    bool                                          wake_handoff_capture = false;
+    uint32_t                                      wake_rate            = 16000;
+    uint32_t                                      wake_width           = 2;
+    uint32_t                                      wake_ch              = 1;
     std::unique_ptr<llama_voice::WakeWordSession> wake_sess;
+    std::unique_ptr<llama_voice::dsp::AcousticEchoCanceller> wyo_wake_aec;
+    std::unique_ptr<llama_voice::dsp::AcousticEchoCanceller> wyo_asr_aec;
+    if (state.aec_enabled) {
+        wyo_wake_aec = std::make_unique<llama_voice::dsp::AcousticEchoCanceller>(state.aec_cfg);
+        wyo_asr_aec  = std::make_unique<llama_voice::dsp::AcousticEchoCanceller>(state.aec_cfg);
+    }
 
     auto release_asr_filter = [&]() {
         if (filter_acq && state.audio_filter) {
@@ -3559,6 +3788,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
     auto send_pcm = [&](const std::vector<int16_t> & pcm) -> bool {
         if (pcm.empty()) return true;
+        if (state.aec_enabled) {
+            std::vector<float> ref_f(pcm.size());
+            constexpr float inv = 1.0f / 32768.0f;
+            for (size_t i = 0; i < pcm.size(); ++i) ref_f[i] = static_cast<float>(pcm[i]) * inv;
+            state.playback_ref_ring.push_audio(ref_f, rate, ServerState::now_ms());
+        }
         char audio_hdr[96];
         std::snprintf(audio_hdr, sizeof(audio_hdr), "{\"rate\":%u,\"width\":2,\"channels\":1}", rate);
         if (!audio_started) {
@@ -3648,8 +3883,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         } else if (ev.type == "detect") {
             release_asr_filter();
             asr_active    = false;
-            wake_active   = true;
-            wake_detected = false;
+            wake_active          = true;
+            wake_detected        = false;
+            wake_handoff_capture = false;
             wake_sess.reset();
             if (state.has_wake()) {
                 std::vector<std::string> req_names;
@@ -3664,7 +3900,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             wake_rate     = json_get_number(ev.data_json, "rate", v) ? static_cast<uint32_t>(v) : 16000;
             wake_width    = json_get_number(ev.data_json, "width", v) ? static_cast<uint32_t>(v) : 2;
             wake_ch       = json_get_number(ev.data_json, "channels", v) ? static_cast<uint32_t>(v) : 1;
-            wake_detected = false;
+            wake_detected        = false;
+            wake_handoff_capture = false;
             if (wake_sess) wake_sess->reset();
         } else if (ev.type == "audio-chunk" && wake_active) {
             if (wake_sess && wake_width == 2 && wake_ch >= 1 && !ev.payload.empty()) {
@@ -3690,44 +3927,67 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                     feed_span = pcm16k;
                 }
+                std::vector<int16_t> aec_wake_pcm;
+                if (wyo_wake_aec && state.playback_ref_ring.is_playing(ServerState::now_ms())) {
+                    std::vector<float> ref_f;
+                    state.playback_ref_ring.pop_reference(feed_span.size(), ServerState::now_ms(), ref_f);
+                    std::vector<int16_t> ref_pcm(ref_f.size());
+                    for (size_t i = 0; i < ref_f.size(); ++i) {
+                        ref_pcm[i] = static_cast<int16_t>(std::lround(std::clamp(ref_f[i] * 32767.0f, -32768.0f, 32767.0f)));
+                    }
+                    aec_wake_pcm = wyo_wake_aec->process_pcm16(feed_span, ref_pcm);
+                    if (!aec_wake_pcm.empty()) feed_span = aec_wake_pcm;
+                }
+                if (wake_handoff_capture && state.wake_preroll_ms > 0) {
+                    state.append_wake_handoff_pcm16(feed_span);
+                }
                 const bool playback_on = state.is_playback_active();
                 const float floor_v = state.read_wake_dynamic_floor();
                 const auto hits = wake_sess->process(feed_span, floor_v);
                 bool write_ok = true;
                 for (const auto & h : hits) {
-                    auto recent_pcm = wake_sess->recent_audio_16k(40000); // last 2.5 s @ 16 kHz
+                    auto recent_pcm       = wake_sess->recent_audio_16k(40000); // last 2.5 s @ 16 kHz
+                    auto recent_clean_f32 = (state.wake_cfg.dpdfnet_blend >= 0.98f)
+                        ? wake_sess->recent_dpdfnet_audio_16k(40000)
+                        : std::vector<float>{};
+                    const std::string wake_src = h.from_dpdfnet ? "dpdfnet" : (h.from_filtered ? "room_filter" : "raw");
                     WakeVerifyResult ver;
                     if (state.wake_verify) {
-                        ver = state.verify_wake_stage2(h, recent_pcm, playback_on);
+                        ver = state.verify_wake_stage2(h, recent_pcm, playback_on, recent_clean_f32);
                         state.log_wake_detection(h, recent_pcm, &ver);
                         if (!ver.accepted) {
+                            wake_sess->clear_refractory(h.model);
                             std::fprintf(stderr,
-                                         "[Wyoming Wake] REJECTED %s prob=%.3f (filtered=%d, floor=%.2f, pb=%d, reason=%s, spk=%s:%.2f, self=%.2f, stt=%s, %.1f ms)\n",
-                                         h.model.c_str(), h.probability, h.from_filtered ? 1 : 0,
+                                         "[Wyoming Wake] REJECTED %s prob=%.3f (src=%s, floor=%.2f, pb=%d, reason=%s, spk=%s:%.2f, self=%.2f, stt=%s, %.1f ms)\n",
+                                         h.model.c_str(), h.probability, wake_src.c_str(),
                                          floor_v, playback_on ? 1 : 0, ver.reason.c_str(),
                                          ver.speaker.c_str(), ver.speaker_cos, ver.self_cos,
                                          ver.stt_text.empty() ? "-" : ver.stt_text.c_str(), ver.ms);
                             continue;
                         }
-                        state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos);
+                        state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos, h.model, wake_src);
                     } else {
                         state.log_wake_detection(h, recent_pcm, nullptr);
-                        state.record_wake_state(h.probability, false, "unknown", 0.0f);
+                        state.record_wake_state(h.probability, false, "unknown", 0.0f, h.model, wake_src);
                     }
                     wake_detected = true;
+                    if (state.wake_preroll_ms > 0) {
+                        state.begin_wake_handoff_capture();
+                        wake_handoff_capture = true;
+                    }
                     char djson[256];
                     std::snprintf(djson, sizeof(djson), "{\"name\":\"%s\",\"timestamp\":%lld}",
                                   json_escape(h.model).c_str(), static_cast<long long>(h.timestamp_ms));
                     if (state.wake_verify) {
                         std::fprintf(stderr,
-                                     "[Wyoming Wake] DETECTED %s prob=%.3f (filtered=%d, floor=%.2f, pb=%d, stage2=%s, spk=%s:%.2f, self=%.2f, %.1f ms, ts=%lld ms)\n",
-                                     h.model.c_str(), h.probability, h.from_filtered ? 1 : 0,
+                                     "[Wyoming Wake] DETECTED %s prob=%.3f (src=%s, floor=%.2f, pb=%d, stage2=%s, spk=%s:%.2f, self=%.2f, %.1f ms, ts=%lld ms)\n",
+                                     h.model.c_str(), h.probability, wake_src.c_str(),
                                      floor_v, playback_on ? 1 : 0, ver.reason.c_str(),
                                      ver.speaker.c_str(), ver.speaker_cos, ver.self_cos, ver.ms,
                                      static_cast<long long>(h.timestamp_ms));
                     } else {
-                        std::fprintf(stderr, "[Wyoming Wake] DETECTED %s prob=%.3f (filtered=%d, floor=%.2f, ts=%lld ms)\n",
-                                     h.model.c_str(), h.probability, h.from_filtered ? 1 : 0,
+                        std::fprintf(stderr, "[Wyoming Wake] DETECTED %s prob=%.3f (src=%s, floor=%.2f, ts=%lld ms)\n",
+                                     h.model.c_str(), h.probability, wake_src.c_str(),
                                      floor_v, static_cast<long long>(h.timestamp_ms));
                     }
                     if (!wyoming_write_event(fd, "detection", djson)) {
@@ -3760,6 +4020,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_vad_speech_cnt = 0;
             asr_vad_max_prob   = 0.0f;
             asr_stt_pushed     = 0;
+            asr_first_chunk    = true;
+            pending_wake_preroll = (state.wake_preroll_ms > 0 && asr_rate == 16000)
+                ? state.consume_wake_handoff_pcm16()
+                : std::vector<int16_t>{};
             if (state.has_stt() && asr_rate == 16000) {
                 if (state.iso_is_coupled_dpdfnet_16k()) {
                     if (!wyo_dpdf_state) wyo_dpdf_state = state.dpdfnet.make_state();
@@ -3776,23 +4040,48 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (asr_width == 2 && asr_ch >= 1 && !ev.payload.empty()) {
                 const size_t frames = ev.payload.size() / (2u * asr_ch);
                 const int16_t * p16 = reinterpret_cast<const int16_t *>(ev.payload.data());
-                const size_t base   = asr_samples.size();
-                asr_samples.resize(base + frames);
-                std::vector<int16_t> chunk_mono;
-                if ((dpdf_coupled || state.has_any_audio_filter()) && asr_rate == 16000) chunk_mono.resize(frames);
+                std::vector<int16_t> chunk_mono(frames);
                 for (size_t i = 0; i < frames; ++i) {
                     int32_t acc_i = 0;
                     for (uint32_t c = 0; c < asr_ch; ++c) acc_i += p16[i * asr_ch + c];
-                    const int16_t mono16 = static_cast<int16_t>(acc_i / static_cast<int32_t>(asr_ch));
-                    asr_samples[base + i] = static_cast<float>(mono16) / 32768.0f;
-                    if (!chunk_mono.empty()) chunk_mono[i] = mono16;
+                    chunk_mono[i] = static_cast<int16_t>(acc_i / static_cast<int32_t>(asr_ch));
                 }
+                if (asr_first_chunk) {
+                    asr_first_chunk = false;
+                    if (!pending_wake_preroll.empty() && asr_rate == 16000) {
+                        auto stitched = ServerState::dedup_preroll_overlap(pending_wake_preroll, chunk_mono);
+                        pending_wake_preroll.clear();
+                        if (!stitched.empty()) {
+                            std::fprintf(stderr, "[Wyoming ASR] Prepended %.0f ms one-breath wake handoff pre-roll\n",
+                                         static_cast<double>(stitched.size()) / 16.0);
+                            stitched.insert(stitched.end(), chunk_mono.begin(), chunk_mono.end());
+                            chunk_mono = std::move(stitched);
+                        }
+                    }
+                }
+                if (wyo_asr_aec && asr_rate == 16000 && state.playback_ref_ring.is_playing(ServerState::now_ms()) && !chunk_mono.empty()) {
+                    std::vector<float> ref_f;
+                    state.playback_ref_ring.pop_reference(chunk_mono.size(), ServerState::now_ms(), ref_f);
+                    std::vector<int16_t> ref_pcm(ref_f.size());
+                    for (size_t i = 0; i < ref_f.size(); ++i) {
+                        ref_pcm[i] = static_cast<int16_t>(std::lround(std::clamp(ref_f[i] * 32767.0f, -32768.0f, 32767.0f)));
+                    }
+                    auto aec_out = wyo_asr_aec->process_pcm16(chunk_mono, ref_pcm);
+                    if (!aec_out.empty()) chunk_mono = std::move(aec_out);
+                }
+                const size_t eff_frames = chunk_mono.size();
+                const size_t base       = asr_samples.size();
+                asr_samples.resize(base + eff_frames);
+                for (size_t i = 0; i < eff_frames; ++i) {
+                    asr_samples[base + i] = static_cast<float>(chunk_mono[i]) / 32768.0f;
+                }
+                const bool need_pcm_filter = (dpdf_coupled || state.has_any_audio_filter()) && asr_rate == 16000;
                 if (dpdf_coupled && !chunk_mono.empty()) {
                     auto clean_pop = state.dpdfnet.stream_push_and_pop_f32(chunk_mono, *wyo_dpdf_state, state.audio_filter_blend);
                     if (!clean_pop.empty()) {
                         feed_coupled_asr_audio(clean_pop);
                     }
-                } else if (!chunk_mono.empty()) {
+                } else if (need_pcm_filter && !chunk_mono.empty()) {
                     if (state.has_isolator()) {
                         if (asr_pcm16.empty() && !iso_acq) {
                             iso_acq = state.iso_stream_acquire();
@@ -3810,8 +4099,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             release_asr_filter();
                         }
                     }
-                } else if (stt_stream_acq && frames > 0) {
-                    state.stt_stream_push_locked(std::span<const float>(asr_samples.data() + base, frames));
+                } else if (stt_stream_acq && eff_frames > 0) {
+                    state.stt_stream_push_locked(std::span<const float>(asr_samples.data() + base, eff_frames));
                 }
             }
         } else if (ev.type == "audio-stop" && asr_active) {
@@ -3928,12 +4217,16 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const float snr_db = compute_audio_snr_db(asr_samples, rms_dbfs);
 
                 std::string spk_note;
+                std::string utt_spk_name;
+                float       utt_spk_score = 0.0f;
                 bool speaker_blocked = false;
                 bool utt_owner_match = false;
                 if (!vad_no_speech && state.has_enrolled_speakers() && !transcript.empty() && !asr_samples.empty()) {
                     llama_voice::SpeakerMatch sm;
                     if (state.identify_utterance_speaker_locked(asr_samples, asr_rate, sm, &speaker_blocked)) {
                         utt_owner_match = true;
+                        utt_spk_name    = sm.name;
+                        utt_spk_score   = sm.score;
                         char sbuf[128];
                         std::snprintf(sbuf, sizeof(sbuf), "spk=%s(%.2f)", sm.name.c_str(), sm.score);
                         spk_note = sbuf;
@@ -3978,6 +4271,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                 }
 
+                if (!transcript.empty()) {
+                    state.record_stt_context(transcript, utt_spk_name, utt_spk_score);
+                }
                 const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count();
                 const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
                 std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f lp=%.2f snr=%.1fdB, %s%.0f ms%s%s%s%s) -> %s\n",
@@ -4078,6 +4374,15 @@ void print_usage(const char * prog) {
         "  --wake-block-speaker <nm>  Speaker profile name to hard-block as self/TTS voice (repeatable)\n"
         "  --wake-block-min-cos <f>   WeSpeaker cosine threshold to hard-block self voice (default: 0.48)\n"
         "  --wake-log-dir <dir>       Optional directory to append events.jsonl + WAV wake clips\n"
+        "  --wake-denoise             Run always-on CPU DPDFNet dual-path inside Wyoming Wake (0 VRAM)\n"
+        "  --wake-denoise-model <p>   Optional dedicated 16 kHz DPDFNet GGUF for wake (defaults to --audio-filter-model)\n"
+        "  --wake-denoise-threshold <f> DPDFNet wake-word probability threshold (default: 0.40)\n"
+        "  --wake-denoise-blend <f>   DPDFNet wet blend for wake branch 0..1 (default: 0.85)\n"
+        "  --wake-preroll-ms <ms>     One-breath wake-to-STT post-wake capture buffer in ms (default: 0)\n"
+        "  --voice-context-file <p>   Atomically write latest speaker/wake/transcript JSON for HA sensors\n"
+        "  --aec                      Enable native C++20 PBFDAF acoustic echo cancellation on live TTS playback\n"
+        "  --aec-tail-ms <int>        AEC filter tail length in ms (default: 160)\n"
+        "  --aec-delay-ms <int>       Fixed acoustic playback-to-mic delay in ms (default: 0)\n"
         "  --no-wake-room-filter      Disable dual-path RoomNoiseFilter on wake-word stream\n"
         "  --voice <[name=]path>      Load a .json or .voice Reverb speaker profile (repeatable)\n"
         "  --voices-dir <dir>         Auto-load all *.json and *.voice profiles in directory\n"
@@ -4137,6 +4442,12 @@ int main(int argc, char ** argv) {
     llama_voice::WakeWordConfig wake_cfg;
     std::string wake_flag_file;
     std::string wake_log_dir;
+    bool        wake_denoise       = false;
+    std::string wake_denoise_model;
+    int         wake_preroll_ms    = 0;
+    std::string voice_context_file;
+    bool        aec_enabled        = false;
+    llama_voice::dsp::AecConfig aec_cfg;
     bool        wake_verify        = false;
     float       wake_strong_thresh = 0.62f;
     float       wake_owner_min_cos = 0.36f;
@@ -4213,6 +4524,16 @@ int main(int argc, char ** argv) {
         else if (a == "--wake-block-speaker" && i + 1 < argc) wake_block_speakers.push_back(argv[++i]);
         else if (a == "--wake-block-min-cos" && i + 1 < argc) wake_block_min_cos = std::strtof(argv[++i], nullptr);
         else if (a == "--wake-log-dir" && i + 1 < argc) wake_log_dir = argv[++i];
+        else if (a == "--wake-denoise") wake_denoise = true;
+        else if (a == "--wake-denoise-model" && i + 1 < argc) { wake_denoise_model = argv[++i]; wake_denoise = true; }
+        else if (a == "--wake-denoise-threshold" && i + 1 < argc) wake_cfg.dpdfnet_threshold = std::strtof(argv[++i], nullptr);
+        else if (a == "--wake-denoise-blend" && i + 1 < argc) wake_cfg.dpdfnet_blend = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 1.0f);
+        else if (a == "--wake-keep-room-filter") wake_cfg.keep_room_filter_with_dpdfnet = true;
+        else if (a == "--wake-preroll-ms" && i + 1 < argc) wake_preroll_ms = std::clamp(std::atoi(argv[++i]), 0, 2000);
+        else if (a == "--voice-context-file" && i + 1 < argc) voice_context_file = argv[++i];
+        else if (a == "--aec") aec_enabled = true;
+        else if (a == "--aec-tail-ms" && i + 1 < argc) { aec_cfg.tail_ms = std::clamp(std::atoi(argv[++i]), 32, 480); aec_enabled = true; }
+        else if (a == "--aec-delay-ms" && i + 1 < argc) { aec_cfg.delay_ms = std::clamp(std::atoi(argv[++i]), 0, 500); aec_cfg.auto_delay = (aec_cfg.delay_ms == 0); aec_enabled = true; }
         else if (a == "--no-wake-room-filter") wake_cfg.enable_room_filter = false;
         else if (a == "--voice" && i + 1 < argc) voice_specs.push_back(argv[++i]);
         else if (a == "--voices-dir" && i + 1 < argc) voices_dir = argv[++i];
@@ -4308,9 +4629,14 @@ int main(int argc, char ** argv) {
         state.audio_filter_blend = audio_filter_blend;
     }
     state.wake_path          = wake_path;
+    wake_cfg.peak_settle_strong = wake_strong_thresh;
     state.wake_cfg       = wake_cfg;
     state.wake_flag_file          = wake_flag_file;
     state.wake_log_dir            = wake_log_dir;
+    state.wake_preroll_ms         = wake_preroll_ms;
+    state.voice_context_file      = voice_context_file;
+    state.aec_enabled             = aec_enabled;
+    state.aec_cfg                 = aec_cfg;
     state.wake_verify             = wake_verify;
     state.wake_strong_thresh      = wake_strong_thresh;
     state.wake_owner_min_cos      = wake_owner_min_cos;
@@ -4489,6 +4815,39 @@ int main(int argc, char ** argv) {
         if (!state.wake.load(wake_path, &err)) {
             std::fprintf(stderr, "Failed to load openWakeWord GGUF: %s\n", err.c_str());
             return EXIT_FAILURE;
+        }
+        if (wake_denoise) {
+            const llama_voice::DpdfNetModel * wake_dp = nullptr;
+            if (!wake_denoise_model.empty() && wake_denoise_model != audio_filter_model) {
+                if (!state.wake_dpdfnet.load(wake_denoise_model, &err)) {
+                    std::fprintf(stderr, "Failed to load wake DPDFNet GGUF: %s\n", err.c_str());
+                    return EXIT_FAILURE;
+                }
+                if (state.wake_dpdfnet.config().sample_rate != 16000) {
+                    std::fprintf(stderr, "Warning: --wake-denoise-model must be 16 kHz (got %d Hz); skipping wake DPDFNet\n",
+                                 state.wake_dpdfnet.config().sample_rate);
+                } else {
+                    wake_dp = &state.wake_dpdfnet;
+                }
+            } else if (state.dpdfnet.is_loaded() && state.dpdfnet.config().sample_rate == 16000) {
+                wake_dp = &state.dpdfnet;
+            } else if (!wake_denoise_model.empty()) {
+                if (!state.wake_dpdfnet.load(wake_denoise_model, &err)) {
+                    std::fprintf(stderr, "Failed to load wake DPDFNet GGUF: %s\n", err.c_str());
+                    return EXIT_FAILURE;
+                }
+                if (state.wake_dpdfnet.config().sample_rate == 16000) wake_dp = &state.wake_dpdfnet;
+            }
+            if (wake_dp) {
+                state.wake_cfg.dpdfnet_model = wake_dp;
+                std::fprintf(stderr, "[Server] Wake always-on neural DPDFNet enabled (%s, thresh=%.2f, blend=%.2f, 0 VRAM)\n",
+                             wake_dp->config().profile.c_str(), state.wake_cfg.dpdfnet_threshold, state.wake_cfg.dpdfnet_blend);
+            } else {
+                std::fprintf(stderr, "Warning: --wake-denoise requested but no 16 kHz DPDFNet model available\n");
+            }
+        }
+        if (state.wake_preroll_ms > 0) {
+            std::fprintf(stderr, "[Server] One-breath wake-to-STT pre-roll enabled (%d ms)\n", state.wake_preroll_ms);
         }
     }
     state.last_activity_ms.store(ServerState::now_ms());

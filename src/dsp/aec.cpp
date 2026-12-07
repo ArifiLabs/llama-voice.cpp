@@ -1,0 +1,636 @@
+#include "llama_voice/aec.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+
+namespace llama_voice::dsp {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+// Reusable power-of-2 radix-2 complex FFT (supports N = 512 for PBFDAF and larger N for GCC-PHAT).
+struct Radix2Fft {
+    int n = 0;
+    std::vector<int>   bitrev;
+    std::vector<float> tw_re;
+    std::vector<float> tw_im;
+
+    void init(int size) {
+        n = size;
+        int log2n = 0;
+        for (int t = size; t > 1; t >>= 1) ++log2n;
+        bitrev.resize(static_cast<size_t>(size));
+        for (int i = 0; i < size; ++i) {
+            int r = 0, x = i;
+            for (int b = 0; b < log2n; ++b) {
+                r = (r << 1) | (x & 1);
+                x >>= 1;
+            }
+            bitrev[static_cast<size_t>(i)] = r;
+        }
+        tw_re.resize(static_cast<size_t>(size / 2));
+        tw_im.resize(static_cast<size_t>(size / 2));
+        for (int k = 0; k < size / 2; ++k) {
+            const double ang = -2.0 * kPi * static_cast<double>(k) / static_cast<double>(size);
+            tw_re[static_cast<size_t>(k)] = static_cast<float>(std::cos(ang));
+            tw_im[static_cast<size_t>(k)] = static_cast<float>(std::sin(ang));
+        }
+    }
+
+    void transform(float * re, float * im, bool inverse) const noexcept {
+        for (int i = 0; i < n; ++i) {
+            const int j = bitrev[static_cast<size_t>(i)];
+            if (i < j) {
+                std::swap(re[i], re[j]);
+                std::swap(im[i], im[j]);
+            }
+        }
+        for (int len = 2; len <= n; len <<= 1) {
+            const int half = len >> 1;
+            const int step = n / len;
+            for (int i = 0; i < n; i += len) {
+                for (int j = 0; j < half; ++j) {
+                    const float wr = tw_re[static_cast<size_t>(j * step)];
+                    const float wi = inverse ? -tw_im[static_cast<size_t>(j * step)] : tw_im[static_cast<size_t>(j * step)];
+                    const int u = i + j;
+                    const int v = u + half;
+                    const float tr = re[v] * wr - im[v] * wi;
+                    const float ti = re[v] * wi + im[v] * wr;
+                    re[v] = re[u] - tr;
+                    im[v] = im[u] - ti;
+                    re[u] += tr;
+                    im[u] += ti;
+                }
+            }
+        }
+        if (inverse) {
+            const float inv_n = 1.0f / static_cast<float>(n);
+            for (int i = 0; i < n; ++i) {
+                re[i] *= inv_n;
+                im[i] *= inv_n;
+            }
+        }
+    }
+
+    // Real forward FFT: x[n] -> out_re[n/2+1], out_im[n/2+1]
+    void rfft(const float * x, float * out_re, float * out_im, float * tmp_re, float * tmp_im) const noexcept {
+        if (n <= 0) return;
+        const size_t n_u = static_cast<size_t>(n);
+        for (size_t i = 0; i < n_u; ++i) {
+            tmp_re[i] = x[i];
+            tmp_im[i] = 0.0f;
+        }
+        transform(tmp_re, tmp_im, false);
+        const size_t bins = n_u / 2 + 1;
+        std::memcpy(out_re, tmp_re, bins * sizeof(float));
+        std::memcpy(out_im, tmp_im, bins * sizeof(float));
+    }
+
+    // Conjugate-symmetric inverse real FFT: in_re[n/2+1], in_im[n/2+1] -> out_x[n]
+    void irfft(const float * in_re, const float * in_im, float * out_x, float * tmp_re, float * tmp_im) const noexcept {
+        if (n <= 0) return;
+        const size_t n_u = static_cast<size_t>(n);
+        const size_t bins = n_u / 2 + 1;
+        for (size_t k = 0; k < bins; ++k) {
+            tmp_re[k] = in_re[k];
+            tmp_im[k] = in_im[k];
+        }
+        for (size_t k = 1; k < n_u / 2; ++k) {
+            tmp_re[n_u - k] =  in_re[k];
+            tmp_im[n_u - k] = -in_im[k];
+        }
+        transform(tmp_re, tmp_im, true);
+        std::memcpy(out_x, tmp_re, n_u * sizeof(float));
+    }
+};
+
+// Simple linear resampler for lightweight reference tap / offline rate alignment.
+std::vector<float> resample_linear(std::span<const float> in, int src_sr, int dst_sr) {
+    if (in.empty() || src_sr <= 0 || dst_sr <= 0 || src_sr == dst_sr) {
+        return std::vector<float>(in.begin(), in.end());
+    }
+    const size_t out_n = std::max<size_t>(1, static_cast<size_t>((static_cast<uint64_t>(in.size()) * static_cast<uint64_t>(dst_sr)) / static_cast<uint64_t>(src_sr)));
+    std::vector<float> out(out_n);
+    const double ratio = static_cast<double>(src_sr) / static_cast<double>(dst_sr);
+    for (size_t i = 0; i < out_n; ++i) {
+        const double pos = static_cast<double>(i) * ratio;
+        const size_t i0  = std::min(in.size() - 1, static_cast<size_t>(pos));
+        const size_t i1  = std::min(in.size() - 1, i0 + 1);
+        const float frac = static_cast<float>(pos - static_cast<double>(i0));
+        out[i] = in[i0] * (1.0f - frac) + in[i1] * frac;
+    }
+    return out;
+}
+
+} // namespace
+
+struct AcousticEchoCanceller::Impl {
+    static constexpr int kBlock = 256; // 16 ms @ 16 kHz (50% overlap-save with N = 512)
+    static constexpr int kFft   = 512;
+    static constexpr int kBins  = kFft / 2 + 1; // 257
+
+    AecConfig cfg;
+    Radix2Fft fft;
+    int       n_parts = 10; // 10 * 16 ms = 160 ms tail
+
+    // Delay compensation line on reference signal
+    int                delay_samp = 0;
+    std::vector<float> delay_line;
+    size_t             delay_pos = 0;
+
+    // Streaming partial-block staging
+    std::vector<float> mic_pending;
+    std::vector<float> ref_pending;
+    std::array<float, kFft> ref_window{}; // [prev 256 | cur 256]
+
+    // Frequency-domain reference partition ring X[p * kBins + k]
+    std::vector<float> X_re;
+    std::vector<float> X_im;
+    int                x_head = 0;
+
+    // Foreground & shadow adaptive weights W[p * kBins + k]
+    std::vector<float> Wfg_re, Wfg_im;
+    std::vector<float> Wsh_re, Wsh_im;
+
+    // Smoothed per-bin total reference power across partitions
+    std::array<float, kBins> S_xx{};
+
+    // Smoothed block energies for two-path shadow/foreground copy & double-talk guard
+    double env_d   = 1e-8;
+    double env_efg = 1e-8;
+    double env_esh = 1e-8;
+    double env_x   = 1e-8;
+    double sum_e_d   = 0.0;
+    double sum_e_err = 0.0;
+    int    shadow_copies    = 0;
+    int    shadow_resets    = 0;
+    int    blocks_processed = 0;
+    double detected_delay_ms = 0.0;
+    float  delay_confidence  = 0.0f;
+
+    // Reusable scratch (zero heap allocations per block!)
+    std::array<float, kFft>  tmp_re{};
+    std::array<float, kFft>  tmp_im{};
+    std::array<float, kFft>  td_buf{};
+    std::array<float, kBins> Yfg_re{}, Yfg_im{};
+    std::array<float, kBins> Ysh_re{}, Ysh_im{};
+    std::array<float, kBins> Esh_re{}, Esh_im{};
+    std::array<float, kBins> G_re{},   G_im{};
+
+    explicit Impl(AecConfig c) : cfg(c) {
+        fft.init(kFft);
+        const int tail_samp = std::max(kBlock, (cfg.tail_ms * cfg.sample_rate + 999) / 1000);
+        n_parts = std::clamp((tail_samp + kBlock - 1) / kBlock, 2, 32);
+        X_re.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
+        X_im.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
+        Wfg_re.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
+        Wfg_im.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
+        Wsh_re.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
+        Wsh_im.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
+        const int init_delay = (cfg.delay_ms > 0) ? (cfg.delay_ms * cfg.sample_rate) / 1000 : 0;
+        set_delay(init_delay);
+        reset();
+    }
+
+    void set_delay(int d) {
+        delay_samp = std::max(0, d);
+        delay_line.assign(static_cast<size_t>(std::max(1, delay_samp)), 0.0f);
+        delay_pos = 0;
+        detected_delay_ms = (1000.0 * static_cast<double>(delay_samp)) / static_cast<double>(std::max(1, cfg.sample_rate));
+    }
+
+    void reset() {
+        std::fill(delay_line.begin(), delay_line.end(), 0.0f);
+        delay_pos = 0;
+        mic_pending.clear();
+        ref_pending.clear();
+        ref_window.fill(0.0f);
+        std::fill(X_re.begin(), X_re.end(), 0.0f);
+        std::fill(X_im.begin(), X_im.end(), 0.0f);
+        std::fill(Wfg_re.begin(), Wfg_re.end(), 0.0f);
+        std::fill(Wfg_im.begin(), Wfg_im.end(), 0.0f);
+        std::fill(Wsh_re.begin(), Wsh_re.end(), 0.0f);
+        std::fill(Wsh_im.begin(), Wsh_im.end(), 0.0f);
+        x_head = 0;
+        S_xx.fill(1e-4f);
+        env_d = env_efg = env_esh = env_x = 1e-8;
+        sum_e_d = sum_e_err = 0.0;
+        shadow_copies = shadow_resets = blocks_processed = 0;
+    }
+
+    // Process one exact kBlock=256 sample frame (overlap-save MDF with two-path shadow filter).
+    void process_256(const float * mic_256, const float * ref_256, float * out_256) noexcept {
+        // 1. Shift reference overlap window [old 256 | delayed new 256]
+        std::memmove(ref_window.data(), ref_window.data() + kBlock, kBlock * sizeof(float));
+        double e_x_blk = 0.0;
+        if (delay_samp > 0) {
+            const size_t dl_n = delay_line.size();
+            for (int i = 0; i < kBlock; ++i) {
+                const float delayed = delay_line[delay_pos];
+                delay_line[delay_pos] = ref_256[i];
+                delay_pos = (delay_pos + 1 == dl_n) ? 0 : (delay_pos + 1);
+                ref_window[kBlock + i] = delayed;
+                e_x_blk += static_cast<double>(delayed) * static_cast<double>(delayed);
+            }
+        } else {
+            for (int i = 0; i < kBlock; ++i) {
+                const float r = ref_256[i];
+                ref_window[kBlock + i] = r;
+                e_x_blk += static_cast<double>(r) * static_cast<double>(r);
+            }
+        }
+
+        // 2. Push new reference spectrum into circular partition ring
+        x_head = (x_head == 0) ? (n_parts - 1) : (x_head - 1);
+        float * X0_re = X_re.data() + static_cast<size_t>(x_head) * kBins;
+        float * X0_im = X_im.data() + static_cast<size_t>(x_head) * kBins;
+        fft.rfft(ref_window.data(), X0_re, X0_im, tmp_re.data(), tmp_im.data());
+
+        // 3. Frequency-domain partitioned convolution for both foreground and shadow filters
+        Yfg_re.fill(0.0f); Yfg_im.fill(0.0f);
+        Ysh_re.fill(0.0f); Ysh_im.fill(0.0f);
+        std::array<float, kBins> inst_pow{};
+        for (int p = 0; p < n_parts; ++p) {
+            const int x_idx = (x_head + p) % n_parts;
+            const float * xp_re = X_re.data() + static_cast<size_t>(x_idx) * kBins;
+            const float * xp_im = X_im.data() + static_cast<size_t>(x_idx) * kBins;
+            const float * wf_re = Wfg_re.data() + static_cast<size_t>(p) * kBins;
+            const float * wf_im = Wfg_im.data() + static_cast<size_t>(p) * kBins;
+            const float * ws_re = Wsh_re.data() + static_cast<size_t>(p) * kBins;
+            const float * ws_im = Wsh_im.data() + static_cast<size_t>(p) * kBins;
+            for (int k = 0; k < kBins; ++k) {
+                const float xr = xp_re[k], xi = xp_im[k];
+                inst_pow[k] += xr * xr + xi * xi;
+                Yfg_re[k] += wf_re[k] * xr - wf_im[k] * xi;
+                Yfg_im[k] += wf_re[k] * xi + wf_im[k] * xr;
+                Ysh_re[k] += ws_re[k] * xr - ws_im[k] * xi;
+                Ysh_im[k] += ws_re[k] * xi + ws_im[k] * xr;
+            }
+        }
+
+        // Smooth total per-bin reference power across partitions
+        constexpr float kPowAlpha = 0.65f;
+        for (int k = 0; k < kBins; ++k) {
+            S_xx[k] = kPowAlpha * S_xx[k] + (1.0f - kPowAlpha) * inst_pow[k];
+        }
+
+        // 4. Inverse FFT for foreground & shadow echo estimates (overlap-save: valid output is [kBlock..kFft))
+        std::array<float, kBlock> e_fg{};
+        std::array<float, kBlock> e_sh{};
+        fft.irfft(Yfg_re.data(), Yfg_im.data(), td_buf.data(), tmp_re.data(), tmp_im.data());
+        double e_d_blk = 0.0, e_fg_blk = 0.0, e_sh_blk = 0.0;
+        for (int i = 0; i < kBlock; ++i) {
+            const float d = mic_256[i];
+            const float ef = d - td_buf[kBlock + i];
+            e_fg[i] = ef;
+            e_d_blk  += static_cast<double>(d)  * static_cast<double>(d);
+            e_fg_blk += static_cast<double>(ef) * static_cast<double>(ef);
+        }
+        fft.irfft(Ysh_re.data(), Ysh_im.data(), td_buf.data(), tmp_re.data(), tmp_im.data());
+        for (int i = 0; i < kBlock; ++i) {
+            const float es = mic_256[i] - td_buf[kBlock + i];
+            e_sh[i] = es;
+            e_sh_blk += static_cast<double>(es) * static_cast<double>(es);
+        }
+
+        // 5. Two-path shadow-to-foreground control (protects foreground filter from double-talk divergence!)
+        constexpr double kEnvAlpha = 0.70;
+        env_d   = kEnvAlpha * env_d   + (1.0 - kEnvAlpha) * e_d_blk;
+        env_efg = kEnvAlpha * env_efg + (1.0 - kEnvAlpha) * e_fg_blk;
+        env_esh = kEnvAlpha * env_esh + (1.0 - kEnvAlpha) * e_sh_blk;
+        env_x   = kEnvAlpha * env_x   + (1.0 - kEnvAlpha) * e_x_blk;
+
+        const bool ref_active = (e_x_blk > 1e-6 * kBlock);
+        bool use_shadow_out = false;
+        if (ref_active && env_esh < 0.92 * env_efg && env_esh < 0.96 * env_d) {
+            // Shadow filter converged strictly better -> promote to foreground!
+            std::memcpy(Wfg_re.data(), Wsh_re.data(), Wfg_re.size() * sizeof(float));
+            std::memcpy(Wfg_im.data(), Wsh_im.data(), Wfg_im.size() * sizeof(float));
+            env_efg = env_esh;
+            ++shadow_copies;
+            use_shadow_out = true;
+        } else if (ref_active && env_esh > 1.35 * env_efg && env_efg < 0.88 * env_d) {
+            // Shadow filter diverged during strong near-end double-talk -> snap back to clean foreground!
+            std::memcpy(Wsh_re.data(), Wfg_re.data(), Wsh_re.size() * sizeof(float));
+            std::memcpy(Wsh_im.data(), Wfg_im.data(), Wsh_im.size() * sizeof(float));
+            env_esh = env_efg;
+            ++shadow_resets;
+        }
+
+        // Output safeguard: never emit an amplified error if filter hasn't locked yet
+        const float * chosen = use_shadow_out ? e_sh.data() : e_fg.data();
+        const double chosen_e = use_shadow_out ? e_sh_blk : e_fg_blk;
+        if (chosen_e <= e_d_blk * 1.05 || !ref_active) {
+            std::memcpy(out_256, chosen, kBlock * sizeof(float));
+            if (ref_active) {
+                sum_e_d   += e_d_blk;
+                sum_e_err += chosen_e;
+            }
+        } else {
+            std::memcpy(out_256, mic_256, kBlock * sizeof(float));
+            if (ref_active) {
+                sum_e_d   += e_d_blk;
+                sum_e_err += e_d_blk;
+            }
+        }
+
+        // Optional gentle Wiener residual post-filter when not followed by DPDFNet
+        if (cfg.post_filter && ref_active && e_d_blk > 1e-8) {
+            const float gain = static_cast<float>(std::clamp(chosen_e / (e_d_blk + 1e-12), 0.08, 1.0));
+            const float g_soft = std::sqrt(gain);
+            for (int i = 0; i < kBlock; ++i) out_256[i] *= g_soft;
+        }
+
+        // 6. Constrained PBFDAF update on shadow filter (when reference energy is active)
+        if (ref_active) {
+            // Zero-pad error [0..255] = 0, [256..511] = e_sh -> E_sh = RFFT
+            std::memset(td_buf.data(), 0, kBlock * sizeof(float));
+            std::memcpy(td_buf.data() + kBlock, e_sh.data(), kBlock * sizeof(float));
+            fft.rfft(td_buf.data(), Esh_re.data(), Esh_im.data(), tmp_re.data(), tmp_im.data());
+
+            // Adaptive step-size damped slightly during high near-end / double-talk residual
+            const float mu_base = std::clamp(cfg.step_size, 0.05f, 0.85f);
+            const float leak    = std::clamp(cfg.leakage, 0.99f, 1.0f);
+            const float reg     = 1e-3f * static_cast<float>(kFft);
+            for (int p = 0; p < n_parts; ++p) {
+                const int x_idx = (x_head + p) % n_parts;
+                const float * xp_re = X_re.data() + static_cast<size_t>(x_idx) * kBins;
+                const float * xp_im = X_im.data() + static_cast<size_t>(x_idx) * kBins;
+                for (int k = 0; k < kBins; ++k) {
+                    const float inv_s = mu_base / (S_xx[k] + reg);
+                    // conj(X) * E_sh
+                    G_re[k] = (xp_re[k] * Esh_re[k] + xp_im[k] * Esh_im[k]) * inv_s;
+                    G_im[k] = (xp_re[k] * Esh_im[k] - xp_im[k] * Esh_re[k]) * inv_s;
+                }
+                // Gradient constraint: IRFFT -> keep first kBlock samples, zero second kBlock -> RFFT
+                fft.irfft(G_re.data(), G_im.data(), td_buf.data(), tmp_re.data(), tmp_im.data());
+                std::memset(td_buf.data() + kBlock, 0, kBlock * sizeof(float));
+                fft.rfft(td_buf.data(), G_re.data(), G_im.data(), tmp_re.data(), tmp_im.data());
+
+                float * ws_re = Wsh_re.data() + static_cast<size_t>(p) * kBins;
+                float * ws_im = Wsh_im.data() + static_cast<size_t>(p) * kBins;
+                for (int k = 0; k < kBins; ++k) {
+                    ws_re[k] = ws_re[k] * leak + G_re[k];
+                    ws_im[k] = ws_im[k] * leak + G_im[k];
+                }
+            }
+        }
+        ++blocks_processed;
+    }
+};
+
+AcousticEchoCanceller::AcousticEchoCanceller(AecConfig cfg) : impl_(std::make_unique<Impl>(cfg)) {}
+AcousticEchoCanceller::~AcousticEchoCanceller() = default;
+AcousticEchoCanceller::AcousticEchoCanceller(AcousticEchoCanceller &&) noexcept = default;
+AcousticEchoCanceller & AcousticEchoCanceller::operator=(AcousticEchoCanceller &&) noexcept = default;
+
+void AcousticEchoCanceller::reset() {
+    if (impl_) impl_->reset();
+}
+
+void AcousticEchoCanceller::set_delay_samples(int delay_samples) {
+    if (impl_) impl_->set_delay(delay_samples);
+}
+
+int AcousticEchoCanceller::delay_samples() const noexcept {
+    return impl_ ? impl_->delay_samp : 0;
+}
+
+const AecConfig & AcousticEchoCanceller::config() const noexcept {
+    return impl_->cfg;
+}
+
+AecStats AcousticEchoCanceller::stats() const noexcept {
+    AecStats st;
+    if (!impl_) return st;
+    st.detected_delay_ms = impl_->detected_delay_ms;
+    st.delay_confidence  = impl_->delay_confidence;
+    st.shadow_copies     = impl_->shadow_copies;
+    st.shadow_resets     = impl_->shadow_resets;
+    st.blocks_processed  = impl_->blocks_processed;
+    st.audio_s           = static_cast<double>(impl_->blocks_processed * Impl::kBlock) / static_cast<double>(std::max(1, impl_->cfg.sample_rate));
+    if (impl_->sum_e_d > 1e-12 && impl_->sum_e_err > 1e-12) {
+        st.erle_db = 10.0 * std::log10(impl_->sum_e_d / impl_->sum_e_err);
+    }
+    return st;
+}
+
+std::vector<float> AcousticEchoCanceller::process(std::span<const float> mic, std::span<const float> ref) {
+    const size_t n = std::min(mic.size(), ref.size());
+    std::vector<float> out;
+    if (!impl_ || n == 0) return out;
+    out.reserve(n);
+
+    impl_->mic_pending.insert(impl_->mic_pending.end(), mic.begin(), mic.begin() + static_cast<std::ptrdiff_t>(n));
+    impl_->ref_pending.insert(impl_->ref_pending.end(), ref.begin(), ref.begin() + static_cast<std::ptrdiff_t>(n));
+
+    size_t pos = 0;
+    std::array<float, Impl::kBlock> blk_out{};
+    while (pos + Impl::kBlock <= impl_->mic_pending.size()) {
+        impl_->process_256(impl_->mic_pending.data() + pos, impl_->ref_pending.data() + pos, blk_out.data());
+        out.insert(out.end(), blk_out.begin(), blk_out.end());
+        pos += Impl::kBlock;
+    }
+    if (pos > 0) {
+        impl_->mic_pending.erase(impl_->mic_pending.begin(), impl_->mic_pending.begin() + static_cast<std::ptrdiff_t>(pos));
+        impl_->ref_pending.erase(impl_->ref_pending.begin(), impl_->ref_pending.begin() + static_cast<std::ptrdiff_t>(pos));
+    }
+    return out;
+}
+
+std::vector<int16_t> AcousticEchoCanceller::process_pcm16(std::span<const int16_t> mic, std::span<const int16_t> ref) {
+    const size_t n = std::min(mic.size(), ref.size());
+    std::vector<float> mf(n), rf(n);
+    constexpr float inv = 1.0f / 32768.0f;
+    for (size_t i = 0; i < n; ++i) {
+        mf[i] = static_cast<float>(mic[i]) * inv;
+        rf[i] = static_cast<float>(ref[i]) * inv;
+    }
+    auto of = process(mf, rf);
+    std::vector<int16_t> out(of.size());
+    for (size_t i = 0; i < of.size(); ++i) {
+        out[i] = static_cast<int16_t>(std::lround(std::clamp(of[i] * 32767.0f, -32768.0f, 32767.0f)));
+    }
+    return out;
+}
+
+int AcousticEchoCanceller::estimate_delay_samples(
+    std::span<const float> mic,
+    std::span<const float> ref,
+    int                    max_delay_samples,
+    float *                out_confidence) {
+    if (out_confidence) *out_confidence = 0.0f;
+    const size_t n_avail = std::min(mic.size(), ref.size());
+    if (n_avail < 512 || max_delay_samples <= 0) return 0;
+
+    // GCC-PHAT over up to 4.0 seconds (65536-pt FFT at 16 kHz)
+    const size_t n_use = std::min<size_t>(n_avail, 32768);
+    int fft_n = 1024;
+    while (static_cast<size_t>(fft_n) < n_use + static_cast<size_t>(max_delay_samples) && fft_n < 65536) {
+        fft_n <<= 1;
+    }
+    const int bins = fft_n / 2 + 1;
+    Radix2Fft fft;
+    fft.init(fft_n);
+
+    std::vector<float> tmp_re(static_cast<size_t>(fft_n), 0.0f);
+    std::vector<float> tmp_im(static_cast<size_t>(fft_n), 0.0f);
+    std::vector<float> buf(static_cast<size_t>(fft_n), 0.0f);
+    std::vector<float> M_re(static_cast<size_t>(bins)), M_im(static_cast<size_t>(bins));
+    std::vector<float> R_re(static_cast<size_t>(bins)), R_im(static_cast<size_t>(bins));
+
+    std::memcpy(buf.data(), mic.data(), std::min(n_use, static_cast<size_t>(fft_n)) * sizeof(float));
+    fft.rfft(buf.data(), M_re.data(), M_im.data(), tmp_re.data(), tmp_im.data());
+
+    std::fill(buf.begin(), buf.end(), 0.0f);
+    std::memcpy(buf.data(), ref.data(), std::min(n_use, static_cast<size_t>(fft_n)) * sizeof(float));
+    fft.rfft(buf.data(), R_re.data(), R_im.data(), tmp_re.data(), tmp_im.data());
+
+    // Cross-power spectrum with PHAT whitening: M * conj(R) / (|M * conj(R)| + eps)
+    std::vector<float> C_re(static_cast<size_t>(bins)), C_im(static_cast<size_t>(bins));
+    for (int k = 0; k < bins; ++k) {
+        const float cr = M_re[k] * R_re[k] + M_im[k] * R_im[k];
+        const float ci = M_im[k] * R_re[k] - M_re[k] * R_im[k];
+        const float mag = std::sqrt(cr * cr + ci * ci) + 1e-6f;
+        C_re[k] = cr / mag;
+        C_im[k] = ci / mag;
+    }
+    fft.irfft(C_re.data(), C_im.data(), buf.data(), tmp_re.data(), tmp_im.data());
+
+    const int search_max = std::min(max_delay_samples, fft_n / 2 - 1);
+    int best_lag = 0;
+    float best_val = -1e30f;
+    double sum_sq = 0.0;
+    for (int lag = 0; lag <= search_max; ++lag) {
+        const float v = buf[static_cast<size_t>(lag)];
+        sum_sq += static_cast<double>(v) * static_cast<double>(v);
+        if (v > best_val) {
+            best_val = v;
+            best_lag = lag;
+        }
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(search_max + 1) + 1e-12);
+    const float z_score = static_cast<float>(best_val / rms);
+    // Confidence in [0..1]: z_score >= 6 is a strong acoustic impulse lock
+    const float conf = std::clamp((z_score - 3.0f) / 10.0f, 0.0f, 1.0f);
+    if (out_confidence) *out_confidence = conf;
+    return (conf >= 0.20f) ? best_lag : 0;
+}
+
+std::vector<float> AcousticEchoCanceller::cancel_offline(
+    std::span<const float> mic,
+    std::span<const float> ref,
+    int                    sample_rate,
+    AecStats *             stats_out) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const size_t n_in = std::min(mic.size(), ref.size());
+    if (!impl_ || n_in == 0) return {};
+
+    std::vector<float> m16 = (sample_rate == impl_->cfg.sample_rate)
+        ? std::vector<float>(mic.begin(), mic.begin() + static_cast<std::ptrdiff_t>(n_in))
+        : resample_linear(mic.first(n_in), sample_rate, impl_->cfg.sample_rate);
+    std::vector<float> r16 = (sample_rate == impl_->cfg.sample_rate)
+        ? std::vector<float>(ref.begin(), ref.begin() + static_cast<std::ptrdiff_t>(n_in))
+        : resample_linear(ref.first(n_in), sample_rate, impl_->cfg.sample_rate);
+    const size_t n16 = std::min(m16.size(), r16.size());
+    m16.resize(n16);
+    r16.resize(n16);
+
+    reset();
+    if (impl_->cfg.delay_ms == 0 && impl_->cfg.auto_delay) {
+        const int max_d = (impl_->cfg.max_delay_ms * impl_->cfg.sample_rate) / 1000;
+        float conf = 0.0f;
+        const int est = estimate_delay_samples(m16, r16, max_d, &conf);
+        // Back off by 16 ms (256 samples) so early room reflections stay safely inside causal partition 0!
+        const int safe_delay = std::max(0, est - Impl::kBlock);
+        impl_->set_delay(safe_delay);
+        impl_->delay_confidence = conf;
+    }
+
+    // Pad tail to multiple of kBlock so exact sample length is preserved!
+    const size_t pad = (Impl::kBlock - (n16 % Impl::kBlock)) % Impl::kBlock;
+    if (pad > 0) {
+        m16.resize(n16 + pad, 0.0f);
+        r16.resize(n16 + pad, 0.0f);
+    }
+    auto out16 = process(m16, r16);
+    out16.resize(n16);
+
+    std::vector<float> out = (sample_rate == impl_->cfg.sample_rate)
+        ? std::move(out16)
+        : resample_linear(out16, impl_->cfg.sample_rate, sample_rate);
+    if (out.size() > n_in) out.resize(n_in);
+
+    if (stats_out) {
+        *stats_out = stats();
+        stats_out->total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        stats_out->audio_s  = static_cast<double>(n_in) / static_cast<double>(std::max(1, sample_rate));
+    }
+    return out;
+}
+
+// ============================================================================
+// PlaybackRefRing
+// ============================================================================
+
+PlaybackRefRing::PlaybackRefRing(size_t capacity_samples)
+    : ring_(std::max<size_t>(16000, capacity_samples), 0.0f) {}
+
+void PlaybackRefRing::push_audio(std::span<const float> audio, uint32_t sample_rate, int64_t now_ms) {
+    if (audio.empty() || sample_rate == 0) return;
+    std::vector<float> resamp;
+    std::span<const float> src = audio;
+    if (sample_rate != 16000) {
+        resamp = resample_linear(audio, static_cast<int>(sample_rate), 16000);
+        src = resamp;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t cap = ring_.size();
+    for (float v : src) {
+        ring_[tail_] = v;
+        tail_ = (tail_ + 1 == cap) ? 0 : (tail_ + 1);
+        if (count_ == cap) {
+            head_ = (head_ + 1 == cap) ? 0 : (head_ + 1);
+        } else {
+            ++count_;
+        }
+    }
+    last_push_ms_ = now_ms;
+}
+
+void PlaybackRefRing::pop_reference(size_t n_samples, int64_t now_ms, std::vector<float> & out_ref) {
+    out_ref.assign(n_samples, 0.0f);
+    if (n_samples == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    // Discard stale reference audio if playback stopped > 3 seconds ago
+    if (last_push_ms_ > 0 && (now_ms - last_push_ms_) > 3000) {
+        head_ = tail_ = count_ = 0;
+        return;
+    }
+    const size_t take = std::min(n_samples, count_);
+    const size_t cap  = ring_.size();
+    for (size_t i = 0; i < take; ++i) {
+        out_ref[i] = ring_[head_];
+        head_ = (head_ + 1 == cap) ? 0 : (head_ + 1);
+    }
+    count_ -= take;
+}
+
+bool PlaybackRefRing::is_playing(int64_t now_ms, int64_t hold_ms) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (count_ > 0) return true;
+    return (last_push_ms_ > 0 && (now_ms - last_push_ms_) <= hold_ms);
+}
+
+void PlaybackRefRing::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
+    head_ = tail_ = count_ = 0;
+    last_push_ms_ = 0;
+}
+
+} // namespace llama_voice::dsp

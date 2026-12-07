@@ -1,3 +1,4 @@
+#include "llama_voice/dpdfnet.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/wav_io.hpp"
 
@@ -42,6 +43,47 @@ int main(int argc, char ** argv) {
     if (!std::isfinite(sil_peak) || sil_peak > 0.1f) {
         std::fprintf(stderr, "FAIL: unexpected high wake score on silence: %.6f\n", sil_peak);
         return EXIT_FAILURE;
+    }
+
+    // Verify always-on neural DPDFNet dual-path streaming session + zero-recompute denoised ring + clear_refractory()
+    const std::string dpdf_path = "models/dpdfnet2-q8_0.gguf";
+    if (std::filesystem::exists(dpdf_path)) {
+        llama_voice::DpdfNetModel dpdf;
+        std::string derr;
+        if (!dpdf.load(dpdf_path, &derr)) {
+            std::fprintf(stderr, "FAIL: DpdfNetModel::load(%s): %s\n", dpdf_path.c_str(), derr.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::WakeWordConfig wcfg;
+        wcfg.threshold         = 0.30f;
+        wcfg.dpdfnet_model     = &dpdf;
+        wcfg.dpdfnet_threshold = 0.35f;
+        wcfg.dpdfnet_blend     = 1.00f;
+        wcfg.peak_settle_strong = 0.62f;
+        wcfg.peak_settle_max_frames = 2;
+        llama_voice::WakeWordSession sess(eng, {first_model}, wcfg);
+        if (!sess.has_dpdfnet_branch()) {
+            std::fprintf(stderr, "FAIL: expected WakeWordSession::has_dpdfnet_branch() == true\n");
+            return EXIT_FAILURE;
+        }
+        const auto td0 = std::chrono::steady_clock::now();
+        // Feed 2.0s of silence in 80 ms chunks (simulating Wyoming Wake streaming)
+        for (size_t off = 0; off < 32000; off += 1280) {
+            auto hits = sess.process(std::span<const int16_t>(silence.data() + off, 1280));
+            if (!hits.empty()) {
+                std::fprintf(stderr, "FAIL: unexpected DPDFNet wake hit on silence: %.4f\n", hits[0].probability);
+                return EXIT_FAILURE;
+            }
+        }
+        const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        const auto clean_ring = sess.recent_dpdfnet_audio_16k(32000);
+        if (clean_ring.size() < 24000) {
+            std::fprintf(stderr, "FAIL: recent_dpdfnet_audio_16k returned too few samples (%zu)\n", clean_ring.size());
+            return EXIT_FAILURE;
+        }
+        sess.clear_refractory(first_model);
+        std::printf("[PASS] DPDFNet dual-path wake session (2.0s stream in %.2f ms, %.1fx RT, ring=%zu)\n",
+                    dms, 2000.0 / std::max(dms, 0.01), clean_ring.size());
     }
 
     // Optional real-clip verification if a 16kHz WAV path is passed as argv[2]

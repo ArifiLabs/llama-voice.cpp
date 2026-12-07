@@ -8,6 +8,9 @@
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/dpdfnet.hpp"
+#include "llama_voice/gguf_quantize.hpp"
+#include "llama_voice/aec.hpp"
+#include "llama_voice/vad.hpp"
 #include "llama_voice/wakeword.hpp"
 #include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/wav_io.hpp"
@@ -35,6 +38,8 @@ void print_usage(const char * prog) {
         "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>]\n"
+        "  AEC:        %s --aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--aec-tail-ms 160] [--aec-delay-ms 0] [--denoise <dpdfnet.gguf>]\n"
+        "  Quantize:   %s --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
@@ -60,6 +65,11 @@ void print_usage(const char * prog) {
         "  --denoise <gguf>         Speech enhancer GGUF (auto-detects Ceva-IP DPDFNet 8/16/48 kHz CPU or Inworld Voice Isolator)\n"
         "  --blend <float>          Blend strength for --denoise (default: 1.0 = full clean)\n"
         "  --attn-limit-db <float>  Optional STFT attenuation limit in dB for DPDFNet (e.g. 12.0; default: unlimited)\n"
+        "  --aec                    Enable native C++20 PBFDAF acoustic echo cancellation (0 VRAM, >100x RT)\n"
+        "  --aec-ref <ref.wav>      Far-end playback reference audio for --aec\n"
+        "  --aec-tail-ms <int>      AEC filter tail length in ms (default: 160)\n"
+        "  --aec-delay-ms <int>     Fixed playback-to-mic delay in ms (default: 0 = auto GCC-PHAT lock)\n"
+        "  --quantize <in> <out> <t> Zero-Python native GGUF weight quantizer (q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
         "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
         "  --speaker-id <gguf>      Native C++20/ggml Wespeaker ResNet34-LM speaker embedding & diarization\n"
@@ -81,7 +91,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: 8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -101,6 +111,13 @@ int main(int argc, char ** argv) {
     std::string denoise_path;
     float       denoise_blend    = 1.0f;
     float       denoise_attn_db  = -1.0f;
+    bool        use_aec          = false;
+    std::string aec_ref_path;
+    int         aec_tail_ms      = 160;
+    int         aec_delay_ms     = 0;
+    std::string quant_in_path;
+    std::string quant_out_path;
+    std::string quant_type;
     std::string omni_path;
     std::string wake_path;
     std::string wake_word;
@@ -151,6 +168,15 @@ int main(int argc, char ** argv) {
         else if (a == "--denoise" && i + 1 < argc) denoise_path = argv[++i];
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--attn-limit-db" && i + 1 < argc) denoise_attn_db = std::strtof(argv[++i], nullptr);
+        else if (a == "--aec") use_aec = true;
+        else if (a == "--aec-ref" && i + 1 < argc) { aec_ref_path = argv[++i]; use_aec = true; }
+        else if (a == "--aec-tail-ms" && i + 1 < argc) aec_tail_ms = std::clamp(std::atoi(argv[++i]), 32, 480);
+        else if (a == "--aec-delay-ms" && i + 1 < argc) aec_delay_ms = std::clamp(std::atoi(argv[++i]), 0, 500);
+        else if (a == "--quantize" && i + 3 < argc) {
+            quant_in_path  = argv[++i];
+            quant_out_path = argv[++i];
+            quant_type     = argv[++i];
+        }
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
         else if (a == "--speaker-id" && i + 1 < argc) speaker_id_path = argv[++i];
@@ -250,6 +276,86 @@ int main(int argc, char ** argv) {
         std::ostringstream ss;
         ss << std::cin.rdbuf();
         text = ss.str();
+    }
+
+    // 0a-q. Native Zero-Python GGUF Quantizer (--quantize <in.gguf> <out.gguf> <type>)
+    if (!quant_in_path.empty()) {
+        llama_voice::GgufQuantizeOptions qopts;
+        qopts.target_type = quant_type;
+        auto qres = llama_voice::quantize_gguf_file(quant_in_path, quant_out_path, qopts);
+        if (!qres.ok) {
+            std::fprintf(stderr, "Error quantizing GGUF: %s\n", qres.error.c_str());
+            return EXIT_FAILURE;
+        }
+        const double in_mb  = static_cast<double>(qres.input_bytes) / (1024.0 * 1024.0);
+        const double out_mb = static_cast<double>(qres.output_bytes) / (1024.0 * 1024.0);
+        const double pct    = (in_mb > 0.0) ? ((1.0 - out_mb / in_mb) * 100.0) : 0.0;
+        if (json_stats) {
+            std::printf("{\"ok\":true,\"type\":\"%s\",\"total_tensors\":%d,\"quant_tensors\":%d,\"in_mib\":%.2f,\"out_mib\":%.2f,\"reduction_pct\":%.1f,\"elapsed_ms\":%.1f}\n",
+                        quant_type.c_str(), qres.total_tensors, qres.quant_tensors, in_mb, out_mb, pct, qres.elapsed_ms);
+        } else {
+            std::fprintf(stderr, "[Quantize] %s -> %s (%s): %d/%d tensors quantized | %.2f MiB -> %.2f MiB (-%.1f%%) in %.1f ms\n",
+                         quant_in_path.c_str(), quant_out_path.c_str(), quant_type.c_str(),
+                         qres.quant_tensors, qres.total_tensors, in_mb, out_mb, pct, qres.elapsed_ms);
+        }
+        return EXIT_SUCCESS;
+    }
+
+    // 0a-aec. Native Software Acoustic Echo Canceller (--aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--denoise <dpdfnet.gguf>])
+    if (use_aec) {
+        if (in_wav_path.empty() || aec_ref_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "Error: --aec requires --in <mic.wav>, --aec-ref <ref.wav>, and --out <clean.wav>\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> mic_audio, ref_audio;
+        uint32_t mic_sr = 0, ref_sr = 0;
+        if (!llama_voice::io::read_audio_file(in_wav_path, mic_audio, mic_sr) ||
+            !llama_voice::io::read_audio_file(aec_ref_path, ref_audio, ref_sr)) {
+            std::fprintf(stderr, "Error reading AEC input or reference audio\n");
+            return EXIT_FAILURE;
+        }
+        if (ref_sr != mic_sr && ref_sr > 0 && mic_sr > 0) {
+            ref_audio = llama_voice::dsp::resample_sinc(ref_audio, ref_sr, mic_sr);
+        }
+        llama_voice::dsp::AecConfig acfg;
+        acfg.sample_rate = 16000;
+        acfg.tail_ms     = aec_tail_ms;
+        acfg.delay_ms    = aec_delay_ms;
+        acfg.auto_delay  = (aec_delay_ms == 0);
+        llama_voice::dsp::AcousticEchoCanceller aec(acfg);
+        llama_voice::dsp::AecStats ast{};
+        auto clean_f = aec.cancel_offline(mic_audio, ref_audio, static_cast<int>(mic_sr), &ast);
+
+        double dp_ms = 0.0;
+        if (!denoise_path.empty() && llama_voice::DpdfNetModel::is_dpdfnet_gguf(denoise_path)) {
+            llama_voice::DpdfNetModel dp;
+            std::string err;
+            if (!dp.load(denoise_path, &err)) {
+                std::fprintf(stderr, "Error loading DPDFNet GGUF for post-AEC cascade: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            llama_voice::DpdfNetStats dst{};
+            clean_f = dp.denoise(clean_f, static_cast<int>(mic_sr), denoise_attn_db, &dst);
+            dp_ms = dst.total_ms;
+        }
+        std::vector<int16_t> clean_pcm(clean_f.size());
+        for (size_t i = 0; i < clean_f.size(); ++i) {
+            clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(clean_f[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        if (!llama_voice::io::write_audio_file(out_path, clean_pcm, mic_sr)) {
+            std::fprintf(stderr, "Error writing AEC output audio: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        if (json_stats) {
+            std::printf("{\"engine\":\"pbfdaf_aec\",\"erle_db\":%.2f,\"detected_delay_ms\":%.1f,\"delay_conf\":%.3f,\"shadow_copies\":%d,\"shadow_resets\":%d,\"aec_ms\":%.2f,\"dpdfnet_ms\":%.2f,\"audio_s\":%.4f,\"vram_mb\":0}\n",
+                        ast.erle_db, ast.detected_delay_ms, ast.delay_confidence, ast.shadow_copies, ast.shadow_resets, ast.total_ms, dp_ms, ast.audio_s);
+        } else {
+            std::fprintf(stderr, "[AEC] ERLE=%.2f dB delay=%.1fms (conf=%.2f) copies=%d resets=%d audio=%.2fs -> %s in %.2f ms%s (vram=0MB)\n",
+                         ast.erle_db, ast.detected_delay_ms, ast.delay_confidence, ast.shadow_copies, ast.shadow_resets,
+                         ast.audio_s, out_path.c_str(), ast.total_ms,
+                         dp_ms > 0.0 ? (" + DPDFNet " + std::to_string(static_cast<int>(std::lround(dp_ms))) + " ms").c_str() : "");
+        }
+        return EXIT_SUCCESS;
     }
 
     // 0a. Native Speech Denoiser mode (--denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav>)

@@ -177,6 +177,22 @@ struct MoonshineSttModel::Impl {
     int                        self_cap = 0;
     std::vector<uint8_t>       dec_ctx_buf;
 
+    // Persistent cached static-shape decoder graph (zero ggml_init / zero gallocr per token!)
+    ggml_gallocr_t             dec_allocr      = nullptr;
+    ggml_context *             dec_cache_ctx   = nullptr;
+    ggml_cgraph *              dec_cache_gf    = nullptr;
+    std::vector<uint8_t>       dec_cache_buf;
+    ggml_tensor *              dec_t_tok       = nullptr;
+    ggml_tensor *              dec_t_pos       = nullptr;
+    ggml_tensor *              dec_t_mask      = nullptr;
+    ggml_tensor *              dec_best_t      = nullptr;
+    ggml_tensor *              dec_best_p      = nullptr;
+    int                        dec_cache_T2    = 0;
+    int                        dec_cache_win   = 0;
+    bool                       dec_cache_prob  = false;
+    bool                       use_fused_stream = true;
+    bool                       use_cached_dec   = true;
+
     // Incremental streaming encoder state (exact conv history + per-layer sliding KV + lookahead)
     struct StreamLayerState {
         std::vector<float>       lookahead; // [look_n * enc_d_model]
@@ -199,7 +215,21 @@ struct MoonshineSttModel::Impl {
 
     ~Impl() { reset(); }
 
+    void free_dec_graph_cache() {
+        if (dec_cache_ctx) { ggml_free(dec_cache_ctx); dec_cache_ctx = nullptr; }
+        dec_cache_gf   = nullptr;
+        dec_t_tok      = nullptr;
+        dec_t_pos      = nullptr;
+        dec_t_mask     = nullptr;
+        dec_best_t     = nullptr;
+        dec_best_p     = nullptr;
+        dec_cache_T2   = 0;
+        dec_cache_win  = 0;
+        dec_cache_prob = false;
+    }
+
     void free_caches() {
+        free_dec_graph_cache();
         if (buf_cross) { ggml_backend_buffer_free(buf_cross); buf_cross = nullptr; }
         if (ctx_cross) { ggml_free(ctx_cross); ctx_cross = nullptr; }
         k_cross.clear(); v_cross.clear(); cross_T2 = 0;
@@ -211,6 +241,7 @@ struct MoonshineSttModel::Impl {
 
     void alloc_cross_cache(int T2) {
         if (cross_T2 == T2 && buf_cross) return;
+        free_dec_graph_cache();
         if (buf_cross) { ggml_backend_buffer_free(buf_cross); buf_cross = nullptr; }
         if (ctx_cross) { ggml_free(ctx_cross); ctx_cross = nullptr; }
         const size_t sz = ggml_tensor_overhead() * (cfg.dec_n_layers * 2 + 4);
@@ -228,6 +259,7 @@ struct MoonshineSttModel::Impl {
 
     void alloc_self_cache(int max_dec) {
         if (self_cap >= max_dec && buf_self) return;
+        free_dec_graph_cache();
         if (buf_self) { ggml_backend_buffer_free(buf_self); buf_self = nullptr; }
         if (ctx_self) { ggml_free(ctx_self); ctx_self = nullptr; }
         const int cap = std::max(512, static_cast<int>(GGML_PAD(max_dec, 128)));
@@ -246,6 +278,7 @@ struct MoonshineSttModel::Impl {
 
     void reset() {
         free_caches();
+        if (dec_allocr) { ggml_gallocr_free(dec_allocr); dec_allocr = nullptr; }
         if (allocr) { ggml_gallocr_free(allocr); allocr = nullptr; }
         if (buf_weights) { ggml_backend_buffer_free(buf_weights); buf_weights = nullptr; }
         if (ctx_weights) { ggml_free(ctx_weights); ctx_weights = nullptr; }
@@ -592,7 +625,335 @@ struct MoonshineSttModel::Impl {
         }
     }
 
+    // Fused single-graph streaming chunk processor: runs embedder + ALL 14 encoder layers + adapter
+    // (+ decoder cross-KV projection when is_final=true!) inside ONE single Vulkan graph submission
+    // (17 GPU submits -> 1 submit, zero intermediate layer CPU<->GPU round-trips, 100% bit-exact!).
+    int process_stream_chunk_fused(std::span<const float> audio_chunk, bool is_final) {
+        const int flen = static_cast<int>(cfg.frame_len);
+        const int D    = static_cast<int>(cfg.enc_d_model);
+        const int H    = static_cast<int>(cfg.enc_n_heads);
+        const int Hd   = static_cast<int>(cfg.enc_head_dim);
+        const int T0   = static_cast<int>(audio_chunk.size()) / flen;
+        const bool has_embed = (T0 >= 4);
+        const int T1   = has_embed ? ((T0 - 1) / 2 + 1) : 0;
+        const int T2_0 = has_embed ? ((T1 - 1) / 2 + 1) : 0;
+
+        // 1. Precompute exact integer shapes for all 14 encoder layers on CPU (<1 us)
+        struct LayerPlan {
+            int look_in   = 0;
+            int cur_in    = 0;
+            int total_in  = 0;
+            int emit_n    = 0;
+            int keep_look = 0;
+            int prev_n    = 0;
+            int k_total   = 0;
+            int new_prev  = 0;
+            int kv_start  = 0;
+            int left_w    = 16;
+            int right_w   = 0;
+        };
+        std::vector<LayerPlan> plan(cfg.enc_n_layers);
+        int cur_n = T2_0;
+        bool any_work = has_embed;
+        for (uint32_t l = 0; l < cfg.enc_n_layers; ++l) {
+            auto & p = plan[l];
+            const auto & st_l = stream.layers[l];
+            p.left_w    = (l < cfg.sliding_windows.size()) ? cfg.sliding_windows[l].first : 16;
+            p.right_w   = (l < cfg.sliding_windows.size()) ? cfg.sliding_windows[l].second : 0;
+            const int need_look = std::max(0, p.right_w - 1);
+            const int max_prev  = std::max(0, p.left_w - 1);
+            p.look_in   = st_l.look_n;
+            p.cur_in    = cur_n;
+            p.total_in  = p.look_in + p.cur_in;
+            if (p.total_in > 0) {
+                any_work    = true;
+                p.emit_n    = is_final ? p.total_in : std::max(0, p.total_in - need_look);
+                p.keep_look = p.total_in - p.emit_n;
+                p.prev_n    = st_l.prev_n;
+                p.k_total   = p.prev_n + p.total_in;
+                p.new_prev  = std::min(max_prev, p.prev_n + p.emit_n);
+                p.kv_start  = (p.prev_n + p.emit_n) - p.new_prev;
+            }
+            cur_n = p.emit_n;
+        }
+        const int final_emit_n = cur_n;
+        const int total_T2     = stream.total_t2 + final_emit_n;
+        const bool build_cross = is_final && (total_T2 > 0);
+        if (!any_work && !build_cross) return 0;
+
+        // 2. Frame CMVN + asinh on CPU if we have audio frames
+        std::vector<float> feat;
+        if (has_embed) {
+            feat.resize(static_cast<size_t>(T0) * flen);
+            for (int t = 0; t < T0; ++t) {
+                const float * src = audio_chunk.data() + static_cast<size_t>(t) * flen;
+                double mean = 0.0;
+                for (int j = 0; j < flen; ++j) mean += src[j];
+                mean /= flen;
+                double var = 0.0;
+                for (int j = 0; j < flen; ++j) {
+                    const double c = src[j] - mean;
+                    var += c * c;
+                }
+                const double inv_rms = 1.0 / std::sqrt(var / flen + static_cast<double>(cfg.cmvn_eps));
+                float * dst = feat.data() + static_cast<size_t>(t) * flen;
+                for (int j = 0; j < flen; ++j) {
+                    const double norm = (src[j] - mean) * inv_rms;
+                    dst[j] = static_cast<float>(std::asinh(static_cast<double>(comp_k) * norm));
+                }
+            }
+        }
+
+        if (build_cross) {
+            alloc_cross_cache(total_T2);
+        }
+
+        // 3. Build ONE unified ggml_cgraph across embedder + 14 layers + adapter (+ cross KV on final!)
+        const size_t max_nodes = 4096;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+        ggml_cgraph * gf   = ggml_new_graph_custom(ctx, max_nodes, false);
+
+        ggml_tensor * t_feat = nullptr, * t_pad4_1 = nullptr, * t_pad4_2 = nullptr;
+        ggml_tensor * tail1  = nullptr, * tail2    = nullptr;
+        ggml_tensor * cur_t  = nullptr;
+
+        if (has_embed) {
+            t_feat   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, flen, T0);
+            t_pad4_1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, D);
+            t_pad4_2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, D * 2);
+            ggml_set_input(t_feat);
+            ggml_set_input(t_pad4_1);
+            ggml_set_input(t_pad4_2);
+
+            ggml_tensor * h    = ggml_silu(ctx, ggml_mul_mat(ctx, emb_linear, t_feat));
+            ggml_tensor * h_t1 = ggml_cont(ctx, ggml_transpose(ctx, h));
+            ggml_tensor * h_p1 = ggml_concat(ctx, t_pad4_1, h_t1, 0);
+            tail1 = ggml_cont(ctx, ggml_view_2d(ctx, h_p1, 4, D, h_p1->nb[1], static_cast<size_t>(T0) * sizeof(float)));
+            ggml_tensor * im1  = ggml_im2col(ctx, emb_conv1_w, ggml_reshape_3d(ctx, h_p1, T0 + 4, D, 1),
+                                             2, 0, 0, 0, 1, 0, false, GGML_TYPE_F16);
+            h = ggml_mul_mat(ctx,
+                             ggml_reshape_2d(ctx, emb_conv1_w, 5 * D, D * 2),
+                             ggml_reshape_2d(ctx, im1, 5 * D, T1));
+            h = ggml_silu(ctx, ggml_add(ctx, h, ggml_reshape_2d(ctx, emb_conv1_b, D * 2, 1)));
+
+            ggml_tensor * h_t2 = ggml_cont(ctx, ggml_transpose(ctx, h));
+            ggml_tensor * h_p2 = ggml_concat(ctx, t_pad4_2, h_t2, 0);
+            tail2 = ggml_cont(ctx, ggml_view_2d(ctx, h_p2, 4, D * 2, h_p2->nb[1], static_cast<size_t>(T1) * sizeof(float)));
+            ggml_tensor * im2  = ggml_im2col(ctx, emb_conv2_w, ggml_reshape_3d(ctx, h_p2, T1 + 4, D * 2, 1),
+                                             2, 0, 0, 0, 1, 0, false, GGML_TYPE_F16);
+            h = ggml_mul_mat(ctx,
+                             ggml_reshape_2d(ctx, emb_conv2_w, 5 * D * 2, D),
+                             ggml_reshape_2d(ctx, im2, 5 * D * 2, T2_0));
+            cur_t = ggml_add(ctx, h, ggml_reshape_2d(ctx, emb_conv2_b, D, 1));
+            if (!is_final) {
+                ggml_set_output(tail1);
+                ggml_set_output(tail2);
+                ggml_build_forward_expand(gf, tail1);
+                ggml_build_forward_expand(gf, tail2);
+            }
+        }
+
+        std::vector<ggml_tensor *> t_look_in(cfg.enc_n_layers, nullptr);
+        std::vector<ggml_tensor *> t_look_out(cfg.enc_n_layers, nullptr);
+        std::vector<ggml_tensor *> t_prev_k(cfg.enc_n_layers, nullptr);
+        std::vector<ggml_tensor *> t_prev_v(cfg.enc_n_layers, nullptr);
+        std::vector<ggml_tensor *> t_next_k(cfg.enc_n_layers, nullptr);
+        std::vector<ggml_tensor *> t_next_v(cfg.enc_n_layers, nullptr);
+        std::vector<ggml_tensor *> t_mask(cfg.enc_n_layers, nullptr);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(Hd));
+
+        for (uint32_t l = 0; l < cfg.enc_n_layers; ++l) {
+            const auto & p  = plan[l];
+            const auto & lw = enc_layers[l];
+            if (p.total_in == 0) {
+                cur_t = nullptr;
+                continue;
+            }
+            ggml_tensor * inp_l = nullptr;
+            if (p.look_in > 0) {
+                t_look_in[l] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, p.look_in);
+                ggml_set_input(t_look_in[l]);
+                inp_l = (p.cur_in > 0 && cur_t) ? ggml_concat(ctx, t_look_in[l], cur_t, 1) : t_look_in[l];
+            } else {
+                inp_l = cur_t;
+            }
+            if (p.keep_look > 0) {
+                t_look_out[l] = ggml_cont(ctx, ggml_view_2d(ctx, inp_l, D, p.keep_look, inp_l->nb[1],
+                                                            static_cast<size_t>(p.emit_n) * inp_l->nb[1]));
+                ggml_set_output(t_look_out[l]);
+                ggml_build_forward_expand(gf, t_look_out[l]);
+            }
+            if (p.emit_n == 0) {
+                cur_t = nullptr;
+                continue;
+            }
+
+            const int64_t q_pad = GGML_PAD(p.emit_n, 64);
+            t_mask[l] = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, p.k_total, q_pad, 1, 1);
+            ggml_set_input(t_mask[l]);
+            if (p.prev_n > 0) {
+                t_prev_k[l] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, p.prev_n, H);
+                t_prev_v[l] = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, p.prev_n, H);
+                ggml_set_input(t_prev_k[l]);
+                ggml_set_input(t_prev_v[l]);
+            }
+
+            ggml_tensor * xn = ggml_mul(ctx, ggml_norm(ctx, inp_l, 1e-5f), lw.norm_attn);
+            ggml_tensor * k_new = ggml_cpy(ctx,
+                ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k, xn), Hd, H, p.total_in), 0, 2, 1, 3),
+                ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, p.total_in, H));
+            ggml_tensor * v_new = ggml_cpy(ctx,
+                ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.v, xn), Hd, H, p.total_in), 0, 2, 1, 3),
+                ggml_new_tensor_3d(ctx, GGML_TYPE_F16, Hd, p.total_in, H));
+
+            ggml_tensor * k_all = (p.prev_n > 0) ? ggml_concat(ctx, t_prev_k[l], k_new, 1) : k_new;
+            ggml_tensor * v_all = (p.prev_n > 0) ? ggml_concat(ctx, t_prev_v[l], v_new, 1) : v_new;
+
+            ggml_tensor * xn_q  = (p.emit_n == p.total_in) ? xn    : ggml_view_2d(ctx, xn, D, p.emit_n, xn->nb[1], 0);
+            ggml_tensor * h_res = (p.emit_n == p.total_in) ? inp_l : ggml_view_2d(ctx, inp_l, D, p.emit_n, inp_l->nb[1], 0);
+
+            ggml_tensor * q  = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.q, xn_q), Hd, H, p.emit_n), 0, 2, 1, 3);
+            ggml_tensor * ao = ggml_flash_attn_ext(ctx, q, k_all, v_all, t_mask[l], scale, 0.0f, 0.0f);
+            ao = ggml_reshape_2d(ctx, ao, Hd * H, p.emit_n);
+            ggml_tensor * h  = ggml_add(ctx, h_res, ggml_mul_mat(ctx, lw.out, ao));
+
+            ggml_tensor * fn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_ffn);
+            ggml_tensor * ff = ggml_add(ctx, ggml_mul_mat(ctx, lw.fc1_w, fn), ggml_reshape_2d(ctx, lw.fc1_b, cfg.enc_ffn_dim, 1));
+            ff = ggml_gelu_erf(ctx, ff);
+            ff = ggml_add(ctx, ggml_mul_mat(ctx, lw.fc2_w, ff), ggml_reshape_2d(ctx, lw.fc2_b, D, 1));
+            cur_t = ggml_add(ctx, h, ff);
+
+            if (!is_final && p.new_prev > 0) {
+                t_next_k[l] = ggml_cont(ctx, ggml_view_3d(ctx, k_all, Hd, p.new_prev, H,
+                                                          k_all->nb[1], k_all->nb[2],
+                                                          static_cast<size_t>(p.kv_start) * k_all->nb[1]));
+                t_next_v[l] = ggml_cont(ctx, ggml_view_3d(ctx, v_all, Hd, p.new_prev, H,
+                                                          v_all->nb[1], v_all->nb[2],
+                                                          static_cast<size_t>(p.kv_start) * v_all->nb[1]));
+                ggml_set_output(t_next_k[l]);
+                ggml_set_output(t_next_v[l]);
+                ggml_build_forward_expand(gf, t_next_k[l]);
+                ggml_build_forward_expand(gf, t_next_v[l]);
+            }
+        }
+
+        ggml_tensor * t_pos        = nullptr;
+        ggml_tensor * t_adapt_out  = nullptr;
+        ggml_tensor * t_prev_accum = nullptr;
+
+        if (final_emit_n > 0 && cur_t) {
+            t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, final_emit_n);
+            ggml_set_input(t_pos);
+            ggml_tensor * hn = ggml_mul(ctx, ggml_norm(ctx, cur_t, 1e-5f), enc_final_norm);
+            ggml_tensor * pe = ggml_get_rows(ctx, adapter_pos_emb, t_pos);
+            t_adapt_out      = ggml_mul_mat(ctx, adapter_proj, ggml_add(ctx, hn, pe)); // [640, final_emit_n]
+            if (!is_final) {
+                ggml_set_output(t_adapt_out);
+                ggml_build_forward_expand(gf, t_adapt_out);
+            }
+        }
+
+        if (build_cross) {
+            ggml_tensor * h_all = nullptr;
+            if (stream.total_t2 > 0) {
+                t_prev_accum = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.dec_d_model, stream.total_t2);
+                ggml_set_input(t_prev_accum);
+                h_all = t_adapt_out ? ggml_concat(ctx, t_prev_accum, t_adapt_out, 1) : t_prev_accum;
+            } else {
+                h_all = t_adapt_out;
+            }
+            for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
+                const auto & dlw = dec_layers[l];
+                ggml_tensor * kc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_k, h_all), cfg.dec_head_dim, cfg.dec_n_heads, total_T2), 0, 2, 1, 3);
+                ggml_tensor * vc = ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, dlw.cross_v, h_all), cfg.dec_head_dim, cfg.dec_n_heads, total_T2), 0, 2, 1, 3);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, kc, k_cross[l]));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, vc, v_cross[l]));
+            }
+        }
+
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: fused streaming graph gallocr failed");
+        }
+
+        // 4. Upload all inputs in one pass
+        if (has_embed) {
+            ggml_backend_tensor_set(t_feat, feat.data(), 0, feat.size() * sizeof(float));
+            ggml_backend_tensor_set(t_pad4_1, stream.conv1_hist.data(), 0, stream.conv1_hist.size() * sizeof(float));
+            ggml_backend_tensor_set(t_pad4_2, stream.conv2_hist.data(), 0, stream.conv2_hist.size() * sizeof(float));
+        }
+        for (uint32_t l = 0; l < cfg.enc_n_layers; ++l) {
+            const auto & p = plan[l];
+            if (t_look_in[l]) {
+                ggml_backend_tensor_set(t_look_in[l], stream.layers[l].lookahead.data(), 0,
+                                        stream.layers[l].lookahead.size() * sizeof(float));
+            }
+            if (t_prev_k[l]) {
+                ggml_backend_tensor_set(t_prev_k[l], stream.layers[l].kv_k.data(), 0,
+                                        stream.layers[l].kv_k.size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(t_prev_v[l], stream.layers[l].kv_v.data(), 0,
+                                        stream.layers[l].kv_v.size() * sizeof(ggml_fp16_t));
+            }
+            if (t_mask[l]) {
+                auto mask = build_streaming_window_mask(p.emit_n, p.prev_n, p.k_total, p.left_w, p.right_w);
+                ggml_backend_tensor_set(t_mask[l], mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+            }
+        }
+        if (t_pos) {
+            std::vector<int32_t> pos(static_cast<size_t>(final_emit_n));
+            std::iota(pos.begin(), pos.end(), stream.total_t2);
+            ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+        }
+        if (t_prev_accum) {
+            ggml_backend_tensor_set(t_prev_accum, stream.enc_accum.data(), 0, stream.enc_accum.size() * sizeof(float));
+        }
+
+        // 5. ONE single Vulkan compute + sync!
+        const ggml_status st = ggml_backend_graph_compute(backend, gf);
+        ggml_backend_synchronize(backend);
+        if (st != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: fused streaming graph compute failed");
+        }
+
+        // 6. Read back minimal rolling state (skipped on is_final!)
+        if (!is_final) {
+            if (tail1) ggml_backend_tensor_get(tail1, stream.conv1_hist.data(), 0, stream.conv1_hist.size() * sizeof(float));
+            if (tail2) ggml_backend_tensor_get(tail2, stream.conv2_hist.data(), 0, stream.conv2_hist.size() * sizeof(float));
+            for (uint32_t l = 0; l < cfg.enc_n_layers; ++l) {
+                const auto & p = plan[l];
+                auto & st_l    = stream.layers[l];
+                st_l.lookahead.resize(static_cast<size_t>(p.keep_look) * D);
+                if (t_look_out[l]) {
+                    ggml_backend_tensor_get(t_look_out[l], st_l.lookahead.data(), 0, st_l.lookahead.size() * sizeof(float));
+                }
+                st_l.look_n = p.keep_look;
+                if (t_next_k[l]) {
+                    st_l.kv_k.resize(static_cast<size_t>(Hd) * p.new_prev * H);
+                    st_l.kv_v.resize(static_cast<size_t>(Hd) * p.new_prev * H);
+                    ggml_backend_tensor_get(t_next_k[l], st_l.kv_k.data(), 0, st_l.kv_k.size() * sizeof(ggml_fp16_t));
+                    ggml_backend_tensor_get(t_next_v[l], st_l.kv_v.data(), 0, st_l.kv_v.size() * sizeof(ggml_fp16_t));
+                    st_l.prev_n = p.new_prev;
+                }
+            }
+            if (t_adapt_out && final_emit_n > 0) {
+                const size_t base = stream.enc_accum.size();
+                stream.enc_accum.resize(base + static_cast<size_t>(final_emit_n) * cfg.dec_d_model);
+                ggml_backend_tensor_get(t_adapt_out, stream.enc_accum.data() + base, 0,
+                                        static_cast<size_t>(final_emit_n) * cfg.dec_d_model * sizeof(float));
+            }
+        }
+        stream.total_t2 = total_T2;
+        ggml_free(ctx);
+        return final_emit_n;
+    }
+
     int process_stream_chunk(std::span<const float> audio_chunk, bool is_final) {
+        if (use_fused_stream) {
+            return process_stream_chunk_fused(audio_chunk, is_final);
+        }
         int cur_n = 0;
         std::vector<float> cur;
         if (!audio_chunk.empty()) {
@@ -748,7 +1109,134 @@ struct MoonshineSttModel::Impl {
         return T2;
     }
 
-    int32_t decode_step(int32_t token_id, int pos, float * out_prob = nullptr) {
+    void ensure_dec_graph_cached(int win_len, bool want_prob) {
+        if (dec_cache_gf && dec_cache_T2 == cross_T2 && dec_cache_win == win_len && dec_cache_prob == want_prob) {
+            return;
+        }
+        free_dec_graph_cache();
+        if (!dec_allocr) {
+            dec_allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        }
+
+        const int rotary_dim = static_cast<int>(cfg.dec_head_dim * cfg.partial_rotary_factor);
+        const float scale    = 1.0f / std::sqrt(static_cast<float>(cfg.dec_head_dim));
+        const size_t max_nodes = 2048;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        if (dec_cache_buf.size() < ctx_size) dec_cache_buf.resize(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, dec_cache_buf.data(), true});
+
+        ggml_tensor * t_tok  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * t_pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        // [win_len, 64, 1, 1] F16 padded mask (Q=1 padded to 64 for Vulkan FA alignment)
+        ggml_tensor * t_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, win_len, 64, 1, 1);
+        ggml_set_input(t_tok);
+        ggml_set_input(t_pos);
+        ggml_set_input(t_mask);
+
+        ggml_tensor * h = ggml_get_rows(ctx, dec_token_embd, t_tok);
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+
+        for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
+            const auto & lw = dec_layers[l];
+
+            // 1. Causal Self-Attention with static-shape ggml_set_rows KV update + masked FlashAttention!
+            ggml_tensor * sn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_self);
+            ggml_tensor * q  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_q, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+            ggml_tensor * k  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_k, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+            ggml_tensor * v  = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.self_v, sn), cfg.dec_head_dim, cfg.dec_n_heads, 1);
+
+            q = ggml_rope_ext(ctx, q, t_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NORMAL, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(ctx, k, t_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NORMAL, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            // [hd, H, 1] -> [hd, 1, H] (identical contiguous memory layout, zero copy!)
+            ggml_tensor * k_row = ggml_reshape_3d(ctx, k, cfg.dec_head_dim, 1, cfg.dec_n_heads);
+            ggml_tensor * v_row = ggml_reshape_3d(ctx, v, cfg.dec_head_dim, 1, cfg.dec_n_heads);
+            ggml_tensor * k_win = ggml_view_3d(ctx, k_self[l], cfg.dec_head_dim, win_len, cfg.dec_n_heads, k_self[l]->nb[1], k_self[l]->nb[2], 0);
+            ggml_tensor * v_win = ggml_view_3d(ctx, v_self[l], cfg.dec_head_dim, win_len, cfg.dec_n_heads, v_self[l]->nb[1], v_self[l]->nb[2], 0);
+            ggml_tensor * k_upd = ggml_set_rows(ctx, k_win, k_row, t_pos);
+            ggml_tensor * v_upd = ggml_set_rows(ctx, v_win, v_row, t_pos);
+            ggml_build_forward_expand(gf, k_upd);
+            ggml_build_forward_expand(gf, v_upd);
+
+            ggml_tensor * sa = ggml_flash_attn_ext(ctx, ggml_reshape_3d(ctx, q, cfg.dec_head_dim, 1, cfg.dec_n_heads),
+                                                   k_upd, v_upd, t_mask, scale, 0.0f, 0.0f);
+            h = ggml_add(ctx, h, ggml_mul_mat(ctx, lw.self_out, ggml_reshape_2d(ctx, sa, cfg.dec_d_model, 1)));
+
+            // 2. Cross-Attention to cached encoder K/V
+            ggml_tensor * cn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_cross);
+            ggml_tensor * cq = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.cross_q, cn), cfg.dec_head_dim, 1, cfg.dec_n_heads);
+            ggml_tensor * ca = ggml_flash_attn_ext(ctx, cq, k_cross[l], v_cross[l], nullptr, scale, 0.0f, 0.0f);
+            h = ggml_add(ctx, h, ggml_mul_mat(ctx, lw.cross_out, ggml_reshape_2d(ctx, ca, cfg.dec_d_model, 1)));
+
+            // 3. SwiGLU FFN
+            ggml_tensor * fn = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), lw.norm_ffn);
+            ggml_tensor * u  = ggml_add(ctx, ggml_mul_mat(ctx, lw.fc1_w, fn), ggml_reshape_2d(ctx, lw.fc1_b, cfg.dec_ffn_dim * 2, 1));
+            ggml_tensor * a  = ggml_swiglu_swapped(ctx, u);
+            ggml_tensor * ff = ggml_add(ctx, ggml_mul_mat(ctx, lw.fc2_w, a), ggml_reshape_2d(ctx, lw.fc2_b, cfg.dec_d_model, 1));
+            h = ggml_add(ctx, h, ff);
+        }
+
+        h = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), dec_final_norm);
+        ggml_tensor * logits = ggml_mul_mat(ctx, dec_lm_head, h);
+        ggml_tensor * best_t = ggml_argmax(ctx, logits);
+        ggml_set_output(best_t);
+        ggml_build_forward_expand(gf, best_t);
+        ggml_tensor * best_p = nullptr;
+        if (want_prob) {
+            ggml_tensor * probs = ggml_soft_max(ctx, logits);
+            best_p = ggml_get_rows(ctx, ggml_reshape_2d(ctx, probs, 1, cfg.vocab_size), best_t);
+            ggml_set_output(best_p);
+            ggml_build_forward_expand(gf, best_p);
+        }
+
+        if (!ggml_gallocr_alloc_graph(dec_allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("MoonshineSttModel: cached decoder gallocr failed");
+        }
+        // Clear padded mask rows [1..63] once so no NaN can enter padded FA tiles
+        std::vector<ggml_fp16_t> zmask(static_cast<size_t>(win_len) * 64u, 0);
+        ggml_backend_tensor_set(t_mask, zmask.data(), 0, zmask.size() * sizeof(ggml_fp16_t));
+        dec_cache_ctx  = ctx;
+        dec_cache_gf   = gf;
+        dec_t_tok      = t_tok;
+        dec_t_pos      = t_pos;
+        dec_t_mask     = t_mask;
+        dec_best_t     = best_t;
+        dec_best_p     = best_p;
+        dec_cache_T2   = cross_T2;
+        dec_cache_win  = win_len;
+        dec_cache_prob = want_prob;
+    }
+
+    int32_t decode_step(int32_t token_id, int pos, float * out_prob = nullptr, int max_dec_hint = 64) {
+        if (use_cached_dec) {
+            const int win_len = std::min(self_cap, std::max(64, static_cast<int>(GGML_PAD(std::max(pos + 1, max_dec_hint), 64))));
+            ensure_dec_graph_cached(win_len, out_prob != nullptr);
+            // Update row 0 of causal mask [win_len] (just 128-256 bytes!)
+            std::vector<float> mrow(static_cast<size_t>(win_len));
+            const float neg_inf = -std::numeric_limits<float>::infinity();
+            for (int k = 0; k < win_len; ++k) mrow[static_cast<size_t>(k)] = (k <= pos) ? 0.0f : neg_inf;
+            std::vector<ggml_fp16_t> mrow_f16(static_cast<size_t>(win_len));
+            ggml_fp32_to_fp16_row(mrow.data(), mrow_f16.data(), win_len);
+
+            ggml_backend_tensor_set(dec_t_tok, &token_id, 0, sizeof(int32_t));
+            ggml_backend_tensor_set(dec_t_pos, &pos, 0, sizeof(int32_t));
+            ggml_backend_tensor_set(dec_t_mask, mrow_f16.data(), 0, mrow_f16.size() * sizeof(ggml_fp16_t));
+
+            const ggml_status st = ggml_backend_graph_compute(backend, dec_cache_gf);
+            ggml_backend_synchronize(backend);
+            if (st != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("MoonshineSttModel: cached decoder graph_compute failed");
+            }
+            int32_t best_id = 0;
+            ggml_backend_tensor_get(dec_best_t, &best_id, 0, sizeof(int32_t));
+            if (out_prob != nullptr && dec_best_p != nullptr) {
+                float bp = 1.0f;
+                ggml_backend_tensor_get(dec_best_p, &bp, 0, sizeof(float));
+                *out_prob = bp;
+            }
+            return best_id;
+        }
         const int kv_len     = pos + 1;
         const int rotary_dim = static_cast<int>(cfg.dec_head_dim * cfg.partial_rotary_factor);
         const float scale    = 1.0f / std::sqrt(static_cast<float>(cfg.dec_head_dim));
@@ -1067,6 +1555,13 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
     }
 
     impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    auto env_on = [](const char * name, bool def) {
+        const char * v = std::getenv(name);
+        if (!v || !*v) return def;
+        return !(v[0] == '0' && v[1] == '\0');
+    };
+    impl_->use_fused_stream = env_on("GGML_ARIFI_MOONSHINE_FUSED_STREAM", true);
+    impl_->use_cached_dec   = env_on("GGML_ARIFI_MOONSHINE_CACHED_DEC", true);
     return impl_->allocr != nullptr;
 }
 
@@ -1134,7 +1629,7 @@ MoonshineResult MoonshineSttModel::transcribe(std::span<const float> audio, uint
     double sum_prob    = 0.0;
     for (int pos = 0; pos < max_tokens; ++pos) {
         float tok_prob = 1.0f;
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob);
+        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob, max_tokens);
         if (next_tok == impl_->cfg.eos_id) break;
         res.tokens.push_back(next_tok);
         const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
@@ -1197,7 +1692,9 @@ MoonshineResult MoonshineSttModel::stream_finish(int max_tokens) {
     (void) impl_->process_stream_chunk(
         std::span<const float>(impl_->stream.pcm_pending.data(), rem_use), true);
     impl_->stream.pcm_pending.clear();
-    impl_->build_cross_kv_from_accum();
+    if (!impl_->use_fused_stream) {
+        impl_->build_cross_kv_from_accum();
+    }
     const auto te1 = std::chrono::steady_clock::now();
     res.encode_ms  = std::chrono::duration<double, std::milli>(te1 - te0).count();
     res.enc_frames = impl_->stream.total_t2;
@@ -1214,7 +1711,7 @@ MoonshineResult MoonshineSttModel::stream_finish(int max_tokens) {
     double sum_prob    = 0.0;
     for (int pos = 0; pos < max_tokens; ++pos) {
         float tok_prob = 1.0f;
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob);
+        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob, max_tokens);
         if (next_tok == impl_->cfg.eos_id) break;
         res.tokens.push_back(next_tok);
         const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);

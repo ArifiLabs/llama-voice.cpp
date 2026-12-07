@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llama_voice/dpdfnet.hpp"
 #include "llama_voice/stft_blend.hpp"
 
 #include <cstdint>
@@ -23,9 +24,10 @@ struct WakeWordModelInfo {
 
 struct WakeWordDetection {
     std::string model;
-    float       probability = 0.0f;
-    int64_t     timestamp_ms = 0;
+    float       probability   = 0.0f;
+    int64_t     timestamp_ms  = 0;
     bool        from_filtered = false;
+    bool        from_dpdfnet  = false;
 };
 
 // Pure C++20 openWakeWord engine loaded from ONE self-contained GGUF bundle (zero Python, zero TFLite, 0 VRAM).
@@ -57,6 +59,14 @@ public:
     // Convenience offline clip scan (16 kHz mono PCM16): returns peak probability across all streaming windows.
     float scan_clip_peak(const std::string & model_name, std::span<const int16_t> pcm16, bool with_room_noise_filter = false) const;
 
+    // Convenience offline clip scan with always-on neural DPDFNet dual-path (16 kHz mono PCM16).
+    float scan_clip_peak_dpdfnet(
+        const std::string &      model_name,
+        std::span<const int16_t> pcm16,
+        const DpdfNetModel *     dpdfnet_model,
+        float                    dpdfnet_blend = 0.85f,
+        bool                     keep_room_filter = false) const;
+
 private:
     friend class WakeWordSession;
     struct Impl;
@@ -65,14 +75,28 @@ private:
 
 // Per-client streaming wake-word session configuration.
 struct WakeWordConfig {
-    float threshold            = 0.5f;
-    float filtered_threshold   = 0.40f;
-    int   trigger_level        = 1;
-    float refractory_seconds   = 2.0f;
-    bool  enable_room_filter   = true;
+    float threshold                     = 0.5f;
+    float filtered_threshold            = 0.40f;
+    int   trigger_level                 = 1;
+    float refractory_seconds            = 2.0f;
+    bool  enable_room_filter            = true;
+    // Optional always-on neural DPDFNet denoised wake branch (0 VRAM, ~0.5-1.3% of 1 CPU core).
+    // When non-null (and 16 kHz), runs an isolated per-session streaming DPDFNet branch in parallel
+    // with the raw audio branch to rescue noisy/far-field wakes without touching the GPU.
+    const DpdfNetModel * dpdfnet_model                 = nullptr;
+    float                dpdfnet_threshold             = 0.40f;
+    float                dpdfnet_blend                 = 1.00f;
+    bool                 keep_room_filter_with_dpdfnet = false;
+    // Rising-edge peak-settling: when a frame crosses threshold with prob < peak_settle_strong,
+    // wait up to `peak_settle_max_frames` (80 ms each) while probability is still climbing so we
+    // trigger on the true full-word peak (e.g. 0.98 instead of mid-word 0.31!) and hand the
+    // complete unchopped wake phrase to Stage-2 WeSpeaker/STT. Strong hits (>= peak_settle_strong)
+    // still fire immediately with 0 ms extra latency!
+    float                peak_settle_strong            = 0.62f;
+    int                  peak_settle_max_frames        = 2;
 };
 
-// Per-client streaming wake-word session supporting one or more active wake words + optional RoomNoiseFilter dual-path.
+// Per-client streaming wake-word session supporting one or more active wake words + optional RoomNoiseFilter / DPDFNet dual-path.
 class WakeWordSession {
 public:
     using Config = WakeWordConfig;
@@ -84,11 +108,20 @@ public:
     // Feed 16 kHz mono PCM16 audio; returns any wake-word detections triggered in this chunk.
     std::vector<WakeWordDetection> process(std::span<const int16_t> pcm16, float dynamic_threshold_floor = 0.0f);
 
+    // Clear refractory lockout for a model (used when Stage-2 rejects an early weak spike so a real wake immediately after is not blocked).
+    void clear_refractory(const std::string & model_name);
+
     // Highest score seen on a given model since last reset.
     float peak_score(const std::string & model_name) const;
 
-    // Copy the most recent up to max_samples 16 kHz mono PCM16 samples from the rolling buffer.
+    // Copy the most recent up to max_samples 16 kHz mono PCM16 samples from the rolling raw buffer.
     std::vector<int16_t> recent_audio_16k(size_t max_samples = 40000) const;
+
+    // Copy the most recent up to max_samples 16 kHz mono float32 samples from the always-on DPDFNet branch
+    // (returns empty if DPDFNet branch is not active, allowing 0 ms zero-recompute Stage-2 verification!).
+    std::vector<float> recent_dpdfnet_audio_16k(size_t max_samples = 40000) const;
+
+    bool has_dpdfnet_branch() const noexcept { return dpdf_state_ != nullptr; }
 
 private:
     struct FeaturePipe {
@@ -120,15 +153,30 @@ private:
         size_t             new_flt = 0;
         int                trig_flt = 1;
 
+        std::vector<float> embs_dpdf;   // [MAX_EMB * 96]
+        size_t             new_dpdf = 0;
+        int                trig_dpdf = 1;
+
         int64_t            last_trig_ms = -1000000;
         float              peak         = 0.0f;
+
+        // Rising-edge peak settling state (tracks best peak across <= peak_settle_max_frames)
+        bool               pending_hit          = false;
+        float              pending_prob         = 0.0f;
+        int64_t            pending_ts_ms        = 0;
+        bool               pending_from_flt     = false;
+        bool               pending_from_dpdf    = false;
+        int                pending_frames_waited = 0;
     };
 
     const WakeWordEngine &     engine_;
     Config                     cfg_;
     FeaturePipe                pipe_raw_;
     FeaturePipe                pipe_flt_;
+    FeaturePipe                pipe_dpdf_;
     dsp::RoomNoiseFilter       room_filter_;
+    DpdfNetModel::StatePtr     dpdf_state_;
+    size_t                     total_dpdf_samples_ = 0;
     std::vector<DetectorState> detectors_;
     int64_t                    audio_ms_ = 0;
     size_t                     total_samples_ = 0;

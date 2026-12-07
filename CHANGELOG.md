@@ -2,6 +2,25 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## [Unreleased — v0.4.3-rc1] — 2026-12-07
+
+**Release Candidate `v0.4.3-rc1` (stable release remains `v0.4.2` until promotion): Always-On Neural `DPDFNet` Wake + Peak-Settling & One-Breath Pre-Roll, Native C++20 Software `AEC` (`0` VRAM), Portable `AVX2`/`NEON`/`RT-AVX512` `DPDFNet` SIMD, Zero-Python `--quantize` + Fused/Cached `Moonshine Q5_0`, and `Kokoro-82M` `COL2IM_1D` + Fast BiLSTM (`L-029`)**
+
+- **Smart-Home Always-On Denoised Wake, Peak-Settling, Pre-Roll & Speaker Context (`include/llama_voice/wakeword.hpp`, `src/models/wakeword.cpp`, `src/server/main.cpp`):**
+  - Added isolated per-session causal 16 kHz `DPDFNet` dual-path wake (`--wake-denoise`, `--wake-denoise-model`, `--wake-denoise-threshold`, `--wake-denoise-blend`, `0` VRAM, zero-recompute `recent_dpdfnet_audio_16k()`), rising-edge peak-settling (`peak_settle_strong = 0.62`, `peak_settle_max_frames = 2`, `0 ms` delay on strong hits), and `clear_refractory()` on Stage-2 rejection. Real-kitchen wake recall jumped **`12/30 → 22/30` (`+83.3%`)** at `0 dB` kitchen fan, **`16/30 → 23/30` (`+43.8%`)** at `+3 dB`, and **`21/30` (`70.0%`)** at `-3 dB` with **`0/11` (`0.0%`)** false accepts on real 15 s TV/room negatives.
+  - Added one-breath Wake-to-STT pre-roll handoff (`--wake-preroll-ms <ms>`) with normalized cross-correlation overlap deduplication, plus atomic speaker/wake context export (`GET /v1/voice/context`, `--voice-context-file <path>`).
+- **Native C++20 Software Acoustic Echo Cancellation (`include/llama_voice/aec.hpp`, `src/dsp/aec.cpp`, `tests/test_aec.cpp`):**
+  - Partitioned-block frequency-domain NLMS (`PBFDAF`) with dual shadow/main filters, automatic GCC-PHAT delay estimator (`0`-sample lock at `0/42/185 ms`), double-talk detector, and residual echo suppression (`0` VRAM). Verified **`23.09 dB`** steady-state ERLE at **`141.1× RT`**, double-talk barge-in near-end speech correlation **`0.826 → 0.999`** (`27.46 dB` post-barge ERLE). Wired into CLI (`--aec`, `--aec-ref`, `AEC → DPDFNet` cascade), HTTP (`POST /v1/audio/aec`, `23.26 dB` ERLE), and live Wyoming TTS playback-tap ahead of Wake & STT.
+- **Portable `DPDFNet` `Pack16` SIMD (`src/models/dpdfnet.cpp`):**
+  - Added zero-hadd `CPU-AVX2-P16`, ARM64 `CPU-NEON-SDOT-P16` (`vdotq_s32` for Apple Silicon / RPi 5), and runtime `CPU-AVX512-VNNI512-P16(RT)` dispatch (`GGML_ARIFI_DPDFNET_RT_AVX512=0/1`). Portable `-march=x86-64-v3` release binaries accelerate **`2.04×–2.23×`** on AVX2-only CPUs and **`2.22×–3.46×`** on AVX-512 CPUs (`dpdfnet2` `55.0 → 18.3 ms`, `dpdfnet8_48khz_hr` `331.4 → 95.7 ms`).
+- **Native Zero-Python GGUF Quantizer + `Moonshine STT` Fused/Cached Streaming (`include/llama_voice/gguf_quantize.hpp`, `src/models/gguf_quantize.cpp`, `src/models/moonshine_stt.cpp`, `tests/test_gguf_quantize.cpp`):**
+  - Added `llama-voice-cli --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>` with automatic K-quant `256 → 32` block-size fallback and lossless `F32 → F16` voice-table compaction.
+  - Collapsed Moonshine streaming encoder from 17 Vulkan submits into 1 fused graph (`GGML_ARIFI_MOONSHINE_FUSED_STREAM`) and added static-shape cached decoder graph (`GGML_ARIFI_MOONSHINE_CACHED_DEC`). Paired with `Moonshine Q5_0` (`282.1 → 199.9 MiB`, `-29.1%`): **`49.5 ms` short EOS (`1.43×`)**, **`203.5 ms` medium EOS (`1.29×`)**, `0.00%` golden WER, and **`31.72%` vs `32.26%`** noisy smart-home AVG WER (beats `Q8_0`).
+- **`Kokoro-82M` & `Reverb-TTS` Acceleration + Quantization (`src/models/kokoro_tts.cpp`):**
+  - Replaced Kokoro `ggml_conv_transpose_1d` (`46.4 ms`) with load-time F16 `GEMM + ggml_col2im_1d` (`GGML_ARIFI_KOKORO_COL2IM`, `-6.0 MiB` VRAM, works on existing GGUFs), added tiled multi-threaded L2-resident F16 BiLSTM + parallel `tenc_lstm` (`GGML_ARIFI_KOKORO_FAST_LSTM`), and universal quantized host tensor loading (`read_tensor_f32`). ABBA-proven **`1.24×`** faster streaming (**`296.1 ms` sub-300 ms TTFA**, **`12.4× RT`**, `r = 0.999022`, `0.00%` Whisper WER); `--quantize` compacts Kokoro `216.0 → 162.2 MiB (q8_0)` / `153.8 MiB (q5_0)` (`0.00%` WER).
+  - Native `--quantize` compacts `Reverb-TTS` `569.1 → 227.9 MiB` (`q5_0`, `-60.0%`), accelerating diffusion **`1.54×`** and total synthesis **`1.38×`** (`781.9 → 566.6 ms`, **`8.3× RT`**, `0.00%` STT WER, `0.893` WeSpeaker cosine; `q5_k` `0.917` cosine at `7.5× RT`).
+  - Added `test_aec` (#3) and `test_gguf_quantize` (#23) + `DPDFNet` dual-path test in `test_wakeword` (#12); all **`23/23`** `ctest` suites + portable `-march=x86-64-v3` + isolated 7-engine `:18178` E2E PASS with `0` warnings.
+
 ## v0.4.2 — 2026-12-07
 
 **Engine #13: Native C++20 SIMD `Ceva-IP/DPDFNet` (8/16/48 kHz HR, `0` VRAM, `4.74×–7.44×` faster than ONNX Runtime), Coupled Real-Time `DPDFNet → Silero VAD → Moonshine` Streaming (`67.8 ms` EOS, `4.84×` faster), `DPDFNet`-Assisted Stage-2 Wake Fallback & 4 Apache-2.0 Hugging Face Presets (`L-028`)**

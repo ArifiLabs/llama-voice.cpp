@@ -740,6 +740,28 @@ float WakeWordEngine::scan_clip_peak(
     return sess.peak_score(model_name);
 }
 
+float WakeWordEngine::scan_clip_peak_dpdfnet(
+    const std::string &      model_name,
+    std::span<const int16_t> pcm16,
+    const DpdfNetModel *     dpdfnet_model,
+    float                    dpdfnet_blend,
+    bool                     keep_room_filter) const {
+    WakeWordSession::Config cfg;
+    cfg.threshold                     = 2.0f;
+    cfg.filtered_threshold            = 2.0f;
+    cfg.dpdfnet_threshold             = 2.0f;
+    cfg.enable_room_filter            = keep_room_filter;
+    cfg.dpdfnet_model                 = dpdfnet_model;
+    cfg.dpdfnet_blend                 = dpdfnet_blend;
+    cfg.keep_room_filter_with_dpdfnet = keep_room_filter;
+    WakeWordSession sess(*this, {model_name}, cfg);
+    for (size_t off = 0; off < pcm16.size(); off += 1280) {
+        const size_t n = std::min<size_t>(1280, pcm16.size() - off);
+        (void) sess.process(pcm16.subspan(off, n));
+    }
+    return sess.peak_score(model_name);
+}
+
 // ============================================================================
 // WakeWordSession
 // ============================================================================
@@ -799,14 +821,21 @@ void WakeWordSession::FeaturePipe::push(
 WakeWordSession::WakeWordSession(const WakeWordEngine & engine, std::vector<std::string> model_names, Config cfg)
     : engine_(engine), cfg_(cfg) {
     constexpr size_t kMaxEmb = 10 * 8;
+    if (cfg_.dpdfnet_model != nullptr &&
+        cfg_.dpdfnet_model->is_loaded() &&
+        cfg_.dpdfnet_model->config().sample_rate == 16000) {
+        dpdf_state_ = cfg_.dpdfnet_model->make_state();
+    }
     for (const auto & nm : model_names) {
         if (!engine_.has_model(nm)) continue;
         DetectorState ds;
-        ds.name     = nm;
+        ds.name      = nm;
         ds.embs_raw.assign(kMaxEmb * 96, 0.0f);
         ds.embs_flt.assign(kMaxEmb * 96, 0.0f);
-        ds.trig_raw = cfg_.trigger_level;
-        ds.trig_flt = cfg_.trigger_level;
+        ds.embs_dpdf.assign(kMaxEmb * 96, 0.0f);
+        ds.trig_raw  = cfg_.trigger_level;
+        ds.trig_flt  = cfg_.trigger_level;
+        ds.trig_dpdf = cfg_.trigger_level;
         detectors_.push_back(std::move(ds));
     }
     reset();
@@ -816,22 +845,47 @@ void WakeWordSession::reset() {
     constexpr size_t kMaxEmb = 10 * 8;
     pipe_raw_.reset(engine_);
     pipe_flt_.reset(engine_);
+    pipe_dpdf_.reset(engine_);
     room_filter_.reset();
-    audio_ms_      = 0;
-    total_samples_ = 0;
+    if (dpdf_state_ && cfg_.dpdfnet_model) {
+        cfg_.dpdfnet_model->stream_reset(*dpdf_state_, 16000);
+    }
+    audio_ms_           = 0;
+    total_samples_      = 0;
+    total_dpdf_samples_ = 0;
     const float * zemb = engine_.impl_->zero_emb.data();
     for (auto & d : detectors_) {
         for (size_t i = 0; i < kMaxEmb; ++i) {
             std::memcpy(d.embs_raw.data() + i * 96, zemb, 96 * sizeof(float));
             std::memcpy(d.embs_flt.data() + i * 96, zemb, 96 * sizeof(float));
+            std::memcpy(d.embs_dpdf.data() + i * 96, zemb, 96 * sizeof(float));
         }
         // 15 pre-warmed silence embeddings so the very first real embedding evaluates window [15 zeros + 1 real]!
         d.new_raw      = 15;
         d.new_flt      = 15;
+        d.new_dpdf     = 15;
         d.trig_raw     = cfg_.trigger_level;
         d.trig_flt     = cfg_.trigger_level;
-        d.last_trig_ms = -1000000;
-        d.peak         = 0.0f;
+        d.trig_dpdf    = cfg_.trigger_level;
+        d.last_trig_ms          = -1000000;
+        d.peak                  = 0.0f;
+        d.pending_hit           = false;
+        d.pending_prob          = 0.0f;
+        d.pending_ts_ms         = 0;
+        d.pending_from_flt      = false;
+        d.pending_from_dpdf     = false;
+        d.pending_frames_waited = 0;
+    }
+}
+
+void WakeWordSession::clear_refractory(const std::string & model_name) {
+    for (auto & d : detectors_) {
+        if (d.name == model_name) {
+            d.last_trig_ms          = -1000000;
+            d.pending_hit           = false;
+            d.pending_prob          = 0.0f;
+            d.pending_frames_waited = 0;
+        }
     }
 }
 
@@ -845,13 +899,30 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     constexpr size_t kWin    = 16;
     const int64_t refrac_ms  = static_cast<int64_t>(cfg_.refractory_seconds * 1000.0f);
 
-    auto eval_embs = [&](const std::vector<std::vector<float>> & embs, bool filtered) {
-        const float eff_thresh = std::max(filtered ? cfg_.filtered_threshold : cfg_.threshold, dynamic_threshold_floor);
+    enum class Branch { Raw, RoomFlt, DpdfNet };
+
+    struct ChunkBest {
+        bool    triggered = false;
+        float   prob      = 0.0f;
+        int64_t ts_ms     = 0;
+        bool    from_flt  = false;
+        bool    from_dpdf = false;
+        int     embs_seen = 0;
+    };
+    std::vector<ChunkBest> best(detectors_.size());
+
+    auto eval_embs = [&](const std::vector<std::vector<float>> & embs, Branch branch) {
+        const float base_thresh = (branch == Branch::Raw)
+            ? cfg_.threshold
+            : ((branch == Branch::DpdfNet) ? cfg_.dpdfnet_threshold : cfg_.filtered_threshold);
+        const float eff_thresh = std::max(base_thresh, dynamic_threshold_floor);
+        const int64_t lag_ms   = (branch == Branch::Raw) ? 0 : ((branch == Branch::DpdfNet) ? 50 : 20);
         for (const auto & e : embs) {
-            for (auto & d : detectors_) {
-                auto & buf     = filtered ? d.embs_flt : d.embs_raw;
-                auto & n_new   = filtered ? d.new_flt  : d.new_raw;
-                auto & t_left  = filtered ? d.trig_flt : d.trig_raw;
+            for (size_t di = 0; di < detectors_.size(); ++di) {
+                auto & d      = detectors_[di];
+                auto & buf    = (branch == Branch::Raw) ? d.embs_raw  : ((branch == Branch::DpdfNet) ? d.embs_dpdf : d.embs_flt);
+                auto & n_new  = (branch == Branch::Raw) ? d.new_raw   : ((branch == Branch::DpdfNet) ? d.new_dpdf  : d.new_flt);
+                auto & t_left = (branch == Branch::Raw) ? d.trig_raw  : ((branch == Branch::DpdfNet) ? d.trig_dpdf : d.trig_flt);
 
                 std::memmove(buf.data(), buf.data() + 96, (kMaxEmb - 1) * 96 * sizeof(float));
                 std::memcpy(buf.data() + (kMaxEmb - 1) * 96, e.data(), 96 * sizeof(float));
@@ -862,14 +933,20 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                     const float prob   = engine_.classify(d.name, buf.data() + start * 96);
                     n_new = (n_new > 0) ? (n_new - 1) : 0;
                     if (prob > d.peak) d.peak = prob;
+                    if (branch == Branch::Raw) best[di].embs_seen += 1;
 
                     const bool in_refrac = (audio_ms_ - d.last_trig_ms) < refrac_ms;
                     if (!in_refrac && prob > eff_thresh) {
                         --t_left;
                         if (t_left <= 0) {
-                            d.last_trig_ms = audio_ms_;
-                            t_left         = cfg_.trigger_level;
-                            hits.push_back({d.name, prob, std::max<int64_t>(0, audio_ms_ - (filtered ? 20 : 0)), filtered});
+                            t_left = cfg_.trigger_level;
+                            if (!best[di].triggered || prob > best[di].prob) {
+                                best[di].triggered = true;
+                                best[di].prob      = prob;
+                                best[di].ts_ms     = std::max<int64_t>(0, audio_ms_ - lag_ms);
+                                best[di].from_flt  = (branch != Branch::Raw);
+                                best[di].from_dpdf = (branch == Branch::DpdfNet);
+                            }
                         }
                     }
                 }
@@ -879,14 +956,87 @@ std::vector<WakeWordDetection> WakeWordSession::process(
 
     std::vector<std::vector<float>> embs_raw;
     pipe_raw_.push(engine_, pcm16, embs_raw);
-    eval_embs(embs_raw, false);
+    eval_embs(embs_raw, Branch::Raw);
 
-    if (cfg_.enable_room_filter) {
+    if (dpdf_state_ && cfg_.dpdfnet_model) {
+        auto clean_f32 = cfg_.dpdfnet_model->stream_push_and_pop_f32(pcm16, *dpdf_state_, cfg_.dpdfnet_blend);
+        if (!clean_f32.empty()) {
+            std::vector<int16_t> clean_pcm16(clean_f32.size());
+            for (size_t i = 0; i < clean_f32.size(); ++i) {
+                const float v = std::clamp(clean_f32[i] * 32767.0f, -32768.0f, 32767.0f);
+                clean_pcm16[i] = static_cast<int16_t>(std::lround(v));
+            }
+            total_dpdf_samples_ += clean_pcm16.size();
+            std::vector<std::vector<float>> embs_dpdf;
+            pipe_dpdf_.push(engine_, clean_pcm16, embs_dpdf);
+            eval_embs(embs_dpdf, Branch::DpdfNet);
+        }
+    }
+
+    if (cfg_.enable_room_filter && (!dpdf_state_ || cfg_.keep_room_filter_with_dpdfnet)) {
         auto flt_pcm = room_filter_.process(pcm16);
         if (!flt_pcm.empty()) {
             std::vector<std::vector<float>> embs_flt;
             pipe_flt_.push(engine_, flt_pcm, embs_flt);
-            eval_embs(embs_flt, true);
+            eval_embs(embs_flt, Branch::RoomFlt);
+        }
+    }
+
+    // Resolve rising-edge peak settling across all detectors
+    const float strong_thresh = std::max(cfg_.peak_settle_strong, dynamic_threshold_floor);
+    for (size_t di = 0; di < detectors_.size(); ++di) {
+        auto & d = detectors_[di];
+        const auto & b = best[di];
+        const bool in_refrac = (audio_ms_ - d.last_trig_ms) < refrac_ms;
+        if (in_refrac) {
+            d.pending_hit = false;
+            continue;
+        }
+        auto emit_det = [&](float prob, int64_t ts_ms, bool from_flt, bool from_dpdf) {
+            d.last_trig_ms          = audio_ms_;
+            d.pending_hit           = false;
+            d.pending_prob          = 0.0f;
+            d.pending_frames_waited = 0;
+            WakeWordDetection det;
+            det.model         = d.name;
+            det.probability   = prob;
+            det.timestamp_ms  = ts_ms;
+            det.from_filtered = from_flt;
+            det.from_dpdfnet  = from_dpdf;
+            hits.push_back(std::move(det));
+        };
+
+        if (b.triggered) {
+            if (cfg_.peak_settle_max_frames <= 0 || b.prob >= strong_thresh) {
+                // Strong hit (or settling disabled): fire immediately with 0 ms extra latency!
+                if (d.pending_hit && d.pending_prob > b.prob) {
+                    emit_det(d.pending_prob, d.pending_ts_ms, d.pending_from_flt, d.pending_from_dpdf);
+                } else {
+                    emit_det(b.prob, b.ts_ms, b.from_flt, b.from_dpdf);
+                }
+            } else if (!d.pending_hit) {
+                d.pending_hit           = true;
+                d.pending_prob          = b.prob;
+                d.pending_ts_ms         = b.ts_ms;
+                d.pending_from_flt      = b.from_flt;
+                d.pending_from_dpdf     = b.from_dpdf;
+                d.pending_frames_waited = 0;
+            } else {
+                const bool falling = (b.prob < d.pending_prob * 0.85f);
+                if (b.prob > d.pending_prob) {
+                    d.pending_prob      = b.prob;
+                    d.pending_ts_ms     = b.ts_ms;
+                    d.pending_from_flt  = b.from_flt;
+                    d.pending_from_dpdf = b.from_dpdf;
+                }
+                d.pending_frames_waited += std::max(1, b.embs_seen);
+                if (falling || d.pending_frames_waited >= cfg_.peak_settle_max_frames) {
+                    emit_det(d.pending_prob, d.pending_ts_ms, d.pending_from_flt, d.pending_from_dpdf);
+                }
+            }
+        } else if (d.pending_hit && b.embs_seen > 0) {
+            // Score peaked on previous frame and dropped below threshold -> emit immediately!
+            emit_det(d.pending_prob, d.pending_ts_ms, d.pending_from_flt, d.pending_from_dpdf);
         }
     }
 
@@ -910,6 +1060,19 @@ std::vector<int16_t> WakeWordSession::recent_audio_16k(size_t max_samples) const
     for (size_t i = 0; i < avail; ++i) {
         const float v = std::clamp(pipe_raw_.audio[start + i], -32768.0f, 32767.0f);
         out[i] = static_cast<int16_t>(std::lround(v));
+    }
+    return out;
+}
+
+std::vector<float> WakeWordSession::recent_dpdfnet_audio_16k(size_t max_samples) const {
+    if (!dpdf_state_ || total_dpdf_samples_ == 0) return {};
+    const size_t avail = std::min({max_samples, total_dpdf_samples_, pipe_dpdf_.audio.size()});
+    std::vector<float> out(avail);
+    if (avail == 0) return out;
+    const size_t start = pipe_dpdf_.audio.size() - avail;
+    constexpr float inv = 1.0f / 32768.0f;
+    for (size_t i = 0; i < avail; ++i) {
+        out[i] = pipe_dpdf_.audio[start + i] * inv;
     }
     return out;
 }

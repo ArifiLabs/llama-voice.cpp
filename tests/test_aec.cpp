@@ -1,0 +1,197 @@
+#include "llama_voice/aec.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <vector>
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+// Speech-like broadband far-end test signal (rich harmonics + formant modulation + noise bursts)
+std::vector<float> make_speech_like(size_t n, int sr, uint32_t seed, float f0_hz) {
+    std::vector<float> out(n, 0.0f);
+    uint32_t s = seed;
+    auto randf = [&]() -> float {
+        s = s * 1664525u + 1013904223u;
+        return static_cast<float>(static_cast<int32_t>(s) >> 8) * (1.0f / 8388608.0f);
+    };
+    double phase = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(sr);
+        const double f0 = f0_hz * (1.0 + 0.14 * std::sin(2.0 * kPi * 2.3 * t + seed));
+        phase += 2.0 * kPi * f0 / static_cast<double>(sr);
+        // Syllabic amplitude envelope
+        const double env = 0.55 + 0.45 * std::sin(2.0 * kPi * 3.7 * t + 0.5 * seed);
+        double v = 0.0;
+        for (int h = 1; h <= 9; ++h) {
+            v += std::sin(phase * h) / (0.6 + 0.4 * h);
+        }
+        v = 0.25 * v + 0.35 * randf(); // voiced + unvoiced broadband energy
+        out[i] = static_cast<float>(0.32 * env * v);
+    }
+    return out;
+}
+
+// Convolve with realistic multi-reflection room impulse response + bulk acoustic delay
+std::vector<float> apply_room_echo(const std::vector<float> & ref, int bulk_delay) {
+    std::vector<float> echo(ref.size(), 0.0f);
+    struct Tap { int d; float g; };
+    const Tap taps[] = {
+        {0,    0.62f},
+        {23,  -0.28f},
+        {71,   0.19f},
+        {149, -0.13f},
+        {311,  0.08f},
+        {547, -0.05f},
+        {821,  0.03f},
+    };
+    for (const auto & tap : taps) {
+        const int off = bulk_delay + tap.d;
+        for (size_t i = static_cast<size_t>(off); i < ref.size(); ++i) {
+            echo[i] += tap.g * ref[i - static_cast<size_t>(off)];
+        }
+    }
+    return echo;
+}
+
+double energy(const std::vector<float> & x, size_t start, size_t end) {
+    double s = 0.0;
+    for (size_t i = start; i < end && i < x.size(); ++i) {
+        s += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+    }
+    return s;
+}
+
+double correlation(const std::vector<float> & a, const std::vector<float> & b, size_t start, size_t end) {
+    double dot = 0.0, ea = 0.0, eb = 0.0;
+    for (size_t i = start; i < end && i < a.size() && i < b.size(); ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        ea  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        eb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return dot / std::sqrt(ea * eb + 1e-18);
+}
+
+} // namespace
+
+int main() {
+    using namespace llama_voice::dsp;
+    constexpr int kSr = 16000;
+
+    // 1. Test GCC-PHAT delay estimation across 0 ms, 42 ms, and 185 ms (Bluetooth Pebble X delay!)
+    {
+        auto ref = make_speech_like(kSr * 3, kSr, 42, 130.0f);
+        for (int true_delay : {0, 672, 2960}) {
+            auto mic = apply_room_echo(ref, true_delay);
+            float conf = 0.0f;
+            const int est = AcousticEchoCanceller::estimate_delay_samples(mic, ref, 4000, &conf);
+            std::printf("[AEC Delay] true=%d est=%d diff=%d conf=%.3f\n",
+                        true_delay, est, std::abs(est - true_delay), conf);
+            if (std::abs(est - true_delay) > 4 || conf < 0.5f) {
+                std::fprintf(stderr, "FAIL: GCC-PHAT delay error too large (true=%d est=%d conf=%.3f)\n",
+                             true_delay, est, conf);
+                return EXIT_FAILURE;
+            }
+        }
+    }
+
+    // 2. Test pure far-end echo cancellation with 110 ms bulk delay + multi-reflection RIR
+    {
+        auto ref = make_speech_like(kSr * 4, kSr, 101, 125.0f);
+        auto mic = apply_room_echo(ref, 1760); // 110 ms acoustic/BT delay + 51 ms room tail!
+
+        AecConfig cfg;
+        cfg.sample_rate  = kSr;
+        cfg.tail_ms      = 160;
+        cfg.auto_delay   = true;
+        cfg.max_delay_ms = 320;
+        AcousticEchoCanceller aec(cfg);
+        AecStats st{};
+        auto out = aec.cancel_offline(mic, ref, kSr, &st);
+        if (out.size() != mic.size()) {
+            std::fprintf(stderr, "FAIL: AEC output length mismatch (%zu vs %zu)\n", out.size(), mic.size());
+            return EXIT_FAILURE;
+        }
+        // Measure steady-state ERLE over seconds [1.5 .. 4.0]
+        const double e_in  = energy(mic, kSr * 3 / 2, kSr * 4);
+        const double e_out = energy(out, kSr * 3 / 2, kSr * 4);
+        const double ss_erle = 10.0 * std::log10(e_in / std::max(e_out, 1e-12));
+        const double rtf_speed = (st.audio_s * 1000.0) / std::max(st.total_ms, 0.01);
+        std::printf("[AEC Echo-Only 4.0s] steady_ERLE=%.2f dB total_ERLE=%.2f dB delay=%.1f ms copies=%d resets=%d time=%.2f ms (%.1fx RT)\n",
+                    ss_erle, st.erle_db, st.detected_delay_ms, st.shadow_copies, st.shadow_resets, st.total_ms, rtf_speed);
+        if (ss_erle < 18.0) {
+            std::fprintf(stderr, "FAIL: steady-state ERLE too low: %.2f dB (expected >= 18 dB)\n", ss_erle);
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 3. Test Double-Talk / Barge-In preservation (0 dB SER near-end speech during active TTS echo!)
+    {
+        auto ref  = make_speech_like(kSr * 5, kSr, 202, 115.0f);
+        auto echo = apply_room_echo(ref, 960); // 60 ms delay
+        auto near = make_speech_like(kSr * 5, kSr, 999, 210.0f);
+        // Near-end user barges in during [2.0s .. 3.5s], silent elsewhere
+        for (size_t i = 0; i < near.size(); ++i) {
+            if (i < static_cast<size_t>(kSr * 2) || i >= static_cast<size_t>(kSr * 7 / 2)) {
+                near[i] = 0.0f;
+            }
+        }
+        std::vector<float> mic(ref.size());
+        for (size_t i = 0; i < mic.size(); ++i) mic[i] = echo[i] + near[i];
+
+        AecConfig cfg;
+        cfg.sample_rate = kSr;
+        cfg.tail_ms     = 160;
+        cfg.auto_delay  = true;
+        AcousticEchoCanceller aec(cfg);
+        AecStats st{};
+        auto out = aec.cancel_offline(mic, ref, kSr, &st);
+
+        const double corr_before = correlation(mic, near, kSr * 2, kSr * 7 / 2);
+        const double corr_after  = correlation(out, near, kSr * 2, kSr * 7 / 2);
+        const double post_erle   = 10.0 * std::log10(
+            energy(mic, kSr * 4, kSr * 5) / std::max(energy(out, kSr * 4, kSr * 5), 1e-12));
+        std::printf("[AEC Double-Talk Barge-In] near_corr: %.3f -> %.3f | post_barge_ERLE=%.2f dB (copies=%d resets=%d)\n",
+                    corr_before, corr_after, post_erle, st.shadow_copies, st.shadow_resets);
+        if (corr_after < 0.85 || corr_after <= corr_before + 0.15) {
+            std::fprintf(stderr, "FAIL: double-talk barge-in recovery too weak (%.3f -> %.3f)\n",
+                         corr_before, corr_after);
+            return EXIT_FAILURE;
+        }
+        if (post_erle < 12.0) {
+            std::fprintf(stderr, "FAIL: AEC diverged after double-talk (post_erle=%.2f dB)\n", post_erle);
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 4. Test PlaybackRefRing (24 kHz -> 16 kHz resampling, FIFO pop, idle auto-clear)
+    {
+        PlaybackRefRing ring(16000 * 4);
+        std::vector<float> tts24(24000, 0.5f); // 1.0 s @ 24 kHz -> 16000 samples @ 16 kHz
+        ring.push_audio(tts24, 24000, 1000);
+        if (!ring.is_playing(1100)) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing expected is_playing=true\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> ref16;
+        ring.pop_reference(16000, 1100, ref16);
+        if (ref16.size() != 16000 || std::fabs(ref16[8000] - 0.5f) > 1e-3f) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing resampled value mismatch: %.4f\n", ref16.empty() ? 0.0f : ref16[8000]);
+            return EXIT_FAILURE;
+        }
+        // Stale check after >3s
+        ring.push_audio(tts24, 24000, 1000);
+        ring.pop_reference(1280, 6000, ref16);
+        if (std::fabs(ref16[0]) > 1e-6f) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing did not clear stale audio\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_aec\n");
+    return EXIT_SUCCESS;
+}
