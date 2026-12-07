@@ -115,7 +115,44 @@ int main(int argc, char ** argv) {
         }
     }
 
-    std::printf("PASS: test_sidechat + ChatterGate v0.4.1 adversarial checks (peak_rss=%.1f MB)\n",
+    // 5. Multi-turn zero-wake conversational follow-up vs side-table chatter (v0.4.3-rc9)
+    {
+        const std::vector<llama_voice::SidechatTurn> hist = {
+            {"Speaker 1", "Hey Atlas, set the thermostat to 72 degrees.", false},
+            {"",          "Done, I set the thermostat to 72 degrees. Would you like me to adjust anything else?", true},
+        };
+        const auto r_yes = sc.evaluate("Actually make it 71 instead.", "Speaker 1", hist, 0);
+        const auto r_also = sc.evaluate("Yes, turn off the hallway light too.", "Speaker 1", hist, 0);
+        const auto r_side = sc.evaluate("Hey Sarah, can you pass the salt please?", "Speaker 1", hist, 0);
+        const auto r_tv   = sc.evaluate("And then the quarterback threw a forty yard touchdown pass.", "Speaker 2", hist, 0);
+        std::printf("  [Multi-turn Follow-Up] make it 71 -> %s resp=%.4f (%.1f ms)\n", r_yes.decision.c_str(), r_yes.respond, r_yes.total_ms);
+        std::printf("  [Multi-turn Follow-Up] hallway too -> %s resp=%.4f (%.1f ms)\n", r_also.decision.c_str(), r_also.respond, r_also.total_ms);
+        std::printf("  [Multi-turn Sidechat]  pass salt  -> %s resp=%.4f (%.1f ms)\n", r_side.decision.c_str(), r_side.respond, r_side.total_ms);
+        std::printf("  [Multi-turn TV]        touchdown  -> %s resp=%.4f (%.1f ms)\n", r_tv.decision.c_str(), r_tv.respond, r_tv.total_ms);
+        if (r_yes.respond < 0.50f || r_also.respond < 0.50f) {
+            std::fprintf(stderr, "FAIL: multi-turn follow-up should respond (yes=%.3f also=%.3f)\n", r_yes.respond, r_also.respond);
+            return EXIT_FAILURE;
+        }
+        if (r_side.respond >= 0.45f || r_tv.respond >= 0.45f) {
+            std::fprintf(stderr, "FAIL: multi-turn side/TV chatter should drop (side=%.3f tv=%.3f)\n", r_side.respond, r_tv.respond);
+            return EXIT_FAILURE;
+        }
+        // Verify ChatterGate in_followup_window keeps real follow-up & drops side chatter
+        llama_voice::ChatterGateContext fctx;
+        fctx.in_followup_window = true;
+        fctx.speaker            = "Speaker 1";
+        fctx.over_agent         = 0;
+        fctx.history            = hist;
+        auto [kept1, note1] = cg.check("Actually make it 71 instead.", nullptr, fctx);
+        auto [kept2, note2] = cg.check("Hey Sarah, can you pass the salt please?", nullptr, fctx);
+        if (kept1.empty() || !kept2.empty()) {
+            std::fprintf(stderr, "FAIL: followup ChatterGate mismatch (kept1=%zu '%s', kept2=%zu '%s')\n",
+                         kept1.size(), note1.c_str(), kept2.size(), note2.c_str());
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_sidechat + ChatterGate multi-turn checks (peak_rss=%.1f MB)\n",
                 llama_voice::platform::peak_rss_mb());
     return EXIT_SUCCESS;
 }

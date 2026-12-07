@@ -12,6 +12,12 @@ struct SidechatAgent {
     std::string              role    = "local smart home voice assistant";
 };
 
+struct SidechatTurn {
+    std::string speaker;          // Speaker label/name (empty = unknown / agent)
+    std::string text;             // Spoken text of the turn
+    bool        is_agent = false; // True when spoken by the assistant itself
+};
+
 struct SidechatResult {
     std::string decision = "respond"; // "respond", "wait", or "ignore"
     float       respond  = 1.0f;
@@ -40,8 +46,17 @@ public:
     // Pre-encode & cache the static agent card context (0-turn conversation start).
     void set_agent(const SidechatAgent & agent);
 
-    // Evaluate a single spoken transcript line against the cached agent context.
+    // Evaluate a single spoken transcript line against the cached agent context (0-turn).
     SidechatResult evaluate(const std::string & text, const std::string & speaker = "Speaker 1") const;
+
+    // Multi-turn conversational evaluation matching sidechat-tt-0.1 exact two-tower format.
+    // Automatically caches Context Tower K/V/pool keyed on rendered history so repeated calls
+    // against the same conversation state run in ~10-12 ms on CPU with 0 VRAM.
+    SidechatResult evaluate(
+        const std::string &               text,
+        const std::string &               speaker,
+        const std::vector<SidechatTurn> & history,
+        int                               over_agent = -1) const;
 
     // Check if an utterance should be dropped under conservative thresholds.
     // Returns {kept_text_or_empty, human_readable_log_note}.
@@ -49,6 +64,14 @@ public:
         const std::string & text,
         float               drop_below = 0.15f,
         float               open_below = 0.15f) const;
+
+    std::pair<std::string, std::string> gate_transcript(
+        const std::string &               text,
+        float                             drop_below,
+        float                             open_below,
+        const std::vector<SidechatTurn> & history,
+        const std::string &               speaker    = "Speaker 1",
+        int                               over_agent = -1) const;
 
 private:
     struct Impl;

@@ -172,6 +172,19 @@ struct AcousticEchoCanceller::Impl {
     int    blocks_processed = 0;
     double detected_delay_ms = 0.0;
     float  delay_confidence  = 0.0f;
+    int    delay_updates     = 0;
+    bool   delay_locked      = false;
+
+    // Streaming online GCC-PHAT bulk-delay estimator ring (only active when delay_ms == 0 && auto_delay)
+    static constexpr size_t kEstBuf = 32768; // 2.048 s @ 16 kHz (~256 KB total, 0 VRAM)
+    std::vector<float> est_mic_ring;
+    std::vector<float> est_ref_ring;
+    size_t             est_pos                = 0;
+    size_t             est_filled             = 0;
+    size_t             est_active_ref_samples = 0;
+    int                blocks_since_est       = 0;
+    double             recent_e_d             = 1e-8;
+    double             recent_e_err           = 1e-8;
 
     // Reusable scratch (zero heap allocations per block!)
     std::array<float, kFft>  tmp_re{};
@@ -193,8 +206,26 @@ struct AcousticEchoCanceller::Impl {
         Wsh_re.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
         Wsh_im.assign(static_cast<size_t>(n_parts) * kBins, 0.0f);
         const int init_delay = (cfg.delay_ms > 0) ? (cfg.delay_ms * cfg.sample_rate) / 1000 : 0;
+        if (cfg.delay_ms == 0 && cfg.auto_delay) {
+            est_mic_ring.assign(kEstBuf, 0.0f);
+            est_ref_ring.assign(kEstBuf, 0.0f);
+        }
         set_delay(init_delay);
         reset();
+    }
+
+    void reset_filter_weights_only() {
+        ref_window.fill(0.0f);
+        std::fill(X_re.begin(), X_re.end(), 0.0f);
+        std::fill(X_im.begin(), X_im.end(), 0.0f);
+        std::fill(Wfg_re.begin(), Wfg_re.end(), 0.0f);
+        std::fill(Wfg_im.begin(), Wfg_im.end(), 0.0f);
+        std::fill(Wsh_re.begin(), Wsh_re.end(), 0.0f);
+        std::fill(Wsh_im.begin(), Wsh_im.end(), 0.0f);
+        x_head = 0;
+        S_xx.fill(1e-4f);
+        env_d = env_efg = env_esh = env_x = 1e-8;
+        recent_e_d = recent_e_err = 1e-8;
     }
 
     void set_delay(int d) {
@@ -209,22 +240,87 @@ struct AcousticEchoCanceller::Impl {
         delay_pos = 0;
         mic_pending.clear();
         ref_pending.clear();
-        ref_window.fill(0.0f);
-        std::fill(X_re.begin(), X_re.end(), 0.0f);
-        std::fill(X_im.begin(), X_im.end(), 0.0f);
-        std::fill(Wfg_re.begin(), Wfg_re.end(), 0.0f);
-        std::fill(Wfg_im.begin(), Wfg_im.end(), 0.0f);
-        std::fill(Wsh_re.begin(), Wsh_re.end(), 0.0f);
-        std::fill(Wsh_im.begin(), Wsh_im.end(), 0.0f);
-        x_head = 0;
-        S_xx.fill(1e-4f);
-        env_d = env_efg = env_esh = env_x = 1e-8;
+        reset_filter_weights_only();
         sum_e_d = sum_e_err = 0.0;
         shadow_copies = shadow_resets = blocks_processed = 0;
+        delay_updates = 0;
+        delay_locked = (cfg.delay_ms > 0);
+        delay_confidence = delay_locked ? 1.0f : 0.0f;
+        if (!est_mic_ring.empty()) {
+            std::fill(est_mic_ring.begin(), est_mic_ring.end(), 0.0f);
+            std::fill(est_ref_ring.begin(), est_ref_ring.end(), 0.0f);
+        }
+        est_pos = 0;
+        est_filled = 0;
+        est_active_ref_samples = 0;
+        blocks_since_est = 0;
+    }
+
+    // Streaming online GCC-PHAT delay tracker: locks Bluetooth / HA speaker delay automatically
+    // within ~1.0 s of active far-end playback, and re-locks only if ERLE collapses on a device switch.
+    void maybe_update_online_delay(const float * mic_256, const float * ref_256) {
+        if (cfg.delay_ms != 0 || !cfg.auto_delay || est_mic_ring.empty()) return;
+        double e_ref_raw = 0.0;
+        for (int i = 0; i < kBlock; ++i) {
+            const float r = ref_256[i];
+            e_ref_raw += static_cast<double>(r) * static_cast<double>(r);
+            est_mic_ring[est_pos] = mic_256[i];
+            est_ref_ring[est_pos] = r;
+            est_pos = (est_pos + 1 == kEstBuf) ? 0 : (est_pos + 1);
+        }
+        est_filled = std::min(kEstBuf, est_filled + static_cast<size_t>(kBlock));
+        if (e_ref_raw > 1e-5 * kBlock) {
+            est_active_ref_samples += static_cast<size_t>(kBlock);
+            ++blocks_since_est;
+        } else {
+            return;
+        }
+
+        const bool need_initial_lock = (!delay_locked && est_active_ref_samples >= 16000 && blocks_since_est >= 32);
+        const double recent_erle_db  = (recent_e_d > 1e-6 && recent_e_err > 1e-12)
+            ? (10.0 * std::log10(recent_e_d / recent_e_err))
+            : 0.0;
+        const bool need_relock = (delay_locked && blocks_since_est >= 500 && recent_erle_db < 3.5);
+        if (!need_initial_lock && !need_relock) return;
+
+        blocks_since_est = 0;
+        std::vector<float> lin_mic(est_filled);
+        std::vector<float> lin_ref(est_filled);
+        const size_t start = (est_filled == kEstBuf) ? est_pos : 0;
+        for (size_t i = 0; i < est_filled; ++i) {
+            const size_t idx = (start + i) % kEstBuf;
+            lin_mic[i] = est_mic_ring[idx];
+            lin_ref[i] = est_ref_ring[idx];
+        }
+        const int max_d = (cfg.max_delay_ms * cfg.sample_rate) / 1000;
+        float conf = 0.0f;
+        const int est = AcousticEchoCanceller::estimate_delay_samples(lin_mic, lin_ref, max_d, &conf);
+        if (conf >= 0.35f) {
+            const int safe_delay = std::max(0, est - kBlock);
+            if (!delay_locked || std::abs(safe_delay - delay_samp) > 192) {
+                set_delay(safe_delay);
+                reset_filter_weights_only();
+                // Pre-fill delay line from the most recent est_ref_ring samples so cancellation starts immediately!
+                if (delay_samp > 0 && est_filled >= static_cast<size_t>(delay_samp)) {
+                    const size_t dl_n = delay_line.size();
+                    const size_t base = est_filled - static_cast<size_t>(delay_samp);
+                    for (size_t i = 0; i < dl_n; ++i) {
+                        delay_line[i] = lin_ref[base + i];
+                    }
+                    delay_pos = 0;
+                }
+                ++delay_updates;
+            }
+            delay_locked     = true;
+            delay_confidence = conf;
+        }
     }
 
     // Process one exact kBlock=256 sample frame (overlap-save MDF with two-path shadow filter).
     void process_256(const float * mic_256, const float * ref_256, float * out_256) noexcept {
+        // 0. Online GCC-PHAT bulk-delay tracking (no-op when delay_ms > 0 or already locked)
+        maybe_update_online_delay(mic_256, ref_256);
+
         // 1. Shift reference overlap window [old 256 | delayed new 256]
         std::memmove(ref_window.data(), ref_window.data() + kBlock, kBlock * sizeof(float));
         double e_x_blk = 0.0;
@@ -328,14 +424,18 @@ struct AcousticEchoCanceller::Impl {
         if (chosen_e <= e_d_blk * 1.05 || !ref_active) {
             std::memcpy(out_256, chosen, kBlock * sizeof(float));
             if (ref_active) {
-                sum_e_d   += e_d_blk;
-                sum_e_err += chosen_e;
+                sum_e_d      += e_d_blk;
+                sum_e_err    += chosen_e;
+                recent_e_d    = 0.96 * recent_e_d   + 0.04 * e_d_blk;
+                recent_e_err  = 0.96 * recent_e_err + 0.04 * chosen_e;
             }
         } else {
             std::memcpy(out_256, mic_256, kBlock * sizeof(float));
             if (ref_active) {
-                sum_e_d   += e_d_blk;
-                sum_e_err += e_d_blk;
+                sum_e_d      += e_d_blk;
+                sum_e_err    += e_d_blk;
+                recent_e_d    = 0.96 * recent_e_d   + 0.04 * e_d_blk;
+                recent_e_err  = 0.96 * recent_e_err + 0.04 * e_d_blk;
             }
         }
 
@@ -410,6 +510,8 @@ AecStats AcousticEchoCanceller::stats() const noexcept {
     if (!impl_) return st;
     st.detected_delay_ms = impl_->detected_delay_ms;
     st.delay_confidence  = impl_->delay_confidence;
+    st.delay_updates     = impl_->delay_updates;
+    st.delay_locked      = impl_->delay_locked;
     st.shadow_copies     = impl_->shadow_copies;
     st.shadow_resets     = impl_->shadow_resets;
     st.blocks_processed  = impl_->blocks_processed;
@@ -550,6 +652,8 @@ std::vector<float> AcousticEchoCanceller::cancel_offline(
         const int safe_delay = std::max(0, est - Impl::kBlock);
         impl_->set_delay(safe_delay);
         impl_->delay_confidence = conf;
+        impl_->delay_locked     = true;
+        impl_->delay_updates    = 1;
     }
 
     // Pad tail to multiple of kBlock so exact sample length is preserved!
@@ -593,8 +697,11 @@ void PlaybackRefRing::push_audio(std::span<const float> audio, uint32_t sample_r
     // Track the real-time acoustic playback horizon: TTS engines synthesize at 5x-90x RT,
     // pushing a 6-second reply in < 0.8s while the speaker continues playing for the full 6s.
     const int64_t prev_end_ms = std::max(last_push_ms_, playback_end_ms_);
-    if (last_push_ms_ > 0 && now_ms >= prev_end_ms + 3000) {
-        legacy_cursor_ = total_written_;
+    const bool new_burst = (last_push_ms_ == 0) || (now_ms >= prev_end_ms + 3000);
+    if (new_burst) {
+        burst_start_sample_ = total_written_;
+        burst_start_ms_     = now_ms;
+        legacy_cursor_      = total_written_;
     }
     const size_t cap = ring_.size();
     for (float v : src) {
@@ -614,14 +721,21 @@ void PlaybackRefRing::read_reference(uint64_t & cursor, size_t n_samples, int64_
     std::lock_guard<std::mutex> lk(mu_);
     // Discard stale reference audio only after the real-time playback horizon ended > 3 seconds ago.
     const int64_t end_ms = std::max(last_push_ms_, playback_end_ms_);
-    if (last_push_ms_ > 0 && now_ms >= end_ms + 3000) {
+    if (last_push_ms_ == 0 || now_ms >= end_ms + 3000) {
         cursor = total_written_;
         return;
     }
     const uint64_t cap = static_cast<uint64_t>(ring_.size());
     const uint64_t earliest = (total_written_ > cap) ? (total_written_ - cap) : 0;
-    if (cursor < earliest) {
-        cursor = earliest;
+    const uint64_t min_valid = std::max(earliest, burst_start_sample_);
+    if (cursor == kCursorAuto) {
+        // Late-joining consumer (e.g. mid-reply STT barge-in): align to current wall-clock playback offset!
+        const int64_t elapsed_ms = std::max<int64_t>(0, now_ms - burst_start_ms_);
+        const uint64_t approx = burst_start_sample_ + static_cast<uint64_t>(elapsed_ms) * 16ULL;
+        cursor = std::clamp(approx, min_valid, total_written_);
+    } else if (cursor < min_valid) {
+        // Idle consumer waking up for a new utterance burst: snap cleanly to sample 0 of the new burst!
+        cursor = min_valid;
     }
     if (cursor >= total_written_) {
         return;
@@ -653,12 +767,19 @@ bool PlaybackRefRing::is_playing(int64_t now_ms, int64_t hold_ms) const {
     return (last_push_ms_ > 0 && now_ms <= end_ms + hold_ms);
 }
 
+int64_t PlaybackRefRing::playback_end_ms() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return std::max(last_push_ms_, playback_end_ms_);
+}
+
 void PlaybackRefRing::clear() {
     std::lock_guard<std::mutex> lk(mu_);
     std::fill(ring_.begin(), ring_.end(), 0.0f);
-    legacy_cursor_   = total_written_;
-    last_push_ms_    = 0;
-    playback_end_ms_ = 0;
+    burst_start_sample_ = total_written_;
+    burst_start_ms_     = 0;
+    legacy_cursor_      = total_written_;
+    last_push_ms_       = 0;
+    playback_end_ms_    = 0;
 }
 
 } // namespace llama_voice::dsp

@@ -16,6 +16,8 @@
 #include <mutex>
 #include <regex>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace llama_voice {
@@ -58,10 +60,12 @@ bool word_match_ci(const std::string & text, const std::string & needle, bool ca
     return found;
 }
 
-std::array<float, 31> compute_numbers_single_turn(
-    const std::string &   line,
-    const SidechatAgent & agent,
-    bool                  has_speaker) {
+std::array<float, 31> compute_numbers_multi_turn(
+    const std::string &               line,
+    const SidechatAgent &             agent,
+    const std::string &               speaker,
+    const std::vector<SidechatTurn> & history,
+    int                               over_agent) {
     static const std::regex kRoleRe(R"(\b(assistant|ai|bot)\b)", std::regex::ECMAScript | std::regex::icase);
     static const std::regex kOpenRe(R"(\b(anyone|anybody|someone|somebody|everyone|everybody|you guys|you all|y'all)\b)", std::regex::ECMAScript | std::regex::icase);
     static const std::regex kYouRe(R"(\byou(r|rs|'re|'ll|'ve|'d)?\b)", std::regex::ECMAScript | std::regex::icase);
@@ -70,16 +74,88 @@ std::array<float, 31> compute_numbers_single_turn(
     static const char * kDeviceWords[] = {"siri", "ok google", "hey google", "alexa", "cortana", "hey tv", "ok car"};
 
     std::array<float, 31> out{};
-    // 0-turn rhythm constants matching sidechat/train/features.py:
-    // turns_since_agent = None -> [0, 0, 0, 0, 1]
-    out[4] = 1.0f;
-    // agent_last_asked = False -> [0]
-    // speaker_was_agent_partner = None -> [0, 0, 1]
-    out[8] = 1.0f;
-    // speaker_spoke_last, speaker_turns/8, agent_turns/8, others/5, turns/8 -> all 0.0
-    // over_agent = None -> [0, 0, 1]
-    out[16] = 1.0f;
-    // speaker is not None, bool(people)
+    const bool has_speaker = !speaker.empty();
+
+    // Compute exact rhythm features matching sidechat/context.py & sidechat/train/features.py
+    enum class Role { Agent, Speaker, Other, Unknown };
+    std::vector<Role> roles;
+    roles.reserve(history.size());
+    int last_agent = -1;
+    int agent_turns = 0;
+    int speaker_turns = 0;
+    std::unordered_set<std::string> other_speakers;
+
+    for (size_t i = 0; i < history.size(); ++i) {
+        const auto & t = history[i];
+        if (t.is_agent) {
+            roles.push_back(Role::Agent);
+            last_agent = static_cast<int>(i);
+            ++agent_turns;
+        } else if (t.speaker.empty() || !has_speaker) {
+            roles.push_back(Role::Unknown);
+        } else if (t.speaker == speaker) {
+            roles.push_back(Role::Speaker);
+            ++speaker_turns;
+        } else {
+            roles.push_back(Role::Other);
+            other_speakers.insert(t.speaker);
+        }
+    }
+
+    // out[0..4]: turns_since_agent one-hot [0, 1, 2, >=3, None]
+    if (last_agent < 0) {
+        out[4] = 1.0f;
+    } else {
+        const int since = static_cast<int>(history.size()) - 1 - last_agent;
+        if (since == 0) out[0] = 1.0f;
+        else if (since == 1) out[1] = 1.0f;
+        else if (since == 2) out[2] = 1.0f;
+        else out[3] = 1.0f;
+    }
+
+    // out[5]: agent_last_asked
+    bool agent_last_asked = false;
+    if (last_agent >= 0) {
+        const std::string & at = history[static_cast<size_t>(last_agent)].text;
+        size_t end = at.size();
+        while (end > 0 && std::isspace(static_cast<unsigned char>(at[end - 1]))) --end;
+        agent_last_asked = (end > 0 && at[end - 1] == '?');
+    }
+    out[5] = agent_last_asked ? 1.0f : 0.0f;
+
+    // out[6..8]: speaker_was_agent_partner [True, False, None]
+    int partner = -1; // -1=None, 0=False, 1=True
+    if (last_agent >= 0 && has_speaker) {
+        Role last_non_agent = Role::Unknown;
+        bool found = false;
+        for (int i = last_agent - 1; i >= 0; --i) {
+            if (roles[static_cast<size_t>(i)] != Role::Agent) {
+                last_non_agent = roles[static_cast<size_t>(i)];
+                found = true;
+                break;
+            }
+        }
+        if (found && last_non_agent != Role::Unknown) {
+            partner = (last_non_agent == Role::Speaker) ? 1 : 0;
+        }
+    }
+    out[6] = (partner == 1) ? 1.0f : 0.0f;
+    out[7] = (partner == 0) ? 1.0f : 0.0f;
+    out[8] = (partner < 0)  ? 1.0f : 0.0f;
+
+    // out[9..13]: speaker_spoke_last, speaker_turns/8, agent_turns/8, others/5, turns/8
+    out[9]  = (!roles.empty() && roles.back() == Role::Speaker) ? 1.0f : 0.0f;
+    out[10] = static_cast<float>(std::min(speaker_turns, 8)) / 8.0f;
+    out[11] = static_cast<float>(std::min(agent_turns, 8)) / 8.0f;
+    out[12] = static_cast<float>(std::min<size_t>(other_speakers.size(), 5)) / 5.0f;
+    out[13] = static_cast<float>(std::min<size_t>(history.size(), 8)) / 8.0f;
+
+    // out[14..16]: over_agent [True, False, None]
+    out[14] = (over_agent == 1) ? 1.0f : 0.0f;
+    out[15] = (over_agent == 0) ? 1.0f : 0.0f;
+    out[16] = (over_agent < 0)  ? 1.0f : 0.0f;
+
+    // out[17..18]: speaker is not None, bool(people)
     out[17] = has_speaker ? 1.0f : 0.0f;
     out[18] = 0.0f;
 
@@ -231,10 +307,11 @@ struct SidechatModel::Impl {
     std::vector<float> num_w, num_b, mix_w, mix_b;
     std::vector<float> intent_w, intent_b, respond_w, respond_b, unclear_w, unclear_b;
 
-    // Cached static agent context (K, V, mean-pooled C)
+    // Cached context tower (K, V, mean-pooled C) keyed on exact rendered context text
     mutable std::mutex mu;
     SidechatAgent      agent;
     std::string        agent_card;
+    std::string        cached_ctx_str;
     int                cached_ctx_T = 0;
     std::vector<float> cached_ctx_pool; // [d_model]
     std::vector<float> cached_ctx_k;    // [Tc, d_model]
@@ -371,13 +448,13 @@ struct SidechatModel::Impl {
         return result;
     }
 
-    void refresh_agent_cache_locked() {
-        agent_card = format_agent_card(agent);
-        const std::string ctx_str = agent_card + "\n(start of the conversation)";
+    void encode_context_if_changed_locked(const std::string & ctx_str) {
+        if (ctx_str == cached_ctx_str && cached_ctx_T > 0) return;
         const auto c_ids = encode_ids(ctx_str, ctx_len);
         const auto C = encode_sequence(c_ids); // [Tc, D]
         const int Tc = static_cast<int>(c_ids.size());
-        cached_ctx_T = Tc;
+        cached_ctx_str = ctx_str;
+        cached_ctx_T   = Tc;
 
         cached_ctx_pool.assign(static_cast<size_t>(d_model), 0.0f);
         cached_ctx_k.resize(static_cast<size_t>(Tc) * d_model);
@@ -391,6 +468,12 @@ struct SidechatModel::Impl {
         }
         const float inv_tc = 1.0f / static_cast<float>(std::max(1, Tc));
         for (float & v : cached_ctx_pool) v *= inv_tc;
+    }
+
+    void refresh_agent_cache_locked() {
+        agent_card = format_agent_card(agent);
+        cached_ctx_str.clear();
+        encode_context_if_changed_locked(agent_card + "\n(start of the conversation)");
     }
 };
 
@@ -534,14 +617,67 @@ void SidechatModel::set_agent(const SidechatAgent & agent) {
 }
 
 SidechatResult SidechatModel::evaluate(const std::string & text, const std::string & speaker) const {
+    return evaluate(text, speaker, {}, -1);
+}
+
+SidechatResult SidechatModel::evaluate(
+    const std::string &               text,
+    const std::string &               speaker,
+    const std::vector<SidechatTurn> & history,
+    int                               over_agent) const {
     SidechatResult res;
     if (!is_loaded()) return res;
 
     const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(impl_->mu);
 
-    const std::string tag = speaker.empty() ? "unknown" : "new";
-    const std::string line_str = impl_->agent_card + "\n>> [" + tag + "] " + text;
+    // Build exact sidechat-tt-0.1 speaker slots & context text (dropping oldest turns if > ctx_len)
+    auto render_context = [&](size_t start_idx, std::unordered_map<std::string, int> & slots) -> std::string {
+        slots.clear();
+        for (size_t i = start_idx; i < history.size(); ++i) {
+            const auto & ht = history[i];
+            if (!ht.is_agent && !ht.speaker.empty()) {
+                if (slots.find(ht.speaker) == slots.end()) {
+                    slots[ht.speaker] = static_cast<int>(slots.size()) + 1;
+                }
+            }
+        }
+        if (start_idx >= history.size()) {
+            return impl_->agent_card + "\n(start of the conversation)";
+        }
+        std::string out = impl_->agent_card;
+        for (size_t i = start_idx; i < history.size(); ++i) {
+            const auto & ht = history[i];
+            std::string tag = ht.is_agent ? "agent" : (ht.speaker.empty() ? "unknown" : ("p" + std::to_string(slots[ht.speaker])));
+            out += "\n[" + tag + "] " + ht.text;
+        }
+        return out;
+    };
+
+    std::unordered_map<std::string, int> slots;
+    std::string ctx_str;
+    if (history.empty()) {
+        ctx_str = impl_->agent_card + "\n(start of the conversation)";
+    } else {
+        size_t start_idx = (history.size() > 8) ? (history.size() - 8) : 0;
+        while (true) {
+            ctx_str = render_context(start_idx, slots);
+            if (start_idx >= history.size()) break;
+            if (static_cast<int>(impl_->tok.encode(ctx_str).size()) + 2 <= impl_->ctx_len) break;
+            ++start_idx;
+        }
+    }
+    impl_->encode_context_if_changed_locked(ctx_str);
+
+    std::string tag;
+    if (speaker.empty()) {
+        tag = "unknown";
+    } else {
+        auto it = slots.find(speaker);
+        tag = (it != slots.end()) ? ("p" + std::to_string(it->second)) : "new";
+    }
+    const std::string over_str = (over_agent == 1) ? " (over the agent)" : "";
+    const std::string line_str = impl_->agent_card + "\n>> [" + tag + "]" + over_str + " " + text;
     const auto l_ids = impl_->encode_ids(line_str, impl_->line_len);
     const auto L = impl_->encode_sequence(l_ids); // [Tl, D]
     const int Tl = static_cast<int>(l_ids.size());
@@ -602,7 +738,7 @@ SidechatResult SidechatModel::evaluate(const std::string & text, const std::stri
     for (float & v : pool_X) v *= inv_tl;
 
     // 31-dim rhythm + lexical feature vector -> 64-dim GELU
-    const auto num = compute_numbers_single_turn(text, impl_->agent, !speaker.empty());
+    const auto num = compute_numbers_multi_turn(text, impl_->agent, speaker, history, over_agent);
     float num_h[64];
     linear_f32(num.data(), 31, impl_->num_w.data(), impl_->num_b.data(), 64, num_h);
     for (float & v : num_h) v = gelu_exact(v);
@@ -655,15 +791,25 @@ std::pair<std::string, std::string> SidechatModel::gate_transcript(
     const std::string & text,
     float               drop_below,
     float               open_below) const {
-    auto r = evaluate(text);
+    return gate_transcript(text, drop_below, open_below, {}, "Speaker 1", -1);
+}
+
+std::pair<std::string, std::string> SidechatModel::gate_transcript(
+    const std::string &               text,
+    float                             drop_below,
+    float                             open_below,
+    const std::vector<SidechatTurn> & history,
+    const std::string &               speaker,
+    int                               over_agent) const {
+    auto r = evaluate(text, speaker, history, over_agent);
     char note[160];
     if (r.decision == "ignore" && r.respond < drop_below && r.open < open_below) {
-        std::snprintf(note, sizeof(note), "Sidechat-GGUF: DROP (%s, resp=%.3f, open=%.3f, %.1f ms)",
-                      r.decision.c_str(), r.respond, r.open, r.total_ms);
+        std::snprintf(note, sizeof(note), "Sidechat-GGUF: DROP (%s, resp=%.3f, open=%.3f, h=%zu, %.1f ms)",
+                      r.decision.c_str(), r.respond, r.open, history.size(), r.total_ms);
         return {"", note};
     }
-    std::snprintf(note, sizeof(note), "Sidechat-GGUF: pass (%s, resp=%.3f, open=%.3f, %.1f ms)",
-                  r.decision.c_str(), r.respond, r.open, r.total_ms);
+    std::snprintf(note, sizeof(note), "Sidechat-GGUF: pass (%s, resp=%.3f, open=%.3f, h=%zu, %.1f ms)",
+                  r.decision.c_str(), r.respond, r.open, history.size(), r.total_ms);
     return {text, note};
 }
 

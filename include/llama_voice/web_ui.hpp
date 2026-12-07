@@ -973,13 +973,27 @@ audio{width:100%;margin-top:10px}
       const r2 = await fetch('/v1/wake/events?limit=15');
       if (r2.ok) {
         const d2 = await r2.json();
-        const nmHdr = (d2.nearmiss_checked || d2.nearmiss_rescued)
-          ? `Near-miss rescue: ${d2.nearmiss_rescued || 0} rescued / ${d2.nearmiss_checked || 0} checked\n`
-          : '';
+        let hdr = '';
+        try {
+          const r3 = await fetch('/v1/aec/status');
+          if (r3.ok) {
+            const a = await r3.json();
+            const aecTxt = a.aec_enabled
+              ? `AEC: ${a.delay_locked ? 'LOCKED' : 'auto'} delay=${(a.detected_delay_ms||0).toFixed(0)}ms ERLE=${(a.erle_db||0).toFixed(1)}dB`
+              : 'AEC: off';
+            const fuTxt = a.followup_s > 0
+              ? ` | Follow-Up (${a.followup_s}s): ${a.followup_triggers||0} trig / ${a.followup_chatter_drops||0} dropped${a.followup_active ? ' [LISTENING]' : ''}`
+              : '';
+            hdr += aecTxt + fuTxt + '\n';
+          }
+        } catch {}
+        if (d2.nearmiss_checked || d2.nearmiss_rescued) {
+          hdr += `Near-miss rescue: ${d2.nearmiss_rescued || 0} rescued / ${d2.nearmiss_checked || 0} checked\n`;
+        }
         if (!d2.events || !d2.events.length) {
-          $('wakeEvOut').textContent = nmHdr + 'No wake events recorded yet.';
+          $('wakeEvOut').textContent = hdr + 'No wake events recorded yet.';
         } else {
-          $('wakeEvOut').textContent = nmHdr + d2.events.map(ev => {
+          $('wakeEvOut').textContent = hdr + d2.events.map(ev => {
             const st = ev.detected ? (ev.nearmiss ? 'RESCUE' : 'HIT') : 'REJ';
             const src = ev.filtered ? 'DPDFNet' : 'RAW';
             const pk = typeof ev.peak === 'number' ? ev.peak.toFixed(2) : '?';

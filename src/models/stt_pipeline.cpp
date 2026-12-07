@@ -625,21 +625,26 @@ std::pair<std::string, std::string> ChatterGate::check(
 
     // 4. Short-command keyword bypass ONLY for bounded utterances (<= max_keyword_bypass_words),
     // never for long multi-sentence TV/YouTube monologues that happen to contain "room"/"music"/"youtube".
-    if (kw_match && n_words <= cfg_.max_keyword_bypass_words) {
+    if (kw_match && n_words <= cfg_.max_keyword_bypass_words && !ctx.in_followup_window) {
         return {text, "ChatterGate: pass (keyword)"};
     }
 
-    // 5. Short <=2-word bypass applies to follow-up turns / non-weak contexts, NOT weak unverified wakes
-    // (prevents stray fragments like "All right." or "Thank you." from bypassing Sidechat).
-    if (n_words <= 2 && !weak_unverified) {
+    // 5. Short <=2-word bypass applies to explicit normal turns, NOT weak unverified wakes or zero-wake follow-ups
+    // (during zero-wake follow-up, multi-turn Sidechat decides whether "Yes please" answers Jarvis vs side chatter!).
+    if (n_words <= 2 && !weak_unverified && !ctx.in_followup_window) {
         return {text, "ChatterGate: pass (short)"};
     }
 
-    const float eff_drop = weak_unverified ? std::max(cfg_.drop_below, cfg_.weak_wake_drop_below) : cfg_.drop_below;
-    const float eff_open = weak_unverified ? std::max(cfg_.open_below, cfg_.weak_wake_drop_below) : cfg_.open_below;
+    const float eff_drop = ctx.in_followup_window
+        ? std::max(cfg_.drop_below, 0.30f)
+        : (weak_unverified ? std::max(cfg_.drop_below, cfg_.weak_wake_drop_below) : cfg_.drop_below);
+    const float eff_open = ctx.in_followup_window
+        ? std::max(cfg_.open_below, 0.30f)
+        : (weak_unverified ? std::max(cfg_.open_below, cfg_.weak_wake_drop_below) : cfg_.open_below);
 
     if (native_model_ && native_model_->is_loaded()) {
-        return native_model_->gate_transcript(text, eff_drop, eff_open);
+        const std::string spk = ctx.speaker.empty() ? "Speaker 1" : ctx.speaker;
+        return native_model_->gate_transcript(text, eff_drop, eff_open, ctx.history, spk, ctx.over_agent);
     }
 
     std::lock_guard<std::mutex> lk(mu_);

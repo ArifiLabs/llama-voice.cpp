@@ -77,13 +77,17 @@ private:
 };
 
 struct ChatterGateContext {
-    bool  has_wake_context    = false; // True when caller supplies live wake metadata
-    float wake_peak           = 0.0f;  // Latest wake probability (0 if unknown / follow-up)
-    bool  wake_verified_owner = false; // True if Speaker-ID matched an enrolled household speaker on the wake
-    bool  speaker_blocked     = false; // True if Speaker-ID matched a blocked self/TTS voice on the utterance
-    bool  asr_has_confidence  = false; // True when ASR confidence score is populated
-    float asr_avg_logprob     = 0.0f;  // Mean token log-probability (closer to 0 = higher confidence)
-    float audio_snr_db        = 20.0f; // Estimated waveform SNR (P90 - P10 dB)
+    bool                      has_wake_context    = false; // True when caller supplies live wake metadata
+    float                     wake_peak           = 0.0f;  // Latest wake probability (0 if unknown / follow-up)
+    bool                      wake_verified_owner = false; // True if Speaker-ID matched an enrolled household speaker on the wake
+    bool                      speaker_blocked     = false; // True if Speaker-ID matched a blocked self/TTS voice on the utterance
+    bool                      asr_has_confidence  = false; // True when ASR confidence score is populated
+    float                     asr_avg_logprob     = 0.0f;  // Mean token log-probability (closer to 0 = higher confidence)
+    float                     audio_snr_db        = 20.0f; // Estimated waveform SNR (P90 - P10 dB)
+    bool                      in_followup_window  = false; // True during zero-wake conversational follow-up window
+    std::string               speaker;                     // Optional current speaker label for multi-turn rhythm
+    int                       over_agent          = -1;    // -1=unknown, 0=false, 1=true (barge-in over assistant)
+    std::vector<SidechatTurn> history;                     // Recent conversation turns for two-tower Sidechat context
 };
 
 // Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:

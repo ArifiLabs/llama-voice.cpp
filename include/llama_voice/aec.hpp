@@ -23,6 +23,8 @@ struct AecStats {
     double erle_db            = 0.0; // Echo Return Loss Enhancement (10*log10(E_mic / E_err))
     double detected_delay_ms  = 0.0;
     float  delay_confidence   = 0.0f;
+    int    delay_updates      = 0;
+    bool   delay_locked       = false;
     int    shadow_copies      = 0;
     int    shadow_resets      = 0;
     int    blocks_processed   = 0;
@@ -82,6 +84,8 @@ private:
 // Wyoming Wake / STT pull time-aligned reference chunks for live AEC barge-in!
 class PlaybackRefRing {
 public:
+    static constexpr uint64_t kCursorAuto = ~uint64_t{0};
+
     explicit PlaybackRefRing(size_t capacity_samples = 16000 * 20);
 
     // Push mono float32 TTS audio at `sample_rate` (automatically resampled to 16 kHz).
@@ -89,6 +93,7 @@ public:
 
     // Multi-consumer broadcast read: each session tracks its own monotonic `cursor` so concurrent
     // Wyoming Wake, Wyoming STT, and /v1/realtime sessions all receive identical reference audio!
+    // Pass `cursor = kCursorAuto` on first read to snap automatically to the live playback position.
     void read_reference(uint64_t & cursor, size_t n_samples, int64_t now_ms, std::vector<float> & out_ref) const;
 
     // Backwards-compatible single-consumer pop wrapper (uses internal cursor).
@@ -97,15 +102,20 @@ public:
     // True if non-silent reference playback is queued or finished within `hold_ms`.
     bool is_playing(int64_t now_ms, int64_t hold_ms = 1200) const;
 
+    // Real-time millisecond timestamp when current/last TTS audio finishes playing out of the speaker (0 if none).
+    int64_t playback_end_ms() const;
+
     void clear();
 
 private:
     mutable std::mutex mu_;
     std::vector<float> ring_;
-    uint64_t           total_written_   = 0;
-    uint64_t           legacy_cursor_   = 0;
-    int64_t            last_push_ms_    = 0;
-    int64_t            playback_end_ms_ = 0;
+    uint64_t           total_written_      = 0;
+    uint64_t           burst_start_sample_ = 0;
+    int64_t            burst_start_ms_     = 0;
+    uint64_t           legacy_cursor_      = 0;
+    int64_t            last_push_ms_       = 0;
+    int64_t            playback_end_ms_    = 0;
 };
 
 } // namespace llama_voice::dsp

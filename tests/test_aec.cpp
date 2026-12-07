@@ -257,6 +257,73 @@ int main() {
         std::printf("[AEC PlaybackRefRing] 6.0s burst-TTS horizon + 2-consumer broadcast PASS (max_diff=%.6f)\n", max_diff);
     }
 
+    // 6. Test Live Streaming Online GCC-PHAT Auto-Delay Lock over 280 ms Bluetooth speaker (NO cancel_offline!)
+    {
+        auto ref = make_speech_like(kSr * 5, kSr, 777, 132.0f);
+        auto mic = apply_room_echo(ref, 4480); // 280 ms Bluetooth bulk delay + 51 ms room tail!
+
+        AecConfig cfg;
+        cfg.sample_rate  = kSr;
+        cfg.tail_ms      = 160;
+        cfg.delay_ms     = 0;
+        cfg.auto_delay   = true;
+        cfg.max_delay_ms = 1000;
+        AcousticEchoCanceller aec(cfg);
+
+        std::vector<float> out;
+        out.reserve(mic.size());
+        const auto t0 = std::chrono::steady_clock::now();
+        // Stream 80 ms (1280-sample) chunks just like Wyoming Wake / /v1/realtime!
+        for (size_t off = 0; off < mic.size(); off += 1280) {
+            const size_t n = std::min<size_t>(1280, mic.size() - off);
+            auto chunk = aec.process(
+                std::span<const float>(mic.data() + off, n),
+                std::span<const float>(ref.data() + off, n));
+            out.insert(out.end(), chunk.begin(), chunk.end());
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const auto st = aec.stats();
+        // Steady-state ERLE after online lock (seconds [2.5 .. 5.0])
+        const double e_in  = energy(mic, kSr * 5 / 2, out.size());
+        const double e_out = energy(out, kSr * 5 / 2, out.size());
+        const double ss_erle = 10.0 * std::log10(e_in / std::max(e_out, 1e-12));
+        std::printf("[AEC Live Streaming Auto-Delay 280ms BT] locked=%d updates=%d delay=%.1f ms conf=%.3f steady_ERLE=%.2f dB in %.2f ms (%.1fx RT)\n",
+                    st.delay_locked ? 1 : 0, st.delay_updates, st.detected_delay_ms, st.delay_confidence,
+                    ss_erle, ms, 5000.0 / std::max(ms, 0.01));
+        if (!st.delay_locked || std::fabs(st.detected_delay_ms - 264.0) > 20.0 || ss_erle < 15.0) {
+            std::fprintf(stderr, "FAIL: streaming auto-delay failed (locked=%d delay=%.1fms ss_erle=%.2fdB)\n",
+                         st.delay_locked ? 1 : 0, st.detected_delay_ms, ss_erle);
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 7. Test PlaybackRefRing kCursorAuto late-joiner mid-reply alignment & new-burst snap
+    {
+        PlaybackRefRing ring;
+        std::vector<float> burst1(24000 * 4);
+        for (size_t i = 0; i < burst1.size(); ++i) burst1[i] = static_cast<float>(i) / static_cast<float>(burst1.size());
+        ring.push_audio(burst1, 24000, 10000); // ends at 14000 ms
+        // Late joiner connects at t=11500 ms (1.5 s into reply -> ~24000 samples @ 16 kHz -> value ~ 0.375!)
+        uint64_t late_cur = PlaybackRefRing::kCursorAuto;
+        std::vector<float> late_ref;
+        ring.read_reference(late_cur, 1280, 11500, late_ref);
+        if (std::fabs(late_ref[0] - 0.375f) > 0.02f) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing kCursorAuto late-joiner misaligned (got %.4f expected ~0.375)\n", late_ref[0]);
+            return EXIT_FAILURE;
+        }
+        // New burst after >3s silence (t=20000 ms) snaps idle wake cursor cleanly to sample 0 of new burst!
+        std::vector<float> burst2(24000 * 2, -0.42f);
+        ring.push_audio(burst2, 24000, 20000);
+        uint64_t idle_cur = 0;
+        std::vector<float> new_ref;
+        ring.read_reference(idle_cur, 1280, 20050, new_ref);
+        if (std::fabs(new_ref[0] - (-0.42f)) > 0.01f) {
+            std::fprintf(stderr, "FAIL: PlaybackRefRing idle cursor did not snap to new burst (got %.4f)\n", new_ref[0]);
+            return EXIT_FAILURE;
+        }
+        std::printf("[AEC PlaybackRefRing] kCursorAuto late-join (%.3f) + new-burst snap (%.3f) PASS\n", late_ref[0], new_ref[0]);
+    }
+
     std::printf("PASS: test_aec\n");
     return EXIT_SUCCESS;
 }
