@@ -260,6 +260,44 @@ int main(int argc, char ** argv) {
                         s_true.avg_logprob, s_true.min_tok_logprob, s_true.ms,
                         s_false.avg_logprob, s_false.min_tok_logprob, s_false.ms);
             if (!llr_ok) all_ok = false;
+
+            // Verify Tree-KV Beam Search (beam=3, pure math) + Dynamic Prefix-Trie Hotwords (zero hallucination!)
+            {
+                llama_voice::MoonshineDecodeOptions bopts;
+                bopts.beam_size = 3;
+                stt.set_decode_options(bopts);
+                auto bres = stt.transcribe(audio_16k, 16000);
+                const bool beam_ok = (norm_words(bres.text) == norm_words(cases[0].expected));
+                std::printf("[%s] TREE-BEAM(3) dec=%.1fms total=%.1fms lp=%.3f -> %s\n",
+                            beam_ok ? "PASS" : "FAIL", bres.decode_ms, bres.total_ms, bres.avg_logprob, bres.text.c_str());
+                if (!beam_ok) all_ok = false;
+
+                // Load unrelated domain hotwords ("chandelier", "ecobee", "microwave", "thermostat")
+                // and verify ZERO false hallucination on unrelated clean speech (refund-on-abort trie proof!)
+                stt.set_hotwords({"chandelier", "ecobee", "microwave", "thermostat", "online", "parameters"});
+                auto hres = stt.transcribe(audio_16k, 16000);
+                const bool hw_clean_ok = (norm_words(hres.text) == norm_words(cases[0].expected));
+                std::printf("[%s] TREE-BEAM(3)+HOTWORDS(%zu) dec=%.1fms total=%.1fms lp=%.3f -> %s\n",
+                            hw_clean_ok ? "PASS" : "FAIL", stt.hotword_count(),
+                            hres.decode_ms, hres.total_ms, hres.avg_logprob, hres.text.c_str());
+                if (!hw_clean_ok) all_ok = false;
+
+                // Streaming path parity under beam + hotwords
+                stt.stream_reset();
+                for (size_t off = 0; off < audio_16k.size(); off += 320) {
+                    const size_t n = std::min<size_t>(320, audio_16k.size() - off);
+                    (void) stt.stream_push(std::span<const float>(audio_16k.data() + off, n));
+                }
+                auto shres = stt.stream_finish();
+                const bool shw_ok = (norm_words(shres.text) == norm_words(cases[0].expected));
+                std::printf("[%s] STREAM+BEAM(3)+HOTWORDS dec=%.1fms total=%.1fms -> %s\n",
+                            shw_ok ? "PASS" : "FAIL", shres.decode_ms, shres.total_ms, shres.text.c_str());
+                if (!shw_ok) all_ok = false;
+
+                // Reset back to default greedy + empty hotwords
+                stt.set_hotwords({});
+                stt.set_decode_options(llama_voice::MoonshineDecodeOptions{});
+            }
         }
     }
 

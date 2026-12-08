@@ -54,6 +54,14 @@ struct MoonshineResult {
     float                avg_prob    = 1.0f; // Mean max_softmax_prob across emitted tokens
 };
 
+struct MoonshineDecodeOptions {
+    int   beam_size         = 1;     // 1 = greedy; 2..6 = prefix-shared Tree-KV beam search (0 extra KV copy)
+    float beam_prune_margin = 4.5f;  // Prune rival beams > margin nats behind leader (near-greedy speed on clear speech)
+    float hotword_boost     = 2.2f;  // Temporary per-token shallow-fusion prefix boost (refunded if hotword aborts!)
+    float hotword_max_boost = 6.0f;  // Cap total boost per hotword phrase to prevent over-biasing long phrases
+    float length_penalty    = 0.6f;  // Wu et al. beam length normalization exponent on completed hypotheses
+};
+
 struct MoonshinePhraseScore {
     float              avg_logprob     = -100.0f; // Mean log P(tok_i | tok_<i, audio)
     float              min_tok_logprob = -100.0f; // Worst single-token log P (anti-homophone guard)
@@ -82,8 +90,19 @@ public:
     const std::string & backend_name() const noexcept;
     void * raw_backend() const noexcept;
 
+    // Configure beam search & dynamic contextual hotword biasing (100% caller-supplied, zero hardcoded words).
+    void set_decode_options(const MoonshineDecodeOptions & opts);
+    const MoonshineDecodeOptions & decode_options() const noexcept;
+    void set_hotwords(const std::vector<std::string> & phrases);
+    size_t hotword_count() const noexcept;
+
     // Transcribe mono float32 audio (automatically resampled if sample_rate != 16000).
-    MoonshineResult transcribe(std::span<const float> audio, uint32_t sample_rate = 16000, int max_tokens = 0);
+    // When use_context is false, runs pure greedy unbiased decoding (e.g. wake verification).
+    MoonshineResult transcribe(
+        std::span<const float> audio,
+        uint32_t sample_rate = 16000,
+        int max_tokens = 0,
+        bool use_context = true);
 
     // True incremental streaming API (16 kHz mono float32):
     // Encodes audio incrementally during speech using exact per-layer sliding-window KV caches

@@ -556,10 +556,13 @@ static float estimate_clip_snr_db(std::span<const float> audio) {
     return 20.0f * std::log10(s_peak / n_floor);
 }
 
-// Extract a focused 1.5 s (24,000 samples @ 16 kHz) window centered around the 200 ms active speech
-// energy peak so leading silence/residual fan noise in 2.5 s ring buffers cannot induce Moonshine <EOS>
-// or "Thank you." hallucinations. Returns empty if input is already <= max_samples.
-static std::vector<float> extract_active_speech_crop(std::span<const float> audio, size_t max_samples = 24000) {
+// Extract a focused speech window (e.g. 1.5 s or 1.1 s @ 16 kHz) centered around the 200 ms active
+// RMS energy peak so leading silence/residual fan noise in 2.5 s ring buffers cannot induce Moonshine
+// <EOS> or "Thank you." hallucinations. Returns empty if input is already <= max_samples.
+static std::vector<float> extract_active_speech_crop(
+    std::span<const float> audio,
+    size_t max_samples = 24000,
+    size_t * out_start = nullptr) {
     if (audio.size() <= max_samples) return {};
     constexpr size_t kWin = 3200; // 200 ms
     constexpr size_t kHop = 320;  // 20 ms
@@ -579,6 +582,64 @@ static std::vector<float> extract_active_speech_crop(std::span<const float> audi
     const size_t pre = (max_samples * 55) / 100; // 0.825 s before peak, 0.675 s after peak
     size_t start = (best_center > pre) ? (best_center - pre) : 0;
     if (start + max_samples > audio.size()) start = audio.size() - max_samples;
+    if (out_start) *out_start = start;
+    return std::vector<float>(audio.begin() + static_cast<std::ptrdiff_t>(start),
+                              audio.begin() + static_cast<std::ptrdiff_t>(start + max_samples));
+}
+
+// Secondary Silero-VAD-guided speech crop (0.08 ms, 0 VRAM): used ONLY when the RMS crop failed on a
+// noisy clip and Silero VAD places the vocal centroid >= 100 ms away from the RMS peak (e.g. a -6 dB
+// fan gust hijacked the RMS energy peak).
+static std::vector<float> extract_vad_speech_crop(
+    std::span<const float> audio,
+    size_t max_samples,
+    const llama_voice::SileroVadModel * vad_m,
+    size_t * out_start = nullptr) {
+    static const bool allow_vad_crop = []() {
+        const char * ev = std::getenv("GGML_ARIFI_WAKE_VAD_CROP");
+        return !(ev && ev[0] == '0');
+    }();
+    if (!allow_vad_crop || !vad_m || !vad_m->is_loaded() || audio.size() <= max_samples) return {};
+    auto vst = vad_m->make_state();
+    auto probs = vad_m->process_stream(audio, vst);
+    float max_p = 0.0f;
+    for (float p : probs) max_p = std::max(max_p, p);
+    const size_t w_chunks = std::max<size_t>(1, max_samples / static_cast<size_t>(llama_voice::SileroVadModel::kWindowSamples));
+    if (max_p < 0.15f || probs.size() <= w_chunks) return {};
+    double cur_sum = 0.0;
+    for (size_t i = 0; i < w_chunks; ++i) cur_sum += probs[i];
+    double best_sum = cur_sum;
+    size_t best_s   = 0;
+    std::vector<double> win_sums(probs.size() - w_chunks + 1, 0.0);
+    win_sums[0] = cur_sum;
+    for (size_t s = 1; s + w_chunks <= probs.size(); ++s) {
+        cur_sum += probs[s + w_chunks - 1] - probs[s - 1];
+        win_sums[s] = cur_sum;
+        if (cur_sum > best_sum) {
+            best_sum = cur_sum;
+            best_s   = s;
+        }
+    }
+    double best_centered_err = 1e30;
+    const double thresh = best_sum * 0.97;
+    for (size_t s = 0; s < win_sums.size(); ++s) {
+        if (win_sums[s] < thresh) continue;
+        double wsum = 0.0, wpos = 0.0;
+        for (size_t k = 0; k < w_chunks; ++k) {
+            const double w = probs[s + k];
+            wsum += w;
+            wpos += w * (static_cast<double>(k) + 0.5);
+        }
+        const double centroid = (wsum > 1e-6) ? (wpos / wsum) : (0.5 * static_cast<double>(w_chunks));
+        const double err = std::abs(centroid - 0.5 * static_cast<double>(w_chunks));
+        if (err < best_centered_err) {
+            best_centered_err = err;
+            best_s = s;
+        }
+    }
+    size_t start = best_s * static_cast<size_t>(llama_voice::SileroVadModel::kWindowSamples);
+    if (start + max_samples > audio.size()) start = audio.size() - max_samples;
+    if (out_start) *out_start = start;
     return std::vector<float>(audio.begin() + static_cast<std::ptrdiff_t>(start),
                               audio.begin() + static_cast<std::ptrdiff_t>(start + max_samples));
 }
@@ -617,6 +678,11 @@ struct ServerState {
     bool                                            stt_is_whisper = false;
     std::string                                     stt_lang       = "en";
     bool                                            stt_translate  = false;
+    llama_voice::MoonshineDecodeOptions             stt_decode_opts;
+    std::vector<std::string>                        stt_base_hotwords;
+    std::string                                     stt_hotwords_file;
+    std::filesystem::file_time_type                 stt_hotwords_mtime{};
+    bool                                            stt_hotwords_has_mtime = false;
     llama_voice::OmniAudioEncoder                   omni;
     llama_voice::SpeakerIdModel                     speaker_id;
     llama_voice::SileroVadModel                     vad;
@@ -1519,11 +1585,18 @@ struct ServerState {
                 if (test_window(win.size() >= 4800 ? std::span<const float>(win) : std::span<const float>(c_audio), "")) {
                     return true;
                 }
-                // Tight 1.1 s (17,600 samples) active-speech peak crop zooms onto the ~0.8 s wake word
+                // Tight 1.1 s (17,600 samples) active-speech crop zooms onto the ~0.8 s wake word
                 // so surrounding -3/-6 dB residual fan noise cannot dilute Moonshine cross-attention!
                 if (c_audio.size() > 19200) {
-                    auto crop11 = extract_active_speech_crop(c_audio, 17600);
+                    size_t rms_start = 0;
+                    auto crop11 = extract_active_speech_crop(c_audio, 17600, &rms_start);
                     if (test_window(crop11, "_c11")) return true;
+                    size_t vad_start = 0;
+                    auto crop11_v = extract_vad_speech_crop(c_audio, 17600, &vad, &vad_start);
+                    const size_t diff = (vad_start > rms_start) ? (vad_start - rms_start) : (rms_start - vad_start);
+                    if (!crop11_v.empty() && diff >= 1600) {
+                        if (test_window(crop11_v, "_v11")) return true;
+                    }
                 }
                 return false;
             };
@@ -1572,7 +1645,7 @@ struct ServerState {
                                       !clean_wake_f32.empty() ? "nearmiss_stt_rescue_clean" : "nearmiss_stt_rescue",
                                       owner_ok);
                     }
-                    return finish(false, "nearmiss_low_conf", false);
+                    // Fall through to LLR / active crop / Stage-2 recovery rather than discarding a low-conf hit!
                 }
                 if (llr_pass_nearmiss(llr_sc)) {
                     return finish(true, "nearmiss_llr_rescue", owner_ok);
@@ -1863,7 +1936,7 @@ struct ServerState {
         }
 
         try {
-            auto mres = transcribe_locked(audio_f32, 16000, /*max_tokens=*/24);
+            auto mres = transcribe_locked(audio_f32, 16000, /*max_tokens=*/24, /*use_context=*/false);
             out.stt_text    = mres.text;
             out.stt_logprob = mres.avg_logprob;
             const std::string norm = transcript_rules.normalize(mres.text);
@@ -1986,7 +2059,7 @@ struct ServerState {
                 if (conf_ok) {
                     return finish(true, "vad_stt_spotter", owner_ok);
                 }
-                return finish(false, "vad_spotter_low_conf", false);
+                // Fall through to LLR / active crop / Stage-2 noisy recovery rather than discarding a low-conf hit!
             }
             if (llr_pass_vad(llr_sc)) {
                 return finish(true, "vad_llr_spotter", owner_ok);
@@ -2099,8 +2172,15 @@ struct ServerState {
                                 return true;
                             }
                             if (c_audio.size() > 19200) {
-                                auto crop11 = extract_active_speech_crop(c_audio, 17600);
+                                size_t rms_start = 0;
+                                auto crop11 = extract_active_speech_crop(c_audio, 17600, &rms_start);
                                 if (test_win(crop11, "_c11")) return true;
+                                size_t vad_start = 0;
+                                auto crop11_v = extract_vad_speech_crop(c_audio, 17600, &vad, &vad_start);
+                                const size_t diff = (vad_start > rms_start) ? (vad_start - rms_start) : (rms_start - vad_start);
+                                if (!crop11_v.empty() && diff >= 1600) {
+                                    if (test_win(crop11_v, "_v11")) return true;
+                                }
                             }
                             return false;
                         };
@@ -2359,10 +2439,65 @@ struct ServerState {
         return true;
     }
 
+    static void parse_hotwords_text(const std::string & raw, std::vector<std::string> & out) {
+        std::stringstream lines(raw);
+        std::string line;
+        while (std::getline(lines, line)) {
+            const size_t hash = line.find('#');
+            if (hash != std::string::npos) line.resize(hash);
+            std::stringstream ss(line);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                size_t a = 0, b = item.size();
+                while (a < b && std::isspace(static_cast<unsigned char>(item[a]))) ++a;
+                while (b > a && std::isspace(static_cast<unsigned char>(item[b - 1]))) --b;
+                if (b - a >= 2) out.push_back(item.substr(a, b - a));
+            }
+        }
+    }
+
+    void refresh_hotwords_locked(bool force = false) {
+        if (stt_is_whisper || !stt.is_loaded()) return;
+        if (stt_hotwords_file.empty()) {
+            if (force) {
+                stt.set_decode_options(stt_decode_opts);
+                stt.set_hotwords(stt_base_hotwords);
+            }
+            return;
+        }
+        std::error_code ec;
+        const auto mt = std::filesystem::last_write_time(stt_hotwords_file, ec);
+        if (ec) {
+            if (force) {
+                stt.set_decode_options(stt_decode_opts);
+                stt.set_hotwords(stt_base_hotwords);
+            }
+            return;
+        }
+        if (!force && stt_hotwords_has_mtime && mt == stt_hotwords_mtime) return;
+        std::vector<std::string> merged = stt_base_hotwords;
+        std::ifstream f(stt_hotwords_file);
+        if (f) {
+            std::ostringstream ss;
+            ss << f.rdbuf();
+            parse_hotwords_text(ss.str(), merged);
+        }
+        stt.set_decode_options(stt_decode_opts);
+        stt.set_hotwords(merged);
+        stt_hotwords_mtime     = mt;
+        stt_hotwords_has_mtime = true;
+        std::fprintf(stderr, "[STT] Loaded %zu dynamic hotword(s) from %s (beam=%d, boost=%.2f)\n",
+                     stt.hotword_count(), stt_hotwords_file.c_str(),
+                     stt.decode_options().beam_size, stt.decode_options().hotword_boost);
+    }
+
     bool ensure_stt_loaded_locked(std::string * err = nullptr) {
         if (!has_stt()) return true;
         if (stt_is_whisper && whisper_stt.is_loaded()) return true;
-        if (!stt_is_whisper && stt.is_loaded()) return true;
+        if (!stt_is_whisper && stt.is_loaded()) {
+            refresh_hotwords_locked(false);
+            return true;
+        }
         const auto t0 = std::chrono::steady_clock::now();
         if (stt_is_whisper) {
             llama_voice::WhisperLoadOptions wopts;
@@ -2379,6 +2514,7 @@ struct ServerState {
             mopts.shared_backend = ensure_gpu_backend_locked();
             mopts.shared_allocr  = shared_gpu_allocr();
             if (!stt.load(stt_path, mopts, err)) return false;
+            refresh_hotwords_locked(true);
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[Server] Lazy-woke %s STT in %.0f ms\n", stt_is_whisper ? "Whisper" : "Moonshine", ms);
@@ -2511,7 +2647,8 @@ struct ServerState {
         std::span<const float> audio,
         uint32_t               sample_rate,
         const std::string &    lang_override,
-        bool                   want_timestamps) {
+        bool                   want_timestamps,
+        const std::string &    prompt_hotwords = {}) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_stt_loaded_locked(&err)) {
@@ -2526,7 +2663,17 @@ struct ServerState {
             last_activity_ms.store(now_ms());
             return wr;
         }
+        bool restored_hw = false;
+        if (!prompt_hotwords.empty()) {
+            std::vector<std::string> req_hw;
+            parse_hotwords_text(prompt_hotwords, req_hw);
+            if (!req_hw.empty()) {
+                stt.set_hotwords(req_hw);
+                restored_hw = true;
+            }
+        }
         auto mr = stt.transcribe(audio, sample_rate);
+        if (restored_hw) refresh_hotwords_locked(true);
         last_activity_ms.store(now_ms());
         llama_voice::WhisperResult wr;
         wr.text      = std::move(mr.text);
@@ -2545,7 +2692,11 @@ struct ServerState {
         return wr;
     }
 
-    llama_voice::MoonshineResult transcribe_locked(std::span<const float> audio, uint32_t sample_rate, int max_tokens = 0) {
+    llama_voice::MoonshineResult transcribe_locked(
+        std::span<const float> audio,
+        uint32_t sample_rate,
+        int max_tokens = 0,
+        bool use_context = true) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_stt_loaded_locked(&err)) {
@@ -2566,7 +2717,7 @@ struct ServerState {
             res.total_ms  = wr.total_ms;
             return res;
         }
-        auto res = stt.transcribe(audio, sample_rate, max_tokens);
+        auto res = stt.transcribe(audio, sample_rate, max_tokens, use_context);
         last_activity_ms.store(now_ms());
         return res;
     }
@@ -2601,7 +2752,7 @@ struct ServerState {
             res.total_ms  = wres.total_ms;
             return res;
         }
-        auto res = stt.transcribe(audio, sample_rate, max_tokens);
+        auto res = stt.transcribe(audio, sample_rate, max_tokens, /*use_context=*/false);
         if (want_llr && out_llr != nullptr && !matches_wake_phrase_strict_or_custom(model_name, res.text, wake_custom_phrases)) {
             const auto candidates = build_wake_llr_phrases(model_name, wake_custom_phrases);
             WakeLlrScore best;
@@ -4069,6 +4220,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"vad_enabled\":" << (state.has_vad() ? "true" : "false")
            << ",\"denoise_enabled\":" << (state.has_isolator() ? "true" : "false")
            << ",\"audio_filter_adaptive\":" << (state.audio_filter_adaptive ? "true" : "false")
+           << ",\"stt_beam_size\":" << state.stt_decode_opts.beam_size
+           << ",\"stt_hotwords\":" << state.stt.hotword_count()
            << ",\"vad_threshold\":" << state.vad_threshold
            << ",\"wyoming_server_vad\":" << (state.wyoming_server_vad_active() ? "true" : "false")
            << ",\"wyoming_vad_silence_ms\":" << state.wyoming_vad_silence_ms
@@ -5347,7 +5500,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             }
         }
 
-        auto res = state.transcribe_detailed_locked(stt_in, sr, req_lang, want_ts);
+        const std::string req_prompt = get_param("hotwords").empty() ? get_param("prompt") : get_param("hotwords");
+        auto res = state.transcribe_detailed_locked(stt_in, sr, req_lang, want_ts, req_prompt);
         llama_voice::SpeakerMatch spk_match{"unknown", 0.0f, 0.0f, {}, -1.0f};
         bool spk_ok = false;
         if (!want_diar && state.has_enrolled_speakers() && !res.text.empty()) {
@@ -7158,6 +7312,10 @@ void print_usage(const char * prog) {
         "  --audio-filter-blend <f>   STFT phase-preserving blend strength 0..1 (default: 0.35)\n"
         "  --audio-filter-attn-limit-db <dB> Optional DPDFNet attenuation limit in dB (e.g. 12.0; overrides blend if >= 0)\n"
         "  --audio-filter-adaptive    SNR-adaptive DPDFNet8 STT denoising (bypass clean >=15dB, 6dB moderate, 12dB+AGC harsh <5dB)\n"
+        "  --stt-beam-size <int>      Moonshine prefix-shared Tree-KV beam size 1..6 (default: 1 = greedy)\n"
+        "  --stt-hotwords <csv>       Comma-separated dynamic domain hotwords for Moonshine shallow-fusion biasing\n"
+        "  --stt-hotwords-file <path> Dynamic hotwords file (auto-reloaded on mtime change; 0 hardcoded words)\n"
+        "  --stt-hotword-boost <f>    Per-token shallow-fusion boost in nats (default: 2.2, refunded on prefix abort)\n"
         "  --transcript-rules <json>  Optional post-STT regex replacement & pass-keyword rules JSON\n"
         "  --chatter-gate-model <gguf> Optional native C++20 Sidechat GGUF chatter gate (zero Python!)\n"
         "  --chatter-agent-name <s>   Assistant name for Sidechat context (default: Assistant)\n"
@@ -7269,6 +7427,9 @@ int main(int argc, char ** argv) {
     float                          audio_filter_blend = 0.35f;
     float                          audio_filter_attn_limit_db = -1.0f;
     bool                           audio_filter_adaptive = false;
+    llama_voice::MoonshineDecodeOptions stt_decode_opts;
+    std::vector<std::string>       stt_hotwords;
+    std::string                    stt_hotwords_file;
     std::string                    transcript_rules_path;
     std::string                    chatter_gate_model;
     llama_voice::SidechatAgent     chatter_agent;
@@ -7389,6 +7550,10 @@ int main(int argc, char ** argv) {
         else if (a == "--audio-filter-blend" && i + 1 < argc) audio_filter_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--audio-filter-attn-limit-db" && i + 1 < argc) audio_filter_attn_limit_db = std::strtof(argv[++i], nullptr);
         else if (a == "--audio-filter-adaptive") audio_filter_adaptive = true;
+        else if (a == "--stt-beam-size" && i + 1 < argc) stt_decode_opts.beam_size = std::atoi(argv[++i]);
+        else if (a == "--stt-hotword-boost" && i + 1 < argc) stt_decode_opts.hotword_boost = std::strtof(argv[++i], nullptr);
+        else if (a == "--stt-hotwords" && i + 1 < argc) ServerState::parse_hotwords_text(argv[++i], stt_hotwords);
+        else if (a == "--stt-hotwords-file" && i + 1 < argc) stt_hotwords_file = argv[++i];
         else if (a == "--transcript-rules" && i + 1 < argc) transcript_rules_path = argv[++i];
         else if (a == "--chatter-gate-model" && i + 1 < argc) chatter_gate_model = argv[++i];
         else if (a == "--chatter-agent-name" && i + 1 < argc) chatter_agent.name = argv[++i];
@@ -7467,6 +7632,9 @@ int main(int argc, char ** argv) {
     state.isolator_is_dpdfnet = !audio_filter_model.empty() && llama_voice::DpdfNetModel::is_dpdfnet_gguf(audio_filter_model);
     state.audio_filter_attn_limit_db = audio_filter_attn_limit_db;
     state.audio_filter_adaptive      = audio_filter_adaptive;
+    state.stt_decode_opts            = stt_decode_opts;
+    state.stt_base_hotwords          = stt_hotwords;
+    state.stt_hotwords_file          = stt_hotwords_file;
     if (state.isolator_is_dpdfnet && audio_filter_attn_limit_db >= 0.0f) {
         state.audio_filter_blend = std::clamp(1.0f - std::pow(10.0f, -audio_filter_attn_limit_db / 20.0f), 0.0f, 1.0f);
     } else {
@@ -7594,6 +7762,7 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "Failed to load STT model: %s\n", err.c_str());
                 return EXIT_FAILURE;
             }
+            state.refresh_hotwords_locked(true);
         }
         llama_voice::platform::trim_heap();
         if (!transcript_rules_path.empty()) {

@@ -184,6 +184,17 @@ struct MoonshineSttModel::Impl {
     int                        self_cap = 0;
     std::vector<uint8_t>       dec_ctx_buf;
 
+    // Dynamic contextual hotword prefix trie (100% caller-supplied, zero hardcoded words)
+    struct HotwordTrieNode {
+        std::vector<std::pair<int32_t, int>> children; // (token_id, child_node_idx)
+        bool  terminal   = false;
+        float step_boost = 0.0f;
+    };
+    MoonshineDecodeOptions       decode_opts;
+    std::vector<std::string>     hotword_phrases;
+    std::vector<HotwordTrieNode> hotword_trie;
+    std::vector<float>           logits_buf;
+
     // Persistent cached static-shape decoder graph (zero ggml_init / zero gallocr per token!)
     ggml_gallocr_t             dec_allocr      = nullptr;
     ggml_context *             dec_cache_ctx   = nullptr;
@@ -191,14 +202,17 @@ struct MoonshineSttModel::Impl {
     std::vector<uint8_t>       dec_cache_buf;
     ggml_tensor *              dec_t_tok       = nullptr;
     ggml_tensor *              dec_t_pos       = nullptr;
+    ggml_tensor *              dec_t_slot      = nullptr;
     ggml_tensor *              dec_t_mask      = nullptr;
     ggml_tensor *              dec_t_score_tok = nullptr;
     ggml_tensor *              dec_best_t      = nullptr;
     ggml_tensor *              dec_best_p      = nullptr;
     ggml_tensor *              dec_score_p     = nullptr;
+    ggml_tensor *              dec_logits      = nullptr;
     int                        dec_cache_T2    = 0;
     int                        dec_cache_win   = 0;
     bool                       dec_cache_prob  = false;
+    bool                       dec_cache_logits = false;
     bool                       use_fused_stream = true;
     bool                       use_cached_dec   = true;
 
@@ -226,17 +240,20 @@ struct MoonshineSttModel::Impl {
 
     void free_dec_graph_cache() {
         if (dec_cache_ctx) { ggml_free(dec_cache_ctx); dec_cache_ctx = nullptr; }
-        dec_cache_gf   = nullptr;
-        dec_t_tok       = nullptr;
-        dec_t_pos       = nullptr;
-        dec_t_mask      = nullptr;
-        dec_t_score_tok = nullptr;
-        dec_best_t      = nullptr;
-        dec_best_p      = nullptr;
-        dec_score_p     = nullptr;
-        dec_cache_T2   = 0;
-        dec_cache_win  = 0;
-        dec_cache_prob = false;
+        dec_cache_gf     = nullptr;
+        dec_t_tok        = nullptr;
+        dec_t_pos        = nullptr;
+        dec_t_slot       = nullptr;
+        dec_t_mask       = nullptr;
+        dec_t_score_tok  = nullptr;
+        dec_best_t       = nullptr;
+        dec_best_p       = nullptr;
+        dec_score_p      = nullptr;
+        dec_logits       = nullptr;
+        dec_cache_T2     = 0;
+        dec_cache_win    = 0;
+        dec_cache_prob   = false;
+        dec_cache_logits = false;
     }
 
     void free_caches() {
@@ -248,6 +265,338 @@ struct MoonshineSttModel::Impl {
         if (buf_self) { ggml_backend_buffer_free(buf_self); buf_self = nullptr; }
         if (ctx_self) { ggml_free(ctx_self); ctx_self = nullptr; }
         k_self.clear(); v_self.clear(); self_cap = 0;
+    }
+
+    static std::string trim_copy(const std::string & s) {
+        size_t a = 0;
+        while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+        size_t b = s.size();
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+        return s.substr(a, b - a);
+    }
+
+    static std::string to_lower_ascii(const std::string & s) {
+        std::string out = s;
+        for (char & c : out) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return out;
+    }
+
+    static std::string to_title_ascii(const std::string & s) {
+        std::string out = to_lower_ascii(s);
+        bool cap = true;
+        for (char & c : out) {
+            if (c == ' ' || c == '-' || c == '\t') {
+                cap = true;
+            } else if (cap && c >= 'a' && c <= 'z') {
+                c = static_cast<char>(c - 'a' + 'A');
+                cap = false;
+            } else {
+                cap = false;
+            }
+        }
+        return out;
+    }
+
+    int find_trie_child(int node_idx, int32_t tok) const {
+        if (node_idx < 0 || static_cast<size_t>(node_idx) >= hotword_trie.size()) return -1;
+        for (const auto & kv : hotword_trie[static_cast<size_t>(node_idx)].children) {
+            if (kv.first == tok) return kv.second;
+        }
+        return -1;
+    }
+
+    struct TrieStep {
+        int   next_node    = 0;
+        float next_pending = 0.0f;
+        float score_delta  = 0.0f;
+    };
+
+    TrieStep step_hotword_trie(int cur_node, float cur_pending, int32_t tok) const {
+        if (hotword_trie.size() <= 1) return {0, 0.0f, 0.0f};
+        int ch = find_trie_child(cur_node, tok);
+        if (ch >= 0) {
+            const auto & cn = hotword_trie[static_cast<size_t>(ch)];
+            const float add = cn.step_boost;
+            if (cn.terminal) {
+                // Commit accumulated boost; keep node active only if longer phrases continue from here
+                return {cn.children.empty() ? 0 : ch, 0.0f, add};
+            }
+            return {ch, cur_pending + add, add};
+        }
+        // Prefix aborted: refund temporary pending boost and check if tok starts a new hotword from root
+        const float refund = -cur_pending;
+        if (cur_node != 0) {
+            int ch0 = find_trie_child(0, tok);
+            if (ch0 >= 0) {
+                const auto & cn0 = hotword_trie[static_cast<size_t>(ch0)];
+                const float add0 = cn0.step_boost;
+                if (cn0.terminal) {
+                    return {cn0.children.empty() ? 0 : ch0, 0.0f, refund + add0};
+                }
+                return {ch0, add0, refund + add0};
+            }
+        }
+        return {0, 0.0f, refund};
+    }
+
+    void decode_sequence(
+        int                  max_tokens,
+        bool                 use_context,
+        std::vector<int32_t> & out_tokens,
+        float                & out_avg_logprob,
+        float                & out_avg_prob) {
+        out_tokens.clear();
+        out_avg_logprob = 0.0f;
+        out_avg_prob    = 1.0f;
+        if (max_tokens <= 0) return;
+
+        const bool has_hw = use_context && hotword_trie.size() > 1 && decode_opts.hotword_boost > 0.0f;
+        const int  eff_beam = use_context
+            ? std::clamp(has_hw ? std::max(decode_opts.beam_size, 3) : decode_opts.beam_size, 1, 6)
+            : 1;
+
+        // Fast zero-overhead greedy path (bit-identical to prior releases when beam==1 and no hotwords)
+        if (!use_cached_dec || (eff_beam <= 1 && !has_hw)) {
+            alloc_self_cache(max_tokens + 2);
+            int32_t cur_tok = cfg.bos_id;
+            double sum_lp   = 0.0;
+            double sum_prob = 0.0;
+            for (int pos = 0; pos < max_tokens; ++pos) {
+                float tok_prob = 1.0f;
+                const int32_t next_tok = decode_step(cur_tok, pos, &tok_prob, max_tokens);
+                if (next_tok == cfg.eos_id) break;
+                out_tokens.push_back(next_tok);
+                const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
+                sum_lp   += std::log(static_cast<double>(clamped));
+                sum_prob += static_cast<double>(clamped);
+                cur_tok = next_tok;
+            }
+            if (!out_tokens.empty()) {
+                out_avg_logprob = static_cast<float>(sum_lp / static_cast<double>(out_tokens.size()));
+                out_avg_prob    = static_cast<float>(sum_prob / static_cast<double>(out_tokens.size()));
+            }
+            return;
+        }
+
+        // Prefix-shared Tree-KV Beam Search + Exact Refund-on-Abort Prefix-Trie Shallow Fusion
+        const int win_len = std::min(512, std::max(64, static_cast<int>(GGML_PAD(max_tokens * eff_beam + 16, 64))));
+        alloc_self_cache(win_len);
+
+        struct Beam {
+            std::vector<int32_t> tokens;
+            std::vector<int>     kv_slots;
+            float                score         = 0.0f;
+            float                raw_lp_sum    = 0.0f;
+            float                raw_prob_sum  = 0.0f;
+            int                  trie_node     = 0;
+            float                pending_boost = 0.0f;
+        };
+
+        const int   V           = static_cast<int>(cfg.vocab_size);
+        const int   top_k       = std::max(eff_beam + 3, 8);
+        const float prune_m     = std::max(1.0f, decode_opts.beam_prune_margin);
+        const float hw_gate_m   = decode_opts.hotword_boost + prune_m + 1.5f;
+        const float len_pen     = std::clamp(decode_opts.length_penalty, 0.0f, 1.5f);
+
+        auto compute_log_z = [&](const std::vector<float> & lg, float & max_l) -> float {
+            max_l = -std::numeric_limits<float>::infinity();
+            for (int i = 0; i < V; ++i) {
+                if (lg[static_cast<size_t>(i)] > max_l) max_l = lg[static_cast<size_t>(i)];
+            }
+            double sum_exp = 0.0;
+            const float floor_l = max_l - 20.0f;
+            for (int i = 0; i < V; ++i) {
+                const float x = lg[static_cast<size_t>(i)];
+                if (x > floor_l) sum_exp += std::exp(static_cast<double>(x - max_l));
+            }
+            return max_l + static_cast<float>(std::log(std::max(sum_exp, 1e-30)));
+        };
+
+        auto collect_candidates = [&](const std::vector<float> & lg, float max_l, int trie_node, std::vector<int32_t> & cands) {
+            cands.clear();
+            // Partial top-K by raw logit (O(V * K) with tiny K <= 9, avoids sorting 32768)
+            std::pair<float, int32_t> top[12];
+            const int K = std::min(top_k, 12);
+            int n_top = 0;
+            for (int i = 0; i < V; ++i) {
+                const float v = lg[static_cast<size_t>(i)];
+                if (n_top < K || v > top[n_top - 1].first) {
+                    int p = (n_top < K) ? n_top++ : (K - 1);
+                    while (p > 0 && v > top[p - 1].first) {
+                        top[p] = top[p - 1];
+                        --p;
+                    }
+                    top[p] = {v, static_cast<int32_t>(i)};
+                }
+            }
+            for (int i = 0; i < n_top; ++i) cands.push_back(top[i].second);
+            auto maybe_add = [&](int32_t tok) {
+                if (tok < 0 || tok >= V) return;
+                if (std::find(cands.begin(), cands.end(), tok) == cands.end()) cands.push_back(tok);
+            };
+            if (cfg.eos_id >= 0 && cfg.eos_id < V && lg[static_cast<size_t>(cfg.eos_id)] >= max_l - 10.0f) {
+                maybe_add(cfg.eos_id);
+            }
+            if (has_hw) {
+                const float min_l = max_l - hw_gate_m;
+                if (trie_node >= 0 && static_cast<size_t>(trie_node) < hotword_trie.size()) {
+                    for (const auto & kv : hotword_trie[static_cast<size_t>(trie_node)].children) {
+                        if (kv.first >= 0 && kv.first < V && lg[static_cast<size_t>(kv.first)] >= min_l) {
+                            maybe_add(kv.first);
+                        }
+                    }
+                }
+                if (trie_node != 0) {
+                    for (const auto & kv : hotword_trie[0].children) {
+                        if (kv.first >= 0 && kv.first < V && lg[static_cast<size_t>(kv.first)] >= min_l) {
+                            maybe_add(kv.first);
+                        }
+                    }
+                }
+            }
+        };
+
+        auto norm_score = [&](const Beam & b) -> float {
+            const float n = std::max(1.0f, static_cast<float>(b.tokens.size()));
+            return b.score / std::pow(n, len_pen);
+        };
+
+        std::vector<Beam>    active;
+        std::vector<Beam>    finished;
+        std::vector<int32_t> cands;
+        cands.reserve(32);
+
+        // Step pos = 0: evaluate BOS once in shared slot 0
+        int next_kv_slot = 0;
+        const int bos_slot = next_kv_slot++;
+        const int bos_anc[1] = {bos_slot};
+        decode_step_tree(cfg.bos_id, /*rope_pos=*/0, bos_slot, bos_anc, win_len, logits_buf);
+        float max_l = 0.0f;
+        float log_z = compute_log_z(logits_buf, max_l);
+        collect_candidates(logits_buf, max_l, 0, cands);
+
+        for (int32_t tok : cands) {
+            if (tok == cfg.bos_id || tok == cfg.pad_id) continue;
+            const float lp = logits_buf[static_cast<size_t>(tok)] - log_z;
+            if (tok == cfg.eos_id) {
+                Beam fb;
+                fb.score = lp;
+                finished.push_back(std::move(fb));
+                continue;
+            }
+            const TrieStep ts = step_hotword_trie(0, 0.0f, tok);
+            Beam nb;
+            nb.tokens.push_back(tok);
+            nb.kv_slots.push_back(bos_slot);
+            nb.score         = lp + ts.score_delta;
+            nb.raw_lp_sum    = lp;
+            nb.raw_prob_sum  = std::exp(std::max(lp, -20.0f));
+            nb.trie_node     = ts.next_node;
+            nb.pending_boost = ts.next_pending;
+            active.push_back(std::move(nb));
+        }
+
+        auto prune_active = [&]() {
+            if (active.empty()) return;
+            std::sort(active.begin(), active.end(), [](const Beam & a, const Beam & b) {
+                return a.score > b.score;
+            });
+            const float cutoff = active[0].score - prune_m;
+            size_t keep = 1;
+            const size_t limit = static_cast<size_t>(eff_beam);
+            while (keep < active.size() && keep < limit && active[keep].score >= cutoff) ++keep;
+            active.resize(keep);
+        };
+        prune_active();
+
+        // Steps pos = 1 .. max_tokens - 1
+        for (int pos = 1; pos < max_tokens && !active.empty(); ++pos) {
+            if (next_kv_slot >= win_len) break;
+            if (next_kv_slot + static_cast<int>(active.size()) > win_len) {
+                active.resize(1); // Gracefully collapse to greedy leader if tree approaches capacity
+            }
+            if (finished.size() >= static_cast<size_t>(eff_beam)) {
+                float best_fin = -std::numeric_limits<float>::infinity();
+                for (const auto & fb : finished) best_fin = std::max(best_fin, norm_score(fb));
+                const float active_ub = (active[0].score + (has_hw ? decode_opts.hotword_max_boost : 0.0f)) /
+                    std::pow(std::max(1.0f, static_cast<float>(pos)), len_pen);
+                if (active_ub < best_fin - 0.5f) break;
+            }
+
+            std::vector<Beam> next_active;
+            next_active.reserve(active.size() * 6u);
+
+            for (const auto & b : active) {
+                const int my_slot = next_kv_slot++;
+                std::vector<int> anc = b.kv_slots;
+                anc.push_back(my_slot);
+
+                decode_step_tree(b.tokens.back(), pos, my_slot, anc, win_len, logits_buf);
+                float ml = 0.0f;
+                float lz = compute_log_z(logits_buf, ml);
+                collect_candidates(logits_buf, ml, b.trie_node, cands);
+
+                for (int32_t tok : cands) {
+                    if (tok == cfg.bos_id || tok == cfg.pad_id) continue;
+                    const float lp = logits_buf[static_cast<size_t>(tok)] - lz;
+                    if (tok == cfg.eos_id) {
+                        Beam fb = b;
+                        fb.score = b.score - b.pending_boost + lp;
+                        fb.pending_boost = 0.0f;
+                        finished.push_back(std::move(fb));
+                        continue;
+                    }
+                    // Anti-repetition guard: penalize 4x identical token loops
+                    const size_t ntok = b.tokens.size();
+                    float rep_pen = 0.0f;
+                    if (ntok >= 3 && b.tokens[ntok - 1] == tok && b.tokens[ntok - 2] == tok && b.tokens[ntok - 3] == tok) {
+                        rep_pen = -6.0f;
+                    }
+                    const TrieStep ts = step_hotword_trie(b.trie_node, b.pending_boost, tok);
+                    Beam nb;
+                    nb.tokens = b.tokens;
+                    nb.tokens.push_back(tok);
+                    nb.kv_slots      = anc;
+                    nb.score         = b.score + lp + ts.score_delta + rep_pen;
+                    nb.raw_lp_sum    = b.raw_lp_sum + lp;
+                    nb.raw_prob_sum  = b.raw_prob_sum + std::exp(std::max(lp, -20.0f));
+                    nb.trie_node     = ts.next_node;
+                    nb.pending_boost = ts.next_pending;
+                    next_active.push_back(std::move(nb));
+                }
+            }
+            active = std::move(next_active);
+            prune_active();
+        }
+
+        const Beam * winner = nullptr;
+        float best_val = -std::numeric_limits<float>::infinity();
+        for (const auto & fb : finished) {
+            const float s = norm_score(fb);
+            if (!winner || s > best_val) {
+                winner   = &fb;
+                best_val = s;
+            }
+        }
+        if (!winner && !active.empty()) {
+            for (auto & ab : active) {
+                ab.score -= ab.pending_boost;
+                ab.pending_boost = 0.0f;
+                const float s = norm_score(ab);
+                if (!winner || s > best_val) {
+                    winner   = &ab;
+                    best_val = s;
+                }
+            }
+        }
+        if (winner && !winner->tokens.empty()) {
+            out_tokens      = winner->tokens;
+            const double inv_n = 1.0 / static_cast<double>(winner->tokens.size());
+            out_avg_logprob = static_cast<float>(static_cast<double>(winner->raw_lp_sum) * inv_n);
+            out_avg_prob    = static_cast<float>(static_cast<double>(winner->raw_prob_sum) * inv_n);
+        }
     }
 
     void alloc_cross_cache(int T2) {
@@ -1188,8 +1537,9 @@ struct MoonshineSttModel::Impl {
         return T2;
     }
 
-    void ensure_dec_graph_cached(int win_len, bool want_prob) {
-        if (dec_cache_gf && dec_cache_T2 == cross_T2 && dec_cache_win == win_len && dec_cache_prob == want_prob) {
+    void ensure_dec_graph_cached(int win_len, bool want_prob, bool want_logits = false) {
+        if (dec_cache_gf && dec_cache_T2 == cross_T2 && dec_cache_win == win_len &&
+            dec_cache_prob == want_prob && dec_cache_logits == want_logits) {
             return;
         }
         free_dec_graph_cache();
@@ -1206,11 +1556,13 @@ struct MoonshineSttModel::Impl {
 
         ggml_tensor * t_tok  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
         ggml_tensor * t_pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_tensor * t_slot = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
         // [win_len, 64, 1, 1] F16 padded mask (Q=1 padded to 64 for Vulkan FA alignment)
         ggml_tensor * t_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, win_len, 64, 1, 1);
         ggml_tensor * t_score_tok = want_prob ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
         ggml_set_input(t_tok);
         ggml_set_input(t_pos);
+        ggml_set_input(t_slot);
         ggml_set_input(t_mask);
         if (t_score_tok) ggml_set_input(t_score_tok);
 
@@ -1246,8 +1598,8 @@ struct MoonshineSttModel::Impl {
             ggml_tensor * v_row = ggml_reshape_3d(ctx, v, cfg.dec_head_dim, 1, cfg.dec_n_heads);
             ggml_tensor * k_win = ggml_view_3d(ctx, k_self[l], cfg.dec_head_dim, win_len, cfg.dec_n_heads, k_self[l]->nb[1], k_self[l]->nb[2], 0);
             ggml_tensor * v_win = ggml_view_3d(ctx, v_self[l], cfg.dec_head_dim, win_len, cfg.dec_n_heads, v_self[l]->nb[1], v_self[l]->nb[2], 0);
-            ggml_tensor * k_upd = ggml_set_rows(ctx, k_win, k_row, t_pos);
-            ggml_tensor * v_upd = ggml_set_rows(ctx, v_win, v_row, t_pos);
+            ggml_tensor * k_upd = ggml_set_rows(ctx, k_win, k_row, t_slot);
+            ggml_tensor * v_upd = ggml_set_rows(ctx, v_win, v_row, t_slot);
             ggml_build_forward_expand(gf, k_upd);
             ggml_build_forward_expand(gf, v_upd);
 
@@ -1271,6 +1623,10 @@ struct MoonshineSttModel::Impl {
 
         h = ggml_mul(ctx, ggml_norm(ctx, h, 1e-5f), dec_final_norm);
         ggml_tensor * logits = ggml_mul_mat(ctx, dec_lm_head, h);
+        if (want_logits) {
+            ggml_set_output(logits);
+            ggml_build_forward_expand(gf, logits);
+        }
         ggml_tensor * best_t = ggml_argmax(ctx, logits);
         ggml_set_output(best_t);
         ggml_build_forward_expand(gf, best_t);
@@ -1294,18 +1650,51 @@ struct MoonshineSttModel::Impl {
         // Clear padded mask rows [1..63] once so no NaN can enter padded FA tiles
         std::vector<ggml_fp16_t> zmask(static_cast<size_t>(win_len) * 64u, 0);
         ggml_backend_tensor_set(t_mask, zmask.data(), 0, zmask.size() * sizeof(ggml_fp16_t));
-        dec_cache_ctx   = ctx;
-        dec_cache_gf    = gf;
-        dec_t_tok       = t_tok;
-        dec_t_pos       = t_pos;
-        dec_t_mask      = t_mask;
-        dec_t_score_tok = t_score_tok;
-        dec_best_t      = best_t;
-        dec_best_p      = best_p;
-        dec_score_p     = score_p;
-        dec_cache_T2    = cross_T2;
-        dec_cache_win   = win_len;
-        dec_cache_prob  = want_prob;
+        dec_cache_ctx    = ctx;
+        dec_cache_gf     = gf;
+        dec_t_tok        = t_tok;
+        dec_t_pos        = t_pos;
+        dec_t_slot       = t_slot;
+        dec_t_mask       = t_mask;
+        dec_t_score_tok  = t_score_tok;
+        dec_best_t       = best_t;
+        dec_best_p       = best_p;
+        dec_score_p      = score_p;
+        dec_logits       = want_logits ? logits : nullptr;
+        dec_cache_T2     = cross_T2;
+        dec_cache_win    = win_len;
+        dec_cache_prob   = want_prob;
+        dec_cache_logits = want_logits;
+    }
+
+    void decode_step_tree(
+        int32_t              token_id,
+        int                  rope_pos,
+        int                  kv_slot,
+        std::span<const int> ancestor_slots,
+        int                  win_len,
+        std::vector<float> & out_logits) {
+        ensure_dec_graph_cached(win_len, /*want_prob=*/false, /*want_logits=*/true);
+        std::vector<float> mrow(static_cast<size_t>(win_len), -std::numeric_limits<float>::infinity());
+        for (int s : ancestor_slots) {
+            if (s >= 0 && s < win_len) mrow[static_cast<size_t>(s)] = 0.0f;
+        }
+        if (kv_slot >= 0 && kv_slot < win_len) mrow[static_cast<size_t>(kv_slot)] = 0.0f;
+        std::vector<ggml_fp16_t> mrow_f16(static_cast<size_t>(win_len));
+        ggml_fp32_to_fp16_row(mrow.data(), mrow_f16.data(), win_len);
+
+        ggml_backend_tensor_set(dec_t_tok, &token_id, 0, sizeof(int32_t));
+        ggml_backend_tensor_set(dec_t_pos, &rope_pos, 0, sizeof(int32_t));
+        ggml_backend_tensor_set(dec_t_slot, &kv_slot, 0, sizeof(int32_t));
+        ggml_backend_tensor_set(dec_t_mask, mrow_f16.data(), 0, mrow_f16.size() * sizeof(ggml_fp16_t));
+
+        const ggml_status st = ggml_backend_graph_compute(backend, dec_cache_gf);
+        ggml_backend_synchronize(backend);
+        if (st != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("MoonshineSttModel: tree decoder graph_compute failed");
+        }
+        out_logits.resize(cfg.vocab_size);
+        ggml_backend_tensor_get(dec_logits, out_logits.data(), 0, out_logits.size() * sizeof(float));
     }
 
     int32_t decode_step(
@@ -1318,7 +1707,7 @@ struct MoonshineSttModel::Impl {
         const bool need_prob = (out_prob != nullptr || out_score_prob != nullptr);
         if (use_cached_dec) {
             const int win_len = std::min(self_cap, std::max(64, static_cast<int>(GGML_PAD(std::max(pos + 1, max_dec_hint), 64))));
-            ensure_dec_graph_cached(win_len, need_prob);
+            ensure_dec_graph_cached(win_len, need_prob, /*want_logits=*/false);
             // Update row 0 of causal mask [win_len] (just 128-256 bytes!)
             std::vector<float> mrow(static_cast<size_t>(win_len));
             const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -1328,6 +1717,7 @@ struct MoonshineSttModel::Impl {
 
             ggml_backend_tensor_set(dec_t_tok, &token_id, 0, sizeof(int32_t));
             ggml_backend_tensor_set(dec_t_pos, &pos, 0, sizeof(int32_t));
+            ggml_backend_tensor_set(dec_t_slot, &pos, 0, sizeof(int32_t));
             ggml_backend_tensor_set(dec_t_mask, mrow_f16.data(), 0, mrow_f16.size() * sizeof(ggml_fp16_t));
             if (dec_t_score_tok != nullptr) {
                 const int32_t st_clamped = (score_tok >= 0 && static_cast<uint32_t>(score_tok) < cfg.vocab_size) ? score_tok : 0;
@@ -1497,6 +1887,83 @@ void MoonshineSttModel::unload() {
 const MoonshineConfig & MoonshineSttModel::config() const noexcept { return impl_->cfg; }
 const std::string & MoonshineSttModel::backend_name() const noexcept { return impl_->backend_name_str; }
 void * MoonshineSttModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
+
+void MoonshineSttModel::set_decode_options(const MoonshineDecodeOptions & opts) {
+    if (!impl_) return;
+    impl_->decode_opts = opts;
+    impl_->decode_opts.beam_size         = std::clamp(opts.beam_size, 1, 6);
+    impl_->decode_opts.beam_prune_margin = std::clamp(opts.beam_prune_margin, 0.5f, 15.0f);
+    impl_->decode_opts.hotword_boost     = std::clamp(opts.hotword_boost, 0.0f, 6.0f);
+    impl_->decode_opts.hotword_max_boost = std::clamp(opts.hotword_max_boost, 0.0f, 12.0f);
+    impl_->decode_opts.length_penalty    = std::clamp(opts.length_penalty, 0.0f, 1.5f);
+    if (!impl_->hotword_phrases.empty()) {
+        auto copy = impl_->hotword_phrases;
+        set_hotwords(copy);
+    }
+}
+
+const MoonshineDecodeOptions & MoonshineSttModel::decode_options() const noexcept {
+    return impl_->decode_opts;
+}
+
+size_t MoonshineSttModel::hotword_count() const noexcept {
+    return impl_ ? impl_->hotword_phrases.size() : 0;
+}
+
+void MoonshineSttModel::set_hotwords(const std::vector<std::string> & phrases) {
+    if (!impl_) return;
+    impl_->hotword_phrases.clear();
+    impl_->hotword_trie.clear();
+    impl_->hotword_trie.push_back(Impl::HotwordTrieNode{}); // root = 0
+
+    for (const auto & raw : phrases) {
+        const std::string p = Impl::trim_copy(raw);
+        if (p.size() < 2) continue;
+        impl_->hotword_phrases.push_back(p);
+    }
+    if (!is_loaded() || impl_->hotword_phrases.empty() || impl_->decode_opts.hotword_boost <= 0.0f) {
+        return;
+    }
+
+    for (const auto & p : impl_->hotword_phrases) {
+        std::vector<std::string> variants;
+        variants.push_back(p);
+        const std::string lo = Impl::to_lower_ascii(p);
+        if (lo != p) variants.push_back(lo);
+        const std::string ti = Impl::to_title_ascii(p);
+        if (ti != p && ti != lo) variants.push_back(ti);
+
+        for (const auto & v : variants) {
+            const auto toks = encode_phrase(v);
+            if (toks.empty()) continue;
+            bool bad = false;
+            for (int32_t t : toks) {
+                if (t == impl_->cfg.bos_id || t == impl_->cfg.eos_id || t == impl_->cfg.pad_id) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (bad) continue;
+            const float step_b = std::min(
+                impl_->decode_opts.hotword_boost,
+                impl_->decode_opts.hotword_max_boost / static_cast<float>(toks.size()));
+            int node = 0;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const int32_t tok = toks[i];
+                int nxt = impl_->find_trie_child(node, tok);
+                if (nxt < 0) {
+                    nxt = static_cast<int>(impl_->hotword_trie.size());
+                    impl_->hotword_trie.push_back(Impl::HotwordTrieNode{});
+                    impl_->hotword_trie[static_cast<size_t>(node)].children.emplace_back(tok, nxt);
+                }
+                auto & nd = impl_->hotword_trie[static_cast<size_t>(nxt)];
+                if (step_b > nd.step_boost) nd.step_boost = step_b;
+                if (i + 1 == toks.size()) nd.terminal = true;
+                node = nxt;
+            }
+        }
+    }
+}
 
 bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions opts, std::string * err) {
     impl_->reset();
@@ -1850,6 +2317,10 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
     };
     impl_->use_fused_stream = env_on("GGML_ARIFI_MOONSHINE_FUSED_STREAM", true);
     impl_->use_cached_dec   = env_on("GGML_ARIFI_MOONSHINE_CACHED_DEC", true);
+    if (!impl_->hotword_phrases.empty()) {
+        auto copy = impl_->hotword_phrases;
+        set_hotwords(copy);
+    }
     return impl_->allocr != nullptr;
 }
 
@@ -2035,7 +2506,11 @@ MoonshinePhraseScore MoonshineSttModel::score_phrase_cached(
     return out;
 }
 
-MoonshineResult MoonshineSttModel::transcribe(std::span<const float> audio, uint32_t sample_rate, int max_tokens) {
+MoonshineResult MoonshineSttModel::transcribe(
+    std::span<const float> audio,
+    uint32_t sample_rate,
+    int max_tokens,
+    bool use_context) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!is_loaded()) throw std::runtime_error("MoonshineSttModel::transcribe called before load()");
 
@@ -2058,28 +2533,11 @@ MoonshineResult MoonshineSttModel::transcribe(std::span<const float> audio, uint
     if (max_tokens <= 0) {
         max_tokens = std::clamp(static_cast<int>(std::ceil(res.audio_s * 10.0)) + 16, 32, 512);
     }
-    impl_->alloc_self_cache(max_tokens + 2);
 
     const auto td0 = std::chrono::steady_clock::now();
-    int32_t cur_tok = impl_->cfg.bos_id;
-    double sum_logprob = 0.0;
-    double sum_prob    = 0.0;
-    for (int pos = 0; pos < max_tokens; ++pos) {
-        float tok_prob = 1.0f;
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob, max_tokens);
-        if (next_tok == impl_->cfg.eos_id) break;
-        res.tokens.push_back(next_tok);
-        const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
-        sum_logprob += std::log(static_cast<double>(clamped));
-        sum_prob    += static_cast<double>(clamped);
-        cur_tok = next_tok;
-    }
+    impl_->decode_sequence(max_tokens, use_context, res.tokens, res.avg_logprob, res.avg_prob);
     const auto td1 = std::chrono::steady_clock::now();
 
-    if (!res.tokens.empty()) {
-        res.avg_logprob = static_cast<float>(sum_logprob / static_cast<double>(res.tokens.size()));
-        res.avg_prob    = static_cast<float>(sum_prob / static_cast<double>(res.tokens.size()));
-    }
     res.text      = decode_tokens(res.tokens);
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();
@@ -2163,28 +2621,11 @@ MoonshineResult MoonshineSttModel::stream_peek(int max_tokens) {
     if (max_tokens <= 0) {
         max_tokens = std::clamp(static_cast<int>(std::ceil(res.audio_s * 10.0)) + 16, 32, 512);
     }
-    impl_->alloc_self_cache(max_tokens + 2);
 
     const auto td0 = std::chrono::steady_clock::now();
-    int32_t cur_tok = impl_->cfg.bos_id;
-    double sum_logprob = 0.0;
-    double sum_prob    = 0.0;
-    for (int pos = 0; pos < max_tokens; ++pos) {
-        float tok_prob = 1.0f;
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob, max_tokens);
-        if (next_tok == impl_->cfg.eos_id) break;
-        res.tokens.push_back(next_tok);
-        const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
-        sum_logprob += std::log(static_cast<double>(clamped));
-        sum_prob    += static_cast<double>(clamped);
-        cur_tok = next_tok;
-    }
+    impl_->decode_sequence(max_tokens, /*use_context=*/true, res.tokens, res.avg_logprob, res.avg_prob);
     const auto td1 = std::chrono::steady_clock::now();
 
-    if (!res.tokens.empty()) {
-        res.avg_logprob = static_cast<float>(sum_logprob / static_cast<double>(res.tokens.size()));
-        res.avg_prob    = static_cast<float>(sum_prob / static_cast<double>(res.tokens.size()));
-    }
     res.text      = decode_tokens(res.tokens);
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();
@@ -2217,28 +2658,11 @@ MoonshineResult MoonshineSttModel::stream_finish(int max_tokens) {
     if (max_tokens <= 0) {
         max_tokens = std::clamp(static_cast<int>(std::ceil(res.audio_s * 10.0)) + 16, 32, 512);
     }
-    impl_->alloc_self_cache(max_tokens + 2);
 
     const auto td0 = std::chrono::steady_clock::now();
-    int32_t cur_tok = impl_->cfg.bos_id;
-    double sum_logprob = 0.0;
-    double sum_prob    = 0.0;
-    for (int pos = 0; pos < max_tokens; ++pos) {
-        float tok_prob = 1.0f;
-        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob, max_tokens);
-        if (next_tok == impl_->cfg.eos_id) break;
-        res.tokens.push_back(next_tok);
-        const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
-        sum_logprob += std::log(static_cast<double>(clamped));
-        sum_prob    += static_cast<double>(clamped);
-        cur_tok = next_tok;
-    }
+    impl_->decode_sequence(max_tokens, /*use_context=*/true, res.tokens, res.avg_logprob, res.avg_prob);
     const auto td1 = std::chrono::steady_clock::now();
 
-    if (!res.tokens.empty()) {
-        res.avg_logprob = static_cast<float>(sum_logprob / static_cast<double>(res.tokens.size()));
-        res.avg_prob    = static_cast<float>(sum_prob / static_cast<double>(res.tokens.size()));
-    }
     res.text      = decode_tokens(res.tokens);
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();

@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -60,6 +61,10 @@ void print_usage(const char * prog) {
         "  --kokoro <kokoro.gguf>   Kokoro-82M Multilingual TTS GGUF (54 voices, Vulkan/Metal/CPU)\n"
         "  --ipa                    Treat --text directly as Kokoro IPA phonemes (all 9 languages)\n"
         "  --stt <gguf>             Moonshine Streaming or Whisper GGUF (auto-detected) for speech-to-text\n"
+        "  --stt-beam-size <int>    Moonshine prefix-shared Tree-KV beam size 1..6 (default: 1 = greedy)\n"
+        "  --stt-hotwords <csv>     Comma-separated dynamic domain hotwords for Moonshine shallow-fusion biasing\n"
+        "  --stt-hotwords-file <p>  File of newline/comma-separated hotwords for Moonshine biasing\n"
+        "  --stt-hotword-boost <f>  Per-token shallow-fusion boost in nats (default: 2.2, refunded on prefix abort)\n"
         "  --whisper <whisper.gguf> Alias for --stt with OpenAI Whisper GGUF (99 languages)\n"
         "  --translate              Translate speech to English (Whisper multilingual models)\n"
         "  --denoise <gguf>         Speech enhancer GGUF (auto-detects Ceva-IP DPDFNet 8/16/48 kHz CPU or Inworld Voice Isolator)\n"
@@ -109,6 +114,9 @@ int main(int argc, char ** argv) {
     bool        is_ipa = false;
     std::string voice_path;
     std::string stt_path;
+    llama_voice::MoonshineDecodeOptions stt_decode_opts;
+    std::vector<std::string> stt_hotwords;
+    std::string stt_hotwords_file;
     std::string denoise_path;
     float       denoise_blend    = 1.0f;
     float       denoise_attn_db  = -1.0f;
@@ -161,6 +169,16 @@ int main(int argc, char ** argv) {
         else if (a == "--ipa") is_ipa = true;
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
+        else if (a == "--stt-beam-size" && i + 1 < argc) stt_decode_opts.beam_size = std::atoi(argv[++i]);
+        else if (a == "--stt-hotword-boost" && i + 1 < argc) stt_decode_opts.hotword_boost = std::strtof(argv[++i], nullptr);
+        else if (a == "--stt-hotwords" && i + 1 < argc) {
+            std::stringstream ss(argv[++i]);
+            std::string item;
+            while (std::getline(ss, item, ',')) {
+                if (!item.empty()) stt_hotwords.push_back(item);
+            }
+        }
+        else if (a == "--stt-hotwords-file" && i + 1 < argc) stt_hotwords_file = argv[++i];
         else if (a == "--translate") stt_translate = true;
         else if (a == "--timestamps") stt_timestamps = true;
         else if (a == "--response-format" && i + 1 < argc) response_fmt = argv[++i];
@@ -673,6 +691,21 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "Error loading STT: %s\n", err.c_str());
             return EXIT_FAILURE;
         }
+        if (!stt_hotwords_file.empty()) {
+            std::ifstream hf(stt_hotwords_file);
+            std::string line;
+            while (std::getline(hf, line)) {
+                const size_t hash = line.find('#');
+                if (hash != std::string::npos) line.resize(hash);
+                std::stringstream ss(line);
+                std::string item;
+                while (std::getline(ss, item, ',')) {
+                    if (!item.empty()) stt_hotwords.push_back(item);
+                }
+            }
+        }
+        stt.set_decode_options(stt_decode_opts);
+        if (!stt_hotwords.empty()) stt.set_hotwords(stt_hotwords);
         if (warmup) (void) stt.transcribe(audio, sr);
         auto res = stt.transcribe(audio, sr);
         const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
