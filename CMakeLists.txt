@@ -244,6 +244,14 @@ if(LLAMA_VOICE_BUILD_TESTS)
     target_include_directories(test_stream_chunker PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME test_stream_chunker COMMAND test_stream_chunker)
 
+    add_executable(test_wyoming_eos tests/test_wyoming_eos.cpp)
+    target_include_directories(test_wyoming_eos PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(test_wyoming_eos PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_wyoming_eos COMMAND test_wyoming_eos)
+
     add_executable(test_ggml_vulkan tests/test_ggml_vulkan.cpp)
     target_link_libraries(test_ggml_vulkan PRIVATE llama_voice_ggml)
     target_compile_options(test_ggml_vulkan PRIVATE
