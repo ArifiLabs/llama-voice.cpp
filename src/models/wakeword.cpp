@@ -983,6 +983,8 @@ struct WakeWordEngine::Impl {
     std::array<float, 512>         stft_window{};
     std::vector<float>             mel_fb;      // [257, 32]
     std::vector<float>             mel_fb_t;    // [32, 257] transposed for SIMD dot products!
+    std::array<uint16_t, 32>       mel_b0{};    // first nonzero bin per mel band (exact sparse span)
+    std::array<uint16_t, 32>       mel_b1{};    // exclusive end nonzero bin per mel band
     std::array<ConvWeights, 20>    emb_convs;
     std::array<float, 32>          zero_mel_row{};
     std::array<float, 96>          zero_emb{};
@@ -1065,10 +1067,18 @@ bool WakeWordEngine::load(const std::string & gguf_path, std::string * err) {
         return false;
     }
     impl_->mel_fb_t.resize(32 * 257);
-    for (int b = 0; b < 257; ++b) {
-        for (int m = 0; m < 32; ++m) {
-            impl_->mel_fb_t[static_cast<size_t>(m) * 257 + b] = impl_->mel_fb[static_cast<size_t>(b) * 32 + m];
+    for (int m = 0; m < 32; ++m) {
+        int b0 = 257, b1 = 0;
+        for (int b = 0; b < 257; ++b) {
+            const float w = impl_->mel_fb[static_cast<size_t>(b) * 32 + m];
+            impl_->mel_fb_t[static_cast<size_t>(m) * 257 + b] = w;
+            if (w != 0.0f) {
+                if (b < b0) b0 = b;
+                b1 = b + 1;
+            }
         }
+        impl_->mel_b0[static_cast<size_t>(m)] = static_cast<uint16_t>(b0 < b1 ? b0 : 0);
+        impl_->mel_b1[static_cast<size_t>(m)] = static_cast<uint16_t>(b0 < b1 ? b1 : 0);
     }
 
     // 20 sequential Conv2D layers in Google speech_embedding model: pack [Cout, K] -> [K, Cout]
@@ -1240,8 +1250,10 @@ void WakeWordEngine::compute_mels_1760(const float * samples_1760, float * out_8
         float * mel_row = out_8x32 + f * n_mels;
         for (int m = 0; m < n_mels; ++m) {
             const float * fb_row = fbt + static_cast<size_t>(m) * n_bins;
+            const int b0 = impl_->mel_b0[static_cast<size_t>(m)];
+            const int b1 = impl_->mel_b1[static_cast<size_t>(m)];
             float acc = 0.0f;
-            for (int b = 0; b < n_bins; ++b) {
+            for (int b = b0; b < b1; ++b) {
                 acc += power[b] * fb_row[b];
             }
             const float db = std::log(std::max(acc, 1e-10f)) * kLog10Factor;
@@ -1455,6 +1467,17 @@ WakeWordSession::WakeWordSession(const WakeWordEngine & engine, std::vector<std:
         cfg_.dpdfnet_model->is_loaded() &&
         cfg_.dpdfnet_model->config().sample_rate == 16000) {
         dpdf_state_ = cfg_.dpdfnet_model->make_state();
+        bool want_mmse = cfg_.dpdfnet_mmse_pre;
+        if (const char * env_mmse = std::getenv("GGML_ARIFI_WAKE_MMSE_PRE")) {
+            if (env_mmse[0] == '0') want_mmse = false;
+            else if (env_mmse[0] == '1') want_mmse = true;
+        }
+        if (want_mmse) {
+            dsp::MmseLsaConfig mcfg;
+            mcfg.sample_rate        = 16000;
+            mcfg.max_attenuation_db = cfg_.dpdfnet_mmse_max_atten_db;
+            dpdf_mmse_pre_ = std::make_unique<dsp::MmseLsaDenoiser>(mcfg);
+        }
     }
     dpdf_agc_active_ = cfg_.dpdfnet_agc;
     if (const char * env_agc = std::getenv("GGML_ARIFI_WAKE_AGC")) {
@@ -1491,6 +1514,9 @@ void WakeWordSession::reset() {
     room_filter_.reset();
     if (dpdf_state_ && cfg_.dpdfnet_model) {
         cfg_.dpdfnet_model->stream_reset(*dpdf_state_, 16000);
+    }
+    if (dpdf_mmse_pre_) {
+        dpdf_mmse_pre_->reset();
     }
     dpdf_agc_.reset();
     audio_ms_           = 0;
@@ -1649,7 +1675,15 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     eval_embs(embs_raw, Branch::Raw);
 
     if (dpdf_state_ && cfg_.dpdfnet_model) {
-        auto clean_f32 = cfg_.dpdfnet_model->stream_push_and_pop_f32(pcm16, *dpdf_state_, cfg_.dpdfnet_blend);
+        std::vector<int16_t> mmse_pcm16;
+        std::span<const int16_t> dpdf_in = pcm16;
+        if (dpdf_mmse_pre_) {
+            mmse_pcm16 = dpdf_mmse_pre_->process_pcm16(pcm16);
+            dpdf_in = mmse_pcm16;
+        }
+        auto clean_f32 = dpdf_in.empty()
+            ? std::vector<float>{}
+            : cfg_.dpdfnet_model->stream_push_and_pop_f32(dpdf_in, *dpdf_state_, cfg_.dpdfnet_blend);
         if (!clean_f32.empty()) {
             if (dpdf_agc_active_) {
                 dpdf_agc_.process_inplace(clean_f32);
@@ -1714,12 +1748,13 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                 d.nm_drop_frames        = 0;
             }
             WakeWordDetection det;
-            det.model         = d.name;
-            det.probability   = prob;
-            det.timestamp_ms  = ts_ms;
-            det.from_filtered = from_flt;
-            det.from_dpdfnet  = from_dpdf;
-            det.is_nearmiss   = is_nm;
+            det.model           = d.name;
+            det.probability     = prob;
+            det.timestamp_ms    = ts_ms;
+            det.settle_delay_ms = std::max<int64_t>(0, audio_ms_ - ts_ms);
+            det.from_filtered   = from_flt;
+            det.from_dpdfnet    = from_dpdf;
+            det.is_nearmiss     = is_nm;
             hits.push_back(std::move(det));
         };
 

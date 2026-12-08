@@ -141,6 +141,8 @@ struct MoonshineSttModel::Impl {
     MoonshineConfig cfg;
     std::string     backend_name_str;
     std::vector<std::string> vocab;
+    std::unordered_map<std::string, int32_t> vocab_to_id;
+    std::unordered_map<std::string, int>     bpe_ranks;
     float           comp_k = 0.55f;
 
     ggml_backend_t        backend      = nullptr;
@@ -189,8 +191,10 @@ struct MoonshineSttModel::Impl {
     ggml_tensor *              dec_t_tok       = nullptr;
     ggml_tensor *              dec_t_pos       = nullptr;
     ggml_tensor *              dec_t_mask      = nullptr;
+    ggml_tensor *              dec_t_score_tok = nullptr;
     ggml_tensor *              dec_best_t      = nullptr;
     ggml_tensor *              dec_best_p      = nullptr;
+    ggml_tensor *              dec_score_p     = nullptr;
     int                        dec_cache_T2    = 0;
     int                        dec_cache_win   = 0;
     bool                       dec_cache_prob  = false;
@@ -222,11 +226,13 @@ struct MoonshineSttModel::Impl {
     void free_dec_graph_cache() {
         if (dec_cache_ctx) { ggml_free(dec_cache_ctx); dec_cache_ctx = nullptr; }
         dec_cache_gf   = nullptr;
-        dec_t_tok      = nullptr;
-        dec_t_pos      = nullptr;
-        dec_t_mask     = nullptr;
-        dec_best_t     = nullptr;
-        dec_best_p     = nullptr;
+        dec_t_tok       = nullptr;
+        dec_t_pos       = nullptr;
+        dec_t_mask      = nullptr;
+        dec_t_score_tok = nullptr;
+        dec_best_t      = nullptr;
+        dec_best_p      = nullptr;
+        dec_score_p     = nullptr;
         dec_cache_T2   = 0;
         dec_cache_win  = 0;
         dec_cache_prob = false;
@@ -294,6 +300,8 @@ struct MoonshineSttModel::Impl {
         enc_layers.clear();
         dec_layers.clear();
         vocab.clear();
+        vocab_to_id.clear();
+        bpe_ranks.clear();
     }
 
     void stream_reset_state() {
@@ -1195,9 +1203,11 @@ struct MoonshineSttModel::Impl {
         ggml_tensor * t_pos  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
         // [win_len, 64, 1, 1] F16 padded mask (Q=1 padded to 64 for Vulkan FA alignment)
         ggml_tensor * t_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, win_len, 64, 1, 1);
+        ggml_tensor * t_score_tok = want_prob ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
         ggml_set_input(t_tok);
         ggml_set_input(t_pos);
         ggml_set_input(t_mask);
+        if (t_score_tok) ggml_set_input(t_score_tok);
 
         ggml_tensor * h = ggml_get_rows(ctx, dec_token_embd, t_tok);
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
@@ -1260,11 +1270,16 @@ struct MoonshineSttModel::Impl {
         ggml_set_output(best_t);
         ggml_build_forward_expand(gf, best_t);
         ggml_tensor * best_p = nullptr;
+        ggml_tensor * score_p = nullptr;
         if (want_prob) {
             ggml_tensor * probs = ggml_soft_max(ctx, logits);
-            best_p = ggml_get_rows(ctx, ggml_reshape_2d(ctx, probs, 1, cfg.vocab_size), best_t);
+            ggml_tensor * probs_2d = ggml_reshape_2d(ctx, probs, 1, cfg.vocab_size);
+            best_p = ggml_get_rows(ctx, probs_2d, best_t);
             ggml_set_output(best_p);
             ggml_build_forward_expand(gf, best_p);
+            score_p = ggml_get_rows(ctx, probs_2d, t_score_tok);
+            ggml_set_output(score_p);
+            ggml_build_forward_expand(gf, score_p);
         }
 
         if (!ggml_gallocr_alloc_graph(dec_allocr, gf)) {
@@ -1274,22 +1289,31 @@ struct MoonshineSttModel::Impl {
         // Clear padded mask rows [1..63] once so no NaN can enter padded FA tiles
         std::vector<ggml_fp16_t> zmask(static_cast<size_t>(win_len) * 64u, 0);
         ggml_backend_tensor_set(t_mask, zmask.data(), 0, zmask.size() * sizeof(ggml_fp16_t));
-        dec_cache_ctx  = ctx;
-        dec_cache_gf   = gf;
-        dec_t_tok      = t_tok;
-        dec_t_pos      = t_pos;
-        dec_t_mask     = t_mask;
-        dec_best_t     = best_t;
-        dec_best_p     = best_p;
-        dec_cache_T2   = cross_T2;
-        dec_cache_win  = win_len;
-        dec_cache_prob = want_prob;
+        dec_cache_ctx   = ctx;
+        dec_cache_gf    = gf;
+        dec_t_tok       = t_tok;
+        dec_t_pos       = t_pos;
+        dec_t_mask      = t_mask;
+        dec_t_score_tok = t_score_tok;
+        dec_best_t      = best_t;
+        dec_best_p      = best_p;
+        dec_score_p     = score_p;
+        dec_cache_T2    = cross_T2;
+        dec_cache_win   = win_len;
+        dec_cache_prob  = want_prob;
     }
 
-    int32_t decode_step(int32_t token_id, int pos, float * out_prob = nullptr, int max_dec_hint = 64) {
+    int32_t decode_step(
+        int32_t token_id,
+        int     pos,
+        float * out_prob       = nullptr,
+        int     max_dec_hint   = 64,
+        int32_t score_tok      = -1,
+        float * out_score_prob = nullptr) {
+        const bool need_prob = (out_prob != nullptr || out_score_prob != nullptr);
         if (use_cached_dec) {
             const int win_len = std::min(self_cap, std::max(64, static_cast<int>(GGML_PAD(std::max(pos + 1, max_dec_hint), 64))));
-            ensure_dec_graph_cached(win_len, out_prob != nullptr);
+            ensure_dec_graph_cached(win_len, need_prob);
             // Update row 0 of causal mask [win_len] (just 128-256 bytes!)
             std::vector<float> mrow(static_cast<size_t>(win_len));
             const float neg_inf = -std::numeric_limits<float>::infinity();
@@ -1300,6 +1324,10 @@ struct MoonshineSttModel::Impl {
             ggml_backend_tensor_set(dec_t_tok, &token_id, 0, sizeof(int32_t));
             ggml_backend_tensor_set(dec_t_pos, &pos, 0, sizeof(int32_t));
             ggml_backend_tensor_set(dec_t_mask, mrow_f16.data(), 0, mrow_f16.size() * sizeof(ggml_fp16_t));
+            if (dec_t_score_tok != nullptr) {
+                const int32_t st_clamped = (score_tok >= 0 && static_cast<uint32_t>(score_tok) < cfg.vocab_size) ? score_tok : 0;
+                ggml_backend_tensor_set(dec_t_score_tok, &st_clamped, 0, sizeof(int32_t));
+            }
 
             const ggml_status st = ggml_backend_graph_compute(backend, dec_cache_gf);
             ggml_backend_synchronize(backend);
@@ -1312,6 +1340,11 @@ struct MoonshineSttModel::Impl {
                 float bp = 1.0f;
                 ggml_backend_tensor_get(dec_best_p, &bp, 0, sizeof(float));
                 *out_prob = bp;
+            }
+            if (out_score_prob != nullptr && dec_score_p != nullptr) {
+                float sp = 0.0f;
+                ggml_backend_tensor_get(dec_score_p, &sp, 0, sizeof(float));
+                *out_score_prob = sp;
             }
             return best_id;
         }
@@ -1388,12 +1421,23 @@ struct MoonshineSttModel::Impl {
         ggml_tensor * best_t = ggml_argmax(ctx, logits);         // [1] I32 on GPU (4-byte readback vs 128 KB!)
         ggml_set_output(best_t);
         ggml_build_forward_expand(gf, best_t);
+        ggml_tensor * t_score_tok = (out_score_prob != nullptr) ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        if (t_score_tok) ggml_set_input(t_score_tok);
         ggml_tensor * best_p = nullptr;
-        if (out_prob != nullptr) {
+        ggml_tensor * score_p = nullptr;
+        if (need_prob) {
             ggml_tensor * probs = ggml_soft_max(ctx, logits);    // [32768, 1] F32 on GPU
-            best_p = ggml_get_rows(ctx, ggml_reshape_2d(ctx, probs, 1, cfg.vocab_size), best_t); // [1, 1] F32 (4-byte readback)
-            ggml_set_output(best_p);
-            ggml_build_forward_expand(gf, best_p);
+            ggml_tensor * probs_2d = ggml_reshape_2d(ctx, probs, 1, cfg.vocab_size);
+            if (out_prob != nullptr) {
+                best_p = ggml_get_rows(ctx, probs_2d, best_t); // [1, 1] F32 (4-byte readback)
+                ggml_set_output(best_p);
+                ggml_build_forward_expand(gf, best_p);
+            }
+            if (out_score_prob != nullptr && t_score_tok != nullptr) {
+                score_p = ggml_get_rows(ctx, probs_2d, t_score_tok);
+                ggml_set_output(score_p);
+                ggml_build_forward_expand(gf, score_p);
+            }
         }
 
         if (!ggml_gallocr_alloc_graph(allocr, gf)) {
@@ -1403,6 +1447,10 @@ struct MoonshineSttModel::Impl {
 
         ggml_backend_tensor_set(t_tok, &token_id, 0, sizeof(int32_t));
         ggml_backend_tensor_set(t_pos, &pos, 0, sizeof(int32_t));
+        if (t_score_tok != nullptr) {
+            const int32_t st_clamped = (score_tok >= 0 && static_cast<uint32_t>(score_tok) < cfg.vocab_size) ? score_tok : 0;
+            ggml_backend_tensor_set(t_score_tok, &st_clamped, 0, sizeof(int32_t));
+        }
 
         const ggml_status st = ggml_backend_graph_compute(backend, gf);
         ggml_backend_synchronize(backend);
@@ -1417,6 +1465,11 @@ struct MoonshineSttModel::Impl {
             float bp = 1.0f;
             ggml_backend_tensor_get(best_p, &bp, 0, sizeof(float));
             *out_prob = bp;
+        }
+        if (out_score_prob != nullptr && score_p != nullptr) {
+            float sp = 0.0f;
+            ggml_backend_tensor_get(score_p, &sp, 0, sizeof(float));
+            *out_score_prob = sp;
         }
         ggml_free(ctx);
         return best_id;
@@ -1507,14 +1560,27 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
         }
     }
 
-    // Load SentencePiece / BPE vocab tokens
+    // Load SentencePiece / BPE vocab tokens + BPE merge table
     const int64_t tok_id = gguf_find_key(gctx, "tokenizer.ggml.tokens");
     if (tok_id >= 0) {
         const size_t nt = gguf_get_arr_n(gctx, tok_id);
         impl_->vocab.resize(nt);
+        impl_->vocab_to_id.reserve(nt);
         for (size_t i = 0; i < nt; ++i) {
             const char * s = gguf_get_arr_str(gctx, tok_id, i);
             impl_->vocab[i] = s ? s : "";
+            if (!impl_->vocab[i].empty()) {
+                impl_->vocab_to_id.emplace(impl_->vocab[i], static_cast<int32_t>(i));
+            }
+        }
+    }
+    const int64_t merge_id = gguf_find_key(gctx, "tokenizer.ggml.merges");
+    if (merge_id >= 0) {
+        const size_t nm = gguf_get_arr_n(gctx, merge_id);
+        impl_->bpe_ranks.reserve(nm);
+        for (size_t i = 0; i < nm; ++i) {
+            const char * s = gguf_get_arr_str(gctx, merge_id, i);
+            if (s && s[0]) impl_->bpe_ranks.emplace(s, static_cast<int>(i));
         }
     }
 
@@ -1807,6 +1873,155 @@ std::string MoonshineSttModel::decode_tokens(std::span<const int32_t> tokens) co
     size_t e = raw.size();
     while (e > b && raw[e - 1] == ' ') --e;
     return raw.substr(b, e - b);
+}
+
+std::vector<int32_t> MoonshineSttModel::encode_phrase(const std::string & phrase) const {
+    std::vector<int32_t> out;
+    if (!is_loaded() || impl_->vocab_to_id.empty()) return out;
+
+    // Normalize whitespace + prepend SentencePiece ▁ (E2 96 81) prefix
+    size_t s0 = 0;
+    while (s0 < phrase.size() && (phrase[s0] == ' ' || phrase[s0] == '\t' || phrase[s0] == '\r' || phrase[s0] == '\n')) ++s0;
+    size_t s1 = phrase.size();
+    while (s1 > s0 && (phrase[s1 - 1] == ' ' || phrase[s1 - 1] == '\t' || phrase[s1 - 1] == '\r' || phrase[s1 - 1] == '\n')) --s1;
+    if (s1 <= s0) return out;
+
+    static constexpr const char * kSpSpace = "\xE2\x96\x81";
+    std::string sp = kSpSpace;
+    bool prev_sp = false;
+    for (size_t i = s0; i < s1; ++i) {
+        const char ch = phrase[i];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            if (!prev_sp) sp += kSpSpace;
+            prev_sp = true;
+        } else {
+            sp.push_back(ch);
+            prev_sp = false;
+        }
+    }
+
+    // Split into UTF-8 codepoint strings
+    std::vector<std::string> syms;
+    for (size_t i = 0; i < sp.size(); ) {
+        const uint8_t b = static_cast<uint8_t>(sp[i]);
+        size_t len = 1;
+        if ((b & 0xE0u) == 0xC0u)      len = 2;
+        else if ((b & 0xF0u) == 0xE0u) len = 3;
+        else if ((b & 0xF8u) == 0xF0u) len = 4;
+        if (i + len > sp.size()) len = sp.size() - i;
+        syms.push_back(sp.substr(i, len));
+        i += len;
+    }
+
+    if (!impl_->bpe_ranks.empty()) {
+        // Exact BPE merge loop (lowest merge rank first)
+        while (syms.size() >= 2) {
+            int best_rank = std::numeric_limits<int>::max();
+            size_t best_idx = syms.size();
+            for (size_t i = 0; i + 1 < syms.size(); ++i) {
+                std::string key;
+                key.reserve(syms[i].size() + 1 + syms[i + 1].size());
+                key += syms[i];
+                key.push_back(' ');
+                key += syms[i + 1];
+                auto it = impl_->bpe_ranks.find(key);
+                if (it != impl_->bpe_ranks.end() && it->second < best_rank) {
+                    best_rank = it->second;
+                    best_idx  = i;
+                }
+            }
+            if (best_idx >= syms.size()) break;
+            syms[best_idx] += syms[best_idx + 1];
+            syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+        for (const auto & piece : syms) {
+            auto it = impl_->vocab_to_id.find(piece);
+            if (it != impl_->vocab_to_id.end()) {
+                out.push_back(it->second);
+            } else {
+                // Byte fallback <0xXX>
+                for (unsigned char c : piece) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "<0x%02X>", static_cast<unsigned>(c));
+                    auto bit = impl_->vocab_to_id.find(buf);
+                    if (bit != impl_->vocab_to_id.end()) out.push_back(bit->second);
+                }
+            }
+        }
+    } else {
+        // Greedy longest-piece fallback if merges table is absent
+        size_t pos = 0;
+        while (pos < sp.size()) {
+            size_t best_len = 0;
+            int32_t best_id = -1;
+            const size_t max_l = std::min<size_t>(32, sp.size() - pos);
+            for (size_t l = max_l; l >= 1; --l) {
+                auto it = impl_->vocab_to_id.find(sp.substr(pos, l));
+                if (it != impl_->vocab_to_id.end()) {
+                    best_len = l;
+                    best_id  = it->second;
+                    break;
+                }
+            }
+            if (best_id >= 0) {
+                out.push_back(best_id);
+                pos += best_len;
+            } else {
+                ++pos;
+            }
+        }
+    }
+    return out;
+}
+
+MoonshinePhraseScore MoonshineSttModel::score_phrase_cached(
+    std::span<const int32_t> target_tokens,
+    std::span<const int32_t> prefix_tokens) {
+    MoonshinePhraseScore out;
+    if (!is_loaded() || impl_->cross_T2 <= 0 || target_tokens.empty()) return out;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int total_steps = static_cast<int>(prefix_tokens.size() + target_tokens.size());
+    impl_->alloc_self_cache(std::max(total_steps + 2, 64));
+
+    int32_t cur_tok = impl_->cfg.bos_id;
+    int pos = 0;
+    for (int32_t ptok : prefix_tokens) {
+        (void) impl_->decode_step(cur_tok, pos, nullptr, std::max(total_steps, 64));
+        cur_tok = ptok;
+        ++pos;
+    }
+
+    out.tok_logprobs.reserve(target_tokens.size());
+    out.tok_margins.reserve(target_tokens.size());
+    double sum_lp = 0.0;
+    double sum_mg = 0.0;
+    float  min_lp = 0.0f;
+    float  min_mg = 0.0f;
+    for (size_t i = 0; i < target_tokens.size(); ++i) {
+        const int32_t tgt = target_tokens[i];
+        float best_p  = 1.0f;
+        float score_p = 0.0f;
+        (void) impl_->decode_step(cur_tok, pos, &best_p, std::max(total_steps, 64), tgt, &score_p);
+        const float lp_tgt  = std::log(std::clamp(score_p, 1e-7f, 1.0f));
+        const float lp_best = std::log(std::clamp(best_p,  1e-7f, 1.0f));
+        const float mg      = std::min(0.0f, lp_tgt - lp_best);
+        out.tok_logprobs.push_back(lp_tgt);
+        out.tok_margins.push_back(mg);
+        sum_lp += static_cast<double>(lp_tgt);
+        sum_mg += static_cast<double>(mg);
+        if (i == 0 || lp_tgt < min_lp) min_lp = lp_tgt;
+        if (i == 0 || mg < min_mg)     min_mg = mg;
+        cur_tok = tgt;
+        ++pos;
+    }
+    const double inv_n = 1.0 / static_cast<double>(target_tokens.size());
+    out.avg_logprob     = static_cast<float>(sum_lp * inv_n);
+    out.min_tok_logprob = min_lp;
+    out.avg_margin      = static_cast<float>(sum_mg * inv_n);
+    out.min_tok_margin  = min_mg;
+    out.ms              = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return out;
 }
 
 MoonshineResult MoonshineSttModel::transcribe(std::span<const float> audio, uint32_t sample_rate, int max_tokens) {

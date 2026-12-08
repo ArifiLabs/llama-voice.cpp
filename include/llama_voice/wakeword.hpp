@@ -2,6 +2,7 @@
 
 #include "llama_voice/agc.hpp"
 #include "llama_voice/dpdfnet.hpp"
+#include "llama_voice/mmse_lsa.hpp"
 #include "llama_voice/stft_blend.hpp"
 
 #include <array>
@@ -26,11 +27,12 @@ struct WakeWordModelInfo {
 
 struct WakeWordDetection {
     std::string model;
-    float       probability   = 0.0f;
-    int64_t     timestamp_ms  = 0;
-    bool        from_filtered = false;
-    bool        from_dpdfnet  = false;
-    bool        is_nearmiss   = false;
+    float       probability     = 0.0f;
+    int64_t     timestamp_ms    = 0;
+    int64_t     settle_delay_ms = 0; // Post-peak ms elapsed during rising-edge peak settling (audio_ms - timestamp_ms)
+    bool        from_filtered   = false;
+    bool        from_dpdfnet    = false;
+    bool        is_nearmiss     = false;
 };
 
 // Pure C++20 openWakeWord engine loaded from ONE self-contained GGUF bundle (zero Python, zero TFLite, 0 VRAM).
@@ -96,6 +98,11 @@ struct WakeWordConfig {
     bool                 dpdfnet_agc                   = true;
     float                dpdfnet_agc_max_gain_db       = 15.0f;
     float                dpdfnet_agc_target_db         = -18.0f;
+    // Optional pure-physics Minimum-Statistics + Ephraim-Malah MMSE-LSA stationary noise pre-stage
+    // before DPDFNet (0 VRAM, ~0.15% CPU, opt-in via --wake-mmse-pre or GGML_ARIFI_WAKE_MMSE_PRE=1;
+    // off by default since DPDFNet8 achieves higher recall on natural raw spectra).
+    bool                 dpdfnet_mmse_pre              = false;
+    float                dpdfnet_mmse_max_atten_db     = -12.0f;
     // Rising-edge peak-settling: when a frame crosses threshold with prob < peak_settle_strong,
     // wait up to `peak_settle_max_frames` (80 ms each) while probability is still climbing so we
     // trigger on the true full-word peak (e.g. 0.98 instead of mid-word 0.31!) and hand the
@@ -203,9 +210,10 @@ private:
     FeaturePipe                pipe_raw_;
     FeaturePipe                pipe_flt_;
     FeaturePipe                pipe_dpdf_;
-    dsp::RoomNoiseFilter       room_filter_;
-    DpdfNetModel::StatePtr     dpdf_state_;
-    dsp::SpeechGatedAgc        dpdf_agc_;
+    dsp::RoomNoiseFilter                    room_filter_;
+    DpdfNetModel::StatePtr                  dpdf_state_;
+    std::unique_ptr<dsp::MmseLsaDenoiser>   dpdf_mmse_pre_;
+    dsp::SpeechGatedAgc                     dpdf_agc_;
     bool                       dpdf_agc_active_ = false;
     size_t                     total_dpdf_samples_ = 0;
     std::vector<DetectorState> detectors_;

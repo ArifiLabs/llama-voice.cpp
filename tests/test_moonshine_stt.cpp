@@ -232,6 +232,37 @@ int main(int argc, char ** argv) {
     // Verify warmup_streaming() runs cleanly without mutating state
     stt.warmup_streaming();
 
+    // Verify exact SentencePiece/BPE encode_phrase() round-trip + ~4ms cached teacher-forced LLR scoring
+    {
+        for (const char * phrase : {"Hey Jarvis", "Hey, Jarvis", "Jarvis", "Hey Atlas", "Hey Computer"}) {
+            const auto ids = stt.encode_phrase(phrase);
+            const std::string rt = stt.decode_tokens(ids);
+            if (ids.empty() || rt != phrase) {
+                std::fprintf(stderr, "FAIL: encode_phrase round-trip mismatch for '%s' -> '%s' (%zu toks)\n",
+                             phrase, rt.c_str(), ids.size());
+                all_ok = false;
+            }
+        }
+        // Score true vs unrelated phrase on the first golden WAV's cached GPU cross-attention
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (load_wav_mono(golden_dir + "/native_studio_12step_short.wav", audio, sr)) {
+            auto audio_16k = llama_voice::dsp::resample_sinc(audio, sr, 16000);
+            (void) stt.transcribe(audio_16k, 16000); // populates k_cross / v_cross in VRAM
+            const auto true_toks  = stt.encode_phrase("All systems are");
+            const auto false_toks = stt.encode_phrase("Hey Jarvis");
+            const auto s_true  = stt.score_phrase_cached(true_toks);
+            const auto s_false = stt.score_phrase_cached(false_toks);
+            const bool llr_ok  = (s_true.avg_logprob > -1.0f && s_false.avg_logprob < -4.0f &&
+                                  s_true.avg_logprob > s_false.avg_logprob + 3.0f);
+            std::printf("[%s] CACHED-LLR true('All systems are')=%.2f (min=%.2f, %.1fms) vs false('Hey Jarvis')=%.2f (min=%.2f, %.1fms)\n",
+                        llr_ok ? "PASS" : "FAIL",
+                        s_true.avg_logprob, s_true.min_tok_logprob, s_true.ms,
+                        s_false.avg_logprob, s_false.min_tok_logprob, s_false.ms);
+            if (!llr_ok) all_ok = false;
+        }
+    }
+
     if (!all_ok) return EXIT_FAILURE;
     std::printf("PASS: test_moonshine_stt (backend=%s, 0.00%% WER)\n", stt.backend_name().c_str());
     return EXIT_SUCCESS;

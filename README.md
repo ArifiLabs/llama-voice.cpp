@@ -88,6 +88,16 @@ Everything below runs inside a single zero-dependency C++20 binary — mix and m
 | **Coupled Wyoming STT EOS** | `328.3 ms` (`Inworld 0.35` GPU batch, `565.7 MB` RSS) | **`67.8 ms`** (`DPDFNet2 0.50 + Silero VAD + Moonshine`, `339.8 MB` RSS, `0` VRAM) | **`4.84×` faster EOS · `-42.5%` WER · `-226 MB` RAM** |
 | **Idle VRAM Policy** | `3.07 GiB` permanently pinned | **`0 Bytes`** (`196 ms` per-engine wake; CPU engines hot 24/7) | **Never starves `llama.cpp`** |
 
+#### Transparent Memory, VRAM & 24/7 CPU Breakdown (What "0 MB VRAM" vs Real Host RAM Actually Means)
+
+To avoid any ambiguity between GPU VRAM, steady host CPU RAM (`VmRSS`), and brief startup staging peaks (`VmHWM`), here are exact Linux `/proc/<pid>/status` + GPU VRAM measurements on SER7:
+
+| Deployment Mode / Component | GPU VRAM | Steady Host RAM (`VmRSS`) | Startup Peak (`VmHWM`) | 24/7 Idle Wake CPU | Notes |
+|---|---:|---:|---:|---:|---|
+| **CPU-Only / Always-On Engines** (`DPDFNet8`, `Silero VAD v5`, `openWakeWord`, `MMSE-LSA`, `Dereverb`, `AEC`, `Beamformer`, `Kale-TTS`) | **`0 MB`** | **`~25–113 MiB`** | `~60–120 MB` | **`~6–7%` of 1 core** (`DPDFNet8` + `VAD` + `OWW`) | Never allocates GPU memory; stays hot 24/7 while leaving 100% of VRAM for your LLM. |
+| **Unified Multi-Engine Server (`--idle-sleep-s 300`, Idle)** | **`0 MB`** | **`~194 MiB`** | `~690 MB` (brief boot upload) | **`~6–7%` of 1 core** | GPU models evict to `0 MB` VRAM after idle timeout; per-engine lazy GPU wake takes `196 ms`. |
+| **Unified 8-Engine Hub (`--idle-sleep-s 0`, Always-Hot Production)** | **`~1.1–1.2 GB`** | **`~194 MiB`** | `~690 MB` (brief boot staging) | **`~6–7%` of 1 core** | Keeps `Reverb Q8_0`, `HiggsDAC F16`, `Moonshine Q5_0`, and `WeSpeaker F16` permanently hot on GPU for `< 400 ms` replies; `VmHWM` is transient GGUF load staging, not sustained RAM. |
+
 ### 2. Text-to-Speech & Native Voice Cloning A/B (`Kokoro-82M`, `Reverb-TTS`, `HiggsDAC`, `Kale-Nano`)
 
 | Engine & Case | Audio | Legacy Baseline (PyTorch / ORT+Node) | `llama-voice.cpp v0.4.1` (Native C++20) | Speedup | Round-Trip WER & Parity |

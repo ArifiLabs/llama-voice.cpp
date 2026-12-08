@@ -111,6 +111,38 @@ int main(int argc, char ** argv) {
         std::printf("Clip %s (%s, %.2fs): peak=%.6f in %.2f ms (%.1fx RT)\n",
                     argv[2], m.c_str(), static_cast<double>(pcm.size()) / 16000.0, peak, cms,
                     (static_cast<double>(pcm.size()) / 16.0) / std::max(cms, 0.01));
+
+        // Regression test: verify settle_delay_ms tracks exact post-peak settling latency on weak hits
+        // (prevents chopping the first 160-400 ms of one-breath commands like "Hey Jarvis, turn off all the lights")
+        if (peak >= 0.30f) {
+            llama_voice::WakeWordConfig scfg;
+            scfg.threshold              = 0.25f;
+            scfg.peak_settle_strong     = 1.05f; // force peak-settling so 2 drop frames fire after peak
+            scfg.peak_settle_max_frames = 8;
+            scfg.enable_room_filter     = false;
+            llama_voice::WakeWordSession ss(eng, {m}, scfg);
+            std::vector<int16_t> padded = pcm;
+            padded.resize(padded.size() + 16000, 0);
+            int64_t seen_settle = -1;
+            for (size_t off = 0; off < padded.size(); off += 1280) {
+                const size_t n = std::min<size_t>(1280, padded.size() - off);
+                auto hs = ss.process(std::span<const int16_t>(padded.data() + off, n));
+                for (const auto & h : hs) {
+                    if (!h.is_nearmiss) {
+                        seen_settle = h.settle_delay_ms;
+                        break;
+                    }
+                }
+                if (seen_settle >= 0) break;
+            }
+            if (seen_settle < 80 || seen_settle > 480) {
+                std::fprintf(stderr, "FAIL: expected settle_delay_ms in [80, 480] ms, got %lld ms\n",
+                             static_cast<long long>(seen_settle));
+                return EXIT_FAILURE;
+            }
+            std::printf("[PASS] Peak-settle handoff delay tracked accurately (settle_delay_ms=%lld ms)\n",
+                        static_cast<long long>(seen_settle));
+        }
     }
 
     std::printf("PASS: test_wakeword\n");

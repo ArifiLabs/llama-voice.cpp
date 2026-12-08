@@ -53,6 +53,16 @@ struct MoonshineResult {
     float                avg_prob    = 1.0f; // Mean max_softmax_prob across emitted tokens
 };
 
+struct MoonshinePhraseScore {
+    float              avg_logprob     = -100.0f; // Mean log P(tok_i | tok_<i, audio)
+    float              min_tok_logprob = -100.0f; // Worst single-token log P (anti-homophone guard)
+    float              avg_margin      = -100.0f; // Mean [log P(target) - log max_v P(v)] <= 0 (exact LLR)
+    float              min_tok_margin  = -100.0f; // Worst single-token log-prob deficit vs greedy argmax
+    double             ms              = 0.0;
+    std::vector<float> tok_logprobs;
+    std::vector<float> tok_margins;
+};
+
 class MoonshineSttModel {
 public:
     MoonshineSttModel();
@@ -93,6 +103,15 @@ public:
 
     // Decode token IDs using embedded Moonshine SentencePiece/BPE vocab.
     std::string decode_tokens(std::span<const int32_t> tokens) const;
+
+    // Encode a phrase using embedded Moonshine SentencePiece/BPE vocab + merges.
+    std::vector<int32_t> encode_phrase(const std::string & phrase) const;
+
+    // Teacher-forced acoustic log-likelihood scoring on the ALREADY-ENCODED GPU k_cross/v_cross
+    // cache from the most recent transcribe()/stream_finish() (~4 ms, 0 extra VRAM, 100% phrase-agnostic).
+    MoonshinePhraseScore score_phrase_cached(
+        std::span<const int32_t> target_tokens,
+        std::span<const int32_t> prefix_tokens = {});
 
 private:
     struct Impl;
