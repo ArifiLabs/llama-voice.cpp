@@ -80,7 +80,16 @@ public:
     // encodes the final <=240 ms tail before running the decoder!
     void            stream_reset();
     int             stream_push(std::span<const float> audio_16k);
+    // Non-destructive streaming peek: decodes all audio pushed so far WITHOUT mutating
+    // rolling encoder state or discarding pending PCM, so the caller can either commit the
+    // returned result immediately (zero double-STT!) or keep calling stream_push() bit-exactly.
+    MoonshineResult stream_peek(int max_tokens = 32);
     MoonshineResult stream_finish(int max_tokens = 0);
+
+    // Pre-warm all streaming tail & decoder Vulkan shader buckets (N=1..8 mmvq, aligned/unaligned
+    // small/medium/large matmul & flash-attn, plus multi-token cached decoder) so Turn #1 and every
+    // subsequent real-world utterance length runs without lazy pipeline compilation spikes.
+    void            warmup_streaming();
 
     // Decode token IDs using embedded Moonshine SentencePiece/BPE vocab.
     std::string decode_tokens(std::span<const int32_t> tokens) const;

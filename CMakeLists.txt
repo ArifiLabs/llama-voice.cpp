@@ -129,6 +129,7 @@ add_library(llama_voice_dsp STATIC
     src/dsp/aec.cpp
     src/dsp/agc.cpp
     src/dsp/beamformer.cpp
+    src/dsp/dereverb.cpp
 )
 target_include_directories(llama_voice_dsp PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -235,6 +236,10 @@ if(LLAMA_VOICE_BUILD_TESTS)
     add_executable(test_beamformer tests/test_beamformer.cpp)
     target_link_libraries(test_beamformer PRIVATE llama_voice_dsp)
     add_test(NAME test_beamformer COMMAND test_beamformer)
+
+    add_executable(test_dereverb tests/test_dereverb.cpp)
+    target_link_libraries(test_dereverb PRIVATE llama_voice_dsp)
+    add_test(NAME test_dereverb COMMAND test_dereverb)
 
     add_executable(test_text_normalizer tests/test_text_normalizer.cpp)
     target_link_libraries(test_text_normalizer PRIVATE llama_voice_models)

@@ -227,6 +227,44 @@ public:
             return false;
         }
 
+        // Phrasal particle endings ("on", "off", "up", "down", "in", "out"):
+        // - "Turn on" / "Please turn off" / "Can you switch on" -> INCOMPLETE (verb immediately before particle, missing object!)
+        // - "Turn the corner light on" / "Switch the kitchen lamp off" / "Turn the volume up" -> COMPLETE (object before particle!)
+        auto is_in_list = [](const std::string & w, const char * const * list, size_t n) -> bool {
+            for (size_t i = 0; i < n; ++i) {
+                if (w == list[i]) return true;
+            }
+            return false;
+        };
+        static const char * const kParticles[] = {"on", "off", "up", "down", "in", "out"};
+        static const char * const kPhrasalVerbs[] = {
+            "turn", "turned", "switch", "switched", "put", "shut", "power", "powered",
+            "flip", "flipped", "bring", "brought", "set", "leave", "keep", "crank",
+            "bump", "cut", "kill", "toggle", "plug", "plugged", "pull", "push",
+            "move", "take", "get", "warm", "cool", "heat", "dim", "brighten"
+        };
+        if (is_in_list(last_w, kParticles, sizeof(kParticles) / sizeof(kParticles[0]))) {
+            const std::string & prev_w = words[words.size() - 2];
+            static const char * const kNonObjectBeforeParticle[] = {
+                "turn", "switch", "put", "shut", "power", "flip", "bring", "set", "leave", "keep",
+                "crank", "bump", "cut", "kill", "toggle", "plug", "pull", "push", "move", "take", "get",
+                "is", "are", "was", "were", "be", "been", "to", "for", "of", "the", "a", "an",
+                "and", "or", "but", "based", "depend", "depends", "rely", "focus", "wait", "waiting",
+                "look", "looking", "go", "going", "come", "coming", "hold", "hang", "stand", "sit", "work"
+            };
+            if (words.size() >= 3 &&
+                !is_in_list(prev_w, kNonObjectBeforeParticle, sizeof(kNonObjectBeforeParticle) / sizeof(kNonObjectBeforeParticle[0]))) {
+                // Check if an earlier word in the utterance is a phrasal command verb
+                for (size_t wi = 0; wi + 2 < words.size(); ++wi) {
+                    if (is_in_list(words[wi], kPhrasalVerbs, sizeof(kPhrasalVerbs) / sizeof(kPhrasalVerbs[0]))) {
+                        return true;
+                    }
+                }
+            }
+            // "Turn off", "Switch on", "Turn up", "Please turn off", "What is on", "Based on" -> incomplete!
+            return false;
+        }
+
         // Trailing dangling words (conjunctions, articles, prepositions, fillers, transitive command verbs)
         static const char * kDangling[] = {
             "and", "or", "but", "so", "if", "when", "while", "because", "although", "though",

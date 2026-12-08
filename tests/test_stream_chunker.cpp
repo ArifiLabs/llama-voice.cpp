@@ -89,9 +89,17 @@ int main() {
     // 5. Adaptive Smart-EOS semantic completeness checks
     {
         CHECK(StreamChunker::is_utterance_complete("Turn off the kitchen lights."), "complete command should trigger early EOS");
+        CHECK(StreamChunker::is_utterance_complete("Turn the corner light on."), "phrasal verb with object before 'on' must trigger early EOS");
+        CHECK(StreamChunker::is_utterance_complete("Turn the corner lamp on"), "unpunctuated phrasal verb with object before 'on' must trigger early EOS");
+        CHECK(StreamChunker::is_utterance_complete("Switch the living room TV off."), "phrasal verb with object before 'off' must trigger early EOS");
+        CHECK(StreamChunker::is_utterance_complete("Turn the volume up"), "phrasal verb with object before 'up' must trigger early EOS");
         CHECK(StreamChunker::is_utterance_complete("What is the weather tomorrow?"), "complete question should trigger early EOS");
         CHECK(StreamChunker::is_utterance_complete("Set the thermostat to seventy two degrees"), "complete unpunctuated command");
         CHECK(StreamChunker::is_utterance_complete("Stop."), "complete single-word stop command");
+        CHECK(!StreamChunker::is_utterance_complete("Turn on"), "bare 'Turn on' missing object must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Turn off"), "bare 'Turn off' missing object must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Please turn off"), "dangling 'Please turn off' missing object must wait");
+        CHECK(!StreamChunker::is_utterance_complete("Can you switch on"), "dangling 'Can you switch on' missing object must wait");
         CHECK(!StreamChunker::is_utterance_complete("Turn off the"), "dangling article must wait");
         CHECK(!StreamChunker::is_utterance_complete("Set the thermostat to"), "dangling preposition must wait");
         CHECK(!StreamChunker::is_utterance_complete("Turn off the lights and"), "dangling conjunction must wait");

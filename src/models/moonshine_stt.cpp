@@ -1888,6 +1888,83 @@ int MoonshineSttModel::stream_push(std::span<const float> audio_16k) {
     return emitted;
 }
 
+MoonshineResult MoonshineSttModel::stream_peek(int max_tokens) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!is_loaded()) throw std::runtime_error("MoonshineSttModel::stream_peek called before load()");
+
+    MoonshineResult res;
+    res.audio_s = static_cast<double>(impl_->stream.total_pcm) / static_cast<double>(impl_->cfg.sample_rate);
+    if (impl_->stream.total_pcm < impl_->cfg.frame_len * 4) return res;
+
+    // On the default fused Vulkan streaming path, process_stream_chunk_fused(..., is_final=true)
+    // does NOT mutate conv1_hist, conv2_hist, layers, or enc_accum — only stream.total_t2!
+    // On the non-fused fallback path, snapshot/restore the rolling StreamState.
+    const int saved_t2 = impl_->stream.total_t2;
+    std::unique_ptr<Impl::StreamState> saved_state;
+    if (!impl_->use_fused_stream) {
+        saved_state = std::make_unique<Impl::StreamState>(impl_->stream);
+    }
+
+    const size_t flen    = impl_->cfg.frame_len;
+    const size_t rem_use = (impl_->stream.pcm_pending.size() / flen) * flen;
+    const auto te0 = std::chrono::steady_clock::now();
+    try {
+        (void) impl_->process_stream_chunk(
+            std::span<const float>(impl_->stream.pcm_pending.data(), rem_use), true);
+        if (!impl_->use_fused_stream) {
+            impl_->build_cross_kv_from_accum();
+        }
+    } catch (...) {
+        if (saved_state) {
+            impl_->stream = std::move(*saved_state);
+        } else {
+            impl_->stream.total_t2 = saved_t2;
+        }
+        throw;
+    }
+    const auto te1 = std::chrono::steady_clock::now();
+    res.encode_ms  = std::chrono::duration<double, std::milli>(te1 - te0).count();
+    res.enc_frames = impl_->stream.total_t2;
+
+    // Immediately restore rolling stream state so subsequent stream_push() / stream_finish() is 100% bit-exact!
+    if (saved_state) {
+        impl_->stream = std::move(*saved_state);
+    } else {
+        impl_->stream.total_t2 = saved_t2;
+    }
+    if (res.enc_frames <= 0) return res;
+
+    if (max_tokens <= 0) {
+        max_tokens = std::clamp(static_cast<int>(std::ceil(res.audio_s * 10.0)) + 16, 32, 512);
+    }
+    impl_->alloc_self_cache(max_tokens + 2);
+
+    const auto td0 = std::chrono::steady_clock::now();
+    int32_t cur_tok = impl_->cfg.bos_id;
+    double sum_logprob = 0.0;
+    double sum_prob    = 0.0;
+    for (int pos = 0; pos < max_tokens; ++pos) {
+        float tok_prob = 1.0f;
+        const int32_t next_tok = impl_->decode_step(cur_tok, pos, &tok_prob, max_tokens);
+        if (next_tok == impl_->cfg.eos_id) break;
+        res.tokens.push_back(next_tok);
+        const float clamped = std::clamp(tok_prob, 1e-7f, 1.0f);
+        sum_logprob += std::log(static_cast<double>(clamped));
+        sum_prob    += static_cast<double>(clamped);
+        cur_tok = next_tok;
+    }
+    const auto td1 = std::chrono::steady_clock::now();
+
+    if (!res.tokens.empty()) {
+        res.avg_logprob = static_cast<float>(sum_logprob / static_cast<double>(res.tokens.size()));
+        res.avg_prob    = static_cast<float>(sum_prob / static_cast<double>(res.tokens.size()));
+    }
+    res.text      = decode_tokens(res.tokens);
+    res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+    res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();
+    return res;
+}
+
 MoonshineResult MoonshineSttModel::stream_finish(int max_tokens) {
     const auto t0 = std::chrono::steady_clock::now();
     if (!is_loaded()) throw std::runtime_error("MoonshineSttModel::stream_finish called before load()");
@@ -1940,6 +2017,113 @@ MoonshineResult MoonshineSttModel::stream_finish(int max_tokens) {
     res.decode_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td1 - t0).count();
     return res;
+}
+
+void MoonshineSttModel::warmup_streaming() {
+    if (!is_loaded()) return;
+    if (const char * ev = std::getenv("GGML_ARIFI_MOONSHINE_WARMUP_SWEEP"); ev && ev[0] == '0') {
+        return;
+    }
+    // Only needed on GPU backends (Vulkan lazy shader compilation across matmul N-buckets);
+    // CPU needs no shader compilation warmup.
+    if (impl_->backend_name_str.rfind("Vulkan", 0) != 0) {
+        return;
+    }
+
+    // Generate a low-amplitude non-silent chirp so CMVN/asinh exercises real numeric paths
+    std::vector<float> buf(10240, 0.0f);
+    for (size_t i = 0; i < buf.size(); ++i) {
+        buf[i] = 0.02f * std::sin(0.08f * static_cast<float>(i));
+    }
+
+    // 1. Short utterances without prior chunk (stream.total_t2 == 0, no t_prev_accum concat)
+    for (size_t rem : {1600u, 5120u}) {
+        stream_reset();
+        impl_->stream.pcm_pending.assign(buf.begin(), buf.begin() + static_cast<ptrdiff_t>(rem));
+        impl_->stream.total_pcm = rem;
+        (void) impl_->process_stream_chunk(
+            std::span<const float>(impl_->stream.pcm_pending.data(), rem), true);
+    }
+
+    // 2. Single streaming chunk (N=32) followed by non-destructive finalization across every
+    //    critical ggml-vulkan matmul/MMVQ/MMQ/FA bucket:
+    //    - T0/T1/T2_0 in 1..8 (all 8 mul_mat_vec / mmvq pipelines!)
+    //    - T2_0 = 11 (unaligned small), 16 (aligned small + total_T2=48 aligned MMQ/FA),
+    //      26 (total_T2=58 unaligned MMQ/FA)
+    stream_reset();
+    (void) stream_push(std::span<const float>(buf.data(), 10240));
+    const int base_t2 = impl_->stream.total_t2;
+    const std::initializer_list<size_t> tail_sizes = {
+        0u, 320u, 400u, 480u, 560u, 640u, 800u, 960u,
+        1120u, 1280u, 1600u, 1920u, 2240u, 2560u, 3520u, 5120u, 8320u
+    };
+    for (size_t rem : tail_sizes) {
+        std::unique_ptr<Impl::StreamState> saved;
+        if (!impl_->use_fused_stream) {
+            saved = std::make_unique<Impl::StreamState>(impl_->stream);
+        }
+        (void) impl_->process_stream_chunk(
+            std::span<const float>(buf.data(), rem), true);
+        if (saved) {
+            impl_->stream = std::move(*saved);
+        } else {
+            impl_->stream.total_t2 = base_t2;
+        }
+    }
+
+    // 3. Multi-chunk buckets: total_T2=64 (2 chunks, rem=0 -> aligned K%64==0 cross-attn FA!)
+    //    and total_T2=128 / 135 (4 chunks -> large aligned & unaligned buckets).
+    (void) stream_push(std::span<const float>(buf.data(), 10240));
+    const int mid_t2 = impl_->stream.total_t2;
+    for (size_t rem : {0u, 1600u}) {
+        std::unique_ptr<Impl::StreamState> saved;
+        if (!impl_->use_fused_stream) {
+            saved = std::make_unique<Impl::StreamState>(impl_->stream);
+        }
+        (void) impl_->process_stream_chunk(
+            std::span<const float>(buf.data(), rem), true);
+        if (rem == 0u && impl_->cross_T2 > 0) {
+            // Warm aligned cross-attention FlashAttention (cross_T2 = 64, % 64 == 0) in decoder!
+            impl_->alloc_self_cache(66);
+            float p0 = 1.0f;
+            (void) impl_->decode_step(impl_->cfg.bos_id, 0, &p0, 64);
+        }
+        if (saved) {
+            impl_->stream = std::move(*saved);
+        } else {
+            impl_->stream.total_t2 = mid_t2;
+        }
+    }
+    for (int c = 0; c < 2; ++c) {
+        (void) stream_push(std::span<const float>(buf.data(), 10240));
+    }
+    const int long_t2 = impl_->stream.total_t2;
+    for (size_t rem : {0u, 2240u}) {
+        std::unique_ptr<Impl::StreamState> saved;
+        if (!impl_->use_fused_stream) {
+            saved = std::make_unique<Impl::StreamState>(impl_->stream);
+        }
+        (void) impl_->process_stream_chunk(
+            std::span<const float>(buf.data(), rem), true);
+        if (saved) {
+            impl_->stream = std::move(*saved);
+        } else {
+            impl_->stream.total_t2 = long_t2;
+        }
+    }
+
+    // 4. Warm cached decoder graph for BOTH win_len=64 & win_len=128 and multi-token pos=0,1
+    //    (unlike silence-only warmup which hits EOS at pos=0 and never warms pos>=1!).
+    if (impl_->cross_T2 > 0) {
+        impl_->alloc_self_cache(130);
+        float p0 = 1.0f;
+        (void) impl_->decode_step(impl_->cfg.bos_id, 0, &p0, 64);
+        (void) impl_->decode_step(impl_->cfg.bos_id, 1, &p0, 64);
+        (void) impl_->decode_step(impl_->cfg.bos_id, 0, &p0, 128);
+        (void) impl_->decode_step(impl_->cfg.bos_id, 1, &p0, 128);
+    }
+
+    stream_reset();
 }
 
 // Build F16 streaming sliding-window mask [K_total, GGML_PAD(Q_len, 64)]

@@ -1519,12 +1519,14 @@ void WakeWordSession::reset() {
         d.pending_from_flt      = false;
         d.pending_from_dpdf     = false;
         d.pending_frames_waited = 0;
+        d.pending_drop_frames   = 0;
         d.nm_pending            = false;
         d.nm_prob               = 0.0f;
         d.nm_ts_ms              = 0;
         d.nm_from_flt           = false;
         d.nm_from_dpdf          = false;
         d.nm_frames_waited      = 0;
+        d.nm_drop_frames        = 0;
     }
 }
 
@@ -1535,6 +1537,7 @@ void WakeWordSession::clear_refractory(const std::string & model_name) {
             d.pending_hit           = false;
             d.pending_prob          = 0.0f;
             d.pending_frames_waited = 0;
+            d.pending_drop_frames   = 0;
         }
     }
 }
@@ -1547,9 +1550,11 @@ void WakeWordSession::mark_triggered(const std::string & model_name) {
             d.pending_hit           = false;
             d.pending_prob          = 0.0f;
             d.pending_frames_waited = 0;
+            d.pending_drop_frames   = 0;
             d.nm_pending            = false;
             d.nm_prob               = 0.0f;
             d.nm_frames_waited      = 0;
+            d.nm_drop_frames        = 0;
         }
     }
 }
@@ -1695,15 +1700,18 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                 d.nm_pending       = false;
                 d.nm_prob          = 0.0f;
                 d.nm_frames_waited = 0;
+                d.nm_drop_frames   = 0;
             } else {
                 d.last_trig_ms          = audio_ms_;
                 d.last_nm_ms            = audio_ms_;
                 d.pending_hit           = false;
                 d.pending_prob          = 0.0f;
                 d.pending_frames_waited = 0;
+                d.pending_drop_frames   = 0;
                 d.nm_pending            = false;
                 d.nm_prob               = 0.0f;
                 d.nm_frames_waited      = 0;
+                d.nm_drop_frames        = 0;
             }
             WakeWordDetection det;
             det.model         = d.name;
@@ -1717,6 +1725,7 @@ std::vector<WakeWordDetection> WakeWordSession::process(
 
         if (b.triggered) {
             d.nm_pending = false; // Normal detection supersedes any climbing near-miss!
+            d.nm_drop_frames = 0;
             if (cfg_.peak_settle_max_frames <= 0 || b.prob >= strong_thresh) {
                 // Strong hit (or settling disabled): fire immediately with 0 ms extra latency!
                 if (d.pending_hit && d.pending_prob > b.prob) {
@@ -1731,6 +1740,7 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                 d.pending_from_flt      = b.from_flt;
                 d.pending_from_dpdf     = b.from_dpdf;
                 d.pending_frames_waited = 0;
+                d.pending_drop_frames   = 0;
             } else {
                 const bool falling = (b.prob < d.pending_prob * 0.85f);
                 if (b.prob > d.pending_prob) {
@@ -1738,18 +1748,27 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                     d.pending_ts_ms     = b.ts_ms;
                     d.pending_from_flt  = b.from_flt;
                     d.pending_from_dpdf = b.from_dpdf;
+                    d.pending_drop_frames = 0;
+                } else if (falling) {
+                    d.pending_drop_frames += std::max(1, b.embs_seen);
                 }
                 d.pending_frames_waited += std::max(1, b.embs_seen);
-                if (falling || d.pending_frames_waited >= cfg_.peak_settle_max_frames) {
+                // Allow 2 drop frames (160 ms) for lagged DPDFNet branch to finish peaking & draining final syllable
+                if (d.pending_drop_frames >= 2 || d.pending_frames_waited >= cfg_.peak_settle_max_frames) {
                     emit_det(d.pending_prob, d.pending_ts_ms, d.pending_from_flt, d.pending_from_dpdf, false);
                 }
             }
         } else if (d.pending_hit && b.embs_seen > 0) {
-            // Score peaked on previous frame and dropped below threshold -> emit immediately!
-            emit_det(d.pending_prob, d.pending_ts_ms, d.pending_from_flt, d.pending_from_dpdf, false);
+            // Lag-tolerant grace (up to 2 frames = 160 ms) so lagged DPDFNet peaks (50-80 ms behind raw)
+            // can catch up and promote weak raw spikes to strong hits without chopping final syllables!
+            d.pending_drop_frames   += std::max(1, b.embs_seen);
+            d.pending_frames_waited += std::max(1, b.embs_seen);
+            if (d.pending_drop_frames >= 2 || d.pending_frames_waited >= cfg_.peak_settle_max_frames) {
+                emit_det(d.pending_prob, d.pending_ts_ms, d.pending_from_flt, d.pending_from_dpdf, false);
+            }
         } else if (cfg_.nearmiss_threshold > 0.0f && (audio_ms_ - d.last_nm_ms) >= nm_cd_ms) {
-            // Soft-ear near-miss peak settling: wait for local peak to settle (up to 3 frames = 240 ms)
-            // so Moonshine receives the full unchopped wake phrase and never interrupts rising normal hits!
+            // Soft-ear near-miss peak settling with 2-frame drop grace so Moonshine always receives
+            // the full unchopped wake phrase and never interrupts rising normal hits!
             if (b.nm_triggered) {
                 if (!d.nm_pending) {
                     d.nm_pending       = true;
@@ -1758,6 +1777,7 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                     d.nm_from_flt      = b.nm_from_flt;
                     d.nm_from_dpdf     = b.nm_from_dpdf;
                     d.nm_frames_waited = 0;
+                    d.nm_drop_frames   = 0;
                 } else {
                     const bool falling = (b.nm_prob < d.nm_prob * 0.85f);
                     if (b.nm_prob > d.nm_prob) {
@@ -1765,14 +1785,21 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                         d.nm_ts_ms     = b.nm_ts_ms;
                         d.nm_from_flt  = b.nm_from_flt;
                         d.nm_from_dpdf = b.nm_from_dpdf;
+                        d.nm_drop_frames = 0;
+                    } else if (falling) {
+                        d.nm_drop_frames += std::max(1, b.embs_seen);
                     }
                     d.nm_frames_waited += std::max(1, b.embs_seen);
-                    if (falling || d.nm_frames_waited >= 3) {
+                    if (d.nm_drop_frames >= 2 || d.nm_frames_waited >= 4) {
                         emit_det(d.nm_prob, d.nm_ts_ms, d.nm_from_flt, d.nm_from_dpdf, true);
                     }
                 }
             } else if (d.nm_pending && b.embs_seen > 0) {
-                emit_det(d.nm_prob, d.nm_ts_ms, d.nm_from_flt, d.nm_from_dpdf, true);
+                d.nm_drop_frames   += std::max(1, b.embs_seen);
+                d.nm_frames_waited += std::max(1, b.embs_seen);
+                if (d.nm_drop_frames >= 2 || d.nm_frames_waited >= 4) {
+                    emit_det(d.nm_prob, d.nm_ts_ms, d.nm_from_flt, d.nm_from_dpdf, true);
+                }
             }
         }
     }

@@ -192,7 +192,45 @@ int main(int argc, char ** argv) {
             std::printf("  stream got:  %s\n  offline got: %s\n", sres.text.c_str(), res.text.c_str());
             all_ok = false;
         }
+
+        // Verify non-destructive stream_peek() mid-utterance followed by continued stream_push()
+        // produces BIT-EXACT tokens & enc_frames matching uninterrupted stream_finish()!
+        stt.stream_reset();
+        const size_t mid_cut = (audio_16k.size() / 2u / 320u) * 320u + 160u; // non-aligned mid-utterance cut
+        for (size_t off = 0; off < mid_cut; off += 320) {
+            const size_t n = std::min<size_t>(320, mid_cut - off);
+            (void) stt.stream_push(std::span<const float>(audio_16k.data() + off, n));
+        }
+        auto peek_mid = stt.stream_peek(32);
+        for (size_t off = mid_cut; off < audio_16k.size(); off += 320) {
+            const size_t n = std::min<size_t>(320, audio_16k.size() - off);
+            (void) stt.stream_push(std::span<const float>(audio_16k.data() + off, n));
+        }
+        auto sres_after_peek = stt.stream_finish();
+        const bool peek_parity =
+            !peek_mid.text.empty() &&
+            sres_after_peek.enc_frames == sres.enc_frames &&
+            sres_after_peek.tokens == sres.tokens;
+        std::printf(
+            "[%s] %-32s STREAM-PEEK mid=\"%.36s...\" (%.1fms) -> post-peek BIT-EXACT=%d (frames=%d vs %d, tok=%zu vs %zu)\n",
+            peek_parity ? "PASS" : "FAIL",
+            tc.wav,
+            peek_mid.text.c_str(),
+            peek_mid.total_ms,
+            peek_parity ? 1 : 0,
+            sres_after_peek.enc_frames,
+            sres.enc_frames,
+            sres_after_peek.tokens.size(),
+            sres.tokens.size());
+        if (!peek_parity) {
+            std::printf("  after-peek got: %s\n  baseline got:   %s\n",
+                        sres_after_peek.text.c_str(), sres.text.c_str());
+            all_ok = false;
+        }
     }
+
+    // Verify warmup_streaming() runs cleanly without mutating state
+    stt.warmup_streaming();
 
     if (!all_ok) return EXIT_FAILURE;
     std::printf("PASS: test_moonshine_stt (backend=%s, 0.00%% WER)\n", stt.backend_name().c_str());

@@ -102,7 +102,7 @@ struct WakeWordConfig {
     // complete unchopped wake phrase to Stage-2 WeSpeaker/STT. Strong hits (>= peak_settle_strong)
     // still fire immediately with 0 ms extra latency!
     float                peak_settle_strong            = 0.62f;
-    int                  peak_settle_max_frames        = 3;
+    int                  peak_settle_max_frames        = 5;
     // Speaker-agnostic soft-ear near-miss band: when > 0, local peaks in [nearmiss_threshold, eff_thresh)
     // emit `WakeWordDetection{is_nearmiss=true}` after settling so Stage-2 high-confidence STT can
     // rescue quiet/fast/accented wakes for any human speaker with zero speaker bias.
@@ -178,13 +178,15 @@ private:
         int64_t            last_nm_ms   = -1000000;
         float              peak         = 0.0f;
 
-        // Rising-edge peak settling state (tracks best peak across <= peak_settle_max_frames)
+        // Rising-edge peak settling state (tracks best peak across <= peak_settle_max_frames,
+        // with 2-frame drop grace so lagged DPDFNet peaks catch up & trailing syllables aren't chopped!)
         bool               pending_hit          = false;
         float              pending_prob         = 0.0f;
         int64_t            pending_ts_ms        = 0;
         bool               pending_from_flt     = false;
         bool               pending_from_dpdf    = false;
         int                pending_frames_waited = 0;
+        int                pending_drop_frames   = 0;
 
         // Soft-ear near-miss local peak tracker (never interferes with normal hits)
         bool               nm_pending           = false;
@@ -193,6 +195,7 @@ private:
         bool               nm_from_flt          = false;
         bool               nm_from_dpdf         = false;
         int                nm_frames_waited     = 0;
+        int                nm_drop_frames       = 0;
     };
 
     const WakeWordEngine &     engine_;

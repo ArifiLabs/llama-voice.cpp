@@ -152,6 +152,96 @@ int main() {
                     t.command_ms() / 1000.0, WyomingEosTracker::decision_name(d));
     }
 
-    std::printf("ALL 7 test_wyoming_eos CHECKS PASSED!\n");
+    // 8. Adaptive Smart-EOS closes crisp complete command at ~448 ms (saving ~352 ms vs 800 ms!)
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 420;  // 14 frames = 448 ms
+        scfg.smart_eos_dangling_ms = 1100; // 35 frames = 1120 ms
+        WyomingEosTracker t(scfg);
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 40; ++i) d = t.feed_prob(0.92f); // "Turn off the corner light." (1.28s)
+        int sil = 0;
+        while (d == WyomingEosDecision::kContinue && sil < 30) {
+            d = t.feed_prob(0.01f);
+            ++sil;
+            if (t.ready_for_smart_peek()) {
+                d = t.on_smart_peek_result(/*semantically_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSmartSpeechEnded, "complete command must fire kSmartSpeechEnded");
+        CHECK(sil == 14, "Smart-EOS must fire at 14 frames (448 ms)");
+        std::printf("[PASS] 8. Adaptive Smart-EOS complete command -> %s in %d ms (saved %d ms vs 800 ms)\n",
+                    WyomingEosTracker::decision_name(d), sil * 32, 800 - sil * 32);
+    }
+
+    // 9. Adaptive Smart-EOS dangling mid-sentence pause ("Turn on the...") extends patience to 1120 ms,
+    //    survives a 900 ms pause without cutting off, then closes early at 448 ms after completion!
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 420;
+        scfg.smart_eos_dangling_ms = 1100;
+        WyomingEosTracker t(scfg);
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 20; ++i) d = t.feed_prob(0.92f); // "Turn on the..."
+        int peeks = 0;
+        // 900 ms (28 frames) pause — LONGER than standard 800 ms EOS!
+        for (int i = 0; i < 28; ++i) {
+            d = t.feed_prob(0.01f);
+            CHECK(d == WyomingEosDecision::kContinue, "dangling pause must NOT cut off at 800ms or 900ms!");
+            if (t.ready_for_smart_peek()) {
+                ++peeks;
+                d = t.on_smart_peek_result(/*semantically_complete=*/false);
+                CHECK(d == WyomingEosDecision::kContinue, "dangling peek must keep listening");
+            }
+        }
+        CHECK(peeks == 1, "must peek at most ONCE per silence pause (zero GPU spam)");
+        CHECK(t.active_eos_silence_ms() >= 1100, "dangling peek must extend patience to >= 1100 ms");
+        // User resumes speaking "...corner lamp."
+        for (int i = 0; i < 25; ++i) {
+            d = t.feed_prob(0.90f);
+            CHECK(d == WyomingEosDecision::kContinue, "resumed speech must keep listening");
+        }
+        // User stops -> second peek sees complete sentence and closes at 448 ms!
+        int sil2 = 0;
+        while (d == WyomingEosDecision::kContinue && sil2 < 30) {
+            d = t.feed_prob(0.01f);
+            ++sil2;
+            if (t.ready_for_smart_peek()) {
+                ++peeks;
+                d = t.on_smart_peek_result(/*semantically_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSmartSpeechEnded && sil2 == 14 && peeks == 2,
+              "resumed sentence must re-arm Smart-EOS and close at 448 ms");
+        std::printf("[PASS] 9. Smart-EOS dangling 900ms pause survived (peeks=%d) then closed in %d ms -> %s\n",
+                    peeks, sil2 * 32, WyomingEosTracker::decision_name(d));
+    }
+
+    // 10. Dangling pause that never resumes still closes cleanly at extended 1120 ms timeout
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 420;
+        scfg.smart_eos_dangling_ms = 1100;
+        WyomingEosTracker t(scfg);
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 20; ++i) d = t.feed_prob(0.92f);
+        int sil = 0;
+        while (d == WyomingEosDecision::kContinue && sil < 50) {
+            d = t.feed_prob(0.01f);
+            ++sil;
+            if (t.ready_for_smart_peek()) {
+                d = t.on_smart_peek_result(false);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSpeechEnded && sil == 35,
+              "abandoned dangling sentence must close cleanly at extended 1120 ms (35 frames)");
+        std::printf("[PASS] 10. Abandoned dangling phrase closes cleanly at %d ms -> %s\n",
+                    sil * 32, WyomingEosTracker::decision_name(d));
+    }
+
+    std::printf("ALL 10 test_wyoming_eos CHECKS PASSED!\n");
     return 0;
 }
