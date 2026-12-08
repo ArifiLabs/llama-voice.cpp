@@ -898,7 +898,7 @@ int main(int argc, char ** argv) {
         }
         llama_voice::KaleSynthOptions ks;
         ks.voice     = voice_path.empty() ? "kenzie" : voice_path;
-        ks.speed     = speed_set ? sopts.sampler.speed : 1.0f;
+        ks.speed     = speed_set ? sopts.sampler.speed : 1.16f;
         ks.rng_seed  = static_cast<uint64_t>(sopts.sampler.seed);
         ks.studio_fx = sopts.studio_fx;
         if (warmup) (void) kale.synthesize("Ready.", ks);

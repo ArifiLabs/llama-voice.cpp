@@ -2577,6 +2577,7 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
     // Stage E: 20-pt Periodic Hann iSTFT -> 24 kHz float32 audio
     res.audio = impl_->stft20.inverse_from_post_lc(post.data(), n_stft, dsp_threads);
     if (opts.studio_fx && !res.audio.empty()) {
+        dsp::StudioFxChain::trim_edge_silence(res.audio, static_cast<float>(res.sample_rate));
         dsp::StudioFxChain::level_speech_rms(res.audio);
         dsp::StudioFxConfig fxc;
         fxc.sample_rate_hz = static_cast<float>(res.sample_rate);
@@ -2663,6 +2664,7 @@ KokoroSynthResult KokoroTtsModel::synthesize_stream(
         const size_t gap_n = (ci > 0) ? pause_samples_after(chunks[ci - 1]) : 0;
         if (on_chunk) {
             if (opts.studio_fx && !sub.audio.empty()) {
+                dsp::StudioFxChain::trim_edge_silence(sub.audio, fxc.sample_rate_hz);
                 const float g = dsp::StudioFxChain::compute_speech_gain(sub.audio);
                 running_gain = have_gain ? (0.70f * running_gain + 0.30f * g) : g;
                 have_gain = true;
@@ -2685,6 +2687,9 @@ KokoroSynthResult KokoroTtsModel::synthesize_stream(
             }
             if (!on_chunk(sub.audio, fe_ms + sub.total_ms)) break;
         } else {
+            if (opts.studio_fx && !sub.audio.empty()) {
+                dsp::StudioFxChain::trim_edge_silence(sub.audio, fxc.sample_rate_hz);
+            }
             if ((opts.studio_fx || chunks.size() > 1) && !sub.audio.empty()) {
                 dsp::StudioFxChain::apply_edge_fades(sub.audio, fxc.sample_rate_hz, 6.0f, 8.0f);
             }

@@ -192,6 +192,37 @@ void StudioFxChain::apply_edge_fades(
     }
 }
 
+void StudioFxChain::trim_edge_silence(
+    std::vector<float> & samples,
+    float                sample_rate_hz,
+    float                thresh,
+    float                keep_lead_ms,
+    float                keep_trail_ms) {
+    if (samples.size() < 64 || sample_rate_hz <= 0.0f) return;
+    size_t first = samples.size();
+    size_t last  = 0;
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const float x = samples[i];
+        if (std::isfinite(x) && std::fabs(x) > thresh) {
+            if (first == samples.size()) first = i;
+            last = i;
+        }
+    }
+    if (first >= samples.size() || last < first) return;
+    const size_t lead_n  = static_cast<size_t>(std::max(0.0f, keep_lead_ms) * 1e-3f * sample_rate_hz);
+    const size_t trail_n = static_cast<size_t>(std::max(0.0f, keep_trail_ms) * 1e-3f * sample_rate_hz);
+    const size_t start   = (first > lead_n) ? (first - lead_n) : 0;
+    const size_t end     = std::min(samples.size(), last + 1 + trail_n);
+    if (start == 0 && end == samples.size()) return;
+    if (start > 0) {
+        samples.erase(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(start));
+    }
+    const size_t new_len = end - start;
+    if (new_len < samples.size()) {
+        samples.resize(new_len);
+    }
+}
+
 float StudioFxChain::compute_speech_gain(
     std::span<const float> samples,
     float                  target_rms,

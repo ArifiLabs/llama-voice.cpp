@@ -49,6 +49,14 @@ public:
         float            fade_in_ms  = 6.0f,
         float            fade_out_ms = 8.0f) noexcept;
 
+    // Trim excessive leading/trailing neural pad silence while preserving natural breath cushions.
+    static void trim_edge_silence(
+        std::vector<float> & samples,
+        float                sample_rate_hz,
+        float                thresh        = 0.006f,
+        float                keep_lead_ms  = 30.0f,
+        float                keep_trail_ms = 45.0f);
+
     // Compute peak-safe speech loudness makeup gain (active-frame RMS targeting ~-18.4 dBFS).
     static float compute_speech_gain(
         std::span<const float> samples,

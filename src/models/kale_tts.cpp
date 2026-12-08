@@ -1875,6 +1875,9 @@ KaleSynthResult KaleTtsModel::synthesize(const std::string & text, const KaleSyn
         total.vocoder_ms += part.vocoder_ms;
         total.num_frames += part.num_frames;
 
+        if (opts.studio_fx && !part.audio.empty()) {
+            dsp::StudioFxChain::trim_edge_silence(part.audio, static_cast<float>(impl_->sample_rate));
+        }
         if ((opts.studio_fx || sents.size() > 1) && !part.audio.empty()) {
             dsp::StudioFxChain::apply_edge_fades(part.audio, static_cast<float>(impl_->sample_rate), 6.0f, 8.0f);
         }
@@ -2700,6 +2703,7 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
     }
 
     if (opts.studio_fx && !res.audio.empty()) {
+        dsp::StudioFxChain::trim_edge_silence(res.audio, static_cast<float>(impl_->sample_rate));
         dsp::StudioFxChain::level_speech_rms(res.audio);
         dsp::StudioFxConfig fxc;
         fxc.sample_rate_hz = static_cast<float>(impl_->sample_rate);

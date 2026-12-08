@@ -891,7 +891,7 @@ struct ServerState {
         brisk_opts.sampler.speed           = 1.06f;
         brisk_opts.sampler.polish_bias     = 0.4f;
         brisk_opts.sampler.polish_guidance = 0.2f;
-        brisk_opts.studio_fx               = false;
+        brisk_opts.studio_fx               = def_sopts.studio_fx;
         voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (12-step brisk)", vp, brisk_opts};
 
         auto mild_opts = def_sopts;
@@ -899,7 +899,7 @@ struct ServerState {
         mild_opts.sampler.speed           = 1.00f;
         mild_opts.sampler.polish_bias     = 0.4f;
         mild_opts.sampler.polish_guidance = 0.2f;
-        mild_opts.studio_fx               = false;
+        mild_opts.studio_fx               = def_sopts.studio_fx;
         voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts};
 
         if (default_voice.empty()) default_voice = base_name;
@@ -3740,8 +3740,8 @@ void handle_realtime_websocket(
                     item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
                 } else if (use_kale) {
                     llama_voice::KaleSynthOptions kopts;
-                    kopts.voice = r_voice.empty() ? "kenzie" : r_voice;
-                    if (speed_snap > 0.0f) kopts.speed = speed_snap;
+                    kopts.voice     = r_voice.empty() ? "kenzie" : r_voice;
+                    kopts.speed     = (speed_snap > 0.0f) ? speed_snap : 1.16f;
                     kopts.studio_fx = fx_snap;
                     auto kres = state.synthesize_kale_locked(clause, kopts);
                     llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
@@ -6002,6 +6002,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         if (state.use_kale_for(voice_name, model_name)) {
             llama_voice::KaleSynthOptions kopts;
             kopts.voice     = voice_name.empty() ? "kenzie" : voice_name;
+            kopts.speed     = 1.16f;
             kopts.studio_fx = state.default_reverb_opts.studio_fx;
             double dval = 0.0;
             bool bval = false;
@@ -6898,6 +6899,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         if (force_kale || state.use_kale_for(voice_name)) {
             llama_voice::KaleSynthOptions kopts;
             kopts.voice     = voice_name.empty() ? "kenzie" : voice_name;
+            kopts.speed     = 1.16f;
             kopts.studio_fx = state.default_reverb_opts.studio_fx;
             auto kres = state.synthesize_kale_locked(text, kopts);
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);

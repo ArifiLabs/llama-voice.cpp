@@ -124,6 +124,20 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + tanh soft-knee + edge fades + RMS leveling)\n");
+    // 6. Edge silence trim strips excess neural pad silence while preserving cushions.
+    {
+        std::vector<float> padded(24000, 0.0f);
+        for (size_t i = 7200; i < 14400; ++i) {
+            padded[i] = 0.25f * std::sin(2.0f * std::numbers::pi_v<float> * 440.0f * static_cast<float>(i) / kFs);
+        }
+        StudioFxChain::trim_edge_silence(padded, kFs, 0.006f, 30.0f, 45.0f);
+        // Original active 7200 samples + 720 lead + 1080 trail ~= 9000 samples (down from 24000)
+        if (padded.size() < 8500 || padded.size() > 9600) {
+            std::fprintf(stderr, "FAIL: trim_edge_silence unexpected len=%zu\n", padded.size());
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + tanh soft-knee + edge fades + silence trim + RMS leveling)\n");
     return EXIT_SUCCESS;
 }
