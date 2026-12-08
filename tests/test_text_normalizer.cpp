@@ -1,3 +1,4 @@
+#include "llama_voice/homographs.hpp"
 #include "llama_voice/text_normalizer.hpp"
 
 #include <cstdio>
@@ -93,6 +94,9 @@ int main() {
          "Decades: the eighteen forties, the nineteen eighties, the nineteen nineties, the two thousands, the twenty twenties, eighties music, and in the nineties."},
         {"en", "Dr. Owen studied T. rex and T-Rex DNA, while World War II and Chapter IV mention Henry VIII and Queen Elizabeth II.",
          "Doctor Owen studied T rex and T rex D N A, while World War two and Chapter four mention Henry the eighth and Queen Elizabeth the second."},
+        // 13. Chemical formulas, media resolutions, currency ranges, mixed fractions, negative temps & ordinal dates
+        {"en", "CO2 and H2O levels at -10°F, 4K 1080p 5G video, $10-$20 or €20-€30, 1 1/2 cups and 2 3/4 inches on the 4th of July, 1776.",
+         "C O two and H two O levels at minus ten degrees Fahrenheit, four K ten eighty P five G video, ten to twenty dollars or twenty to thirty euros, one and a half cups and two and three quarters inches on the fourth of July, seventeen seventy six."},
     };
 
     bool ok = true;
@@ -105,6 +109,32 @@ int main() {
         }
     }
     if (!ok) return EXIT_FAILURE;
-    std::printf("PASS: test_text_normalizer (%zu cases)\n", cases.size());
+
+    // Context-aware English homograph IPA disambiguation checks (Kokoro-82M & Kale-Nano G2P)
+    using llama_voice::g2p::resolve_english_homograph_ipa;
+    auto check_h = [&](const char * w, const char * prev, const char * next, bool past, bool gb, const char * want) {
+        const std::string got = resolve_english_homograph_ipa(w, prev, next, past, gb);
+        if (got != want) {
+            std::fprintf(stderr, "FAIL homograph '%s' (prev='%s' next='%s'): got='%s' want='%s'\n",
+                         w, prev, next, got.c_str(), want);
+            ok = false;
+        }
+    };
+    check_h("read",  "will",    "it",        false, false, "ɹˈiːd");
+    check_h("read",  "have",    "that",      false, false, "ɹˈɛd");
+    check_h("read",  "I",       "it",        true,  false, "ɹˈɛd");
+    check_h("live",  "to",      "in",        false, false, "lˈɪv");
+    check_h("live",  "a",       "broadcast", false, false, "lˈaɪv");
+    check_h("live",  "is",      "",          false, false, "lˈaɪv");
+    check_h("lead",  "old",     "pipe",      false, false, "lˈɛd");
+    check_h("wind",  "will",    "up",        false, false, "wˈaɪnd");
+    check_h("close", "please",  "the",       false, false, "klˈoʊz");
+    check_h("close", "very",    "to",        false, false, "klˈoʊs");
+    check_h("close", "very",    "to",        false, true,  "klˈəʊs");
+    check_h("tear",  "will",    "down",      false, false, "tˈɛɹ");
+    check_h("tear",  "single",  "fell",      false, false, "tˈɪɹ");
+    if (!ok) return EXIT_FAILURE;
+
+    std::printf("PASS: test_text_normalizer (%zu cases + 13 homograph checks)\n", cases.size());
     return EXIT_SUCCESS;
 }

@@ -1,3 +1,4 @@
+#include "llama_voice/homographs.hpp"
 #include "llama_voice/kokoro_tts.hpp"
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/romance_g2p.hpp"
@@ -524,6 +525,7 @@ struct AccentFrontend {
             ++i;
         }
 
+        const bool sent_past = g2p::has_past_tense_cue(to_lower_ascii(sentence));
         std::vector<std::string> out;
         for (size_t idx = 0; idx < items.size(); ) {
             if (items[idx].is_punct) {
@@ -561,7 +563,10 @@ struct AccentFrontend {
                     continue;
                 }
             }
-            std::string p = lookup_word(items[idx].text, is_gb);
+            const std::string prev_w = (idx > 0 && !items[idx - 1].is_punct) ? items[idx - 1].text : std::string{};
+            const std::string next_w = (idx + 1 < items.size() && !items[idx + 1].is_punct) ? items[idx + 1].text : std::string{};
+            std::string p = g2p::resolve_english_homograph_ipa(items[idx].text, prev_w, next_w, sent_past, is_gb);
+            if (p.empty()) p = lookup_word(items[idx].text, is_gb);
             if (!p.empty()) out.push_back(std::move(p));
             ++idx;
         }
@@ -581,7 +586,7 @@ std::vector<std::string> split_sentences(const std::string & text) {
     for (size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         cur.push_back(c);
-        const bool is_end = (c == '.' || c == '!' || c == '?' || c == '\n');
+        const bool is_end = ((c == '.' && !StreamChunker::is_abbreviation_dot(text, i)) || c == '!' || c == '?' || c == '\n');
         const bool next_space_or_end = (i + 1 >= text.size() || std::isspace(static_cast<unsigned char>(text[i + 1])));
         if ((is_end && next_space_or_end && cur.size() >= 6) || cur.size() >= 220) {
             size_t b = 0;

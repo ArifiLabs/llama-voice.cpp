@@ -866,6 +866,25 @@ std::string expand_token_en(const std::string & raw, YearMode year_mode, bool is
     if (core == "gRPC") return pfx + "G R P C" + sfx;
     if (core == "T-Rex" || core == "T-rex" || core == "t-rex") return pfx + "T rex" + sfx;
     if (core == "T-Rex's" || core == "T-rex's" || core == "t-rex's") return pfx + "T rex's" + sfx;
+    if (core == "CO2") return pfx + "C O two" + sfx;
+    if (core == "CO2e") return pfx + "C O two equivalent" + sfx;
+    if (core == "H2O") return pfx + "H two O" + sfx;
+    if (core == "O2") return pfx + "O two" + sfx;
+    if (core == "N2") return pfx + "N two" + sfx;
+    if (core == "CH4") return pfx + "C H four" + sfx;
+    if (core == "NO2") return pfx + "N O two" + sfx;
+    if (core == "SO2") return pfx + "S O two" + sfx;
+    if (core == "PM2.5") return pfx + "P M two point five" + sfx;
+    if (core == "PM10") return pfx + "P M ten" + sfx;
+    if (core == "3D") return pfx + "three D" + sfx;
+    if (core == "2D") return pfx + "two D" + sfx;
+    if (core == "4K") return pfx + "four K" + sfx;
+    if (core == "8K") return pfx + "eight K" + sfx;
+    if (core == "5G") return pfx + "five G" + sfx;
+    if (core == "4G") return pfx + "four G" + sfx;
+    if (core == "1080p") return pfx + "ten eighty P" + sfx;
+    if (core == "720p") return pfx + "seven twenty P" + sfx;
+    if (core == "480p") return pfx + "four eighty P" + sfx;
 
     {
         // Note: Plural initialisms use "'s" (e.g. "A P I's", "G P U's") so TTS G2P NEVER reads
@@ -1035,6 +1054,33 @@ std::string expand_token_en(const std::string & raw, YearMode year_mode, bool is
                 spoken += speak_ipv4_octet(std::stoi(octs[i]));
             }
             return pfx + spoken + sfx;
+        }
+    }
+
+    // 4e. Currency ranges: $10-$20, $10-20, €20-€30, £5-£10
+    {
+        const size_t dash = core.find('-', 1);
+        if (dash != std::string::npos && dash + 1 < core.size() && core.find('-', dash + 1) == std::string::npos) {
+            const std::string lhs = core.substr(0, dash);
+            const std::string rhs = core.substr(dash + 1);
+            auto try_cur_range = [&](const char * sym, size_t sym_len, const char * maj_pl) -> std::string {
+                if (lhs.size() <= sym_len || lhs.compare(0, sym_len, sym) != 0) return {};
+                const std::string a_raw = lhs.substr(sym_len);
+                const std::string b_raw = (rhs.size() > sym_len && rhs.compare(0, sym_len, sym) == 0)
+                                              ? rhs.substr(sym_len)
+                                              : rhs;
+                std::string a_num, b_num;
+                for (char c : a_raw) if (c != ',') a_num.push_back(c);
+                for (char c : b_raw) if (c != ',') b_num.push_back(c);
+                if (is_all_digits(a_num) && is_all_digits(b_num) && a_num.size() <= 9 && b_num.size() <= 9) {
+                    return TextNormalizer::int_to_words(std::stoll(a_num)) + " to " +
+                           TextNormalizer::int_to_words(std::stoll(b_num)) + " " + maj_pl;
+                }
+                return {};
+            };
+            if (auto r = try_cur_range("$", 1, "dollars"); !r.empty()) return pfx + r + sfx;
+            if (auto r = try_cur_range("EUR_SYM", 7, "euros"); !r.empty()) return pfx + r + sfx;
+            if (auto r = try_cur_range("GBP_SYM", 7, "pounds"); !r.empty()) return pfx + r + sfx;
         }
     }
 
@@ -1710,6 +1756,34 @@ std::string TextNormalizer::normalize(const std::string & text, const std::strin
                     if (const char * mn = lookup_month_abbr(to_lower_ascii(st0.core), st0.had_dot, true)) {
                         if (st0.trail_after_dot.empty()) {
                             out += st0.pfx + std::string(mn) + " " + ordinal_to_words(day) + st1.sfx;
+                            ++i;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // B2) Mixed fractions: "1 1/2" -> "one and a half", "2 3/4" -> "two and three quarters"
+            if (st0.sfx.empty() && st1.pfx.empty() && is_all_digits(st0.core) && st0.core.size() <= 3) {
+                const size_t sl = st1.core.find('/');
+                if (sl != std::string::npos && sl > 0 && sl + 1 < st1.core.size() &&
+                    st1.core.find('/', sl + 1) == std::string::npos) {
+                    const std::string fa = st1.core.substr(0, sl);
+                    const std::string fb = st1.core.substr(sl + 1);
+                    if (is_all_digits(fa) && is_all_digits(fb) && fa.size() <= 2 && fb.size() <= 2) {
+                        const int a = std::stoi(fa);
+                        const int b = std::stoi(fb);
+                        if (a >= 1 && a < b && b <= 10) {
+                            static constexpr const char * kDenSg[11] = {
+                                "", "", "half", "third", "quarter", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"
+                            };
+                            static constexpr const char * kDenPl[11] = {
+                                "", "", "halves", "thirds", "quarters", "fifths", "sixths", "sevenths", "eighths", "ninths", "tenths"
+                            };
+                            std::string frac_sp;
+                            if (a == 1 && (b == 2 || b == 4)) frac_sp = std::string("a ") + kDenSg[b];
+                            else frac_sp = int_to_words(a) + " " + (a == 1 ? kDenSg[b] : kDenPl[b]);
+                            out += st0.pfx + int_to_words(std::stoll(st0.core)) + " and " + frac_sp + st1.sfx;
                             ++i;
                             continue;
                         }

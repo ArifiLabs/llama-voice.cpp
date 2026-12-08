@@ -1,3 +1,4 @@
+#include "llama_voice/homographs.hpp"
 #include "llama_voice/kale_tts.hpp"
 #include "llama_voice/platform.hpp"
 #include "llama_voice/stream_chunker.hpp"
@@ -545,6 +546,7 @@ struct AccentFrontend {
             }
             ++i;
         }
+        const bool sent_past = g2p::has_past_tense_cue(g2p::homograph_lower(sentence));
         std::vector<std::string> out;
         for (size_t idx = 0; idx < items.size(); ) {
             if (items[idx].is_punct) {
@@ -580,7 +582,10 @@ struct AccentFrontend {
                     continue;
                 }
             }
-            std::string ipa = lookup_word(items[idx].text, is_gb);
+            const std::string prev_w = (idx > 0 && !items[idx - 1].is_punct) ? items[idx - 1].text : std::string{};
+            const std::string next_w = (idx + 1 < items.size() && !items[idx + 1].is_punct) ? items[idx + 1].text : std::string{};
+            std::string ipa = g2p::resolve_english_homograph_ipa(items[idx].text, prev_w, next_w, sent_past, is_gb);
+            if (ipa.empty()) ipa = lookup_word(items[idx].text, is_gb);
             if (!ipa.empty()) out.push_back(std::move(ipa));
             ++idx;
         }

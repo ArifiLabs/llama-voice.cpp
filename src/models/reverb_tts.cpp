@@ -1331,6 +1331,10 @@ SynthesisResult ReverbPipeline::synthesize(
         if ((opts.studio_fx || pieces.size() > 1) && !piece_audio.empty()) {
             dsp::StudioFxChain::apply_edge_fades(piece_audio, static_cast<float>(res.sample_rate), 5.0f, 8.0f);
         }
+        if (p_idx > 0 && opts.trim_silence && !res.audio_f32.empty() && !piece_audio.empty()) {
+            const size_t pause_n = static_cast<size_t>(0.16f * static_cast<float>(res.sample_rate));
+            res.audio_f32.insert(res.audio_f32.end(), pause_n, 0.0f);
+        }
         res.audio_f32.insert(res.audio_f32.end(), piece_audio.begin(), piece_audio.end());
         const auto td1 = std::chrono::steady_clock::now();
         res.dsp_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();

@@ -1,4 +1,5 @@
 #include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/stream_chunker.hpp"
 
 #include "gguf.h"
 
@@ -441,12 +442,13 @@ std::vector<std::string> BpeTokenizer::split_text(
         return {text};
     }
 
-    // Split at sentence endings (?<= [.!?]) \s+
+    // Split at sentence endings (?<= [.!?]) \s+, guarding against dotted abbreviations (Dr., St., T. rex, U.S., 3.5)
     std::vector<std::string> sentences;
     size_t start = 0;
     for (size_t i = 0; i + 1 < text.size(); ++i) {
         if ((text[i] == '.' || text[i] == '!' || text[i] == '?') &&
-            std::isspace(static_cast<unsigned char>(text[i + 1]))) {
+            std::isspace(static_cast<unsigned char>(text[i + 1])) &&
+            !(text[i] == '.' && StreamChunker::is_abbreviation_dot(text, i))) {
             sentences.push_back(clean_text(text.substr(start, i + 1 - start)));
             size_t j = i + 1;
             while (j < text.size() && std::isspace(static_cast<unsigned char>(text[j]))) ++j;
