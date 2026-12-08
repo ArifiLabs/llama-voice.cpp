@@ -150,19 +150,25 @@ public:
 private:
     struct FeaturePipe {
         static constexpr size_t kMaxSamples   = 10 * 16000;
-        static constexpr size_t kMaxMels      = 10 * 97;
+        static constexpr size_t kMaxMels      = 80; // Exact L1d-resident active window (72 history + 8 new -> 76-frame emb)
         static constexpr size_t kMelSamples   = 1760;
         static constexpr size_t kChunkSamples = 1280;
         static constexpr size_t kEmbFrames    = 76;
         static constexpr size_t kEmbStep      = 8;
 
-        std::vector<float> audio;
-        size_t             new_audio = 0;
-        std::vector<float> mels;
-        size_t             new_mels  = 0;
+        std::vector<float>    audio;
+        size_t                audio_pos     = 0; // O(1) circular ring write cursor (zero 635 KB memmove per chunk)
+        size_t                new_audio     = 0;
+        std::vector<float>    mels;
+        size_t                new_mels      = 0;
+        int                   zero_chunks   = 0;
+        int                   quiet_chunks  = 0;
+        bool                  has_quiet_emb = false;
+        std::array<float, 96> quiet_emb{};
 
         FeaturePipe();
         void reset(const WakeWordEngine & eng);
+        void drain_audio(const WakeWordEngine & eng, std::vector<std::array<float, 96>> & out_embs);
         // Push PCM16 samples; emits zero or more 96-dim embeddings into `out_embs`.
         void push(const WakeWordEngine & eng, std::span<const int16_t> pcm16, std::vector<std::array<float, 96>> & out_embs);
         // Zero-copy normalized float32 [-1, 1] push (skips float->int16->float round-trip on DPDFNet branch).

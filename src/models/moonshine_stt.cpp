@@ -150,6 +150,7 @@ struct MoonshineSttModel::Impl {
     ggml_context *        ctx_weights  = nullptr;
     ggml_backend_buffer_t buf_weights  = nullptr;
     ggml_gallocr_t        allocr       = nullptr;
+    bool                  owns_allocr  = true;
 
     // Embedder weights
     ggml_tensor * emb_linear  = nullptr; // [80, 768]
@@ -289,7 +290,11 @@ struct MoonshineSttModel::Impl {
     void reset() {
         free_caches();
         if (dec_allocr) { ggml_gallocr_free(dec_allocr); dec_allocr = nullptr; }
-        if (allocr) { ggml_gallocr_free(allocr); allocr = nullptr; }
+        if (allocr) {
+            if (owns_allocr) ggml_gallocr_free(allocr);
+            allocr      = nullptr;
+            owns_allocr = true;
+        }
         if (buf_weights) { ggml_backend_buffer_free(buf_weights); buf_weights = nullptr; }
         if (ctx_weights) { ggml_free(ctx_weights); ctx_weights = nullptr; }
         if (backend) {
@@ -1831,7 +1836,13 @@ bool MoonshineSttModel::load(const std::string & gguf_path, MoonshineLoadOptions
         }
     }
 
-    impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    if (opts.shared_allocr) {
+        impl_->allocr      = static_cast<ggml_gallocr_t>(opts.shared_allocr);
+        impl_->owns_allocr = false;
+    } else {
+        impl_->allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        impl_->owns_allocr = true;
+    }
     auto env_on = [](const char * name, bool def) {
         const char * v = std::getenv(name);
         if (!v || !*v) return def;

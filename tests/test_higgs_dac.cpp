@@ -1,6 +1,8 @@
 #include "llama_voice/higgs_dac.hpp"
 #include "llama_voice/wav_io.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -188,6 +190,44 @@ int main(int argc, char ** argv) {
     if (p.snr_db < 40.0f || p.pearson_r < 0.9995f) {
         std::fprintf(stderr, "FAIL: parity below threshold (SNR=%.2f dB, r=%.6f)\n", p.snr_db, p.pearson_r);
         return EXIT_FAILURE;
+    }
+
+    // Verify exact FIR-halo chunked streaming decode (chunk=32, halo=10) matches full decode!
+    {
+        std::vector<float> stitched;
+        stitched.reserve(wav.size());
+        llama_voice::HiggsDacDecodeStats cstats{};
+        // 1 warmup pass so Vulkan pipeline compile doesn't distort first-chunk TTFA measurement
+        (void) dac.decode_chunked(codes, n_frames, nullptr, 32, 10, nullptr);
+        const auto tc0 = std::chrono::steady_clock::now();
+        double first_chunk_ms = 0.0;
+        int n_chunks = 0;
+        const bool cok = dac.decode_chunked(
+            codes,
+            n_frames,
+            [&](std::span<const float> ch) -> bool {
+                if (n_chunks == 0) {
+                    first_chunk_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count();
+                }
+                ++n_chunks;
+                stitched.insert(stitched.end(), ch.begin(), ch.end());
+                return true;
+            },
+            /*chunk_frames=*/32,
+            /*halo_frames=*/10,
+            &cstats);
+        if (!cok || stitched.size() != wav.size()) {
+            std::fprintf(stderr, "FAIL: decode_chunked size mismatch %zu vs %zu\n", stitched.size(), wav.size());
+            return EXIT_FAILURE;
+        }
+        const auto cp = compute_parity(wav, stitched);
+        std::printf(
+            "  Chunked FIR-halo (32/10): chunks=%d first_chunk=%.2f ms total=%.2f ms | vs full: SNR=%.2f dB r=%.6f max_abs=%.3e\n",
+            n_chunks, first_chunk_ms, cstats.total_ms, cp.snr_db, cp.pearson_r, cp.max_abs);
+        if (cp.snr_db < 40.0f || cp.pearson_r < 0.9999f) {
+            std::fprintf(stderr, "FAIL: chunked streaming parity below threshold (SNR=%.2f dB, r=%.6f)\n", cp.snr_db, cp.pearson_r);
+            return EXIT_FAILURE;
+        }
     }
     std::printf("PASS: test_higgs_dac\n");
     return EXIT_SUCCESS;

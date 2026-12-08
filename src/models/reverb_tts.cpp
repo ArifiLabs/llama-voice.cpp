@@ -150,6 +150,7 @@ struct ReverbTtsModel::Impl {
     ggml_context *        ctx_weights  = nullptr;
     ggml_backend_buffer_t buf_weights = nullptr;
     ggml_gallocr_t        allocr      = nullptr;
+    bool                  owns_allocr = true;
 
     ggml_tensor * text_embd_table   = nullptr; // [256, 62035]
     ggml_tensor * text_embd_project = nullptr; // [256, 1024]
@@ -233,8 +234,9 @@ struct ReverbTtsModel::Impl {
     void reset() {
         free_kv();
         if (allocr) {
-            ggml_gallocr_free(allocr);
-            allocr = nullptr;
+            if (owns_allocr) ggml_gallocr_free(allocr);
+            allocr      = nullptr;
+            owns_allocr = true;
         }
         if (buf_weights) {
             ggml_backend_buffer_free(buf_weights);
@@ -394,6 +396,7 @@ struct ReverbTtsModel::Impl {
         ggml_tensor *        out_a      = nullptr; // cb01 or cb23 (argmax i32 when gpu_sampler) or cb47
         ggml_tensor *        out_b      = nullptr; // cb47 when HEAD_CB27
         bool                 out_a_i32  = false;
+        std::vector<int32_t> tok_idx_buf;
         std::vector<int32_t> pos_data;
         std::vector<ggml_fp16_t> mask_data;
 
@@ -561,14 +564,14 @@ struct ReverbTtsModel::Impl {
         std::vector<int32_t> *   out_a_argmax = nullptr) {
         const int n_cb   = static_cast<int>(cfg.n_codebooks);
         const int avocab = static_cast<int>(cfg.audio_vocab);
-        std::vector<int32_t> idx(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
+        tg.tok_idx_buf.resize(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
         for (int c = 0; c < n_cb; ++c) {
             const int32_t off = c * avocab;
             for (int f = 0; f < F; ++f) {
-                idx[static_cast<size_t>(c) * F + f] = off + tokens_8xF[static_cast<size_t>(c) * F + f];
+                tg.tok_idx_buf[static_cast<size_t>(c) * F + f] = off + tokens_8xF[static_cast<size_t>(c) * F + f];
             }
         }
-        ggml_backend_tensor_set(tg.t_tok_idx, idx.data(), 0, idx.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(tg.t_tok_idx, tg.tok_idx_buf.data(), 0, tg.tok_idx_buf.size() * sizeof(int32_t));
         ggml_backend_tensor_set(tg.t_pos, tg.pos_data.data(), 0, tg.pos_data.size() * sizeof(int32_t));
         if (tg.t_mask && !tg.mask_data.empty()) {
             ggml_backend_tensor_set(tg.t_mask, tg.mask_data.data(), 0, tg.mask_data.size() * sizeof(ggml_fp16_t));
@@ -611,6 +614,7 @@ const ReverbModelConfig & ReverbTtsModel::config() const noexcept { return impl_
 const BpeTokenizer & ReverbTtsModel::tokenizer() const noexcept { return impl_->tokenizer; }
 const std::string & ReverbTtsModel::backend_name() const noexcept { return impl_->backend_name_str; }
 void * ReverbTtsModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
+void * ReverbTtsModel::raw_allocr() const noexcept { return impl_ ? static_cast<void *>(impl_->allocr) : nullptr; }
 
 void * create_shared_gpu_backend(bool use_gpu, int gpu_device, int cpu_threads, std::string * name_out) {
     ggml_backend_t b = nullptr;
@@ -657,6 +661,23 @@ void free_shared_gpu_backend(void * backend) {
     if (backend) {
         ggml_backend_free(static_cast<ggml_backend_t>(backend));
     }
+}
+
+void * create_shared_gpu_allocr(void * backend) {
+    if (!backend) return nullptr;
+    ggml_backend_t b = static_cast<ggml_backend_t>(backend);
+    return static_cast<void *>(ggml_gallocr_new(ggml_backend_get_default_buffer_type(b)));
+}
+
+void free_shared_gpu_allocr(void * allocr) {
+    if (allocr) {
+        ggml_gallocr_free(static_cast<ggml_gallocr_t>(allocr));
+    }
+}
+
+size_t shared_gpu_allocr_bytes(void * allocr) {
+    if (!allocr) return 0;
+    return ggml_gallocr_get_buffer_size(static_cast<ggml_gallocr_t>(allocr), 0);
 }
 
 bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts, std::string * err) {
@@ -929,7 +950,13 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         }
     }
 
-    impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    if (opts.shared_allocr) {
+        impl_->allocr      = static_cast<ggml_gallocr_t>(opts.shared_allocr);
+        impl_->owns_allocr = false;
+    } else {
+        impl_->allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        impl_->owns_allocr = true;
+    }
     return impl_->allocr != nullptr;
 }
 
@@ -1059,24 +1086,26 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
             const int  k     = last ? left : std::min(left, quota);
 
             // Commit top-k highest scoring masked slots
+            int n_committed = 0;
             if (k > 0 && !score_idx.empty()) {
-                const int n_pick = std::min(k, static_cast<int>(score_idx.size()));
-                std::nth_element(score_idx.begin(), score_idx.begin() + n_pick, score_idx.end(),
+                n_committed = std::min(k, static_cast<int>(score_idx.size()));
+                std::nth_element(score_idx.begin(), score_idx.begin() + n_committed, score_idx.end(),
                                  [](const auto & a, const auto & b) { return a.first > b.first; });
-                for (int i = 0; i < n_pick; ++i) {
+                for (int i = 0; i < n_committed; ++i) {
                     const int slot = score_idx[i].second;
                     tokens[slot]   = pred[slot];
                 }
             }
 
             // Remasking: withdraw least-likely previously revealed slots
+            int n_remasked = 0;
             if (scfg.remasking && !last && !likely_idx.empty()) {
                 const int want  = static_cast<int>(std::lround(static_cast<double>(scfg.remask_ratio) * k));
-                const int count = std::min(want, static_cast<int>(likely_idx.size()));
-                if (count > 0) {
-                    std::nth_element(likely_idx.begin(), likely_idx.begin() + count, likely_idx.end(),
+                n_remasked      = std::min(want, static_cast<int>(likely_idx.size()));
+                if (n_remasked > 0) {
+                    std::nth_element(likely_idx.begin(), likely_idx.begin() + n_remasked, likely_idx.end(),
                                      [](const auto & a, const auto & b) { return a.first < b.first; });
-                    for (int i = 0; i < count; ++i) {
+                    for (int i = 0; i < n_remasked; ++i) {
                         tokens[likely_idx[i].second] = mask;
                     }
                 }
@@ -1084,6 +1113,16 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
 
             const auto ts2 = std::chrono::steady_clock::now();
             sampler_ms += std::chrono::duration<double, std::milli>(ts2 - ts1).count();
+
+            // Exact mathematical early-convergence stop (kill-switch: GGML_ARIFI_REVERB_EARLY_STOP=0):
+            // when zero masked tokens remain after commit+remask, all remaining steps are exact no-ops.
+            static const bool allow_early_stop = []() {
+                const char * ev = std::getenv("GGML_ARIFI_REVERB_EARLY_STOP");
+                return !(ev && ev[0] == '0');
+            }();
+            if (allow_early_stop && !last && (left - n_committed + n_remasked) <= 0) {
+                break;
+            }
         }
     }
 
@@ -1227,6 +1266,7 @@ bool ReverbPipeline::load(
     dac_opts.gpu_device     = opts.gpu_device;
     dac_opts.cpu_threads    = opts.cpu_threads;
     dac_opts.shared_backend = reverb_.raw_backend();
+    dac_opts.shared_allocr  = opts.shared_allocr ? opts.shared_allocr : reverb_.raw_allocr();
     if (!dac_.load(dac_gguf, dac_opts, err)) {
         return false;
     }
@@ -1305,6 +1345,85 @@ SynthesisResult ReverbPipeline::synthesize(
     res.dsp_ms   += std::chrono::duration<double, std::milli>(td3 - td2).count();
     res.total_ms  = std::chrono::duration<double, std::milli>(td3 - t0).count();
     return res;
+}
+
+bool ReverbPipeline::synthesize_streaming(
+    const std::string &                                           text,
+    const VoiceProfile &                                          voice,
+    const SynthesisOptions &                                      opts,
+    const std::function<bool(std::span<const int16_t>, uint32_t)> & on_pcm_chunk,
+    SynthesisResult *                                             out_stats) {
+    const auto t0 = std::chrono::steady_clock::now();
+    SynthesisResult res;
+    res.sample_rate = dac_.config().sample_rate;
+
+    const std::string cleaned = TextNormalizer::normalize(text, voice.language);
+    const auto pieces = BpeTokenizer::split_text(cleaned, voice.transcript, voice.pace_frames());
+
+    std::unique_ptr<dsp::StudioFxChain> fx;
+    if (opts.studio_fx) {
+        dsp::StudioFxConfig fxc = opts.fx_config;
+        fxc.sample_rate_hz = static_cast<float>(res.sample_rate);
+        fx = std::make_unique<dsp::StudioFxChain>(fxc);
+    }
+
+    bool ok = true;
+    const size_t cut_n = static_cast<size_t>(std::max(0.0f, opts.end_cut_s) * static_cast<float>(res.sample_rate));
+    for (size_t p_idx = 0; p_idx < pieces.size() && ok; ++p_idx) {
+        ReverbSamplerConfig scfg = opts.sampler;
+        scfg.seed += static_cast<int>(p_idx);
+
+        int F = 0;
+        ReverbGenStats gstats{};
+        auto codes = reverb_.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats);
+
+        res.llm_stats.tokenize_ms   += gstats.tokenize_ms;
+        res.llm_stats.prefill_ms    += gstats.prefill_ms;
+        res.llm_stats.main_steps_ms += gstats.main_steps_ms;
+        res.llm_stats.polish_ms     += gstats.polish_ms;
+        res.llm_stats.sampler_ms    += gstats.sampler_ms;
+        res.llm_stats.total_ms      += gstats.total_ms;
+        res.llm_stats.prefix_tokens  = gstats.prefix_tokens;
+        res.llm_stats.target_frames += gstats.target_frames;
+        res.llm_stats.steps          = gstats.steps;
+
+        std::vector<float> pending;
+        std::vector<int16_t> pcm_buf;
+        HiggsDacDecodeStats dstats{};
+        ok = dac_.decode_chunked(
+            codes,
+            static_cast<size_t>(F),
+            [&](std::span<const float> chunk_f32) -> bool {
+                const auto td0 = std::chrono::steady_clock::now();
+                pending.insert(pending.end(), chunk_f32.begin(), chunk_f32.end());
+                if (pending.size() <= cut_n) {
+                    res.dsp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                    return true;
+                }
+                const size_t emit_n = pending.size() - cut_n;
+                std::vector<float> emit_f(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(emit_n));
+                pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(emit_n));
+                if (fx) {
+                    fx->process_inplace(emit_f);
+                }
+                dsp::StudioFxChain::float_to_pcm16(emit_f, pcm_buf);
+                res.dsp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+                return on_pcm_chunk ? on_pcm_chunk(pcm_buf, res.sample_rate) : true;
+            },
+            /*chunk_frames=*/32,
+            /*halo_frames=*/10,
+            &dstats);
+
+        res.dac_stats.graph_build_ms += dstats.graph_build_ms;
+        res.dac_stats.compute_ms     += dstats.compute_ms;
+        res.dac_stats.total_ms       += dstats.total_ms;
+        res.dac_stats.n_frames       += dstats.n_frames;
+        res.dac_stats.n_samples      += dstats.n_samples;
+    }
+
+    res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (out_stats) *out_stats = std::move(res);
+    return ok;
 }
 
 } // namespace llama_voice

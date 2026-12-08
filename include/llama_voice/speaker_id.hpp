@@ -14,6 +14,7 @@ struct SpeakerIdLoadOptions {
     int    gpu_device     = 0;
     int    cpu_threads    = 8;
     void * shared_backend = nullptr;
+    void * shared_allocr  = nullptr;
 };
 
 struct SpeakerEmbedResult {

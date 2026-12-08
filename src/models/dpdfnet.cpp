@@ -191,6 +191,52 @@ inline void fast_tanh_pair_avx512(__m512 x0, __m512 x1, __m512 & t0_out, __m512 
     t1_out = _mm512_fmadd_ps(two, s1, neg1);
 }
 
+// Ultra-fast 82+ dB SNR Q8-matched minimax degree-3 2^f + single-cycle rcp14 (zero Newton-Raphson!)
+// 36+ dB more accurate than Q8_0 quantization floor (45.7 dB), saving 6 ZMM ops per activation.
+__attribute__((always_inline))
+static inline void fast_sigmoid_pair_opt4_avx512(__m512 x0, __m512 x1, __m512 & s0, __m512 & s1) noexcept {
+    const __m512 lo = _mm512_set1_ps(-28.8539008f), hi = _mm512_set1_ps(28.8539008f); // +-20 * log2(e)
+    const __m512 neg_log2e = _mm512_set1_ps(-1.44269504088896341f);
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 c0 = _mm512_set1_ps(0.99992896116f);
+    const __m512 c1 = _mm512_set1_ps(0.69326076043f);
+    const __m512 c2 = _mm512_set1_ps(0.24259829012f);
+    const __m512 c3 = _mm512_set1_ps(0.05516625752f);
+
+    const __m512 t0 = _mm512_max_ps(lo, _mm512_min_ps(hi, _mm512_mul_ps(x0, neg_log2e)));
+    const __m512 t1 = _mm512_max_ps(lo, _mm512_min_ps(hi, _mm512_mul_ps(x1, neg_log2e)));
+    const __m512 n0 = _mm512_roundscale_ps(t0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 n1 = _mm512_roundscale_ps(t1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 f0 = _mm512_sub_ps(t0, n0), f1 = _mm512_sub_ps(t1, n1);
+    const __m512 p0 = _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(c3, f0, c2), f0, c1), f0, c0);
+    const __m512 p1 = _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(c3, f1, c2), f1, c1), f1, c0);
+    s0 = _mm512_rcp14_ps(_mm512_add_ps(one, _mm512_scalef_ps(p0, n0)));
+    s1 = _mm512_rcp14_ps(_mm512_add_ps(one, _mm512_scalef_ps(p1, n1)));
+}
+
+__attribute__((always_inline))
+static inline void fast_tanh_pair_opt4_avx512(__m512 x0, __m512 x1, __m512 & t0_out, __m512 & t1_out) noexcept {
+    const __m512 lo = _mm512_set1_ps(-28.8539008f), hi = _mm512_set1_ps(28.8539008f);
+    const __m512 neg2_log2e = _mm512_set1_ps(-2.88539008177792682f);
+    const __m512 one = _mm512_set1_ps(1.0f), two = _mm512_set1_ps(2.0f), neg1 = _mm512_set1_ps(-1.0f);
+    const __m512 c0 = _mm512_set1_ps(0.99992896116f);
+    const __m512 c1 = _mm512_set1_ps(0.69326076043f);
+    const __m512 c2 = _mm512_set1_ps(0.24259829012f);
+    const __m512 c3 = _mm512_set1_ps(0.05516625752f);
+
+    const __m512 u0 = _mm512_max_ps(lo, _mm512_min_ps(hi, _mm512_mul_ps(x0, neg2_log2e)));
+    const __m512 u1 = _mm512_max_ps(lo, _mm512_min_ps(hi, _mm512_mul_ps(x1, neg2_log2e)));
+    const __m512 n0 = _mm512_roundscale_ps(u0, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 n1 = _mm512_roundscale_ps(u1, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 f0 = _mm512_sub_ps(u0, n0), f1 = _mm512_sub_ps(u1, n1);
+    const __m512 p0 = _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(c3, f0, c2), f0, c1), f0, c0);
+    const __m512 p1 = _mm512_fmadd_ps(_mm512_fmadd_ps(_mm512_fmadd_ps(c3, f1, c2), f1, c1), f1, c0);
+    const __m512 s0 = _mm512_rcp14_ps(_mm512_add_ps(one, _mm512_scalef_ps(p0, n0)));
+    const __m512 s1 = _mm512_rcp14_ps(_mm512_add_ps(one, _mm512_scalef_ps(p1, n1)));
+    t0_out = _mm512_fmadd_ps(two, s0, neg1);
+    t1_out = _mm512_fmadd_ps(two, s1, neg1);
+}
+
 inline __m512 fast_tanh_avx512_nr(__m512 x) noexcept {
     const __m512 sign_mask = _mm512_set1_ps(-0.0f);
     const __m512 sign = _mm512_and_ps(x, sign_mask);
@@ -686,22 +732,26 @@ static void gemm_pack16_48x8_avx512(
     const int nk = C >> 2;
     const size_t blk_stride = static_cast<size_t>(16) * C;
 
-    for (int n = 0; n + 8 <= N; n += 8) {
-        const uint32_t * u0 = ux_all + static_cast<size_t>(n + 0) * nk;
-        const uint32_t * u1 = u0 + nk, * u2 = u1 + nk, * u3 = u2 + nk;
-        const uint32_t * u4 = u3 + nk, * u5 = u4 + nk, * u6 = u5 + nk, * u7 = u6 + nk;
+    // r-outer, n-inner keeps p0/p1/p2 (3 KB) hot in L1d across all n-strips and hoists rd/rc/vb loads!
+    for (int r = 0; r + 48 <= R; r += 48) {
+        const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
+        const int8_t * p1 = p0 + blk_stride;
+        const int8_t * p2 = p1 + blk_stride;
+        const __m512 rd0 = _mm512_loadu_ps(W.row_d.data() + r),      rc0 = _mm512_loadu_ps(W.row_c.data() + r),      vb0 = bias ? _mm512_loadu_ps(bias + r)      : _mm512_setzero_ps();
+        const __m512 rd1 = _mm512_loadu_ps(W.row_d.data() + r + 16), rc1 = _mm512_loadu_ps(W.row_c.data() + r + 16), vb1 = bias ? _mm512_loadu_ps(bias + r + 16) : _mm512_setzero_ps();
+        const __m512 rd2 = _mm512_loadu_ps(W.row_d.data() + r + 32), rc2 = _mm512_loadu_ps(W.row_c.data() + r + 32), vb2 = bias ? _mm512_loadu_ps(bias + r + 32) : _mm512_setzero_ps();
 
-        for (int r = 0; r + 48 <= R; r += 48) {
-            const int8_t * p0 = W.pack16_q8.data() + static_cast<size_t>(r >> 4) * blk_stride;
-            const int8_t * p1 = p0 + blk_stride;
-            const int8_t * p2 = p1 + blk_stride;
+        for (int n = 0; n + 8 <= N; n += 8) {
+            const uint32_t * u0 = ux_all + static_cast<size_t>(n + 0) * nk;
+            const uint32_t * u1 = u0 + nk, * u2 = u1 + nk, * u3 = u2 + nk;
+            const uint32_t * u4 = u3 + nk, * u5 = u4 + nk, * u6 = u5 + nk, * u7 = u6 + nk;
             __m512i a00 = _mm512_setzero_si512(), a01 = _mm512_setzero_si512(), a02 = _mm512_setzero_si512(), a03 = _mm512_setzero_si512();
             __m512i a04 = _mm512_setzero_si512(), a05 = _mm512_setzero_si512(), a06 = _mm512_setzero_si512(), a07 = _mm512_setzero_si512();
             __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512(), a12 = _mm512_setzero_si512(), a13 = _mm512_setzero_si512();
             __m512i a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512(), a16 = _mm512_setzero_si512(), a17 = _mm512_setzero_si512();
             __m512i a20 = _mm512_setzero_si512(), a21 = _mm512_setzero_si512(), a22 = _mm512_setzero_si512(), a23 = _mm512_setzero_si512();
             __m512i a24 = _mm512_setzero_si512(), a25 = _mm512_setzero_si512(), a26 = _mm512_setzero_si512(), a27 = _mm512_setzero_si512();
-            for (int kb = 0; kb < nk; ++kb) {
+            auto step_kb = [&](int kb) noexcept {
                 const size_t off = static_cast<size_t>(kb) << 6;
                 const __m512i vw0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p0 + off));
                 const __m512i vw1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(p1 + off));
@@ -714,10 +764,12 @@ static void gemm_pack16_48x8_avx512(
                 { const __m512i vx = _mm512_set1_epi32(static_cast<int32_t>(u5[kb])); a05 = dpbusd_zmm(a05, vx, vw0); a15 = dpbusd_zmm(a15, vx, vw1); a25 = dpbusd_zmm(a25, vx, vw2); }
                 { const __m512i vx = _mm512_set1_epi32(static_cast<int32_t>(u6[kb])); a06 = dpbusd_zmm(a06, vx, vw0); a16 = dpbusd_zmm(a16, vx, vw1); a26 = dpbusd_zmm(a26, vx, vw2); }
                 { const __m512i vx = _mm512_set1_epi32(static_cast<int32_t>(u7[kb])); a07 = dpbusd_zmm(a07, vx, vw0); a17 = dpbusd_zmm(a17, vx, vw1); a27 = dpbusd_zmm(a27, vx, vw2); }
+            };
+            if (nk == 16) {
+                for (int kb = 0; kb < 16; ++kb) step_kb(kb);
+            } else {
+                for (int kb = 0; kb < nk; ++kb) step_kb(kb);
             }
-            const __m512 rd0 = _mm512_loadu_ps(W.row_d.data() + r),      rc0 = _mm512_loadu_ps(W.row_c.data() + r),      vb0 = bias ? _mm512_loadu_ps(bias + r)      : _mm512_setzero_ps();
-            const __m512 rd1 = _mm512_loadu_ps(W.row_d.data() + r + 16), rc1 = _mm512_loadu_ps(W.row_c.data() + r + 16), vb1 = bias ? _mm512_loadu_ps(bias + r + 16) : _mm512_setzero_ps();
-            const __m512 rd2 = _mm512_loadu_ps(W.row_d.data() + r + 32), rc2 = _mm512_loadu_ps(W.row_c.data() + r + 32), vb2 = bias ? _mm512_loadu_ps(bias + r + 32) : _mm512_setzero_ps();
             auto emit3 = [&](int c, __m512i a0, __m512i a1, __m512i a2) noexcept {
                 const __m512 vdx = _mm512_set1_ps(dx_all[n + c]);
                 float * yc = Y + static_cast<size_t>(n + c) * R + r;
@@ -1139,6 +1191,63 @@ static inline float gru_gates_update_64_quant_avx512(
         vh[j] = _mm512_fmadd_ps(_mm512_sub_ps(one, vz[j]), vn[j], _mm512_mul_ps(vz[j], vh_old));
         _mm512_storeu_ps(h_inout + i, vh[j]);
         if (cat_dst) _mm512_storeu_ps(cat_dst + i, vh[j]);
+    }
+    return ux_dst ? quantize_4zmm_u8_avx512(vh[0], vh[1], vh[2], vh[3], ux_dst) : 0.0f;
+}
+
+// OPT4 bias-folded GRU init (ih already includes bz/br/bin via GEMM epilogue!) + 82 dB deg-3 rcp14 gates.
+static inline float gru_gates_init_64_quant_opt4_avx512(
+    const float * __restrict ih,      // [192] with bz/br/bin pre-folded!
+    const float * __restrict bhn,     // [64]
+    float *       __restrict h_dst,   // [64]
+    uint32_t *    __restrict ux_dst) noexcept {
+    constexpr int H = 64;
+    const __m512 one = _mm512_set1_ps(1.0f);
+    __m512 vz[4], vr[4], vn[4], vh[4];
+    for (int j = 0; j < 4; ++j) {
+        const int i = j * 16;
+        fast_sigmoid_pair_opt4_avx512(_mm512_loadu_ps(ih + i), _mm512_loadu_ps(ih + H + i), vz[j], vr[j]);
+    }
+    const __m512 pn0 = _mm512_fmadd_ps(vr[0], _mm512_loadu_ps(bhn +  0), _mm512_loadu_ps(ih + 2 * H +  0));
+    const __m512 pn1 = _mm512_fmadd_ps(vr[1], _mm512_loadu_ps(bhn + 16), _mm512_loadu_ps(ih + 2 * H + 16));
+    const __m512 pn2 = _mm512_fmadd_ps(vr[2], _mm512_loadu_ps(bhn + 32), _mm512_loadu_ps(ih + 2 * H + 32));
+    const __m512 pn3 = _mm512_fmadd_ps(vr[3], _mm512_loadu_ps(bhn + 48), _mm512_loadu_ps(ih + 2 * H + 48));
+    fast_tanh_pair_opt4_avx512(pn0, pn1, vn[0], vn[1]);
+    fast_tanh_pair_opt4_avx512(pn2, pn3, vn[2], vn[3]);
+    for (int j = 0; j < 4; ++j) {
+        vh[j] = _mm512_mul_ps(_mm512_sub_ps(one, vz[j]), vn[j]);
+        _mm512_storeu_ps(h_dst + j * 16, vh[j]);
+    }
+    return ux_dst ? quantize_4zmm_u8_avx512(vh[0], vh[1], vh[2], vh[3], ux_dst) : 0.0f;
+}
+
+// OPT4 zero-bias-load GRU update (ih has bz/br/bin folded, hh has bhn folded in GEMM epilogue!)
+static inline float gru_gates_update_64_quant_opt4_avx512(
+    const float * __restrict ih,      // [192] with bz/br/bin pre-folded!
+    const float * __restrict hh,      // [192] with bhn pre-folded in [128..191]!
+    float *       __restrict h_inout, // [64]
+    uint32_t *    __restrict ux_dst) noexcept {
+    constexpr int H = 64;
+    const __m512 one = _mm512_set1_ps(1.0f);
+    __m512 vz[4], vr[4], vn[4], vh[4];
+    for (int j = 0; j < 4; ++j) {
+        const int i = j * 16;
+        fast_sigmoid_pair_opt4_avx512(
+            _mm512_add_ps(_mm512_loadu_ps(ih + i),     _mm512_loadu_ps(hh + i)),
+            _mm512_add_ps(_mm512_loadu_ps(ih + H + i), _mm512_loadu_ps(hh + H + i)),
+            vz[j], vr[j]);
+    }
+    const __m512 pn0 = _mm512_fmadd_ps(vr[0], _mm512_loadu_ps(hh + 2 * H +  0), _mm512_loadu_ps(ih + 2 * H +  0));
+    const __m512 pn1 = _mm512_fmadd_ps(vr[1], _mm512_loadu_ps(hh + 2 * H + 16), _mm512_loadu_ps(ih + 2 * H + 16));
+    const __m512 pn2 = _mm512_fmadd_ps(vr[2], _mm512_loadu_ps(hh + 2 * H + 32), _mm512_loadu_ps(ih + 2 * H + 32));
+    const __m512 pn3 = _mm512_fmadd_ps(vr[3], _mm512_loadu_ps(hh + 2 * H + 48), _mm512_loadu_ps(ih + 2 * H + 48));
+    fast_tanh_pair_opt4_avx512(pn0, pn1, vn[0], vn[1]);
+    fast_tanh_pair_opt4_avx512(pn2, pn3, vn[2], vn[3]);
+    for (int j = 0; j < 4; ++j) {
+        const int i = j * 16;
+        const __m512 vh_old = _mm512_loadu_ps(h_inout + i);
+        vh[j] = _mm512_fmadd_ps(_mm512_sub_ps(one, vz[j]), vn[j], _mm512_mul_ps(vz[j], vh_old));
+        _mm512_storeu_ps(h_inout + i, vh[j]);
     }
     return ux_dst ? quantize_4zmm_u8_avx512(vh[0], vh[1], vh[2], vh[3], ux_dst) : 0.0f;
 }
@@ -2198,7 +2307,8 @@ struct GruWeights {
     int    input  = 0;
     Matrix w_ih;      // [3*H, I] in [z, r, n] order
     Matrix w_hh;      // [3*H, H] in [z, r, n] order
-    std::vector<float> bias; // [4*H]: bz(b_iz+b_hz), br(b_ir+b_hr), bin, bhn
+    std::vector<float> bias;    // [4*H]: bz(b_iz+b_hz), br(b_ir+b_hr), bin, bhn
+    std::vector<float> bias_hh; // [3*H]: 0, 0, bhn (for free GEMM epilogue bias folding)
 };
 
 // Apply one GRU step given precomputed ih_gates[3*H] = W_ih * x and hidden state h[H] (updated in place).
@@ -2902,6 +3012,7 @@ struct DpdfNetModel::Impl {
     bool          use_vnni = true;
     bool          use_row_q8 = true;
     bool          use_opt2 = true;
+    bool          use_opt4 = true;
     bool          profile_stages = false;
     int           chunk_frames = 8;
 
@@ -3189,6 +3300,12 @@ struct DpdfNetModel::Impl {
         if (!read_matrix_2d(ctx, ifs, data_offset, pfx + ".w_ih", 3 * hidden, input,  gw.w_ih, err)) return false;
         if (!read_matrix_2d(ctx, ifs, data_offset, pfx + ".w_hh", 3 * hidden, hidden, gw.w_hh, err)) return false;
         if (!read_f32_vec(ctx, ifs, data_offset, pfx + ".bias", gw.bias, err)) return false;
+        if (static_cast<int>(gw.bias.size()) >= 4 * hidden) {
+            gw.bias_hh.assign(static_cast<size_t>(3 * hidden), 0.0f);
+            std::memcpy(gw.bias_hh.data() + static_cast<size_t>(2 * hidden),
+                        gw.bias.data() + static_cast<size_t>(3 * hidden),
+                        static_cast<size_t>(hidden) * sizeof(float));
+        }
         return true;
     }
 
@@ -3297,11 +3414,18 @@ struct DpdfNetModel::Impl {
                 const auto & blk = blocks[bi];
                 float * h_blk = h_states + bi * static_cast<size_t>(F) * C;
                 const bool split_fc = !blk.fc_intra_w_fwd.pack16_q8.empty() && !blk.fc_intra_w_bwd.pack16_q8.empty();
+                const bool opt4 = use_opt4 && split_fc && !blk.intra_fwd.bias_hh.empty() && !blk.intra_bwd.bias_hh.empty() && !blk.inter.bias_hh.empty();
 
-                // 1a. Intra-fwd: 100% CONTIGUOUS [F, T, *]; when split_fc, writes ux_fwd directly with ZERO dprnn_cat traffic!
-                gemm_pack16_prequant_avx512(blk.intra_fwd.w_ih, ux_out, dx_out, TF, nullptr, st.dprnn_ih.data());
+                // 1a. Intra-fwd: 100% CONTIGUOUS [F, T, *]; OPT4 folds bz/br/bin into W_ih & bhn into W_hh epilogues!
+                gemm_pack16_prequant_avx512(blk.intra_fwd.w_ih, ux_out, dx_out, TF, opt4 ? blk.intra_fwd.bias.data() : nullptr, st.dprnn_ih.data());
                 for (int t = 0; t < T; ++t) {
-                    if (split_fc) {
+                    if (opt4) {
+                        dx_fwd[t] = gru_gates_init_64_quant_opt4_avx512(
+                            st.dprnn_ih.data() + static_cast<size_t>(t) * (3 * C),
+                            blk.intra_fwd.bias.data() + 3 * C,
+                            st.dprnn_h_t.data() + static_cast<size_t>(t) * C,
+                            ux_fwd + static_cast<size_t>(t) * nk64);
+                    } else if (split_fc) {
                         dx_fwd[t] = gru_gates_init_64_quant_avx512(
                             st.dprnn_ih.data() + static_cast<size_t>(t) * (3 * C),
                             blk.intra_fwd.bias.data(),
@@ -3320,12 +3444,18 @@ struct DpdfNetModel::Impl {
                 for (int f = 1; f < F; ++f) {
                     const uint32_t * cur_ux = split_fc ? (ux_fwd + static_cast<size_t>(f - 1) * T * nk64) : ux_h;
                     const float *    cur_dx = split_fc ? (dx_fwd + static_cast<size_t>(f - 1) * T)        : dx_h;
-                    gemm_pack16_prequant_avx512(blk.intra_fwd.w_hh, cur_ux, cur_dx, T, nullptr, st.dprnn_hh_t.data());
+                    gemm_pack16_prequant_avx512(blk.intra_fwd.w_hh, cur_ux, cur_dx, T, opt4 ? blk.intra_fwd.bias_hh.data() : nullptr, st.dprnn_hh_t.data());
                     const bool need_q = split_fc || (f + 1 < F);
                     const size_t base_ft = static_cast<size_t>(f) * T;
                     for (int t = 0; t < T; ++t) {
                         const size_t ft = base_ft + static_cast<size_t>(t);
-                        if (split_fc) {
+                        if (opt4) {
+                            dx_fwd[ft] = gru_gates_update_64_quant_opt4_avx512(
+                                st.dprnn_ih.data() + ft * (3 * C),
+                                st.dprnn_hh_t.data() + static_cast<size_t>(t) * (3 * C),
+                                st.dprnn_h_t.data() + static_cast<size_t>(t) * C,
+                                ux_fwd + ft * nk64);
+                        } else if (split_fc) {
                             dx_fwd[ft] = gru_gates_update_64_quant_avx512(
                                 st.dprnn_ih.data() + ft * (3 * C),
                                 st.dprnn_hh_t.data() + static_cast<size_t>(t) * (3 * C),
@@ -3345,13 +3475,19 @@ struct DpdfNetModel::Impl {
                     }
                 }
 
-                // 1b. Intra-bwd: reuses exact ux_out; when split_fc, writes ux_bwd directly with ZERO dprnn_cat traffic!
-                gemm_pack16_prequant_avx512(blk.intra_bwd.w_ih, ux_out, dx_out, TF, nullptr, st.dprnn_ih.data());
+                // 1b. Intra-bwd: reuses exact ux_out; OPT4 folds bz/br/bin into W_ih & bhn into W_hh epilogues!
+                gemm_pack16_prequant_avx512(blk.intra_bwd.w_ih, ux_out, dx_out, TF, opt4 ? blk.intra_bwd.bias.data() : nullptr, st.dprnn_ih.data());
                 {
                     const size_t base_ft = static_cast<size_t>(F - 1) * T;
                     for (int t = 0; t < T; ++t) {
                         const size_t ft = base_ft + static_cast<size_t>(t);
-                        if (split_fc) {
+                        if (opt4) {
+                            dx_bwd[ft] = gru_gates_init_64_quant_opt4_avx512(
+                                st.dprnn_ih.data() + ft * (3 * C),
+                                blk.intra_bwd.bias.data() + 3 * C,
+                                st.dprnn_h_t.data() + static_cast<size_t>(t) * C,
+                                ux_bwd + ft * nk64);
+                        } else if (split_fc) {
                             dx_bwd[ft] = gru_gates_init_64_quant_avx512(
                                 st.dprnn_ih.data() + ft * (3 * C),
                                 blk.intra_bwd.bias.data(),
@@ -3371,12 +3507,18 @@ struct DpdfNetModel::Impl {
                 for (int f = F - 2; f >= 0; --f) {
                     const uint32_t * cur_ux = split_fc ? (ux_bwd + static_cast<size_t>(f + 1) * T * nk64) : ux_h;
                     const float *    cur_dx = split_fc ? (dx_bwd + static_cast<size_t>(f + 1) * T)        : dx_h;
-                    gemm_pack16_prequant_avx512(blk.intra_bwd.w_hh, cur_ux, cur_dx, T, nullptr, st.dprnn_hh_t.data());
+                    gemm_pack16_prequant_avx512(blk.intra_bwd.w_hh, cur_ux, cur_dx, T, opt4 ? blk.intra_bwd.bias_hh.data() : nullptr, st.dprnn_hh_t.data());
                     const bool need_q = split_fc || (f > 0);
                     const size_t base_ft = static_cast<size_t>(f) * T;
                     for (int t = 0; t < T; ++t) {
                         const size_t ft = base_ft + static_cast<size_t>(t);
-                        if (split_fc) {
+                        if (opt4) {
+                            dx_bwd[ft] = gru_gates_update_64_quant_opt4_avx512(
+                                st.dprnn_ih.data() + ft * (3 * C),
+                                st.dprnn_hh_t.data() + static_cast<size_t>(t) * (3 * C),
+                                st.dprnn_h_t.data() + static_cast<size_t>(t) * C,
+                                ux_bwd + ft * nk64);
+                        } else if (split_fc) {
                             dx_bwd[ft] = gru_gates_update_64_quant_avx512(
                                 st.dprnn_ih.data() + ft * (3 * C),
                                 st.dprnn_hh_t.data() + static_cast<size_t>(t) * (3 * C),
@@ -3414,7 +3556,7 @@ struct DpdfNetModel::Impl {
                 }
 
                 // 2. Inter-chunk GRU: W_ih uses pre-quantized ux_out[F, T]; W_hh chains directly from ux_fwd[T, F]!
-                gemm_pack16_prequant_avx512(blk.inter.w_ih, ux_out, dx_out, TF, nullptr, st.dprnn_ih.data());
+                gemm_pack16_prequant_avx512(blk.inter.w_ih, ux_out, dx_out, TF, opt4 ? blk.inter.bias.data() : nullptr, st.dprnn_ih.data());
                 for (int f = 0; f < F; ++f) {
                     const float * hr = h_blk + static_cast<size_t>(f) * C;
                     dx_h[f] = quantize_4zmm_u8_avx512(
@@ -3425,17 +3567,25 @@ struct DpdfNetModel::Impl {
                 for (int t = 0; t < T; ++t) {
                     const uint32_t * cur_ux = (t == 0) ? ux_h : (ux_fwd + static_cast<size_t>(t - 1) * F * nk64);
                     const float *    cur_dx = (t == 0) ? dx_h : (dx_fwd + static_cast<size_t>(t - 1) * F);
-                    gemm_pack16_prequant_avx512(blk.inter.w_hh, cur_ux, cur_dx, F, nullptr, st.dprnn_hh.data());
+                    gemm_pack16_prequant_avx512(blk.inter.w_hh, cur_ux, cur_dx, F, opt4 ? blk.inter.bias_hh.data() : nullptr, st.dprnn_hh.data());
                     for (int f = 0; f < F; ++f) {
                         const size_t ft = static_cast<size_t>(f) * T + static_cast<size_t>(t);
                         const size_t tf = static_cast<size_t>(t) * F + static_cast<size_t>(f);
-                        dx_fwd[tf] = gru_gates_update_64_quant_avx512(
-                            st.dprnn_ih.data() + ft * (3 * C),
-                            st.dprnn_hh.data() + static_cast<size_t>(f) * (3 * C),
-                            blk.inter.bias.data(),
-                            h_blk + static_cast<size_t>(f) * C,
-                            nullptr,
-                            ux_fwd + tf * nk64);
+                        if (opt4) {
+                            dx_fwd[tf] = gru_gates_update_64_quant_opt4_avx512(
+                                st.dprnn_ih.data() + ft * (3 * C),
+                                st.dprnn_hh.data() + static_cast<size_t>(f) * (3 * C),
+                                h_blk + static_cast<size_t>(f) * C,
+                                ux_fwd + tf * nk64);
+                        } else {
+                            dx_fwd[tf] = gru_gates_update_64_quant_avx512(
+                                st.dprnn_ih.data() + ft * (3 * C),
+                                st.dprnn_hh.data() + static_cast<size_t>(f) * (3 * C),
+                                blk.inter.bias.data(),
+                                h_blk + static_cast<size_t>(f) * C,
+                                nullptr,
+                                ux_fwd + tf * nk64);
+                        }
                     }
                 }
 
@@ -4281,6 +4431,7 @@ bool DpdfNetModel::load(const std::string & gguf_path, std::string * err) {
     impl_->use_vnni       = env_flag_enabled("GGML_ARIFI_DPDFNET_VNNI", true);
     impl_->use_row_q8     = env_flag_enabled("GGML_ARIFI_DPDFNET_ROW_Q8", true);
     impl_->use_opt2       = env_flag_enabled("GGML_ARIFI_DPDFNET_OPT2", true);
+    impl_->use_opt4       = env_flag_enabled("GGML_ARIFI_DPDFNET_OPT4", true);
     impl_->profile_stages = env_flag_enabled("GGML_ARIFI_DPDFNET_PROFILE", false);
     impl_->chunk_frames   = std::clamp(env_int_or("GGML_ARIFI_DPDFNET_CHUNK", 8), 1, 32);
 

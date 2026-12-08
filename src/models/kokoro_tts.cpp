@@ -1345,9 +1345,8 @@ struct KokoroTtsModel::Impl {
     ggml_backend_buffer_t buf_weights  = nullptr;
     ggml_context *        ctx_derived  = nullptr; // inv_alpha, split pool_w0/1/2
     ggml_backend_buffer_t buf_derived  = nullptr;
-    mutable ggml_gallocr_t allocr_a    = nullptr;
-    mutable ggml_gallocr_t allocr_c    = nullptr;
-    mutable ggml_gallocr_t allocr_d    = nullptr;
+    mutable ggml_gallocr_t allocr      = nullptr;
+    mutable bool          owns_allocr  = true;
 
     // Frontend & Voices (host RAM)
     std::unordered_map<uint32_t, int32_t> vocab;
@@ -1407,9 +1406,11 @@ struct KokoroTtsModel::Impl {
     ~Impl() { reset(); }
 
     void reset() {
-        if (allocr_d)    { ggml_gallocr_free(allocr_d); allocr_d = nullptr; }
-        if (allocr_c)    { ggml_gallocr_free(allocr_c); allocr_c = nullptr; }
-        if (allocr_a)    { ggml_gallocr_free(allocr_a); allocr_a = nullptr; }
+        if (allocr) {
+            if (owns_allocr) ggml_gallocr_free(allocr);
+            allocr      = nullptr;
+            owns_allocr = true;
+        }
         if (buf_derived) { ggml_backend_buffer_free(buf_derived); buf_derived = nullptr; }
         if (ctx_derived) { ggml_free(ctx_derived); ctx_derived = nullptr; }
         if (buf_weights) { ggml_backend_buffer_free(buf_weights); buf_weights = nullptr; }
@@ -1607,8 +1608,11 @@ struct KokoroTtsModel::Impl {
         ggml_build_forward_expand(gf, d_en);
         ggml_build_forward_expand(gf, tx);
 
-        if (!allocr_a) allocr_a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-        if (!ggml_gallocr_alloc_graph(allocr_a, gf)) {
+        if (!allocr) {
+            allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            owns_allocr = true;
+        }
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
             ggml_free(ctx);
             throw std::runtime_error("Kokoro Stage A alloc failed");
         }
@@ -1660,8 +1664,11 @@ struct KokoroTtsModel::Impl {
         ggml_build_forward_expand(gf, f0);
         ggml_build_forward_expand(gf, np);
 
-        if (!allocr_c) allocr_c = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-        if (!ggml_gallocr_alloc_graph(allocr_c, gf)) {
+        if (!allocr) {
+            allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            owns_allocr = true;
+        }
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
             ggml_free(ctx);
             throw std::runtime_error("Kokoro Stage C alloc failed");
         }
@@ -1790,8 +1797,11 @@ struct KokoroTtsModel::Impl {
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
         ggml_build_forward_expand(gf, post);
 
-        if (!allocr_d) allocr_d = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
-        if (!ggml_gallocr_alloc_graph(allocr_d, gf)) {
+        if (!allocr) {
+            allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            owns_allocr = true;
+        }
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
             ggml_free(ctx);
             throw std::runtime_error("Kokoro Stage D alloc failed");
         }
@@ -1896,6 +1906,10 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
     }
     impl_->backend_name_str = ggml_backend_name(impl_->backend);
     impl_->is_gpu = (impl_->backend_name_str != "CPU");
+    if (opts.shared_allocr) {
+        impl_->allocr      = static_cast<ggml_gallocr_t>(opts.shared_allocr);
+        impl_->owns_allocr = false;
+    }
 
     ggml_context * meta_ctx = nullptr;
     gguf_init_params gp{true, &meta_ctx};

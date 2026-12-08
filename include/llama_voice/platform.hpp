@@ -1,7 +1,9 @@
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <string>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -16,9 +18,12 @@
 #include <psapi.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -66,7 +71,79 @@ inline double current_rss_mb() noexcept {
     return 0.0;
 }
 
+inline void init_low_footprint_allocator() noexcept {}
+
 inline void trim_heap() noexcept {}
+
+class MappedFile {
+public:
+    MappedFile() = default;
+    ~MappedFile() { close(); }
+    MappedFile(const MappedFile &) = delete;
+    MappedFile & operator=(const MappedFile &) = delete;
+    MappedFile(MappedFile && o) noexcept
+        : hfile_(o.hfile_), hmap_(o.hmap_), ptr_(o.ptr_), size_(o.size_) {
+        o.hfile_ = INVALID_HANDLE_VALUE;
+        o.hmap_  = nullptr;
+        o.ptr_   = nullptr;
+        o.size_  = 0;
+    }
+    MappedFile & operator=(MappedFile && o) noexcept {
+        if (this != &o) {
+            close();
+            hfile_ = o.hfile_; hmap_ = o.hmap_; ptr_ = o.ptr_; size_ = o.size_;
+            o.hfile_ = INVALID_HANDLE_VALUE; o.hmap_ = nullptr; o.ptr_ = nullptr; o.size_ = 0;
+        }
+        return *this;
+    }
+
+    bool open(const std::string & path, std::string * err = nullptr) {
+        close();
+        hfile_ = ::CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hfile_ == INVALID_HANDLE_VALUE) {
+            if (err) *err = "CreateFileA failed: " + path;
+            return false;
+        }
+        LARGE_INTEGER fsz{};
+        if (!::GetFileSizeEx(hfile_, &fsz) || fsz.QuadPart <= 0) {
+            if (err) *err = "Invalid file size for mmap: " + path;
+            close();
+            return false;
+        }
+        size_ = static_cast<size_t>(fsz.QuadPart);
+        hmap_ = ::CreateFileMappingA(hfile_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!hmap_) {
+            if (err) *err = "CreateFileMappingA failed: " + path;
+            close();
+            return false;
+        }
+        ptr_ = static_cast<uint8_t *>(::MapViewOfFile(hmap_, FILE_MAP_READ, 0, 0, 0));
+        if (!ptr_) {
+            if (err) *err = "MapViewOfFile failed: " + path;
+            close();
+            return false;
+        }
+        return true;
+    }
+
+    void close() noexcept {
+        if (ptr_)   { ::UnmapViewOfFile(ptr_); ptr_ = nullptr; }
+        if (hmap_)  { ::CloseHandle(hmap_);    hmap_ = nullptr; }
+        if (hfile_ != INVALID_HANDLE_VALUE) { ::CloseHandle(hfile_); hfile_ = INVALID_HANDLE_VALUE; }
+        size_ = 0;
+    }
+
+    uint8_t * data() const noexcept { return ptr_; }
+    size_t    size() const noexcept { return size_; }
+    bool      is_open() const noexcept { return ptr_ != nullptr; }
+
+private:
+    HANDLE    hfile_ = INVALID_HANDLE_VALUE;
+    HANDLE    hmap_  = nullptr;
+    uint8_t * ptr_   = nullptr;
+    size_t    size_  = 0;
+};
 
 inline void local_time(std::time_t t, std::tm & out) noexcept {
     localtime_s(&out, &t);
@@ -119,11 +196,85 @@ inline double current_rss_mb() noexcept {
 #endif
 }
 
+inline void init_low_footprint_allocator() noexcept {
+#ifdef __GLIBC__
+    // Prevent glibc dynamic M_MMAP_THRESHOLD from ratcheting up to 32 MiB during Vulkan/LLVM shader
+    // compilation and GGUF loading, which otherwise traps 100-150 MiB of freed temporary buffers in
+    // [heap] swap behind small long-lived allocations. Large temporary buffers >= 128 KB go straight
+    // to mmap()/munmap() and are returned 100% to the OS immediately on free().
+    (void) ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    (void) ::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+#endif
+}
+
 inline void trim_heap() noexcept {
 #ifdef __GLIBC__
     (void) ::malloc_trim(0);
 #endif
 }
+
+class MappedFile {
+public:
+    MappedFile() = default;
+    ~MappedFile() { close(); }
+    MappedFile(const MappedFile &) = delete;
+    MappedFile & operator=(const MappedFile &) = delete;
+    MappedFile(MappedFile && o) noexcept : ptr_(o.ptr_), size_(o.size_) {
+        o.ptr_  = nullptr;
+        o.size_ = 0;
+    }
+    MappedFile & operator=(MappedFile && o) noexcept {
+        if (this != &o) {
+            close();
+            ptr_    = o.ptr_;
+            size_   = o.size_;
+            o.ptr_  = nullptr;
+            o.size_ = 0;
+        }
+        return *this;
+    }
+
+    bool open(const std::string & path, std::string * err = nullptr) {
+        close();
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            if (err) *err = "open() failed for mmap: " + path;
+            return false;
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+            ::close(fd);
+            if (err) *err = "fstat() failed for mmap: " + path;
+            return false;
+        }
+        const size_t sz = static_cast<size_t>(st.st_size);
+        void * p = ::mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);
+        if (p == MAP_FAILED) {
+            if (err) *err = "mmap() failed: " + path;
+            return false;
+        }
+        ptr_  = static_cast<uint8_t *>(p);
+        size_ = sz;
+        return true;
+    }
+
+    void close() noexcept {
+        if (ptr_ && size_ > 0) {
+            ::munmap(ptr_, size_);
+        }
+        ptr_  = nullptr;
+        size_ = 0;
+    }
+
+    uint8_t * data() const noexcept { return ptr_; }
+    size_t    size() const noexcept { return size_; }
+    bool      is_open() const noexcept { return ptr_ != nullptr; }
+
+private:
+    uint8_t * ptr_  = nullptr;
+    size_t    size_ = 0;
+};
 
 inline void local_time(std::time_t t, std::tm & out) noexcept {
     localtime_r(&t, &out);

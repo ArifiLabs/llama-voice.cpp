@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
-"""Zero-PyTorch, zero-onnx-package converter for MIT Silero VAD v5 -> GGUF (~1.22 MiB F32).
+"""Zero-PyTorch, zero-onnx-package converter for MIT Silero VAD v5 / v6.3 -> GGUF (~1.22 MiB F32).
 
-Parses official silero_vad.onnx using pure Python stdlib protobuf decoding + NumPy and writes
-a clean, self-contained 16 kHz Silero VAD v5 GGUF (14 tensors, exact FP32 parity).
+Parses official silero_vad_16k.safetensors (v6.3+) OR silero_vad.onnx (v5 / v6.x) using pure
+Python stdlib + NumPy and writes a clean, self-contained 16 kHz Silero VAD GGUF (15 tensors,
+exact FP32 parity).
 
 Usage:
-  python3 tools/convert_silero_vad_to_gguf.py -o models/silero-vad-v5.gguf
+  python3 tools/convert_silero_vad_to_gguf.py -o models/silero-vad-v6.3.gguf
+  python3 tools/convert_silero_vad_to_gguf.py /path/to/silero_vad_16k.safetensors -o models/silero-vad-v6.3.gguf
   python3 tools/convert_silero_vad_to_gguf.py /path/to/silero_vad.onnx -o models/silero-vad-v5.gguf
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import struct
 import urllib.request
 import numpy as np
 
-SILERO_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
+SILERO_SAFETENSORS_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad_16k.safetensors"
+SILERO_ONNX_URL = "https://raw.githubusercontent.com/snakers4/silero-vad/master/src/silero_vad/data/silero_vad.onnx"
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
@@ -98,6 +102,31 @@ def _parse_tensor(buf: bytes, s: int, e: int) -> tuple[str, list[int], np.ndarra
     return name, dims, arr
 
 
+def _extract_safetensors(raw_bytes: bytes) -> dict[str, np.ndarray]:
+    hdr_len = struct.unpack_from("<Q", raw_bytes, 0)[0]
+    hdr = json.loads(raw_bytes[8 : 8 + hdr_len].decode("utf-8"))
+    base = 8 + hdr_len
+    tensors: dict[str, np.ndarray] = {}
+    for k, meta in hdr.items():
+        if k == "__metadata__":
+            continue
+        dt = meta["dtype"]
+        s0, s1 = meta["data_offsets"]
+        shape = meta["shape"]
+        np_dt = {"F32": np.float32, "F16": np.float16, "BF16": np.uint16}.get(dt)
+        if np_dt is None:
+            continue
+        arr = np.frombuffer(raw_bytes[base + s0 : base + s1], dtype=np_dt).copy()
+        if dt == "BF16":
+            arr = (arr.astype(np.uint32) << 16).view(np.float32)
+        else:
+            arr = arr.astype(np.float32)
+        if shape:
+            arr = arr.reshape(shape)
+        tensors[k] = arr
+    return tensors
+
+
 def _extract_16k_tensors(onnx_bytes: bytes) -> dict[str, np.ndarray]:
     tensors: dict[str, np.ndarray] = {}
 
@@ -167,40 +196,68 @@ def _write_gguf(out_path: pathlib.Path, kv: list[tuple[str, int, object]], tenso
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Convert Silero VAD v5 ONNX to GGUF (zero PyTorch)")
-    ap.add_argument("onnx_path", nargs="?", default="", help="Optional path to silero_vad.onnx (downloads MIT release if omitted)")
+    ap = argparse.ArgumentParser(description="Convert Silero VAD v5/v6.3 safetensors or ONNX to GGUF (zero PyTorch)")
+    ap.add_argument("input_path", nargs="?", default="", help="Optional path to silero_vad_16k.safetensors or silero_vad.onnx (downloads MIT v6.3 safetensors if omitted)")
     ap.add_argument("-o", "--out", required=True, type=pathlib.Path, help="Output GGUF path")
+    ap.add_argument("--name", default="", help="Optional GGUF general.name override")
     args = ap.parse_args()
 
-    if args.onnx_path:
-        onnx_bytes = pathlib.Path(args.onnx_path).read_bytes()
+    is_safetensors = False
+    if args.input_path:
+        in_p = pathlib.Path(args.input_path)
+        raw_bytes = in_p.read_bytes()
+        is_safetensors = in_p.suffix.lower() == ".safetensors"
     else:
-        print(f"Downloading MIT Silero VAD v5 from {SILERO_URL} ...")
-        with urllib.request.urlopen(SILERO_URL, timeout=30) as r:
-            onnx_bytes = r.read()
+        print(f"Downloading MIT Silero VAD v6.3 (16 kHz) from {SILERO_SAFETENSORS_URL} ...")
+        with urllib.request.urlopen(SILERO_SAFETENSORS_URL, timeout=30) as r:
+            raw_bytes = r.read()
+        is_safetensors = True
 
-    raw_tensors = _extract_16k_tensors(onnx_bytes)
-    mapping = [
-        ("stft.forward_basis_buffer",        "stft.basis"),
-        ("encoder.0.reparam_conv.weight",    "enc.0.w"),
-        ("encoder.0.reparam_conv.bias",      "enc.0.b"),
-        ("encoder.1.reparam_conv.weight",    "enc.1.w"),
-        ("encoder.1.reparam_conv.bias",      "enc.1.b"),
-        ("encoder.2.reparam_conv.weight",    "enc.2.w"),
-        ("encoder.2.reparam_conv.bias",      "enc.2.b"),
-        ("encoder.3.reparam_conv.weight",    "enc.3.w"),
-        ("encoder.3.reparam_conv.bias",      "enc.3.b"),
-        ("decoder.rnn.weight_ih",            "rnn.w_ih"),
-        ("decoder.rnn.weight_hh",            "rnn.w_hh"),
-        ("decoder.rnn.bias_ih",              "rnn.b_ih"),
-        ("decoder.rnn.bias_hh",              "rnn.b_hh"),
-        ("decoder.decoder.2.weight",         "dec.w"),
-        ("decoder.decoder.2.bias",           "dec.b"),
-    ]
+    if is_safetensors:
+        raw_tensors = _extract_safetensors(raw_bytes)
+        mapping = [
+            ("stft_conv.weight",   "stft.basis"),
+            ("conv1.weight",       "enc.0.w"),
+            ("conv1.bias",         "enc.0.b"),
+            ("conv2.weight",       "enc.1.w"),
+            ("conv2.bias",         "enc.1.b"),
+            ("conv3.weight",       "enc.2.w"),
+            ("conv3.bias",         "enc.2.b"),
+            ("conv4.weight",       "enc.3.w"),
+            ("conv4.bias",         "enc.3.b"),
+            ("lstm_cell.weight_ih","rnn.w_ih"),
+            ("lstm_cell.weight_hh","rnn.w_hh"),
+            ("lstm_cell.bias_ih",  "rnn.b_ih"),
+            ("lstm_cell.bias_hh",  "rnn.b_hh"),
+            ("final_conv.weight",  "dec.w"),
+            ("final_conv.bias",    "dec.b"),
+        ]
+        default_name = "Silero VAD v6.3 (16 kHz)"
+    else:
+        raw_tensors = _extract_16k_tensors(raw_bytes)
+        mapping = [
+            ("stft.forward_basis_buffer",        "stft.basis"),
+            ("encoder.0.reparam_conv.weight",    "enc.0.w"),
+            ("encoder.0.reparam_conv.bias",      "enc.0.b"),
+            ("encoder.1.reparam_conv.weight",    "enc.1.w"),
+            ("encoder.1.reparam_conv.bias",      "enc.1.b"),
+            ("encoder.2.reparam_conv.weight",    "enc.2.w"),
+            ("encoder.2.reparam_conv.bias",      "enc.2.b"),
+            ("encoder.3.reparam_conv.weight",    "enc.3.w"),
+            ("encoder.3.reparam_conv.bias",      "enc.3.b"),
+            ("decoder.rnn.weight_ih",            "rnn.w_ih"),
+            ("decoder.rnn.weight_hh",            "rnn.w_hh"),
+            ("decoder.rnn.bias_ih",              "rnn.b_ih"),
+            ("decoder.rnn.bias_hh",              "rnn.b_hh"),
+            ("decoder.decoder.2.weight",         "dec.w"),
+            ("decoder.decoder.2.bias",           "dec.b"),
+        ]
+        default_name = "Silero VAD v5 (16 kHz)"
+
     out_tensors: list[tuple[str, np.ndarray]] = []
     for src_k, dst_k in mapping:
         if src_k not in raw_tensors:
-            raise KeyError(f"Missing expected Silero VAD v5 tensor: 16k/{src_k}")
+            raise KeyError(f"Missing expected Silero VAD tensor: {src_k}")
         arr = raw_tensors[src_k]
         if dst_k == "dec.w":
             arr = arr.reshape(-1)
@@ -208,7 +265,7 @@ def main() -> int:
 
     kv = [
         ("general.architecture", GGUF_TYPE_STRING, "silero_vad_v5"),
-        ("general.name", GGUF_TYPE_STRING, "Silero VAD v5 (16 kHz)"),
+        ("general.name", GGUF_TYPE_STRING, args.name or default_name),
         ("silero_vad.sample_rate", GGUF_TYPE_UINT32, 16000),
         ("silero_vad.window_samples", GGUF_TYPE_UINT32, 512),
         ("silero_vad.context_samples", GGUF_TYPE_UINT32, 64),

@@ -1,5 +1,6 @@
 #include "llama_voice/sidechat.hpp"
 #include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/platform.hpp"
 
 #include <ggml-backend.h>
 #include <ggml-cpu.h>
@@ -290,12 +291,13 @@ struct SidechatModel::Impl {
     float            th_wait      = 0.45f;
     float            th_open      = 0.60f;
 
-    BpeTokenizer     tok;
-    ggml_backend_t   backend      = nullptr;
-    ggml_gallocr_t   gallocr      = nullptr;
-    std::vector<uint8_t> graph_buf;
-    ggml_context *   w_ctx        = nullptr;
-    gguf_context *   g_ctx        = nullptr;
+    BpeTokenizer          tok;
+    ggml_backend_t        backend      = nullptr;
+    ggml_gallocr_t        gallocr      = nullptr;
+    std::vector<uint8_t>  graph_buf;
+    ggml_context *        w_ctx        = nullptr;
+    ggml_backend_buffer_t w_buf        = nullptr;
+    platform::MappedFile  mapped;
 
     ggml_tensor *    tok_emb      = nullptr;
     ggml_tensor *    emb_norm     = nullptr;
@@ -320,10 +322,11 @@ struct SidechatModel::Impl {
     void free_all() {
         loaded = false;
         layers.clear();
-        if (gallocr) { ggml_gallocr_free(gallocr); gallocr = nullptr; }
-        if (backend) { ggml_backend_free(backend); backend = nullptr; }
-        if (w_ctx)   { ggml_free(w_ctx);           w_ctx   = nullptr; }
-        if (g_ctx)   { gguf_free(g_ctx);           g_ctx   = nullptr; }
+        if (gallocr) { ggml_gallocr_free(gallocr);         gallocr = nullptr; }
+        if (backend) { ggml_backend_free(backend);         backend = nullptr; }
+        if (w_buf)   { ggml_backend_buffer_free(w_buf);    w_buf   = nullptr; }
+        if (w_ctx)   { ggml_free(w_ctx);                   w_ctx   = nullptr; }
+        mapped.close();
         graph_buf.clear();
     }
 
@@ -493,18 +496,54 @@ void SidechatModel::unload() {
 bool SidechatModel::load(const std::string & gguf_path, int cpu_threads, std::string * err) {
     unload();
     ggml_context * ctx = nullptr;
-    gguf_init_params params{false, &ctx};
+    // Prefer zero-copy read-only mmap (~37 MiB stays in clean kernel page cache instead of private heap/swap!)
+    const bool use_mmap = impl_->mapped.open(gguf_path, nullptr);
+    gguf_init_params params{/*no_alloc=*/use_mmap, &ctx};
     gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), params);
     if (!gctx || !ctx) {
         if (err) *err = "Failed to load Sidechat GGUF: " + gguf_path;
         if (gctx) gguf_free(gctx);
         if (ctx)  ggml_free(ctx);
+        impl_->mapped.close();
         return false;
     }
 
-    impl_->g_ctx       = gctx;
     impl_->w_ctx       = ctx;
     impl_->cpu_threads = std::max(1, cpu_threads);
+
+    if (use_mmap) {
+        const size_t data_off = gguf_get_data_offset(gctx);
+        if (data_off >= impl_->mapped.size()) {
+            gguf_free(gctx);
+            impl_->free_all();
+            if (err) *err = "Invalid GGUF data offset in Sidechat: " + gguf_path;
+            return false;
+        }
+        uint8_t * base = impl_->mapped.data() + data_off;
+        const size_t data_sz = impl_->mapped.size() - data_off;
+        impl_->w_buf = ggml_backend_cpu_buffer_from_ptr(base, data_sz);
+        if (!impl_->w_buf) {
+            gguf_free(gctx);
+            impl_->free_all();
+            if (err) *err = "Failed to wrap mmap buffer for Sidechat";
+            return false;
+        }
+        const int64_t n_tensors = gguf_get_n_tensors(gctx);
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * tname = gguf_get_tensor_name(gctx, i);
+            ggml_tensor * t = ggml_get_tensor(ctx, tname);
+            if (!t) continue;
+            const size_t toff = gguf_get_tensor_offset(gctx, i);
+            if (toff + ggml_nbytes(t) > data_sz) {
+                gguf_free(gctx);
+                impl_->free_all();
+                if (err) *err = std::string("Truncated Sidechat tensor in mmap: ") + tname;
+                return false;
+            }
+            t->data   = base + toff;
+            t->buffer = impl_->w_buf;
+        }
+    }
 
     auto get_u32 = [&](const char * k, uint32_t def) -> int {
         const int64_t idx = gguf_find_key(gctx, k);
@@ -537,9 +576,12 @@ bool SidechatModel::load(const std::string & gguf_path, int cpu_threads, std::st
     impl_->th_open      = get_f32("sidechat.thresh_open", 0.60f);
 
     if (!impl_->tok.load_from_gguf(gctx, err)) {
+        gguf_free(gctx);
         impl_->free_all();
         return false;
     }
+    gguf_free(gctx);
+    gctx = nullptr;
 
     auto req_t = [&](const std::string & name) -> ggml_tensor * {
         ggml_tensor * t = ggml_get_tensor(ctx, name.c_str());

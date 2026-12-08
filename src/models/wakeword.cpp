@@ -1,4 +1,5 @@
 #include "llama_voice/wakeword.hpp"
+#include "llama_voice/platform.hpp"
 
 #include <ggml.h>
 #include <gguf.h>
@@ -1892,8 +1893,10 @@ void WakeWordEngine::unload() {
 
 bool WakeWordEngine::load(const std::string & gguf_path, std::string * err) {
     unload();
+    platform::MappedFile mapped;
+    const bool use_mmap = mapped.open(gguf_path, nullptr);
     ggml_context * ctx = nullptr;
-    gguf_init_params params{false, &ctx};
+    gguf_init_params params{/*no_alloc=*/use_mmap, &ctx};
     gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), params);
     if (!gctx || !ctx) {
         if (err) *err = "Failed to load openWakeWord GGUF: " + gguf_path;
@@ -1905,7 +1908,32 @@ bool WakeWordEngine::load(const std::string & gguf_path, std::string * err) {
     auto cleanup = [&]() {
         gguf_free(gctx);
         ggml_free(ctx);
+        mapped.close();
     };
+
+    if (use_mmap) {
+        const size_t data_off = gguf_get_data_offset(gctx);
+        if (data_off >= mapped.size()) {
+            if (err) *err = "Invalid GGUF data offset in openWakeWord: " + gguf_path;
+            cleanup();
+            return false;
+        }
+        uint8_t * base = mapped.data() + data_off;
+        const size_t data_sz = mapped.size() - data_off;
+        const int64_t n_tensors = gguf_get_n_tensors(gctx);
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * tname = gguf_get_tensor_name(gctx, i);
+            ggml_tensor * t = ggml_get_tensor(ctx, tname);
+            if (!t) continue;
+            const size_t toff = gguf_get_tensor_offset(gctx, i);
+            if (toff + ggml_nbytes(t) > data_sz) {
+                if (err) *err = std::string("Truncated openWakeWord tensor: ") + tname;
+                cleanup();
+                return false;
+            }
+            t->data = base + toff;
+        }
+    }
 
     // Load 512-sample analysis window (prefer compact mel.stft_window; fallback to row 0 of mel.stft_real/imag)
     std::vector<float> win_vec;
@@ -2361,11 +2389,21 @@ float WakeWordEngine::scan_clip_peak_dpdfnet(
 // WakeWordSession
 // ============================================================================
 
+static bool wake_silence_gate_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_ARIFI_WAKE_SILENCE_GATE");
+        if (!env || env[0] == '\0') return true;
+        return env[0] != '0';
+    }();
+    return enabled;
+}
+
 WakeWordSession::FeaturePipe::FeaturePipe()
     : audio(kMaxSamples, 0.0f), mels(kMaxMels * 32, 0.0f) {}
 
 void WakeWordSession::FeaturePipe::reset(const WakeWordEngine & eng) {
     std::fill(audio.begin(), audio.end(), 0.0f);
+    audio_pos = 0;
     // Exact mathematical equivalence to pyopen_wakeword's AUTOFILL_SECONDS = 8:
     // After 99 pure-zero windows, 72 zero-mel frames remain queued and the next real
     // 1280-sample push forms window [1280 zeros | 480 real] -> new_audio = 1280 + 1280 = 2560!
@@ -2374,7 +2412,87 @@ void WakeWordSession::FeaturePipe::reset(const WakeWordEngine & eng) {
     for (size_t f = 0; f < kMaxMels; ++f) {
         std::memcpy(mels.data() + f * 32, zmel, 32 * sizeof(float));
     }
-    new_mels = 72;
+    new_mels      = 72;
+    zero_chunks   = 10;
+    quiet_chunks  = 0;
+    has_quiet_emb = false;
+}
+
+void WakeWordSession::FeaturePipe::drain_audio(
+    const WakeWordEngine &               eng,
+    std::vector<std::array<float, 96>> & out_embs) {
+    const bool sil_gate = wake_silence_gate_enabled();
+    alignas(64) float win_tmp[kMelSamples];
+    float mel_chunk[8 * 32];
+    while (new_audio >= kMelSamples) {
+        const size_t start = (audio_pos + kMaxSamples - new_audio) % kMaxSamples;
+        const float * wptr = nullptr;
+        if (start + kMelSamples <= kMaxSamples) {
+            wptr = audio.data() + start;
+        } else {
+            const size_t first = kMaxSamples - start;
+            std::memcpy(win_tmp, audio.data() + start, first * sizeof(float));
+            std::memcpy(win_tmp + first, audio.data(), (kMelSamples - first) * sizeof(float));
+            wptr = win_tmp;
+        }
+        new_audio = (new_audio >= kChunkSamples) ? (new_audio - kChunkSamples) : 0;
+
+        float peak_abs = 0.0f;
+        if (sil_gate) {
+            for (size_t i = 0; i < kMelSamples; ++i) {
+                const float a = std::fabs(wptr[i]);
+                if (a > peak_abs) peak_abs = a;
+            }
+        }
+        // < -62.7 dBFS peak in int16 scale (+20 dB quieter than -24 dB far-field whispers)
+        const bool is_exact_zero = sil_gate && (peak_abs == 0.0f);
+        const bool is_quiet      = sil_gate && (peak_abs < 24.0f);
+
+        if (is_exact_zero) {
+            if (zero_chunks < 16) ++zero_chunks;
+            quiet_chunks  = 0;
+            has_quiet_emb = false;
+        } else if (is_quiet) {
+            zero_chunks = 0;
+            if (quiet_chunks < 16) ++quiet_chunks;
+        } else {
+            zero_chunks   = 0;
+            quiet_chunks  = 0;
+            has_quiet_emb = false;
+        }
+
+        if (is_exact_zero && zero_chunks >= 10) {
+            const float * zmel = eng.impl_->zero_mel_row.data();
+            std::memmove(mels.data(), mels.data() + 8 * 32, (kMaxMels - 8) * 32 * sizeof(float));
+            for (size_t f = 0; f < 8; ++f) {
+                std::memcpy(mels.data() + (kMaxMels - 8 + f) * 32, zmel, 32 * sizeof(float));
+            }
+        } else {
+            // Always update exact 8-frame mel history (0.015 ms) so speech onset is 100% bit-exact.
+            eng.compute_mels_1760(wptr, mel_chunk);
+            std::memmove(mels.data(), mels.data() + 8 * 32, (kMaxMels - 8) * 32 * sizeof(float));
+            std::memcpy(mels.data() + (kMaxMels - 8) * 32, mel_chunk, 8 * 32 * sizeof(float));
+        }
+        new_mels = std::min(kMaxMels, new_mels + 8);
+
+        while (new_mels >= kEmbFrames) {
+            const size_t mstart = kMaxMels - new_mels;
+            if (is_exact_zero && zero_chunks >= 10) {
+                out_embs.push_back(eng.impl_->zero_emb);
+            } else if (is_quiet && quiet_chunks >= 10) {
+                if (!has_quiet_emb) {
+                    eng.compute_embedding(mels.data() + mstart * 32, quiet_emb.data());
+                    has_quiet_emb = true;
+                }
+                out_embs.push_back(quiet_emb);
+            } else {
+                std::array<float, 96> emb{};
+                eng.compute_embedding(mels.data() + mstart * 32, emb.data());
+                out_embs.push_back(emb);
+            }
+            new_mels = (new_mels >= kEmbStep) ? (new_mels - kEmbStep) : 0;
+        }
+    }
 }
 
 void WakeWordSession::FeaturePipe::push(
@@ -2383,34 +2501,17 @@ void WakeWordSession::FeaturePipe::push(
     std::vector<std::array<float, 96>> & out_embs) {
     if (pcm16.empty()) return;
     const size_t n = std::min(pcm16.size(), kMaxSamples);
-    if (n < kMaxSamples) {
-        std::memmove(audio.data(), audio.data() + n, (kMaxSamples - n) * sizeof(float));
-    }
     const size_t src_off = pcm16.size() - n;
-    for (size_t i = 0; i < n; ++i) {
-        audio[kMaxSamples - n + i] = static_cast<float>(pcm16[src_off + i]);
+    const size_t first = std::min(n, kMaxSamples - audio_pos);
+    for (size_t i = 0; i < first; ++i) {
+        audio[audio_pos + i] = static_cast<float>(pcm16[src_off + i]);
     }
+    for (size_t i = first; i < n; ++i) {
+        audio[i - first] = static_cast<float>(pcm16[src_off + i]);
+    }
+    audio_pos = (audio_pos + n) % kMaxSamples;
     new_audio = std::min(kMaxSamples, new_audio + n);
-
-    float mel_chunk[8 * 32];
-    while (new_audio >= kMelSamples) {
-        const size_t start = kMaxSamples - new_audio;
-        eng.compute_mels_1760(audio.data() + start, mel_chunk);
-        new_audio = (new_audio >= kChunkSamples) ? (new_audio - kChunkSamples) : 0;
-
-        // Shift mels left by 8 frames and append
-        std::memmove(mels.data(), mels.data() + 8 * 32, (kMaxMels - 8) * 32 * sizeof(float));
-        std::memcpy(mels.data() + (kMaxMels - 8) * 32, mel_chunk, 8 * 32 * sizeof(float));
-        new_mels = std::min(kMaxMels, new_mels + 8);
-
-        while (new_mels >= kEmbFrames) {
-            const size_t mstart = kMaxMels - new_mels;
-            std::array<float, 96> emb{};
-            eng.compute_embedding(mels.data() + mstart * 32, emb.data());
-            out_embs.push_back(emb);
-            new_mels = (new_mels >= kEmbStep) ? (new_mels - kEmbStep) : 0;
-        }
-    }
+    drain_audio(eng, out_embs);
 }
 
 void WakeWordSession::FeaturePipe::push_f32(
@@ -2419,38 +2520,22 @@ void WakeWordSession::FeaturePipe::push_f32(
     std::vector<std::array<float, 96>> & out_embs) {
     if (audio_f32.empty()) return;
     const size_t n = std::min(audio_f32.size(), kMaxSamples);
-    if (n < kMaxSamples) {
-        std::memmove(audio.data(), audio.data() + n, (kMaxSamples - n) * sizeof(float));
-    }
     const size_t src_off = audio_f32.size() - n;
-    for (size_t i = 0; i < n; ++i) {
-        audio[kMaxSamples - n + i] = std::clamp(audio_f32[src_off + i] * 32767.0f, -32768.0f, 32767.0f);
+    const size_t first = std::min(n, kMaxSamples - audio_pos);
+    for (size_t i = 0; i < first; ++i) {
+        audio[audio_pos + i] = std::clamp(audio_f32[src_off + i] * 32767.0f, -32768.0f, 32767.0f);
     }
+    for (size_t i = first; i < n; ++i) {
+        audio[i - first] = std::clamp(audio_f32[src_off + i] * 32767.0f, -32768.0f, 32767.0f);
+    }
+    audio_pos = (audio_pos + n) % kMaxSamples;
     new_audio = std::min(kMaxSamples, new_audio + n);
-
-    float mel_chunk[8 * 32];
-    while (new_audio >= kMelSamples) {
-        const size_t start = kMaxSamples - new_audio;
-        eng.compute_mels_1760(audio.data() + start, mel_chunk);
-        new_audio = (new_audio >= kChunkSamples) ? (new_audio - kChunkSamples) : 0;
-
-        std::memmove(mels.data(), mels.data() + 8 * 32, (kMaxMels - 8) * 32 * sizeof(float));
-        std::memcpy(mels.data() + (kMaxMels - 8) * 32, mel_chunk, 8 * 32 * sizeof(float));
-        new_mels = std::min(kMaxMels, new_mels + 8);
-
-        while (new_mels >= kEmbFrames) {
-            const size_t mstart = kMaxMels - new_mels;
-            std::array<float, 96> emb{};
-            eng.compute_embedding(mels.data() + mstart * 32, emb.data());
-            out_embs.push_back(emb);
-            new_mels = (new_mels >= kEmbStep) ? (new_mels - kEmbStep) : 0;
-        }
-    }
+    drain_audio(eng, out_embs);
 }
 
 WakeWordSession::WakeWordSession(const WakeWordEngine & engine, std::vector<std::string> model_names, Config cfg)
     : engine_(engine), cfg_(cfg) {
-    constexpr size_t kMaxEmb = 10 * 8;
+    constexpr size_t kMaxEmb = 16;
     if (cfg_.dpdfnet_model != nullptr &&
         cfg_.dpdfnet_model->is_loaded() &&
         cfg_.dpdfnet_model->config().sample_rate == 16000) {
@@ -2495,7 +2580,7 @@ WakeWordSession::WakeWordSession(const WakeWordEngine & engine, std::vector<std:
 }
 
 void WakeWordSession::reset() {
-    constexpr size_t kMaxEmb = 10 * 8;
+    constexpr size_t kMaxEmb = 16;
     pipe_raw_.reset(engine_);
     pipe_flt_.reset(engine_);
     pipe_dpdf_.reset(engine_);
@@ -2579,7 +2664,7 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     std::vector<WakeWordDetection> hits;
     if (pcm16.empty() || detectors_.empty()) return hits;
 
-    constexpr size_t kMaxEmb = 10 * 8;
+    constexpr size_t kMaxEmb = 16;
     constexpr size_t kWin    = 16;
     const int64_t refrac_ms  = static_cast<int64_t>(cfg_.refractory_seconds * 1000.0f);
     const int64_t nm_cd_ms   = static_cast<int64_t>(std::max(0.2f, cfg_.nearmiss_cooldown_s) * 1000.0f);
@@ -2829,12 +2914,18 @@ float WakeWordSession::peak_score(const std::string & model_name) const {
 }
 
 std::vector<int16_t> WakeWordSession::recent_audio_16k(size_t max_samples) const {
-    const size_t avail = std::min({max_samples, total_samples_, pipe_raw_.audio.size()});
+    const size_t cap   = pipe_raw_.audio.size();
+    const size_t avail = std::min({max_samples, total_samples_, cap});
     std::vector<int16_t> out(avail);
     if (avail == 0) return out;
-    const size_t start = pipe_raw_.audio.size() - avail;
-    for (size_t i = 0; i < avail; ++i) {
+    const size_t start = (pipe_raw_.audio_pos + cap - avail) % cap;
+    const size_t first = std::min(avail, cap - start);
+    for (size_t i = 0; i < first; ++i) {
         const float v = std::clamp(pipe_raw_.audio[start + i], -32768.0f, 32767.0f);
+        out[i] = static_cast<int16_t>(std::lround(v));
+    }
+    for (size_t i = first; i < avail; ++i) {
+        const float v = std::clamp(pipe_raw_.audio[i - first], -32768.0f, 32767.0f);
         out[i] = static_cast<int16_t>(std::lround(v));
     }
     return out;
@@ -2842,13 +2933,18 @@ std::vector<int16_t> WakeWordSession::recent_audio_16k(size_t max_samples) const
 
 std::vector<float> WakeWordSession::recent_dpdfnet_audio_16k(size_t max_samples) const {
     if (!dpdf_state_ || total_dpdf_samples_ == 0) return {};
-    const size_t avail = std::min({max_samples, total_dpdf_samples_, pipe_dpdf_.audio.size()});
+    const size_t cap   = pipe_dpdf_.audio.size();
+    const size_t avail = std::min({max_samples, total_dpdf_samples_, cap});
     std::vector<float> out(avail);
     if (avail == 0) return out;
-    const size_t start = pipe_dpdf_.audio.size() - avail;
+    const size_t start = (pipe_dpdf_.audio_pos + cap - avail) % cap;
+    const size_t first = std::min(avail, cap - start);
     constexpr float inv = 1.0f / 32768.0f;
-    for (size_t i = 0; i < avail; ++i) {
+    for (size_t i = 0; i < first; ++i) {
         out[i] = pipe_dpdf_.audio[start + i] * inv;
+    }
+    for (size_t i = first; i < avail; ++i) {
+        out[i] = pipe_dpdf_.audio[i - first] * inv;
     }
     return out;
 }

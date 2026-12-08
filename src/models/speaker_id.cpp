@@ -156,6 +156,7 @@ struct SpeakerIdModel::Impl {
     ggml_context *        ctx_weights  = nullptr;
     ggml_backend_buffer_t buf_weights  = nullptr;
     ggml_gallocr_t        allocr       = nullptr;
+    bool                  owns_allocr  = true;
 
     ggml_tensor * stem_w = nullptr, * stem_b = nullptr;
     std::vector<BasicBlockW> stages[4]; // (3, 4, 6, 3)
@@ -169,7 +170,11 @@ struct SpeakerIdModel::Impl {
     ~Impl() { reset(); }
 
     void reset() {
-        if (allocr) { ggml_gallocr_free(allocr); allocr = nullptr; }
+        if (allocr) {
+            if (owns_allocr) ggml_gallocr_free(allocr);
+            allocr      = nullptr;
+            owns_allocr = true;
+        }
         if (buf_weights) { ggml_backend_buffer_free(buf_weights); buf_weights = nullptr; }
         if (ctx_weights) { ggml_free(ctx_weights); ctx_weights = nullptr; }
         if (backend) {
@@ -455,7 +460,13 @@ bool SpeakerIdModel::load(const std::string & gguf_path, SpeakerIdLoadOptions op
         }
     }
 
-    impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    if (opts.shared_allocr) {
+        impl_->allocr      = static_cast<ggml_gallocr_t>(opts.shared_allocr);
+        impl_->owns_allocr = false;
+    } else {
+        impl_->allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        impl_->owns_allocr = true;
+    }
     return impl_->allocr != nullptr;
 }
 

@@ -101,6 +101,7 @@ double max_rss_mb() {
 } // namespace
 
 int main(int argc, char ** argv) {
+    llama_voice::platform::init_low_footprint_allocator();
     std::string reverb_path;
     std::string dac_path;
     std::string kale_path;
@@ -920,7 +921,9 @@ int main(int argc, char ** argv) {
     if (warmup) {
         llama_voice::SynthesisOptions w = sopts;
         w.sampler.steps = 1;
+        // Warm all 3 Vulkan Q8_0 GEMM tile buckets (<=32, 33..47, >=48 coopmat1) so zero lazy RADV stalls occur.
         (void) pipe.synthesize("Ready.", voice, w);
+        (void) pipe.synthesize("Systems are online now.", voice, w);
         (void) pipe.synthesize("The quick brown fox jumps over the lazy dog and settles quietly.", voice, w);
     }
 

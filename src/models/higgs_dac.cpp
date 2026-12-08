@@ -13,6 +13,7 @@
 #include "ggml-metal.h"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -127,6 +128,7 @@ struct HiggsDacDecoder::Impl {
     ggml_context *        ctx_weights  = nullptr;
     ggml_backend_buffer_t buf_weights = nullptr;
     ggml_gallocr_t        allocr      = nullptr;
+    bool                  owns_allocr = true;
 
     ggml_tensor * code_table = nullptr; // [latent_dim, n_codebooks * codebook_size]
     ggml_tensor * code_bias  = nullptr; // [latent_dim]
@@ -143,8 +145,9 @@ struct HiggsDacDecoder::Impl {
 
     void reset() {
         if (allocr) {
-            ggml_gallocr_free(allocr);
-            allocr = nullptr;
+            if (owns_allocr) ggml_gallocr_free(allocr);
+            allocr      = nullptr;
+            owns_allocr = true;
         }
         if (buf_weights) {
             ggml_backend_buffer_free(buf_weights);
@@ -342,7 +345,13 @@ bool HiggsDacDecoder::load(const std::string & gguf_path, HiggsDacLoadOptions op
     impl_->conv2_b = require_tensor(ctx_meta, "conv2.bias", err);
     if (!impl_->conv2_w || !impl_->conv2_b) { impl_->reset(); return false; }
 
-    impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    if (opts.shared_allocr) {
+        impl_->allocr      = static_cast<ggml_gallocr_t>(opts.shared_allocr);
+        impl_->owns_allocr = false;
+    } else {
+        impl_->allocr      = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        impl_->owns_allocr = true;
+    }
     return impl_->allocr != nullptr;
 }
 
@@ -503,6 +512,66 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
         stats->n_samples      = out.size();
     }
     return out;
+}
+
+bool HiggsDacDecoder::decode_chunked(
+    std::span<const int32_t>                            codes,
+    size_t                                              n_frames,
+    const std::function<bool(std::span<const float>)> & on_chunk,
+    size_t                                              chunk_frames,
+    size_t                                              halo_frames,
+    HiggsDacDecodeStats *                               stats) {
+    if (!is_loaded()) {
+        throw std::runtime_error("HiggsDacDecoder::decode_chunked called before load()");
+    }
+    const size_t n_cb = impl_->cfg.n_codebooks;
+    if (codes.size() < n_cb * n_frames) {
+        throw std::runtime_error("HiggsDacDecoder::decode_chunked: codes buffer smaller than n_codebooks * n_frames");
+    }
+    if (stats) *stats = HiggsDacDecodeStats{};
+    if (n_frames == 0) return true;
+
+    // Short utterances decode in a single pass with zero halo overhead.
+    if (chunk_frames == 0 || n_frames <= chunk_frames + halo_frames) {
+        auto wav = decode(codes, n_frames, stats);
+        return on_chunk ? on_chunk(wav) : true;
+    }
+
+    const size_t hop = impl_->cfg.hop_length;
+    std::vector<int32_t> sub_codes;
+    for (size_t pos = 0; pos < n_frames; pos += chunk_frames) {
+        const size_t emit_end = std::min(n_frames, pos + chunk_frames);
+        const size_t win_beg  = (pos > halo_frames) ? (pos - halo_frames) : 0;
+        const size_t win_end  = std::min(n_frames, emit_end + halo_frames);
+        const size_t win_len  = win_end - win_beg;
+
+        sub_codes.resize(n_cb * win_len);
+        for (size_t c = 0; c < n_cb; ++c) {
+            std::memcpy(
+                sub_codes.data() + c * win_len,
+                codes.data() + c * n_frames + win_beg,
+                win_len * sizeof(int32_t));
+        }
+
+        HiggsDacDecodeStats cst{};
+        auto sub_wav = decode(sub_codes, win_len, &cst);
+
+        const size_t s_beg = (pos - win_beg) * hop;
+        const size_t s_cnt = (emit_end - pos) * hop;
+        if (stats) {
+            stats->graph_build_ms += cst.graph_build_ms;
+            stats->compute_ms     += cst.compute_ms;
+            stats->total_ms       += cst.total_ms;
+            stats->n_frames       += (emit_end - pos);
+            stats->n_samples      += s_cnt;
+        }
+        if (on_chunk && s_beg + s_cnt <= sub_wav.size()) {
+            if (!on_chunk(std::span<const float>(sub_wav.data() + s_beg, s_cnt))) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace llama_voice

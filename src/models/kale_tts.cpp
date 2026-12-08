@@ -1,4 +1,5 @@
 #include "llama_voice/kale_tts.hpp"
+#include "llama_voice/platform.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/text_normalizer.hpp"
 
@@ -1205,9 +1206,8 @@ struct KaleTtsModel::Impl {
     ggml_backend_t        backend     = nullptr;
     ggml_context        * ctx_weights = nullptr;
     ggml_backend_buffer_t buf_weights = nullptr;
-    mutable ggml_gallocr_t allocr_a   = nullptr;
-    mutable ggml_gallocr_t allocr_b   = nullptr;
-    mutable ggml_gallocr_t allocr_c   = nullptr;
+    platform::MappedFile  mapped;
+    mutable ggml_gallocr_t allocr     = nullptr;
 
     // Vocab & Voices & Frontends
     std::unordered_map<uint32_t, int32_t> vocab;
@@ -1277,12 +1277,11 @@ struct KaleTtsModel::Impl {
     ~Impl() { reset(); }
 
     void reset() {
-        if (allocr_c)    { ggml_gallocr_free(allocr_c); allocr_c = nullptr; }
-        if (allocr_b)    { ggml_gallocr_free(allocr_b); allocr_b = nullptr; }
-        if (allocr_a)    { ggml_gallocr_free(allocr_a); allocr_a = nullptr; }
+        if (allocr)      { ggml_gallocr_free(allocr); allocr = nullptr; }
         if (buf_weights) { ggml_backend_buffer_free(buf_weights); buf_weights = nullptr; }
         if (ctx_weights) { ggml_free(ctx_weights); ctx_weights = nullptr; }
         if (backend)     { ggml_backend_free(backend); backend = nullptr; }
+        mapped.close();
         vocab.clear();
         voice_infos.clear();
         voices_by_id.clear();
@@ -1525,28 +1524,45 @@ bool KaleTtsModel::load(const std::string & gguf_path, KaleLoadOptions opts, std
             impl_->voice_infos.push_back(vi);
         }
 
-        // Initialize CPU backend & allocate all tensors
+        // Initialize CPU backend & bind tensors via zero-copy read-only mmap (fallback to heap read)
         impl_->backend = ggml_backend_cpu_init();
         ggml_backend_cpu_set_n_threads(impl_->backend, impl_->cpu_threads);
         impl_->ctx_weights = meta_ctx;
         meta_ctx = nullptr;
-        impl_->buf_weights = ggml_backend_alloc_ctx_tensors(impl_->ctx_weights, impl_->backend);
-        if (!impl_->buf_weights) throw std::runtime_error("Failed to allocate CPU weight buffer");
-
-        // Load tensor bytes from GGUF file
-        std::ifstream fin(gguf_path, std::ios::binary);
-        if (!fin) throw std::runtime_error("Failed to open GGUF stream: " + gguf_path);
         const size_t data_off = gguf_get_data_offset(gctx);
         const int64_t n_tensors = gguf_get_n_tensors(gctx);
-        for (int64_t i = 0; i < n_tensors; ++i) {
-            const char * tname = gguf_get_tensor_name(gctx, i);
-            ggml_tensor * t = ggml_get_tensor(impl_->ctx_weights, tname);
-            if (!t) continue;
-            const size_t off  = data_off + gguf_get_tensor_offset(gctx, i);
-            const size_t nbytes = ggml_nbytes(t);
-            fin.seekg(static_cast<std::streamoff>(off));
-            fin.read(static_cast<char *>(t->data), static_cast<std::streamsize>(nbytes));
-            if (!fin) throw std::runtime_error(std::string("Short read on tensor: ") + tname);
+        if (impl_->mapped.open(gguf_path, nullptr) && data_off < impl_->mapped.size()) {
+            uint8_t * base = impl_->mapped.data() + data_off;
+            const size_t data_sz = impl_->mapped.size() - data_off;
+            impl_->buf_weights = ggml_backend_cpu_buffer_from_ptr(base, data_sz);
+            if (!impl_->buf_weights) throw std::runtime_error("Failed to wrap mmap buffer for Kale");
+            for (int64_t i = 0; i < n_tensors; ++i) {
+                const char * tname = gguf_get_tensor_name(gctx, i);
+                ggml_tensor * t = ggml_get_tensor(impl_->ctx_weights, tname);
+                if (!t) continue;
+                const size_t toff = gguf_get_tensor_offset(gctx, i);
+                if (toff + ggml_nbytes(t) > data_sz) {
+                    throw std::runtime_error(std::string("Truncated Kale tensor in mmap: ") + tname);
+                }
+                t->data   = base + toff;
+                t->buffer = impl_->buf_weights;
+            }
+        } else {
+            impl_->mapped.close();
+            impl_->buf_weights = ggml_backend_alloc_ctx_tensors(impl_->ctx_weights, impl_->backend);
+            if (!impl_->buf_weights) throw std::runtime_error("Failed to allocate CPU weight buffer");
+            std::ifstream fin(gguf_path, std::ios::binary);
+            if (!fin) throw std::runtime_error("Failed to open GGUF stream: " + gguf_path);
+            for (int64_t i = 0; i < n_tensors; ++i) {
+                const char * tname = gguf_get_tensor_name(gctx, i);
+                ggml_tensor * t = ggml_get_tensor(impl_->ctx_weights, tname);
+                if (!t) continue;
+                const size_t off  = data_off + gguf_get_tensor_offset(gctx, i);
+                const size_t nbytes = ggml_nbytes(t);
+                fin.seekg(static_cast<std::streamoff>(off));
+                fin.read(static_cast<char *>(t->data), static_cast<std::streamsize>(nbytes));
+                if (!fin) throw std::runtime_error(std::string("Short read on tensor: ") + tname);
+            }
         }
 
         // Load voice tensors
@@ -1866,8 +1882,8 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
         const int32_t z0 = 0;
         std::memcpy(t_z0->data, &z0, sizeof(int32_t));
 
-        if (!impl_->allocr_a) impl_->allocr_a = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
-        if (!ggml_gallocr_alloc_graph(impl_->allocr_a, gf)) throw std::runtime_error("Kale Graph A alloc failed");
+        if (!impl_->allocr) impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        if (!ggml_gallocr_alloc_graph(impl_->allocr, gf)) throw std::runtime_error("Kale Graph A alloc failed");
         if (ggml_backend_graph_compute(impl_->backend, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Kale Graph A compute failed");
         }
@@ -2053,8 +2069,8 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
             fill_style(impl_->pred_n[i],  n_s[i],  v.prosody.data());
         }
 
-        if (!impl_->allocr_b) impl_->allocr_b = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
-        if (!ggml_gallocr_alloc_graph(impl_->allocr_b, gf)) throw std::runtime_error("Kale Graph B alloc failed");
+        if (!impl_->allocr) impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        if (!ggml_gallocr_alloc_graph(impl_->allocr, gf)) throw std::runtime_error("Kale Graph B alloc failed");
         if (ggml_backend_graph_compute(impl_->backend, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Kale Graph B compute failed");
         }
@@ -2240,8 +2256,8 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
         fill_style(impl_->dec_encode, enc_s, v.sound.data());
         for (int i = 0; i < 4; ++i) fill_style(impl_->dec_blk[i], dec_s[i], v.sound.data());
 
-        if (!impl_->allocr_c) impl_->allocr_c = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
-        if (!ggml_gallocr_alloc_graph(impl_->allocr_c, gf)) throw std::runtime_error("Kale Graph C alloc failed");
+        if (!impl_->allocr) impl_->allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+        if (!ggml_gallocr_alloc_graph(impl_->allocr, gf)) throw std::runtime_error("Kale Graph C alloc failed");
         if (ggml_backend_graph_compute(impl_->backend, gf) != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("Kale Graph C compute failed");
         }
