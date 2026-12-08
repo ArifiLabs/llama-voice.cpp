@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0e17"/>
+      <stop offset="100%" stop-color="#101726"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1280" height="5" fill="url(#accentGrad)"/>
+
+  <!-- Header -->
+  <rect x="44" y="26" width="256" height="28" rx="14" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.45"/>
+  <text x="172" y="45" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#ffb347">ARIFILABS · LLAMA-VOICE.CPP</text>
+  <text x="44" y="90" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">How 14 Voice AI Engines Fit on One Mini-PC iGPU</text>
+  <text x="44" y="118" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#94a3b8">Shared GPU scratch, mmap CPU weights, and lazy auto-eviction eliminate multi-gigabyte Python overhead</text>
+
+  <rect x="44" y="146" width="560" height="496" rx="16" fill="#1a1219" stroke="#f87171" stroke-opacity="0.5" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <text x="72" y="182" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" font-weight="700" fill="#fca5a5">Typical Local Python Voice Stack</text>
+  <text x="72" y="206" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#94a3b8">Separate servers, duplicated runtimes, VRAM pinned 24/7</text>
+  <rect x="72" y="228" width="504" height="52" rx="10" fill="#2a1820" stroke="#ef4444" stroke-opacity="0.4"/>
+  <text x="90" y="251" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#fecaca">PyTorch + CUDA / ROCm + Python Runtimes</text>
+  <text x="90" y="270" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#fca5a5">1,500 to 2,500 MB baseline overhead</text>
+  <rect x="72" y="292" width="504" height="52" rx="10" fill="#2a1820" stroke="#ef4444" stroke-opacity="0.4"/>
+  <text x="90" y="315" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#fecaca">Whisper / STT Server Process</text>
+  <text x="90" y="334" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#fca5a5">1,000 to 2,200 MB RAM + VRAM</text>
+  <rect x="72" y="356" width="504" height="52" rx="10" fill="#2a1820" stroke="#ef4444" stroke-opacity="0.4"/>
+  <text x="90" y="379" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#fecaca">TTS Server Process (Kokoro / XTTS / Piper)</text>
+  <text x="90" y="398" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#fca5a5">800 to 2,000 MB RAM + VRAM</text>
+  <rect x="72" y="420" width="504" height="52" rx="10" fill="#2a1820" stroke="#ef4444" stroke-opacity="0.4"/>
+  <text x="90" y="443" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#fecaca">PyAnnote Speaker Diarization Process</text>
+  <text x="90" y="462" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#fca5a5">700 to 1,200 MB RAM + VRAM</text>
+  <rect x="72" y="484" width="504" height="52" rx="10" fill="#2a1820" stroke="#ef4444" stroke-opacity="0.4"/>
+  <text x="90" y="507" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#fecaca">Separate Denoiser + Wake Word + VAD Scripts</text>
+  <text x="90" y="526" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#fca5a5">400 to 800 MB RAM + glue latency</text>
+  <rect x="72" y="558" width="504" height="62" rx="10" fill="#7f1d1d" fill-opacity="0.45" stroke="#f87171" stroke-opacity="0.5"/>
+  <text x="324" y="584" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" font-weight="700" fill="#fef2f2">Total: 4,000 to 8,000+ MB RAM &amp; VRAM</text>
+  <text x="324" y="606" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" fill="#fca5a5">5+ processes · slow cold starts · crowds out local LLMs</text>
+  <circle cx="640" cy="394" r="24" fill="#1e293b" stroke="#ff9e44" stroke-width="2"/>
+  <text x="640" y="400" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#ffb347">VS</text>
+  <rect x="676" y="146" width="560" height="496" rx="16" fill="#0f1c1d" stroke="#22c55e" stroke-opacity="0.6" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <text x="704" y="182" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" font-weight="700" fill="#86efac">llama-voice.cpp (1 Native C++20 Binary)</text>
+  <text x="704" y="206" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#94a3b8">14 engines orchestrated on one AMD Radeon 780M iGPU mini-PC</text>
+  <rect x="704" y="228" width="504" height="128" rx="12" fill="#12212e" stroke="#38bdf8" stroke-opacity="0.5"/>
+  <text x="722" y="254" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#7dd3fc">Always-Hot CPU SIMD Engines (0 MB VRAM, 24/7)</text>
+  <text x="722" y="278" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.6" fill="#cbd5e1">DPDFNet Natural Denoiser · Software AEC + Beamformer · Silero VAD v5</text>
+  <text x="722" y="300" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.6" fill="#cbd5e1">openWakeWord (AVX-512 BF16) · Sidechat Chatter Gate · Kale-Nano TTS</text>
+  <rect x="722" y="316" width="468" height="26" rx="13" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
+  <text x="956.0" y="333" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#38bdf8">mmap read-only weights · ~3 to 5% of 1 CPU core</text>
+
+  <rect x="704" y="372" width="504" height="164" rx="12" fill="#1f1810" stroke="#ff9e44" stroke-opacity="0.55"/>
+  <text x="722" y="398" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" font-weight="700" fill="#fdba74">ONE Shared Serialized GPU Scratch Pool (99.1 MB flat)</text>
+  <text x="722" y="422" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.8" fill="#e2e8f0">Cohere Transcribe 2.0 (STT) · Reverb-TTS + Higgs Cloner</text>
+  <text x="722" y="444" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.8" fill="#e2e8f0">WeSpeaker ResNet34-LM (Speaker ID) · Whisper · LFM3-Omni</text>
+  <text x="722" y="468" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.8" font-weight="700" fill="#ffb347">Kokoro-82M (54 voices): lazy-loaded on demand in 160 ms,</text>
+  <text x="722" y="488" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.8" fill="#fed7aa">then auto-unloads back to 0 MB after 300 seconds idle.</text>
+  <rect x="722" y="500" width="468" height="26" rx="13" fill="#ff7a00" fill-opacity="0.16" stroke="#ffb347" stroke-opacity="0.45"/>
+  <text x="956.0" y="517" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#ffb347">--idle-sleep-s drops ALL GPU VRAM cleanly to 0 MB</text>
+
+  <rect x="704" y="558" width="504" height="62" rx="10" fill="#14532d" fill-opacity="0.55" stroke="#4ade80" stroke-opacity="0.6"/>
+  <text x="956" y="584" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#ecfdf5">Live SER7: 197.8 MB Idle RAM · 99.1 MB GPU Scratch</text>
+  <text x="956" y="606" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="11.8" fill="#86efac">1 process · 5 live ports (OpenAI HTTP/WS + 4 Wyoming) · leaves VRAM free for LLMs</text>
+
+  <!-- Footer -->
+  <line x1="44" y1="668" x2="1236" y2="668" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="44" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">Measured live on SER7 (7840HS / Radeon 780M) running 8 active smart-home engines + 79 voices.</text>
+  <text x="1236" y="696" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">Source: docs/facts/v0.5.0.json | 0 Python in hot path</text>
+</svg>

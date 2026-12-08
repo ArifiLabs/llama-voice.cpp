@@ -1,0 +1,106 @@
+{
+  "schema_version": 1,
+  "product": "llama-voice.cpp",
+  "org": "ArifiLabs",
+  "target_release": "v0.5.0",
+  "published_release": "v0.4.3",
+  "status": "release-candidate-ready",
+  "updated_at": "2026-12-08",
+  "units_standard": {
+    "speed_multiplier": "real-time",
+    "latency": "milliseconds",
+    "memory": "megabytes",
+    "accuracy_error": "word error rate",
+    "llm_generation": "tokens/second"
+  },
+  "reference_rig": {
+    "id": "ser7",
+    "label": "Beelink SER7 (AMD Ryzen 7 7840HS, Radeon 780M RDNA3 iGPU, Linux Mesa RADV)",
+    "gpu_class": "consumer integrated GPU",
+    "python_in_hot_path": false
+  },
+  "summary": {
+    "headline": "14 native C++20 voice AI engines in one binary on a consumer iGPU mini-PC, with studio speech quality, custom pronunciations, noisy-room wake, and 0.3 second speaker diarization.",
+    "engines_total": 14,
+    "ctest_passed": 29,
+    "ctest_total": 29,
+    "portable_x86_64_v3_passed": true,
+    "compiler_warnings": 0
+  },
+  "footprint": {
+    "idle_host_ram_mb": 197.8,
+    "boot_host_ram_mb": 235.1,
+    "active_with_kokoro_ram_mb": 352.1,
+    "shared_gpu_scratch_mb": 99.1,
+    "idle_vram_with_sleep_mb": 0,
+    "human_summary": "Runs an 8-engine always-on home voice hub in about 198 to 240 megabytes of host RAM and 99 megabytes of shared GPU scratch, with lazy engines automatically unloading back to zero VRAM when idle."
+  },
+  "benchmarks": {
+    "cohere_2b_q5_0_voice_use_wer_pct": 6.5,
+    "cohere_2b_q5_0_voice_use_name_err_pct": 3.4,
+    "cohere_2b_q5_0_avg_latency_ms": 370,
+    "cohere_nano_q5_0_voice_use_wer_pct": 7.1,
+    "cohere_nano_q5_0_voice_use_name_err_pct": 6.4,
+    "cohere_nano_q5_0_avg_latency_ms": 170,
+    "cohere_nano_q4_k_size_mb": 273,
+    "cohere_nano_q4_k_cpu_speed_realtime": 39.5,
+    "cohere_nano_q4_k_voice_use_wer_pct": 7.0,
+    "cohere_kitchen_minus6db_wer_pct": 3.4,
+    "wake_hard_recall_hits": 107,
+    "wake_hard_recall_total": 116,
+    "wake_hard_recall_pct": 92.2,
+    "wake_false_accepts": 0,
+    "wake_false_accept_total": 81,
+    "wake_fan_minus6db_recall_pct": 65.0,
+    "dpdfnet_natural_sisdr_gain_db": 3.0,
+    "dpdfnet_natural_highband_sdr_gain_db": 5.2,
+    "dpdfnet_vram_mb": 0,
+    "diarization_11s_clip_total_ms": 299.7,
+    "diarization_speed_realtime": 37.3,
+    "diarization_turn_accuracy": "3/3 exact (unsupervised and enrolled)",
+    "pronunciation_llm_context_tokens": 0,
+    "pronunciation_vram_mb": 0,
+    "pronunciation_overhead_ms": 0.1
+  },
+  "highlights": [
+    {
+      "id": "cohere-stt",
+      "title": "Cloud-Grade Local Speech Recognition",
+      "human_summary": "Understands natural speech, custom names, and smart-home devices locally in 170 to 370 milliseconds at zero API cost, even over a loud kitchen fan.",
+      "proof_pill": "6.5% word error rate | 39.5x real-time on CPU | $0.00"
+    },
+    {
+      "id": "natural-denoise-wake",
+      "title": "Noisy-Room Wake Without Metallic Audio",
+      "human_summary": "Removes loud fan noise and speaker echo without making voices sound underwater, while catching 92.2% of hard noisy wakes with zero TV false triggers.",
+      "proof_pill": "+5.2 dB high-band clarity | 0/81 false wakes | 0 MB VRAM"
+    },
+    {
+      "id": "human-tts-pronunciations",
+      "title": "Human Spoken-Prose & Custom Pronunciations",
+      "human_summary": "Reads years, formulas, homographs (read, live, lead), compound tech words (prefill, prewarm, dequantize), and your own custom names naturally without adding tokens to your LLM prompt.",
+      "proof_pill": "0 LLM context tokens | live reload | studio mastered"
+    },
+    {
+      "id": "speaker-diarization",
+      "title": "Instant Multi-Speaker Diarization & Subtitles",
+      "human_summary": "Separates who spoke when and exports ready-to-use SRT, WebVTT, or JSON transcripts in under a third of a second locally.",
+      "proof_pill": "37.3x real-time | 299.7 milliseconds for 11.2 second clip"
+    },
+    {
+      "id": "turnkey-setup",
+      "title": "One-Command Setup & Single Binary Footprint",
+      "human_summary": "Download an Apache-2.0 voice pack and start a tuned server profile in two commands, running in under 240 megabytes of RAM on a consumer mini-PC.",
+      "proof_pill": "198 MB idle RAM | 99 MB shared GPU scratch | 0 Python"
+    }
+  ],
+  "visual_assets": [
+    "docs/assets/v050/01-voice-pipeline-flow.svg",
+    "docs/assets/v050/02-spoken-prose-before-after.svg",
+    "docs/assets/v050/03-single-binary-footprint.svg",
+    "docs/assets/v050/04-meeting-diarization-flow.svg"
+  ],
+  "roadmap_parked": [
+    "Dynamic character emotions, humor, and expressive tags (investigate Reverb-TTS instruct slot and style blending after v0.5.0)"
+  ]
+}

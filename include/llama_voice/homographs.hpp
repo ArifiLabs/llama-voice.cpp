@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 
 namespace llama_voice::g2p {
@@ -173,6 +174,113 @@ inline bool has_past_tense_cue(const std::string & sentence_lower) {
         if (sentence_lower.find(c) != std::string::npos) return true;
     }
     return false;
+}
+
+// General modern English terms absent from 1998 CMUdict (only consulted on OOV words).
+inline std::string lookup_modern_oov_ipa(std::string_view low, bool is_gb) {
+    if (low == "quantize")     return is_gb ? "kwˈɒntaɪz"      : "kwˈɑːntaɪz";
+    if (low == "quantized")    return is_gb ? "kwˈɒntaɪzd"     : "kwˈɑːntaɪzd";
+    if (low == "quantizing")   return is_gb ? "kwˈɒntaɪzɪŋ"    : "kwˈɑːntaɪzɪŋ";
+    if (low == "quantizer")    return is_gb ? "kwˈɒntaɪzə"     : "kwˈɑːntaɪzɚ";
+    if (low == "quantization") return is_gb ? "kwˌɒntəzˈeɪʃən" : "kwˌɑːntəzˈeɪʃən";
+    if (low == "tokenize")     return is_gb ? "tˈəʊkənaɪz"     : "tˈoʊkənaɪz";
+    if (low == "tokenized")    return is_gb ? "tˈəʊkənaɪzd"    : "tˈoʊkənaɪzd";
+    if (low == "tokenizing")   return is_gb ? "tˈəʊkənaɪzɪŋ"   : "tˈoʊkənaɪzɪŋ";
+    if (low == "tokenizer")    return is_gb ? "tˈəʊkənaɪzə"    : "tˈoʊkənaɪzɚ";
+    if (low == "tokenization") return is_gb ? "tˌəʊkənəzˈeɪʃən": "tˌoʊkənəzˈeɪʃən";
+    if (low == "diarize")      return "dˈaɪəɹaɪz";
+    if (low == "diarized")     return "dˈaɪəɹaɪzd";
+    if (low == "diarizing")    return "dˈaɪəɹaɪzɪŋ";
+    if (low == "diarization")  return "dˌaɪəɹəzˈeɪʃən";
+    if (low == "denoise")      return "dˌiːnˈɔɪz";
+    if (low == "denoised")     return "dˌiːnˈɔɪzd";
+    if (low == "denoising")    return "dˌiːnˈɔɪzɪŋ";
+    if (low == "denoiser")     return is_gb ? "dˌiːnˈɔɪzə"     : "dˌiːnˈɔɪzɚ";
+    if (low == "reverb")       return is_gb ? "ɹˈiːvɜːb"       : "ɹˈiːvɜːɹb";
+    if (low == "dereverb")     return is_gb ? "dˌiːɹˈiːvɜːb"   : "dˌiːɹˈiːvɜːɹb";
+    if (low == "softmax")      return is_gb ? "sˈɒftmæks"      : "sˈɔːftmæks";
+    if (low == "argmax")       return is_gb ? "ˈɑːɡmæks"       : "ˈɑːɹɡmæks";
+    if (low == "matmul")       return "mˈætmʌl";
+    if (low == "matvec")       return "mˈætvɛk";
+    if (low == "logprob")      return is_gb ? "lˈɒɡpɹɒb"       : "lˈɔːɡpɹɑːb";
+    if (low == "vulkan")       return "vˈʌlkən";
+    if (low == "ollama")       return is_gb ? "əʊlˈɑːmə"       : "oʊlˈɑːmə";
+    if (low == "kokoro")       return is_gb ? "kəkˈɔːɹəʊ"      : "kəkˈɔːɹoʊ";
+    return {};
+}
+
+// Secondary-stress IPA for productive English prefixes (used for OOV compounds like
+// "prefill", "pre-fill", "prewarm", "prefetch", "reencode", "dequantize", "subword").
+inline const char * lookup_productive_prefix_ipa(std::string_view pref, bool is_gb, size_t * min_stem_out = nullptr) {
+    struct PrefixRule { const char * p; const char * us; const char * gb; size_t min_stem; };
+    static const PrefixRule kRules[] = {
+        {"multi", "mˌʌlti",  "mˌʌlti",  3},
+        {"micro", "mˌaɪkɹoʊ","mˌaɪkɹəʊ",3},
+        {"macro", "mˌækɹoʊ", "mˌækɹəʊ", 3},
+        {"hyper", "hˌaɪpɚ",  "hˌaɪpə",  3},
+        {"ultra", "ˌʌltɹə",  "ˌʌltɹə",  3},
+        {"super", "sˌuːpɚ",  "sˌuːpə",  4},
+        {"inter", "ˌɪntɚ",   "ˌɪntə",   4},
+        {"under", "ˌʌndɚ",   "ˌʌndə",   3},
+        {"cross", "kɹˌɔːs",  "kɹˌɒs",   4},
+        {"auto",  "ˌɔːtoʊ",  "ˌɔːtəʊ",  3},
+        {"over",  "ˌoʊvɚ",   "ˌəʊvə",   3},
+        {"semi",  "sˌɛmi",   "sˌɛmi",   3},
+        {"anti",  "ˌænti",   "ˌænti",   4},
+        {"meta",  "mˌɛtə",   "mˌɛtə",   4},
+        {"post",  "pˌoʊst",  "pˌəʊst",  3},
+        {"self",  "sˌɛlf",   "sˌɛlf",   4},
+        {"back",  "bˌæk",    "bˌæk",    4},
+        {"down",  "dˌaʊn",   "dˌaʊn",   4},
+        {"pre",   "pɹˌiː",   "pɹˌiː",   3},
+        {"non",   "nˌɑːn",   "nˌɒn",    3},
+        {"sub",   "sˌʌb",    "sˌʌb",    3},
+        {"mis",   "mˌɪs",    "mˌɪs",    4},
+        {"out",   "ˌaʊt",    "ˌaʊt",    4},
+        {"re",    "ɹˌiː",    "ɹˌiː",    4},
+        {"de",    "dˌiː",    "dˌiː",    4},
+        {"un",    "ˌʌn",     "ˌʌn",     3},
+        {"up",    "ˌʌp",     "ˌʌp",     5},
+    };
+    for (const auto & r : kRules) {
+        if (pref == r.p) {
+            if (min_stem_out) *min_stem_out = r.min_stem;
+            return is_gb ? r.gb : r.us;
+        }
+    }
+    return nullptr;
+}
+
+// Resolve OOV English words via modern dictionary stems and productive prefix decomposition
+// BEFORE falling back to neural KG2P (prevents "prefill" -> /pɹˈɛfɪl/ and "prewarm" -> /pɹˈuːɚm/).
+// stem_lookup(stem_view, ipa_out) should check ONLY lexicon/inflections (not neural KG2P).
+template <typename StemLookupFn>
+inline std::string resolve_oov_compound_ipa(std::string_view low, bool is_gb, StemLookupFn && stem_lookup) {
+    if (std::string m = lookup_modern_oov_ipa(low, is_gb); !m.empty()) return m;
+
+    // Productive prefix + known dictionary stem (longest prefix first)
+    static constexpr const char * kPrefixes[] = {
+        "multi", "micro", "macro", "hyper", "ultra", "super", "inter", "under", "cross",
+        "auto", "over", "semi", "anti", "meta", "post", "self", "back", "down",
+        "pre", "non", "sub", "mis", "out", "re", "de", "un", "up",
+    };
+    for (const char * p : kPrefixes) {
+        const std::string_view pv(p);
+        if (low.size() <= pv.size()) continue;
+        if (low.substr(0, pv.size()) != pv) continue;
+        size_t min_stem = 3;
+        const char * p_ipa = lookup_productive_prefix_ipa(pv, is_gb, &min_stem);
+        const std::string_view stem = low.substr(pv.size());
+        if (!p_ipa || stem.size() < min_stem) continue;
+        std::string stem_ipa;
+        if (stem_lookup(stem, stem_ipa) && !stem_ipa.empty()) {
+            return std::string(p_ipa) + stem_ipa;
+        }
+        if (std::string m = lookup_modern_oov_ipa(stem, is_gb); !m.empty()) {
+            return std::string(p_ipa) + m;
+        }
+    }
+    return {};
 }
 
 } // namespace llama_voice::g2p

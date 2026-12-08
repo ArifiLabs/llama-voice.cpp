@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <filesystem>
@@ -73,6 +74,51 @@ public:
         std::unique_lock<std::shared_mutex> lk(mu_);
         entries_[key] = std::move(entry);
         has_entries_.store(true, std::memory_order_relaxed);
+    }
+
+    bool remove(const std::string & word) {
+        const std::string key = to_lower_ascii(trim(word));
+        if (key.empty()) return false;
+        std::unique_lock<std::shared_mutex> lk(mu_);
+        const bool erased = entries_.erase(key) > 0;
+        has_entries_.store(!entries_.empty(), std::memory_order_relaxed);
+        return erased;
+    }
+
+    std::vector<std::pair<std::string, PronunciationEntry>> snapshot() const {
+        std::vector<std::pair<std::string, PronunciationEntry>> out;
+        {
+            std::shared_lock<std::shared_mutex> lk(mu_);
+            out.reserve(entries_.size());
+            for (const auto & kv : entries_) out.push_back(kv);
+        }
+        std::sort(out.begin(), out.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+        return out;
+    }
+
+    bool save_to_file(const std::string & path, std::string * err = nullptr) const {
+        if (path.empty()) {
+            if (err) *err = "No pronunciations file configured";
+            return false;
+        }
+        const auto rows = snapshot();
+        std::ofstream ofs(path, std::ios::trunc);
+        if (!ofs) {
+            if (err) *err = "Cannot write pronunciations file: " + path;
+            return false;
+        }
+        ofs << "# llama-voice.cpp custom pronunciations (word = /ipa/ | respelling)\n";
+        for (const auto & [word, e] : rows) {
+            ofs << word << " = ";
+            if (!e.ipa.empty() && !e.say.empty()) {
+                ofs << "/" << e.ipa << "/ | " << e.say << "\n";
+            } else if (!e.ipa.empty()) {
+                ofs << "/" << e.ipa << "/\n";
+            } else {
+                ofs << e.say << "\n";
+            }
+        }
+        return static_cast<bool>(ofs);
     }
 
     bool lookup(const std::string & word, PronunciationEntry & out) const {

@@ -466,24 +466,55 @@ struct AccentFrontend {
             std::string base = lookup_word(raw.substr(0, raw.size() - 2), is_gb);
             if (!base.empty()) return base + plural_suffix(base);
         }
-        if (ends_with(low, "s") && low.size() > 3 && find_lex(std::string_view(low.data(), low.size() - 1), found))
-            return found + plural_suffix(found);
-        if (ends_with(low, "ed") && low.size() > 4) {
-            if (find_lex(std::string_view(low.data(), low.size() - 2), found)) return found + past_suffix(found);
-            if (find_lex(std::string_view(low.data(), low.size() - 1), found)) return found + past_suffix(found);
-        }
-        if (ends_with(low, "ing") && low.size() > 5) {
-            if (find_lex(std::string_view(low.data(), low.size() - 3), found)) return found + "ɪŋ";
-            if (find_lex(low.substr(0, low.size() - 3) + "e", found)) return found + "ɪŋ";
-        }
-        std::string g = g2p.phonemes(low);
-        if (!g.empty()) return g;
+        auto find_stem = [&](std::string_view sw, std::string & out) -> bool {
+            if (find_lex(sw, out)) return true;
+            if (sw.size() > 3 && sw.back() == 's' && find_lex(sw.substr(0, sw.size() - 1), out)) {
+                out += plural_suffix(out);
+                return true;
+            }
+            if (sw.size() > 4 && sw.substr(sw.size() - 2) == "ed") {
+                if (find_lex(sw.substr(0, sw.size() - 2), out) || find_lex(sw.substr(0, sw.size() - 1), out)) {
+                    out += past_suffix(out);
+                    return true;
+                }
+            }
+            if (sw.size() > 5 && sw.substr(sw.size() - 3) == "ing") {
+                if (find_lex(sw.substr(0, sw.size() - 3), out)) {
+                    out += "ɪŋ";
+                    return true;
+                }
+                std::string we(sw.substr(0, sw.size() - 3));
+                we.push_back('e');
+                if (find_lex(we, out)) {
+                    out += "ɪŋ";
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (find_stem(low, found)) return found;
+
+        // Hyphenated split BEFORE neural KG2P so "pre-fill" / "auto-reload" use exact lexicon stems
         const size_t dash = low.find('-');
         if (dash != std::string::npos && dash > 0 && dash + 1 < low.size()) {
-            std::string a = lookup_word(low.substr(0, dash), is_gb);
-            std::string b = lookup_word(low.substr(dash + 1), is_gb);
+            const std::string lhs = low.substr(0, dash);
+            const std::string rhs = low.substr(dash + 1);
+            if (const char * p_ipa = g2p::lookup_productive_prefix_ipa(lhs, is_gb)) {
+                std::string b = lookup_word(rhs, is_gb);
+                if (!b.empty()) return std::string(p_ipa) + b;
+            }
+            std::string a = lookup_word(lhs, is_gb);
+            std::string b = lookup_word(rhs, is_gb);
             if (!a.empty() && !b.empty()) return a + " " + b;
         }
+
+        // Modern English OOV stems + productive prefix decomposition ("prefill", "prewarm", "dequantize")
+        if (std::string comp = g2p::resolve_oov_compound_ipa(low, is_gb, find_stem); !comp.empty()) {
+            return comp;
+        }
+
+        std::string g = g2p.phonemes(low);
+        if (!g.empty()) return g;
         return {};
     }
 

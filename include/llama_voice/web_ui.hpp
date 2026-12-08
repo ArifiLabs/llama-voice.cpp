@@ -255,11 +255,13 @@ audio{width:100%;margin-top:10px}
       <textarea id="ttsText">Welcome to llama-voice.cpp. Everything you hear is running locally on your own GPU with zero Python dependencies.</textarea>
       <div class="chips">
         <span class="chip" data-preset="en">EN Sample</span>
+        <span class="chip" data-preset="prose">Spoken Prose + IPA</span>
         <span class="chip" data-preset="fr">FR (ff_siwis)</span>
         <span class="chip" data-preset="es">ES (ef_dora)</span>
         <span class="chip" data-preset="it">IT (if_sara)</span>
         <span class="chip" data-preset="pt">PT-BR (pf_dora)</span>
       </div>
+      <div style="font-size:11.5px;color:var(--mut);margin-top:6px">Tip: override any word inline with <code>[word](/ipa/|respelling)</code> or manage global rules below.</div>
 
       <div class="row" style="margin-top:12px">
         <button class="btn fit" id="btnSynth">Synthesize Speech</button>
@@ -273,7 +275,7 @@ audio{width:100%;margin-top:10px}
         <h2 style="margin:0">Instant Zero-Python Voice Cloning (<code>/v1/audio/voices/clone</code>)</h2>
         <span id="cloneAvail" class="pill">Checking...</span>
       </div>
-      <p class="sub">Upload or record 3&ndash;12 seconds of clean speech to clone any voice natively on Vulkan/Metal (0 MB idle VRAM, auto-transcribed via STT when transcript is left blank).</p>
+      <p class="sub">Upload or record 3 to 12 seconds of clean speech to clone any voice natively on Vulkan/Metal (0 MB idle VRAM, auto-transcribed via STT when transcript is left blank).</p>
       <div class="row">
         <div>
           <label>New Voice Name</label>
@@ -284,7 +286,7 @@ audio{width:100%;margin-top:10px}
           <input id="cloneFile" type="file" accept="audio/*">
         </div>
         <div>
-          <label>Transcript (optional &mdash; auto-STT)</label>
+          <label>Transcript (optional, auto-STT)</label>
           <input id="cloneTranscript" type="text" placeholder="Leave blank to auto-transcribe">
         </div>
       </div>
@@ -294,13 +296,41 @@ audio{width:100%;margin-top:10px}
         <span id="cloneStats" class="pill">Ready</span>
       </div>
     </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px">
+        <h2 style="margin:0">Custom Pronunciations (<code>/v1/pronunciations</code>)</h2>
+        <span id="pronCount" class="pill">0 rules</span>
+      </div>
+      <p class="sub">Override names, brands, or jargon across Kokoro-82M (exact IPA), Kale-Nano (exact IPA), and Reverb-TTS (phonetic respelling) with 0 VRAM and 0 LLM context tokens.</p>
+      <div class="row">
+        <div>
+          <label>Word</label>
+          <input id="pronWord" type="text" placeholder="e.g. Arifi or ecobee" autocomplete="off">
+        </div>
+        <div>
+          <label>IPA (Kokoro / Kale)</label>
+          <input id="pronIpa" type="text" placeholder="e.g. ˈiːkoʊbiː" autocomplete="off">
+        </div>
+        <div>
+          <label>Phonetic Respelling (Reverb)</label>
+          <input id="pronSay" type="text" placeholder="e.g. ee-co-bee" autocomplete="off">
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button class="btn fit" id="btnPronAdd">Save Rule</button>
+        <button class="sec fit" id="btnPronRefresh">Refresh</button>
+        <span id="pronStats" class="pill">Ready</span>
+      </div>
+      <div id="pronList" style="margin-top:10px;display:flex;flex-wrap:wrap;gap:6px"></div>
+    </div>
   </section>
 
   <!-- TAB 4: TRANSCRIBE & DIARIZE -->
   <section id="tab-stt" class="pane">
     <div class="card">
       <h2>Transcribe &amp; Speaker Diarize</h2>
-      <p class="sub">Upload WAV/FLAC/MP3/Opus or record from your mic for Whisper / Moonshine STT with optional multi-speaker diarization.</p>
+      <p class="sub">Upload WAV/FLAC/MP3/Opus or record from your mic for Cohere Transcribe 2.0 / Whisper / Moonshine STT with optional multi-speaker WeSpeaker diarization.</p>
 
       <div class="row">
         <div>
@@ -318,17 +348,25 @@ audio{width:100%;margin-top:10px}
           </select>
         </div>
         <div>
-          <label>Language (Whisper)</label>
-          <input id="sttLang" type="text" value="en" placeholder="en, fr, es...">
+          <label>Language</label>
+          <input id="sttLang" type="text" value="en" placeholder="en, fr, es, de...">
+        </div>
+        <div>
+          <label>Hotwords (optional CSV)</label>
+          <input id="sttHotwords" type="text" placeholder="e.g. Ecobee, Arifi, Kokoro">
         </div>
       </div>
 
       <div class="row" style="margin:12px 0">
         <label class="fit" style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer">
-          <input id="sttDiar" type="checkbox"> Enable Multi-Speaker Diarization
+          <input id="sttDiar" type="checkbox"> Multi-Speaker Diarization
+        </label>
+        <label class="fit" style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer">
+          <input id="sttClean" type="checkbox"> Clean Dictation (strip fillers)
         </label>
         <button class="btn fit" id="btnSttRun">Transcribe File</button>
         <button class="sec fit" id="btnSttRec">Record Mic &amp; Transcribe</button>
+        <button class="sec fit" id="btnSttDl" style="display:none">Download</button>
         <span id="sttStats" class="pill">Ready</span>
       </div>
 
@@ -361,6 +399,9 @@ audio{width:100%;margin-top:10px}
           </div>
         </div>
         <div class="row" style="margin:12px 0">
+          <label class="fit" style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer">
+            <input id="denNatural" type="checkbox" checked> Natural Mode (Zero-Metallic)
+          </label>
           <button class="btn fit" id="btnDenRun">Denoise File</button>
           <button class="sec fit" id="btnDenRec">Record Mic &amp; Denoise</button>
           <span id="denStats" class="pill">Ready</span>
@@ -808,6 +849,7 @@ audio{width:100%;margin-top:10px}
   });
   const presets = {
     en: ['', 'Welcome to llama-voice.cpp. Zero Python, native Vulkan GPU inference, and instant studio voices.'],
+    prose: ['', 'In 1865, Dr. Smith read the CO2 prefill log on [ecobee](/ˈiːkoʊbiː/|ee-co-bee) at 1080p for $10-$20.'],
     fr: ['ff_siwis', 'Bonjour, les tests en français fonctionnent normalement avec notre nouveau moteur local.'],
     es: ['ef_dora', 'Hola, buenos días. Todas las pruebas en español funcionan perfectamente en tu computadora.'],
     it: ['if_sara', 'Ciao a tutti! Questo è un test vocale completamente locale senza connessione internet.'],
@@ -886,21 +928,82 @@ audio{width:100%;margin-top:10px}
     }
   };
 
+  // Custom Pronunciations (/v1/pronunciations)
+  async function refreshPronunciations() {
+    try {
+      const r = await fetch('/v1/pronunciations');
+      if (!r.ok) return;
+      const d = await r.json();
+      $('pronCount').textContent = `${d.count || 0} rules` + (d.persisted ? ' (saved)' : ' (in-memory)');
+      const host = $('pronList');
+      host.innerHTML = '';
+      if (!d.rules || !d.rules.length) {
+        host.innerHTML = '<span style="font-size:12px;color:var(--mut)">No global rules yet. Add one above or pass --pronunciations-file on startup.</span>';
+        return;
+      }
+      d.rules.forEach(rule => {
+        const chip = document.createElement('span');
+        chip.className = 'chip';
+        const spec = [rule.ipa ? `/${rule.ipa}/` : '', rule.say || ''].filter(Boolean).join(' | ');
+        chip.textContent = `${rule.word} = ${spec} ×`;
+        chip.title = 'Click to remove rule';
+        chip.onclick = async () => {
+          await fetch('/v1/pronunciations?word=' + encodeURIComponent(rule.word), { method: 'DELETE' });
+          $('pronStats').textContent = `Removed "${rule.word}"`;
+          refreshPronunciations();
+        };
+        host.appendChild(chip);
+      });
+    } catch {}
+  }
+  $('btnPronRefresh').onclick = refreshPronunciations;
+  $('btnPronAdd').onclick = async () => {
+    const word = $('pronWord').value.trim(), ipa = $('pronIpa').value.trim(), say = $('pronSay').value.trim();
+    if (!word || (!ipa && !say)) { $('pronStats').textContent = 'Enter a word plus IPA or respelling'; return; }
+    try {
+      const r = await fetch('/v1/pronunciations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ word, ipa, say })
+      });
+      if (!r.ok) throw new Error(await r.text());
+      $('pronWord').value = ''; $('pronIpa').value = ''; $('pronSay').value = '';
+      $('pronStats').textContent = `Saved "${word}"`;
+      refreshPronunciations();
+    } catch (e) { $('pronStats').textContent = 'Error: ' + e.message; }
+  };
+
   // TAB 4: TRANSCRIBE & DIARIZE
+  let lastSttText = '', lastSttFmt = 'txt';
   async function runStt(blob) {
     $('sttStats').textContent = 'Transcribing...';
-    const fmt = $('sttFmt').value, lang = $('sttLang').value.trim(), diar = $('sttDiar').checked ? '1' : '0';
-    const q = `response_format=${encodeURIComponent(fmt)}&language=${encodeURIComponent(lang)}&diarize=${diar}`;
+    const fmt = $('sttFmt').value, lang = $('sttLang').value.trim();
+    const diar = $('sttDiar').checked ? '1' : '0';
+    const clean = $('sttClean').checked ? '1' : '0';
+    const hw = $('sttHotwords').value.trim();
+    let q = `response_format=${encodeURIComponent(fmt)}&language=${encodeURIComponent(lang)}&diarize=${diar}&clean=${clean}`;
+    if (hw) q += `&hotwords=${encodeURIComponent(hw)}`;
     try {
       const resp = await fetch('/v1/audio/transcriptions?' + q, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: blob });
       const txt = await resp.text();
       const ms = resp.headers.get('X-Transcribe-Ms') || '?';
       const spk = resp.headers.get('X-Speaker');
       $('sttStats').textContent = `Done in ${ms} ms${spk ? ' · Speaker: ' + spk : ''}`;
-      try { $('sttOut').textContent = JSON.stringify(JSON.parse(txt), null, 2); } catch { $('sttOut').textContent = txt; }
+      try { lastSttText = JSON.stringify(JSON.parse(txt), null, 2); } catch { lastSttText = txt; }
+      lastSttFmt = (fmt === 'srt' || fmt === 'vtt') ? fmt : (fmt === 'text' ? 'txt' : 'json');
+      $('sttOut').textContent = lastSttText;
+      $('btnSttDl').style.display = lastSttText ? '' : 'none';
+      $('btnSttDl').textContent = `Download .${lastSttFmt}`;
       refreshHealth();
     } catch (e) { $('sttStats').textContent = 'Error: ' + e.message; }
   }
+  $('btnSttDl').onclick = () => {
+    if (!lastSttText) return;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([lastSttText], { type: 'text/plain;charset=utf-8' }));
+    a.download = `transcript.${lastSttFmt}`;
+    a.click();
+  };
   $('btnSttRun').onclick = () => { const f = $('sttFile').files[0]; if (f) runStt(f); };
   const sttMic = createMicRecorder((_, sec) => { $('sttStats').textContent = `Recording ${sec.toFixed(1)}s...`; });
   $('btnSttRec').onclick = async () => {
@@ -920,7 +1023,8 @@ audio{width:100%;margin-top:10px}
     $('denOrigAudio').src = URL.createObjectURL(blob);
     const blend = parseFloat($('denBlend').value).toFixed(2);
     const attn = $('denAttn').value;
-    const q = `blend=${encodeURIComponent(blend)}` + (attn ? `&attn_limit_db=${encodeURIComponent(attn)}` : '');
+    const nat = $('denNatural').checked ? '1' : '0';
+    const q = `blend=${encodeURIComponent(blend)}&natural=${nat}` + (attn ? `&attn_limit_db=${encodeURIComponent(attn)}` : '');
     try {
       const t0 = performance.now();
       const resp = await fetch('/v1/audio/denoise?' + q, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: blob });
@@ -1011,7 +1115,7 @@ audio{width:100%;margin-top:10px}
   }
   $('btnCtxRefresh').onclick = refreshVoiceContext;
 
-  refreshHealth(); refreshSpeakers(); refreshVoiceContext();
+  refreshHealth(); refreshSpeakers(); refreshVoiceContext(); refreshPronunciations();
   setInterval(() => { refreshHealth(); if ($('tab-lab').classList.contains('active')) refreshVoiceContext(); }, 4000);
 })();
 </script>

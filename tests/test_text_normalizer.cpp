@@ -176,6 +176,55 @@ int main() {
             std::fprintf(stderr, "FAIL: JSON pronunciation parse failed\n");
             return EXIT_FAILURE;
         }
+        if (lex.snapshot().size() != 2 || !lex.remove("ecobee") || lex.size() != 1 || lex.remove("missing")) {
+            std::fprintf(stderr, "FAIL: pronunciation snapshot/remove mismatch\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    // Productive English OOV prefix decomposition + modern stem IPA checks
+    {
+        auto mock_lex = [](std::string_view sw, std::string & out) -> bool {
+            if (sw == "fill")   { out = "fˈɪl"; return true; }
+            if (sw == "warm")   { out = "wˈɔːɹm"; return true; }
+            if (sw == "fetch")  { out = "fˈɛtʃ"; return true; }
+            if (sw == "encode") { out = "ɪŋkˈoʊd"; return true; }
+            if (sw == "word")   { out = "wˈɜːɹd"; return true; }
+            if (sw == "reload") { out = "ɹɪlˈoʊd"; return true; }
+            return false;
+        };
+        if (llama_voice::g2p::resolve_oov_compound_ipa("prefill", false, mock_lex) != "pɹˌiːfˈɪl") {
+            std::fprintf(stderr, "FAIL: prefill compound IPA mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::g2p::resolve_oov_compound_ipa("prewarm", false, mock_lex) != "pɹˌiːwˈɔːɹm") {
+            std::fprintf(stderr, "FAIL: prewarm compound IPA mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::g2p::resolve_oov_compound_ipa("prefetch", false, mock_lex) != "pɹˌiːfˈɛtʃ") {
+            std::fprintf(stderr, "FAIL: prefetch compound IPA mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::g2p::resolve_oov_compound_ipa("reencode", false, mock_lex) != "ɹˌiːɪŋkˈoʊd") {
+            std::fprintf(stderr, "FAIL: reencode compound IPA mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::g2p::resolve_oov_compound_ipa("dequantize", false, mock_lex) != "dˌiːkwˈɑːntaɪz") {
+            std::fprintf(stderr, "FAIL: dequantize compound IPA mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::g2p::resolve_oov_compound_ipa("subword", false, mock_lex) != "sˌʌbwˈɜːɹd") {
+            std::fprintf(stderr, "FAIL: subword compound IPA mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::g2p::resolve_oov_compound_ipa("autoreload", false, mock_lex) != "ˌɔːtoʊɹɪlˈoʊd") {
+            std::fprintf(stderr, "FAIL: autoreload compound IPA mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (!llama_voice::g2p::resolve_oov_compound_ipa("prexyzzy", false, mock_lex).empty()) {
+            std::fprintf(stderr, "FAIL: unknown stem should not falsely decompose\n");
+            return EXIT_FAILURE;
+        }
     }
 
     // Cohere 2.0 word-to-turn grouping & same-speaker merge checks

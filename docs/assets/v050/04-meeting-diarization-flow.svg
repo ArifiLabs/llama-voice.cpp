@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" width="1280" height="720">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a0e17"/>
+      <stop offset="100%" stop-color="#101726"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrowRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.35"/>
+    </filter>
+  </defs>
+  <rect width="1280" height="720" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1280" height="5" fill="url(#accentGrad)"/>
+
+  <!-- Header -->
+  <rect x="44" y="26" width="256" height="28" rx="14" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.45"/>
+  <text x="172" y="45" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#ffb347">ARIFILABS · LLAMA-VOICE.CPP</text>
+  <text x="44" y="90" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="30" font-weight="700" fill="#f8fafc">Multi-Speaker Transcription &amp; Subtitles in 0.3 Seconds Locally</text>
+  <text x="44" y="118" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#94a3b8">Cohere Transcribe 2.0 + WeSpeaker ResNet34-LM turn any multi-speaker recording into labeled subtitles</text>
+
+  <rect x="44" y="164" width="248" height="390" rx="14" fill="#121826" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <text x="64" y="198" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#7dd3fc">Multi-Speaker Audio</text>
+  <text x="64" y="220" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#94a3b8">WAV / FLAC / MP3 / Opus</text>
+  <rect x="68" y="249.0" width="10" height="14" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="86" y="242.0" width="10" height="28" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="104" y="235.0" width="10" height="42" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="122" y="239.0" width="10" height="34" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="140" y="230.0" width="10" height="52" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="158" y="243.0" width="10" height="26" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="176" y="234.0" width="10" height="44" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="194" y="237.0" width="10" height="38" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="212" y="246.0" width="10" height="20" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="230" y="241.0" width="10" height="30" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="248" y="247.0" width="10" height="18" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="68" y="352.0" width="10" height="16" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="86" y="342.0" width="10" height="36" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="104" y="336.0" width="10" height="48" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="122" y="345.0" width="10" height="30" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="140" y="338.0" width="10" height="44" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="158" y="333.0" width="10" height="54" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="176" y="346.0" width="10" height="28" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="194" y="340.0" width="10" height="40" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="212" y="349.0" width="10" height="22" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="230" y="351.0" width="10" height="18" rx="4" fill="#f472b6" fill-opacity="0.8"/>
+  <rect x="68" y="447.0" width="10" height="18" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="86" y="436.0" width="10" height="40" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="104" y="440.0" width="10" height="32" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="122" y="431.0" width="10" height="50" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="140" y="438.0" width="10" height="36" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="158" y="433.0" width="10" height="46" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="176" y="444.0" width="10" height="24" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="194" y="439.0" width="10" height="34" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <rect x="212" y="448.0" width="10" height="16" rx="4" fill="#38bdf8" fill-opacity="0.8"/>
+  <text x="68" y="308" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#64748b">--- 0.7s pause ---</text>
+  <text x="68" y="410" font-family="DejaVu Sans Mono, monospace" font-size="11" fill="#64748b">--- 0.7s pause ---</text>
+  <rect x="64" y="510" width="208" height="26" rx="13" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
+  <text x="168.0" y="527" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#38bdf8">11.16 sec · 2 speakers</text>
+
+  <line x1="292" y1="290" x2="348" y2="256" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
+  <line x1="292" y1="430" x2="348" y2="462" stroke="#f472b6" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
+  <rect x="356" y="164" width="356" height="176" rx="14" fill="#17141f" stroke="#ff9e44" stroke-opacity="0.6" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <text x="378" y="198" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#ffb347">1. Cohere Transcribe 2.0</text>
+  <text x="378" y="224" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">Transcribes speech + groups turns using</text>
+  <text x="378" y="246" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">10 ms sub-word alignment (or zero-VRAM</text>
+  <text x="378" y="268" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">RMS pause splitting when --stt-no-align).</text>
+  <rect x="378" y="294" width="312" height="26" rx="13" fill="#ff7a00" fill-opacity="0.16" stroke="#ffb347" stroke-opacity="0.45"/>
+  <text x="534.0" y="311" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#ffb347">Auto-chunks &gt;35s · 14 languages</text>
+
+  <rect x="356" y="378" width="356" height="176" rx="14" fill="#1c1322" stroke="#f472b6" stroke-opacity="0.6" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <text x="378" y="412" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#f9a8d4">2. WeSpeaker ResNet34-LM</text>
+  <text x="378" y="438" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">Extracts 256-dim voiceprint per turn:</text>
+  <text x="378" y="460" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">matches enrolled speakers by name, or</text>
+  <text x="378" y="482" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">clusters Speaker 1 / Speaker 2 live.</text>
+  <rect x="378" y="508" width="312" height="26" rx="13" fill="#ec4899" fill-opacity="0.16" stroke="#f9a8d4" stroke-opacity="0.45"/>
+  <text x="534.0" y="525" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#f9a8d4">12.7 MB GGUF · merges same-speaker</text>
+
+  <line x1="712" y1="256" x2="768" y2="320" stroke="#4ade80" stroke-width="2.4" marker-end="url(#arrowGreen)"/>
+  <line x1="712" y1="462" x2="768" y2="400" stroke="#4ade80" stroke-width="2.4" marker-end="url(#arrowGreen)"/>
+  <rect x="776" y="164" width="460" height="390" rx="14" fill="#0f1f1a" stroke="#22c55e" stroke-opacity="0.6" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <text x="798" y="198" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#86efac">3. Labeled Turns &amp; Subtitles</text>
+  <text x="798" y="220" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#4ade80">Wall time: 299.7 milliseconds (37.3x real-time)</text>
+  <rect x="798" y="238" width="416" height="72" rx="10" fill="#0c2233" stroke="#38bdf8" stroke-opacity="0.55"/>
+  <text x="814" y="259" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700" fill="#38bdf8">[0.01s -&gt; 3.59s] George (0.87)</text>
+  <text x="814" y="280" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" fill="#f1f5f9">Good morning. How is the kitchen</text>
+  <text x="814" y="298" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" fill="#f1f5f9">thermostat looking today?</text>
+  <rect x="798" y="320" width="416" height="72" rx="10" fill="#2a1224" stroke="#f472b6" stroke-opacity="0.55"/>
+  <text x="814" y="341" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700" fill="#f472b6">[4.32s -&gt; 7.61s] Heart (0.69)</text>
+  <text x="814" y="362" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" fill="#f1f5f9">Everything looks great. The living</text>
+  <text x="814" y="380" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" fill="#f1f5f9">room is 72 degrees.</text>
+  <rect x="798" y="402" width="416" height="72" rx="10" fill="#0c2233" stroke="#38bdf8" stroke-opacity="0.55"/>
+  <text x="814" y="423" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700" fill="#38bdf8">[8.35s -&gt; 11.10s] George (0.83)</text>
+  <text x="814" y="444" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" fill="#f1f5f9">Wonderful. Please keep the</text>
+  <text x="814" y="462" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" fill="#f1f5f9">hallway lights dimmed.</text>
+  <rect x="798" y="498" width="96" height="26" rx="13" fill="#22c55e" fill-opacity="0.16" stroke="#4ade80" stroke-opacity="0.45"/>
+  <text x="846.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#4ade80">.SRT</text>
+
+  <rect x="904" y="498" width="96" height="26" rx="13" fill="#22c55e" fill-opacity="0.16" stroke="#4ade80" stroke-opacity="0.45"/>
+  <text x="952.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#4ade80">.VTT</text>
+
+  <rect x="1010" y="498" width="96" height="26" rx="13" fill="#22c55e" fill-opacity="0.16" stroke="#4ade80" stroke-opacity="0.45"/>
+  <text x="1058.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#4ade80">.JSON</text>
+
+  <rect x="1116" y="498" width="98" height="26" rx="13" fill="#ff7a00" fill-opacity="0.16" stroke="#ffb347" stroke-opacity="0.45"/>
+  <text x="1165.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#ffb347">Web UI</text>
+
+  <rect x="44" y="582" width="1192" height="62" rx="12" fill="#131c2e" stroke="#26324a"/>
+  <text x="640" y="610" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.2" font-weight="700" fill="#f8fafc">Same pipeline works via CLI (--diarize --response-format srt), OpenAI HTTP (?diarize=true), and 1-click Web Console Download</text>
+  <text x="640" y="631" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" fill="#94a3b8">Verified 3/3 turns exact in both unsupervised clustering and enrolled speaker mode · 0 cloud uploads</text>
+
+  <!-- Footer -->
+  <line x1="44" y1="668" x2="1236" y2="668" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="44" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">Zero cloud fees, zero Python, and works even on low-VRAM servers running --stt-no-align.</text>
+  <text x="1236" y="696" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">Source: docs/facts/v0.5.0.json | 37.3x real-time on SER7</text>
+</svg>

@@ -4543,6 +4543,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"vad_enabled\":" << (state.has_vad() ? "true" : "false")
            << ",\"denoise_enabled\":" << (state.has_isolator() ? "true" : "false")
            << ",\"audio_filter_adaptive\":" << (state.audio_filter_adaptive ? "true" : "false")
+           << ",\"audio_filter_natural\":" << (state.audio_filter_natural.enabled ? "true" : "false")
+           << ",\"stt_engine\":\"" << (state.has_stt() ? (state.stt_is_cohere ? "cohere_asr_v2" : (state.stt_is_whisper ? "whisper" : "moonshine")) : "none") << "\""
            << ",\"stt_beam_size\":" << state.stt_decode_opts.beam_size
            << ",\"stt_hotwords\":" << state.stt_hotword_count()
            << ",\"vad_threshold\":" << state.vad_threshold
@@ -4744,6 +4746,105 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                               ",\"name\":\"" + json_escape(name) + "\"}";
         send_http_response(fd, removed ? 200 : 404, removed ? "OK" : "Not Found", "application/json", s.data(), s.size());
         std::fprintf(stderr, "[HTTP] DELETE /v1/audio/speakers name=%s removed=%d\n", name.c_str(), removed ? 1 : 0);
+        close_socket(fd);
+        return;
+    }
+
+    auto serialize_pronunciations_json = [&]() -> std::string {
+        const auto rows = llama_voice::PronunciationLexicon::global().snapshot();
+        std::ostringstream js;
+        js << "{\"file\":\"" << json_escape(state.pronunciations_file)
+           << "\",\"persisted\":" << (!state.pronunciations_file.empty() ? "true" : "false")
+           << ",\"count\":" << rows.size() << ",\"rules\":[";
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (i) js << ",";
+            js << "{\"word\":\"" << json_escape(rows[i].first)
+               << "\",\"ipa\":\"" << json_escape(rows[i].second.ipa)
+               << "\",\"say\":\"" << json_escape(rows[i].second.say) << "\"}";
+        }
+        js << "]}";
+        return js.str();
+    };
+
+    if (method == "GET" && path == "/v1/pronunciations") {
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            state.refresh_pronunciations_locked(false);
+        }
+        const std::string s = serialize_pronunciations_json();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/pronunciations") {
+        std::string word, ipa, say, del_word;
+        (void) json_get_string(body, "word", word);
+        (void) json_get_string(body, "ipa", ipa);
+        (void) json_get_string(body, "say", say);
+        (void) json_get_string(body, "delete", del_word);
+        word = llama_voice::PronunciationLexicon::trim(word);
+        ipa  = llama_voice::PronunciationLexicon::trim(ipa);
+        say  = llama_voice::PronunciationLexicon::trim(say);
+        del_word = llama_voice::PronunciationLexicon::trim(del_word);
+        if (!ipa.empty() && ipa.size() >= 3 && ipa.front() == '/' && ipa.back() == '/') {
+            ipa = llama_voice::PronunciationLexicon::trim(ipa.substr(1, ipa.size() - 2));
+        }
+        if (del_word.empty() && (word.empty() || (ipa.empty() && say.empty()))) {
+            const std::string e = "{\"error\":{\"message\":\"provide {word, ipa, say} (at least ipa or say) or {delete}\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            state.refresh_pronunciations_locked(false);
+            if (!del_word.empty()) {
+                llama_voice::PronunciationLexicon::global().remove(del_word);
+            } else {
+                llama_voice::PronunciationLexicon::global().set(word, {ipa, say});
+            }
+            if (!state.pronunciations_file.empty()) {
+                std::string serr;
+                if (llama_voice::PronunciationLexicon::global().save_to_file(state.pronunciations_file, &serr)) {
+                    std::error_code ec;
+                    const auto mt = std::filesystem::last_write_time(state.pronunciations_file, ec);
+                    if (!ec) { state.pronunciations_mtime = mt; state.pronunciations_has_mtime = true; }
+                } else {
+                    std::fprintf(stderr, "[TTS] Failed saving %s: %s\n", state.pronunciations_file.c_str(), serr.c_str());
+                }
+            }
+        }
+        const std::string s = serialize_pronunciations_json();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "DELETE" && path == "/v1/pronunciations") {
+        const std::string word = llama_voice::PronunciationLexicon::trim(get_query_param("word"));
+        if (word.empty()) {
+            const std::string e = "{\"error\":{\"message\":\"missing ?word=<entry> query parameter\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        bool removed = false;
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            state.refresh_pronunciations_locked(false);
+            removed = llama_voice::PronunciationLexicon::global().remove(word);
+            if (removed && !state.pronunciations_file.empty()) {
+                std::string serr;
+                if (llama_voice::PronunciationLexicon::global().save_to_file(state.pronunciations_file, &serr)) {
+                    std::error_code ec;
+                    const auto mt = std::filesystem::last_write_time(state.pronunciations_file, ec);
+                    if (!ec) { state.pronunciations_mtime = mt; state.pronunciations_has_mtime = true; }
+                }
+            }
+        }
+        const std::string s = serialize_pronunciations_json();
+        send_http_response(fd, removed ? 200 : 404, removed ? "OK" : "Not Found", "application/json", s.data(), s.size());
         close_socket(fd);
         return;
     }
@@ -5883,18 +5984,45 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 raw_segs.emplace_back(0.0, res.audio_s, res.text);
             }
             auto dsegs = llama_voice::merge_adjacent_same_speaker(state.diarize_locked(samples, sr, raw_segs));
-            std::ostringstream js;
-            js << "{\"text\":\"" << json_escape(res.text) << "\",\"duration\":" << res.audio_s << ",\"segments\":[";
-            for (size_t i = 0; i < dsegs.size(); ++i) {
-                if (i) js << ",";
-                js << "{\"start\":" << dsegs[i].start_s << ",\"end\":" << dsegs[i].end_s
-                   << ",\"speaker\":\"" << json_escape(dsegs[i].speaker)
-                   << "\",\"score\":" << dsegs[i].score
-                   << ",\"text\":\"" << json_escape(dsegs[i].text) << "\"}";
+            if (resp_fmt == "srt" || resp_fmt == "vtt") {
+                std::vector<llama_voice::WhisperSegment> wsegs;
+                wsegs.reserve(dsegs.size());
+                for (const auto & ds : dsegs) {
+                    llama_voice::WhisperSegment ws;
+                    ws.start_s = ds.start_s;
+                    ws.end_s   = ds.end_s;
+                    ws.text    = ds.speaker + ": " + ds.text;
+                    wsegs.push_back(std::move(ws));
+                }
+                const std::string s = (resp_fmt == "srt")
+                    ? llama_voice::WhisperSttModel::format_srt(wsegs)
+                    : llama_voice::WhisperSttModel::format_vtt(wsegs);
+                send_http_response(fd, 200, "OK",
+                                   resp_fmt == "vtt" ? "text/vtt; charset=utf-8" : "text/plain; charset=utf-8",
+                                   s.data(), s.size(), xhdr);
+            } else if (resp_fmt == "text") {
+                std::ostringstream ts;
+                for (const auto & ds : dsegs) {
+                    char line_buf[96];
+                    std::snprintf(line_buf, sizeof(line_buf), "[%.2f -> %.2f] ", ds.start_s, ds.end_s);
+                    ts << line_buf << ds.speaker << ": " << ds.text << "\n";
+                }
+                const std::string s = ts.str();
+                send_http_response(fd, 200, "OK", "text/plain; charset=utf-8", s.data(), s.size(), xhdr);
+            } else {
+                std::ostringstream js;
+                js << "{\"text\":\"" << json_escape(res.text) << "\",\"duration\":" << res.audio_s << ",\"segments\":[";
+                for (size_t i = 0; i < dsegs.size(); ++i) {
+                    if (i) js << ",";
+                    js << "{\"start\":" << dsegs[i].start_s << ",\"end\":" << dsegs[i].end_s
+                       << ",\"speaker\":\"" << json_escape(dsegs[i].speaker)
+                       << "\",\"score\":" << dsegs[i].score
+                       << ",\"text\":\"" << json_escape(dsegs[i].text) << "\"}";
+                }
+                js << "]}";
+                const std::string s = js.str();
+                send_http_response(fd, 200, "OK", "application/json", s.data(), s.size(), xhdr);
             }
-            js << "]}";
-            const std::string s = js.str();
-            send_http_response(fd, 200, "OK", "application/json", s.data(), s.size(), xhdr);
         } else if (resp_fmt == "text") {
             send_http_response(fd, 200, "OK", "text/plain; charset=utf-8", res.text.data(), res.text.size(), xhdr);
         } else if (resp_fmt == "srt") {
