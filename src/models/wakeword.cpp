@@ -114,6 +114,874 @@ bool wake_has_avx512f_vl_fma() noexcept {
     return ok;
 }
 
+bool wake_has_avx512_bf16() noexcept {
+    static const bool ok =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512bf16");
+    return ok;
+}
+
+bool wake_bf16_enabled() noexcept {
+    static const bool en = []() {
+        const char * e = std::getenv("GGML_ARIFI_WAKE_BF16");
+        if (e && e[0] == '0') return false;
+        const char * ev = std::getenv("GGML_ARIFI_WAKE_VNNI");
+        if (ev && ev[0] == '1') return false; // explicit VNNI override
+        return wake_simd_enabled() && wake_has_avx512_bf16();
+    }();
+    return en;
+}
+
+bool wake_has_avx512_vnni() noexcept {
+    static const bool ok =
+        __builtin_cpu_supports("avx512f") &&
+        __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512vnni") &&
+        __builtin_cpu_supports("avx512bw");
+    return ok;
+}
+
+bool wake_vnni_enabled() noexcept {
+    static const bool en = []() {
+        const char * e = std::getenv("GGML_ARIFI_WAKE_VNNI");
+        if (!e || e[0] != '1') return false; // opt-in INT8; hardware BF16 is default for near-bit-exact parity!
+        return wake_simd_enabled() && wake_has_avx512_vnni();
+    }();
+    return en;
+}
+
+static inline uint16_t f32_to_bf16_rne(float f) noexcept {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+__attribute__((target("avx512f,avx512vl,avx512bf16"), always_inline))
+inline __m512 wake_dpbf16_zmm(__m512 acc, __m512i a_bf16, __m512i b_bf16) noexcept {
+    __asm__("vdpbf16ps %2, %1, %0" : "+v"(acc) : "v"(a_bf16), "v"(b_bf16));
+    return acc;
+}
+
+__attribute__((target("avx512f,avx512vl,avx512bf16"), noinline))
+void convert_f32_to_bf16_avx512(const float * __restrict src, size_t N, uint16_t * __restrict dst) noexcept {
+    size_t i = 0;
+    for (; i + 32 <= N; i += 32) {
+        const __m512 lo = _mm512_loadu_ps(src + i);
+        const __m512 hi = _mm512_loadu_ps(src + i + 16);
+        const __m512bh packed = _mm512_cvtne2ps_pbh(hi, lo);
+        _mm512_storeu_si512(reinterpret_cast<__m512i *>(dst + i), reinterpret_cast<__m512i>(packed));
+    }
+    for (; i + 16 <= N; i += 16) {
+        const __m256bh packed = _mm512_cvtneps_pbh(_mm512_loadu_ps(src + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), reinterpret_cast<__m256i>(packed));
+    }
+    for (; i < N; ++i) dst[i] = f32_to_bf16_rne(src[i]);
+}
+
+// 32x12 Hardware AVX-512 BF16 Pack16 conv micro-kernel (24 FP32 ZMM accumulators, ZERO GCC spills!)
+// 32 BF16 FMAs per vdpbf16ps instruction + full IEEE FP32 exponent range -> 2x speed & near-bit-exact parity!
+template <int NSegs>
+__attribute__((target("avx512f,avx512vl,avx512bf16"), noinline))
+void sgemm_bf16_32x12_avx512(
+    const uint32_t * const * a_segs,
+    int seg_k2,
+    int lda2,
+    const uint16_t * __restrict w_blk0,
+    const uint16_t * __restrict w_blk1,
+    const float * __restrict b_lo,
+    const float * __restrict b_hi,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+
+    const __m512 vb0  = _mm512_loadu_ps(b_lo);
+    const __m512 vb1  = _mm512_loadu_ps(b_hi);
+    const __m512 v02  = _mm512_set1_ps(0.2f);
+    const __m512 vn04 = _mm512_set1_ps(-0.4f);
+
+#define WAKE_BF16_STORE32(dst, o0, o1) do { \
+        __m512 _o0 = (o0), _o1 = (o1); \
+        if (apply_emb_act) { \
+            _o0 = _mm512_max_ps(vn04, _mm512_max_ps(_o0, _mm512_mul_ps(_o0, v02))); \
+            _o1 = _mm512_max_ps(vn04, _mm512_max_ps(_o1, _mm512_mul_ps(_o1, v02))); \
+        } \
+        _mm512_storeu_ps((dst),      _o0); \
+        _mm512_storeu_ps((dst) + 16, _o1); \
+    } while (0)
+
+    int m = 0;
+    for (; m + 12 <= M; m += 12) {
+        __m512 a0 = vb0, b0 = vb1, a1 = vb0, b1 = vb1, a2 = vb0, b2 = vb1, a3 = vb0, b3 = vb1;
+        __m512 a4 = vb0, b4 = vb1, a5 = vb0, b5 = vb1, a6 = vb0, b6 = vb1, a7 = vb0, b7 = vb1;
+        __m512 a8 = vb0, b8 = vb1, a9 = vb0, b9 = vb1, aa = vb0, ba = vb1, ab = vb0, bb = vb1;
+        const uint16_t * pw0 = w_blk0;
+        const uint16_t * pw1 = w_blk1;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda2;
+            const uint32_t * p0  = base + static_cast<size_t>(0)  * lda2;
+            const uint32_t * p1  = base + static_cast<size_t>(1)  * lda2;
+            const uint32_t * p2  = base + static_cast<size_t>(2)  * lda2;
+            const uint32_t * p3  = base + static_cast<size_t>(3)  * lda2;
+            const uint32_t * p4  = base + static_cast<size_t>(4)  * lda2;
+            const uint32_t * p5  = base + static_cast<size_t>(5)  * lda2;
+            const uint32_t * p6  = base + static_cast<size_t>(6)  * lda2;
+            const uint32_t * p7  = base + static_cast<size_t>(7)  * lda2;
+            const uint32_t * p8  = base + static_cast<size_t>(8)  * lda2;
+            const uint32_t * p9  = base + static_cast<size_t>(9)  * lda2;
+            const uint32_t * p10 = base + static_cast<size_t>(10) * lda2;
+            const uint32_t * p11 = base + static_cast<size_t>(11) * lda2;
+            for (int k = 0; k < seg_k2; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                const __m512i w1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw1));
+                pw0 += 32; pw1 += 32;
+                __m512i v;
+                v = _mm512_set1_epi32(static_cast<int32_t>(p0[k]));  a0 = wake_dpbf16_zmm(a0, v, w0); b0 = wake_dpbf16_zmm(b0, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p1[k]));  a1 = wake_dpbf16_zmm(a1, v, w0); b1 = wake_dpbf16_zmm(b1, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p2[k]));  a2 = wake_dpbf16_zmm(a2, v, w0); b2 = wake_dpbf16_zmm(b2, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p3[k]));  a3 = wake_dpbf16_zmm(a3, v, w0); b3 = wake_dpbf16_zmm(b3, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p4[k]));  a4 = wake_dpbf16_zmm(a4, v, w0); b4 = wake_dpbf16_zmm(b4, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p5[k]));  a5 = wake_dpbf16_zmm(a5, v, w0); b5 = wake_dpbf16_zmm(b5, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p6[k]));  a6 = wake_dpbf16_zmm(a6, v, w0); b6 = wake_dpbf16_zmm(b6, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p7[k]));  a7 = wake_dpbf16_zmm(a7, v, w0); b7 = wake_dpbf16_zmm(b7, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p8[k]));  a8 = wake_dpbf16_zmm(a8, v, w0); b8 = wake_dpbf16_zmm(b8, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p9[k]));  a9 = wake_dpbf16_zmm(a9, v, w0); b9 = wake_dpbf16_zmm(b9, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p10[k])); aa = wake_dpbf16_zmm(aa, v, w0); ba = wake_dpbf16_zmm(ba, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p11[k])); ab = wake_dpbf16_zmm(ab, v, w0); bb = wake_dpbf16_zmm(bb, v, w1);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(0)  * ldc, a0, b0);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(1)  * ldc, a1, b1);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(2)  * ldc, a2, b2);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(3)  * ldc, a3, b3);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(4)  * ldc, a4, b4);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(5)  * ldc, a5, b5);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(6)  * ldc, a6, b6);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(7)  * ldc, a7, b7);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(8)  * ldc, a8, b8);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(9)  * ldc, a9, b9);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(10) * ldc, aa, ba);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(11) * ldc, ab, bb);
+    }
+    for (; m + 4 <= M; m += 4) {
+        __m512 a0 = vb0, b0 = vb1, a1 = vb0, b1 = vb1, a2 = vb0, b2 = vb1, a3 = vb0, b3 = vb1;
+        const uint16_t * pw0 = w_blk0;
+        const uint16_t * pw1 = w_blk1;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda2;
+            const uint32_t * p0 = base + static_cast<size_t>(0) * lda2;
+            const uint32_t * p1 = base + static_cast<size_t>(1) * lda2;
+            const uint32_t * p2 = base + static_cast<size_t>(2) * lda2;
+            const uint32_t * p3 = base + static_cast<size_t>(3) * lda2;
+            for (int k = 0; k < seg_k2; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                const __m512i w1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw1));
+                pw0 += 32; pw1 += 32;
+                __m512i v;
+                v = _mm512_set1_epi32(static_cast<int32_t>(p0[k])); a0 = wake_dpbf16_zmm(a0, v, w0); b0 = wake_dpbf16_zmm(b0, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p1[k])); a1 = wake_dpbf16_zmm(a1, v, w0); b1 = wake_dpbf16_zmm(b1, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p2[k])); a2 = wake_dpbf16_zmm(a2, v, w0); b2 = wake_dpbf16_zmm(b2, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p3[k])); a3 = wake_dpbf16_zmm(a3, v, w0); b3 = wake_dpbf16_zmm(b3, v, w1);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(0) * ldc, a0, b0);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(1) * ldc, a1, b1);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(2) * ldc, a2, b2);
+        WAKE_BF16_STORE32(cd + static_cast<size_t>(3) * ldc, a3, b3);
+    }
+    for (; m < M; ++m) {
+        __m512 a0 = vb0, b0 = vb1;
+        const uint16_t * pw0 = w_blk0;
+        const uint16_t * pw1 = w_blk1;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * p0 = a_segs[s] + static_cast<size_t>(m) * lda2;
+            for (int k = 0; k < seg_k2; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                const __m512i w1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw1));
+                pw0 += 32; pw1 += 32;
+                const __m512i v = _mm512_set1_epi32(static_cast<int32_t>(p0[k]));
+                a0 = wake_dpbf16_zmm(a0, v, w0); b0 = wake_dpbf16_zmm(b0, v, w1);
+            }
+        }
+        WAKE_BF16_STORE32(C + static_cast<size_t>(m) * ldc, a0, b0);
+    }
+#undef WAKE_BF16_STORE32
+}
+
+template <int NSegs>
+__attribute__((target("avx512f,avx512vl,avx512bf16"), noinline))
+void sgemm_bf16_16x16_avx512(
+    const uint32_t * const * a_segs,
+    int seg_k2,
+    int lda2,
+    const uint16_t * __restrict w_blk0,
+    const float * __restrict b_lo,
+    float * __restrict C,
+    int ldc,
+    int M,
+    __mmask16 store_mask,
+    bool apply_emb_act) noexcept {
+
+    const __m512 vb0  = _mm512_maskz_loadu_ps(store_mask, b_lo);
+    const __m512 v02  = _mm512_set1_ps(0.2f);
+    const __m512 vn04 = _mm512_set1_ps(-0.4f);
+
+#define WAKE_BF16_STORE16(dst, o0) do { \
+        __m512 _o0 = (o0); \
+        if (apply_emb_act) { \
+            _o0 = _mm512_max_ps(vn04, _mm512_max_ps(_o0, _mm512_mul_ps(_o0, v02))); \
+        } \
+        _mm512_mask_storeu_ps((dst), store_mask, _o0); \
+    } while (0)
+
+    int m = 0;
+    for (; m + 16 <= M; m += 16) {
+        __m512 a0 = vb0, a1 = vb0, a2 = vb0, a3 = vb0, a4 = vb0, a5 = vb0, a6 = vb0, a7 = vb0;
+        __m512 a8 = vb0, a9 = vb0, a10 = vb0, a11 = vb0, a12 = vb0, a13 = vb0, a14 = vb0, a15 = vb0;
+        const uint16_t * pw0 = w_blk0;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda2;
+            const uint32_t * p0  = base + static_cast<size_t>(0)  * lda2;
+            const uint32_t * p1  = base + static_cast<size_t>(1)  * lda2;
+            const uint32_t * p2  = base + static_cast<size_t>(2)  * lda2;
+            const uint32_t * p3  = base + static_cast<size_t>(3)  * lda2;
+            const uint32_t * p4  = base + static_cast<size_t>(4)  * lda2;
+            const uint32_t * p5  = base + static_cast<size_t>(5)  * lda2;
+            const uint32_t * p6  = base + static_cast<size_t>(6)  * lda2;
+            const uint32_t * p7  = base + static_cast<size_t>(7)  * lda2;
+            const uint32_t * p8  = base + static_cast<size_t>(8)  * lda2;
+            const uint32_t * p9  = base + static_cast<size_t>(9)  * lda2;
+            const uint32_t * p10 = base + static_cast<size_t>(10) * lda2;
+            const uint32_t * p11 = base + static_cast<size_t>(11) * lda2;
+            const uint32_t * p12 = base + static_cast<size_t>(12) * lda2;
+            const uint32_t * p13 = base + static_cast<size_t>(13) * lda2;
+            const uint32_t * p14 = base + static_cast<size_t>(14) * lda2;
+            const uint32_t * p15 = base + static_cast<size_t>(15) * lda2;
+            for (int k = 0; k < seg_k2; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                pw0 += 32;
+                a0  = wake_dpbf16_zmm(a0,  _mm512_set1_epi32(static_cast<int32_t>(p0[k])),  w0);
+                a1  = wake_dpbf16_zmm(a1,  _mm512_set1_epi32(static_cast<int32_t>(p1[k])),  w0);
+                a2  = wake_dpbf16_zmm(a2,  _mm512_set1_epi32(static_cast<int32_t>(p2[k])),  w0);
+                a3  = wake_dpbf16_zmm(a3,  _mm512_set1_epi32(static_cast<int32_t>(p3[k])),  w0);
+                a4  = wake_dpbf16_zmm(a4,  _mm512_set1_epi32(static_cast<int32_t>(p4[k])),  w0);
+                a5  = wake_dpbf16_zmm(a5,  _mm512_set1_epi32(static_cast<int32_t>(p5[k])),  w0);
+                a6  = wake_dpbf16_zmm(a6,  _mm512_set1_epi32(static_cast<int32_t>(p6[k])),  w0);
+                a7  = wake_dpbf16_zmm(a7,  _mm512_set1_epi32(static_cast<int32_t>(p7[k])),  w0);
+                a8  = wake_dpbf16_zmm(a8,  _mm512_set1_epi32(static_cast<int32_t>(p8[k])),  w0);
+                a9  = wake_dpbf16_zmm(a9,  _mm512_set1_epi32(static_cast<int32_t>(p9[k])),  w0);
+                a10 = wake_dpbf16_zmm(a10, _mm512_set1_epi32(static_cast<int32_t>(p10[k])), w0);
+                a11 = wake_dpbf16_zmm(a11, _mm512_set1_epi32(static_cast<int32_t>(p11[k])), w0);
+                a12 = wake_dpbf16_zmm(a12, _mm512_set1_epi32(static_cast<int32_t>(p12[k])), w0);
+                a13 = wake_dpbf16_zmm(a13, _mm512_set1_epi32(static_cast<int32_t>(p13[k])), w0);
+                a14 = wake_dpbf16_zmm(a14, _mm512_set1_epi32(static_cast<int32_t>(p14[k])), w0);
+                a15 = wake_dpbf16_zmm(a15, _mm512_set1_epi32(static_cast<int32_t>(p15[k])), w0);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(0)  * ldc, a0);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(1)  * ldc, a1);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(2)  * ldc, a2);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(3)  * ldc, a3);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(4)  * ldc, a4);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(5)  * ldc, a5);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(6)  * ldc, a6);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(7)  * ldc, a7);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(8)  * ldc, a8);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(9)  * ldc, a9);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(10) * ldc, a10);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(11) * ldc, a11);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(12) * ldc, a12);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(13) * ldc, a13);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(14) * ldc, a14);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(15) * ldc, a15);
+    }
+    for (; m + 4 <= M; m += 4) {
+        __m512 a0 = vb0, a1 = vb0, a2 = vb0, a3 = vb0;
+        const uint16_t * pw0 = w_blk0;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda2;
+            const uint32_t * p0 = base + static_cast<size_t>(0) * lda2;
+            const uint32_t * p1 = base + static_cast<size_t>(1) * lda2;
+            const uint32_t * p2 = base + static_cast<size_t>(2) * lda2;
+            const uint32_t * p3 = base + static_cast<size_t>(3) * lda2;
+            for (int k = 0; k < seg_k2; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                pw0 += 32;
+                a0 = wake_dpbf16_zmm(a0, _mm512_set1_epi32(static_cast<int32_t>(p0[k])), w0);
+                a1 = wake_dpbf16_zmm(a1, _mm512_set1_epi32(static_cast<int32_t>(p1[k])), w0);
+                a2 = wake_dpbf16_zmm(a2, _mm512_set1_epi32(static_cast<int32_t>(p2[k])), w0);
+                a3 = wake_dpbf16_zmm(a3, _mm512_set1_epi32(static_cast<int32_t>(p3[k])), w0);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(0) * ldc, a0);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(1) * ldc, a1);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(2) * ldc, a2);
+        WAKE_BF16_STORE16(cd + static_cast<size_t>(3) * ldc, a3);
+    }
+    for (; m < M; ++m) {
+        __m512 a0 = vb0;
+        const uint16_t * pw0 = w_blk0;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * p0 = a_segs[s] + static_cast<size_t>(m) * lda2;
+            for (int k = 0; k < seg_k2; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                pw0 += 32;
+                a0 = wake_dpbf16_zmm(a0, _mm512_set1_epi32(static_cast<int32_t>(p0[k])), w0);
+            }
+        }
+        WAKE_BF16_STORE16(C + static_cast<size_t>(m) * ldc, a0);
+    }
+#undef WAKE_BF16_STORE16
+}
+
+void conv2d_nhwc_bf16_avx512(
+    const float * in, int H, int W, int Cin,
+    const uint16_t * w_bf16_p16, const float * bias,
+    int Cout, int Kh, int Kw,
+    bool pad_same, bool apply_emb_act,
+    uint16_t * bf_in, uint16_t * bf_pad,
+    float * out, int & out_H, int & out_W) noexcept {
+
+    out_H = pad_same ? H : (H - Kh + 1);
+    out_W = pad_same ? W : (W - Kw + 1);
+    const int K   = Kh * Kw * Cin;
+    const int K2  = K >> 1;
+    const int M   = out_H * out_W;
+    const int n_blk16 = (Cout + 15) >> 4;
+    const size_t blk_u16 = static_cast<size_t>(K2) * 32u;
+
+    convert_f32_to_bf16_avx512(in, static_cast<size_t>(H) * W * Cin, bf_in);
+
+    if (Kh == 3 && Kw == 1 && !pad_same) {
+        const int cin2 = Cin >> 1;
+        const uint32_t * u32 = reinterpret_cast<const uint32_t *>(bf_in);
+        const uint32_t * segs[3] = {
+            u32,
+            u32 + static_cast<size_t>(W) * cin2,
+            u32 + static_cast<size_t>(2 * W) * cin2
+        };
+        int b = 0;
+        for (; b + 2 <= n_blk16 && (b + 2) * 16 <= Cout; b += 2) {
+            const int n0 = b * 16;
+            sgemm_bf16_32x12_avx512<3>(
+                segs, cin2, cin2,
+                w_bf16_p16 + static_cast<size_t>(b) * blk_u16,
+                w_bf16_p16 + static_cast<size_t>(b + 1) * blk_u16,
+                bias + n0, bias + n0 + 16,
+                out + n0, Cout, M, apply_emb_act);
+        }
+        for (; b < n_blk16; ++b) {
+            const int n0 = b * 16;
+            const int rem = std::min(16, Cout - n0);
+            const __mmask16 mask = (rem == 16) ? static_cast<__mmask16>(0xFFFFu) : static_cast<__mmask16>((1u << rem) - 1u);
+            sgemm_bf16_16x16_avx512<3>(
+                segs, cin2, cin2,
+                w_bf16_p16 + static_cast<size_t>(b) * blk_u16,
+                bias + n0, out + n0, Cout, M, mask, apply_emb_act);
+        }
+        return;
+    }
+
+    // Kh == 1 && Kw == 3 && pad_same: row-pad quantized bf16 buffer with exact 0x0000 (2x smaller than FP32!)
+    const int row_u16 = W * Cin;
+    const int pad_stride_u16 = (W + 2) * Cin;
+    const int pad_stride2 = pad_stride_u16 >> 1;
+    const int cin2 = Cin >> 1;
+    for (int y = 0; y < H; ++y) {
+        uint16_t * dst = bf_pad + static_cast<size_t>(y) * pad_stride_u16;
+        std::memset(dst, 0, static_cast<size_t>(Cin) * sizeof(uint16_t));
+        std::memcpy(dst + Cin, bf_in + static_cast<size_t>(y) * row_u16, static_cast<size_t>(row_u16) * sizeof(uint16_t));
+        std::memset(dst + static_cast<size_t>(W + 1) * Cin, 0, static_cast<size_t>(Cin) * sizeof(uint16_t));
+    }
+    const uint32_t * u32_pad = reinterpret_cast<const uint32_t *>(bf_pad);
+    int b = 0;
+    for (; b + 2 <= n_blk16 && (b + 2) * 16 <= Cout; b += 2) {
+        const int n0 = b * 16;
+        const uint16_t * wb0 = w_bf16_p16 + static_cast<size_t>(b) * blk_u16;
+        const uint16_t * wb1 = w_bf16_p16 + static_cast<size_t>(b + 1) * blk_u16;
+        for (int y = 0; y < H; ++y) {
+            const uint32_t * seg0 = u32_pad + static_cast<size_t>(y) * pad_stride2;
+            sgemm_bf16_32x12_avx512<1>(
+                &seg0, K2, cin2, wb0, wb1,
+                bias + n0, bias + n0 + 16,
+                out + static_cast<size_t>(y * W) * Cout + n0, Cout, W, apply_emb_act);
+        }
+    }
+    for (; b < n_blk16; ++b) {
+        const int n0 = b * 16;
+        const int rem = std::min(16, Cout - n0);
+        const __mmask16 mask = (rem == 16) ? static_cast<__mmask16>(0xFFFFu) : static_cast<__mmask16>((1u << rem) - 1u);
+        const uint16_t * wb0 = w_bf16_p16 + static_cast<size_t>(b) * blk_u16;
+        for (int y = 0; y < H; ++y) {
+            const uint32_t * seg0 = u32_pad + static_cast<size_t>(y) * pad_stride2;
+            sgemm_bf16_16x16_avx512<1>(
+                &seg0, K2, cin2, wb0,
+                bias + n0, out + static_cast<size_t>(y * W) * Cout + n0, Cout, W, mask, apply_emb_act);
+        }
+    }
+}
+
+__attribute__((target("avx512f,avx512vl,avx512vnni,avx512bw"), always_inline))
+inline __m512i wake_dpbusd_zmm(__m512i acc, __m512i u8_a, __m512i s8_b) noexcept {
+    __asm__("vpdpbusd %2, %1, %0" : "+v"(acc) : "v"(u8_a), "v"(s8_b));
+    return acc;
+}
+
+// Quantize float32 activation tensor [0..N-1] to exact zero-snapped uint8_t [0..255] in one AVX-512 pass.
+// Guarantees 0.0f maps exactly to `u_zero` so zero-padding introduces zero zero-point drift!
+__attribute__((target("avx512f,avx512vl,avx512vnni,avx512bw"), noinline))
+void quantize_layer_u8_avx512(
+    const float * __restrict src,
+    size_t N,
+    uint8_t * __restrict dst,
+    float & out_scale,
+    float & out_amin_exact,
+    uint8_t & out_uzero) noexcept {
+
+    __m512 vmin = _mm512_setzero_ps();
+    __m512 vmax = _mm512_setzero_ps();
+    size_t i = 0;
+    for (; i + 16 <= N; i += 16) {
+        const __m512 v = _mm512_loadu_ps(src + i);
+        vmin = _mm512_min_ps(vmin, v);
+        vmax = _mm512_max_ps(vmax, v);
+    }
+    float amin = _mm512_reduce_min_ps(vmin);
+    float amax = _mm512_reduce_max_ps(vmax);
+    for (; i < N; ++i) {
+        if (src[i] < amin) amin = src[i];
+        if (src[i] > amax) amax = src[i];
+    }
+    const float span = amax - amin;
+    if (span < 1e-7f) {
+        out_scale      = 1.0f;
+        out_amin_exact = 0.0f;
+        out_uzero      = 0;
+        std::memset(dst, 0, N);
+        return;
+    }
+    const float raw_s = span * (1.0f / 255.0f);
+    int uz = static_cast<int>(std::lrintf(-amin / raw_s));
+    if (uz < 0) uz = 0;
+    if (uz > 255) uz = 255;
+    float s_lo = (uz > 0)   ? (-amin / static_cast<float>(uz))        : 0.0f;
+    float s_hi = (uz < 255) ? (amax  / static_cast<float>(255 - uz))  : 0.0f;
+    const float s = std::max({s_lo, s_hi, 1e-8f});
+    const float inv_s = 1.0f / s;
+    const float amin_ex = -static_cast<float>(uz) * s;
+    out_scale      = s;
+    out_amin_exact = amin_ex;
+    out_uzero      = static_cast<uint8_t>(uz);
+
+    const __m512 vinv = _mm512_set1_ps(inv_s);
+    const __m512 vuz  = _mm512_set1_ps(static_cast<float>(uz));
+    const __m512 v0   = _mm512_setzero_ps();
+    const __m512 v255 = _mm512_set1_ps(255.0f);
+    i = 0;
+    for (; i + 16 <= N; i += 16) {
+        const __m512 qf = _mm512_min_ps(v255, _mm512_max_ps(v0, _mm512_fmadd_ps(_mm512_loadu_ps(src + i), vinv, vuz)));
+        const __m512i qi = _mm512_cvtps_epi32(qf);
+        const __m128i qb = _mm512_cvtusepi32_epi8(qi);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + i), qb);
+    }
+    for (; i < N; ++i) {
+        int q = static_cast<int>(std::lrintf(src[i] * inv_s + static_cast<float>(uz)));
+        if (q < 0) q = 0;
+        if (q > 255) q = 255;
+        dst[i] = static_cast<uint8_t>(q);
+    }
+}
+
+// 32x12 Broadcast-VNNI512 Pack16 conv micro-kernel (24 ZMM accumulators, ZERO GCC spills via vpdpbusd asm!).
+// Processes 32 output channels (2x16 Pack16 blocks) x 12 pixels per iteration: 1,536 INT8 MACs per 24 instructions!
+template <int NSegs>
+__attribute__((target("avx512f,avx512vl,avx512vnni,avx512bw"), noinline))
+void sgemm_vnni_32x12_avx512(
+    const uint32_t * const * a_segs,
+    int seg_k4,
+    int lda4,
+    const int8_t * __restrict w_blk0,
+    const int8_t * __restrict w_blk1,
+    const float * __restrict sc0,
+    const float * __restrict sc1,
+    const float * __restrict eb0,
+    const float * __restrict eb1,
+    float * __restrict C,
+    int ldc,
+    int M,
+    bool apply_emb_act) noexcept {
+
+    const __m512 vsc0 = _mm512_loadu_ps(sc0), vsc1 = _mm512_loadu_ps(sc1);
+    const __m512 veb0 = _mm512_loadu_ps(eb0), veb1 = _mm512_loadu_ps(eb1);
+    const __m512 v02  = _mm512_set1_ps(0.2f);
+    const __m512 vn04 = _mm512_set1_ps(-0.4f);
+
+#define WAKE_VNNI_STORE32(dst, ia0, ia1) do { \
+        __m512 _o0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ia0), vsc0, veb0); \
+        __m512 _o1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ia1), vsc1, veb1); \
+        if (apply_emb_act) { \
+            _o0 = _mm512_max_ps(vn04, _mm512_max_ps(_o0, _mm512_mul_ps(_o0, v02))); \
+            _o1 = _mm512_max_ps(vn04, _mm512_max_ps(_o1, _mm512_mul_ps(_o1, v02))); \
+        } \
+        _mm512_storeu_ps((dst),      _o0); \
+        _mm512_storeu_ps((dst) + 16, _o1); \
+    } while (0)
+
+    int m = 0;
+    for (; m + 12 <= M; m += 12) {
+        __m512i a0 = _mm512_setzero_si512(), b0 = _mm512_setzero_si512();
+        __m512i a1 = _mm512_setzero_si512(), b1 = _mm512_setzero_si512();
+        __m512i a2 = _mm512_setzero_si512(), b2 = _mm512_setzero_si512();
+        __m512i a3 = _mm512_setzero_si512(), b3 = _mm512_setzero_si512();
+        __m512i a4 = _mm512_setzero_si512(), b4 = _mm512_setzero_si512();
+        __m512i a5 = _mm512_setzero_si512(), b5 = _mm512_setzero_si512();
+        __m512i a6 = _mm512_setzero_si512(), b6 = _mm512_setzero_si512();
+        __m512i a7 = _mm512_setzero_si512(), b7 = _mm512_setzero_si512();
+        __m512i a8 = _mm512_setzero_si512(), b8 = _mm512_setzero_si512();
+        __m512i a9 = _mm512_setzero_si512(), b9 = _mm512_setzero_si512();
+        __m512i aa = _mm512_setzero_si512(), ba = _mm512_setzero_si512();
+        __m512i ab = _mm512_setzero_si512(), bb = _mm512_setzero_si512();
+        const int8_t * pw0 = w_blk0;
+        const int8_t * pw1 = w_blk1;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda4;
+            const uint32_t * p0  = base + static_cast<size_t>(0)  * lda4;
+            const uint32_t * p1  = base + static_cast<size_t>(1)  * lda4;
+            const uint32_t * p2  = base + static_cast<size_t>(2)  * lda4;
+            const uint32_t * p3  = base + static_cast<size_t>(3)  * lda4;
+            const uint32_t * p4  = base + static_cast<size_t>(4)  * lda4;
+            const uint32_t * p5  = base + static_cast<size_t>(5)  * lda4;
+            const uint32_t * p6  = base + static_cast<size_t>(6)  * lda4;
+            const uint32_t * p7  = base + static_cast<size_t>(7)  * lda4;
+            const uint32_t * p8  = base + static_cast<size_t>(8)  * lda4;
+            const uint32_t * p9  = base + static_cast<size_t>(9)  * lda4;
+            const uint32_t * p10 = base + static_cast<size_t>(10) * lda4;
+            const uint32_t * p11 = base + static_cast<size_t>(11) * lda4;
+            for (int k = 0; k < seg_k4; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                const __m512i w1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw1));
+                pw0 += 64; pw1 += 64;
+                __m512i v;
+                v = _mm512_set1_epi32(static_cast<int32_t>(p0[k]));  a0 = wake_dpbusd_zmm(a0, v, w0); b0 = wake_dpbusd_zmm(b0, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p1[k]));  a1 = wake_dpbusd_zmm(a1, v, w0); b1 = wake_dpbusd_zmm(b1, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p2[k]));  a2 = wake_dpbusd_zmm(a2, v, w0); b2 = wake_dpbusd_zmm(b2, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p3[k]));  a3 = wake_dpbusd_zmm(a3, v, w0); b3 = wake_dpbusd_zmm(b3, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p4[k]));  a4 = wake_dpbusd_zmm(a4, v, w0); b4 = wake_dpbusd_zmm(b4, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p5[k]));  a5 = wake_dpbusd_zmm(a5, v, w0); b5 = wake_dpbusd_zmm(b5, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p6[k]));  a6 = wake_dpbusd_zmm(a6, v, w0); b6 = wake_dpbusd_zmm(b6, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p7[k]));  a7 = wake_dpbusd_zmm(a7, v, w0); b7 = wake_dpbusd_zmm(b7, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p8[k]));  a8 = wake_dpbusd_zmm(a8, v, w0); b8 = wake_dpbusd_zmm(b8, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p9[k]));  a9 = wake_dpbusd_zmm(a9, v, w0); b9 = wake_dpbusd_zmm(b9, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p10[k])); aa = wake_dpbusd_zmm(aa, v, w0); ba = wake_dpbusd_zmm(ba, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p11[k])); ab = wake_dpbusd_zmm(ab, v, w0); bb = wake_dpbusd_zmm(bb, v, w1);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(0)  * ldc, a0, b0);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(1)  * ldc, a1, b1);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(2)  * ldc, a2, b2);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(3)  * ldc, a3, b3);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(4)  * ldc, a4, b4);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(5)  * ldc, a5, b5);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(6)  * ldc, a6, b6);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(7)  * ldc, a7, b7);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(8)  * ldc, a8, b8);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(9)  * ldc, a9, b9);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(10) * ldc, aa, ba);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(11) * ldc, ab, bb);
+    }
+    for (; m + 4 <= M; m += 4) {
+        __m512i a0 = _mm512_setzero_si512(), b0 = _mm512_setzero_si512();
+        __m512i a1 = _mm512_setzero_si512(), b1 = _mm512_setzero_si512();
+        __m512i a2 = _mm512_setzero_si512(), b2 = _mm512_setzero_si512();
+        __m512i a3 = _mm512_setzero_si512(), b3 = _mm512_setzero_si512();
+        const int8_t * pw0 = w_blk0;
+        const int8_t * pw1 = w_blk1;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda4;
+            const uint32_t * p0 = base + static_cast<size_t>(0) * lda4;
+            const uint32_t * p1 = base + static_cast<size_t>(1) * lda4;
+            const uint32_t * p2 = base + static_cast<size_t>(2) * lda4;
+            const uint32_t * p3 = base + static_cast<size_t>(3) * lda4;
+            for (int k = 0; k < seg_k4; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                const __m512i w1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw1));
+                pw0 += 64; pw1 += 64;
+                __m512i v;
+                v = _mm512_set1_epi32(static_cast<int32_t>(p0[k])); a0 = wake_dpbusd_zmm(a0, v, w0); b0 = wake_dpbusd_zmm(b0, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p1[k])); a1 = wake_dpbusd_zmm(a1, v, w0); b1 = wake_dpbusd_zmm(b1, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p2[k])); a2 = wake_dpbusd_zmm(a2, v, w0); b2 = wake_dpbusd_zmm(b2, v, w1);
+                v = _mm512_set1_epi32(static_cast<int32_t>(p3[k])); a3 = wake_dpbusd_zmm(a3, v, w0); b3 = wake_dpbusd_zmm(b3, v, w1);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(0) * ldc, a0, b0);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(1) * ldc, a1, b1);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(2) * ldc, a2, b2);
+        WAKE_VNNI_STORE32(cd + static_cast<size_t>(3) * ldc, a3, b3);
+    }
+    for (; m < M; ++m) {
+        __m512i a0 = _mm512_setzero_si512(), b0 = _mm512_setzero_si512();
+        const int8_t * pw0 = w_blk0;
+        const int8_t * pw1 = w_blk1;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * p0 = a_segs[s] + static_cast<size_t>(m) * lda4;
+            for (int k = 0; k < seg_k4; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                const __m512i w1 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw1));
+                pw0 += 64; pw1 += 64;
+                const __m512i v = _mm512_set1_epi32(static_cast<int32_t>(p0[k]));
+                a0 = wake_dpbusd_zmm(a0, v, w0); b0 = wake_dpbusd_zmm(b0, v, w1);
+            }
+        }
+        WAKE_VNNI_STORE32(C + static_cast<size_t>(m) * ldc, a0, b0);
+    }
+#undef WAKE_VNNI_STORE32
+}
+
+// 16x16 (or masked 8x16) Broadcast-VNNI512 Pack16 conv micro-kernel (handles rem=16 for Cout=48 and rem=8 for Cout=24/72!).
+template <int NSegs>
+__attribute__((target("avx512f,avx512vl,avx512vnni,avx512bw"), noinline))
+void sgemm_vnni_16x16_avx512(
+    const uint32_t * const * a_segs,
+    int seg_k4,
+    int lda4,
+    const int8_t * __restrict w_blk0,
+    const float * __restrict sc0,
+    const float * __restrict eb0,
+    float * __restrict C,
+    int ldc,
+    int M,
+    __mmask16 store_mask,
+    bool apply_emb_act) noexcept {
+
+    const __m512 vsc0 = _mm512_loadu_ps(sc0);
+    const __m512 veb0 = _mm512_loadu_ps(eb0);
+    const __m512 v02  = _mm512_set1_ps(0.2f);
+    const __m512 vn04 = _mm512_set1_ps(-0.4f);
+
+#define WAKE_VNNI_STORE16(dst, ia0) do { \
+        __m512 _o0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(ia0), vsc0, veb0); \
+        if (apply_emb_act) { \
+            _o0 = _mm512_max_ps(vn04, _mm512_max_ps(_o0, _mm512_mul_ps(_o0, v02))); \
+        } \
+        _mm512_mask_storeu_ps((dst), store_mask, _o0); \
+    } while (0)
+
+    int m = 0;
+    for (; m + 16 <= M; m += 16) {
+        __m512i a0  = _mm512_setzero_si512(), a1  = _mm512_setzero_si512();
+        __m512i a2  = _mm512_setzero_si512(), a3  = _mm512_setzero_si512();
+        __m512i a4  = _mm512_setzero_si512(), a5  = _mm512_setzero_si512();
+        __m512i a6  = _mm512_setzero_si512(), a7  = _mm512_setzero_si512();
+        __m512i a8  = _mm512_setzero_si512(), a9  = _mm512_setzero_si512();
+        __m512i a10 = _mm512_setzero_si512(), a11 = _mm512_setzero_si512();
+        __m512i a12 = _mm512_setzero_si512(), a13 = _mm512_setzero_si512();
+        __m512i a14 = _mm512_setzero_si512(), a15 = _mm512_setzero_si512();
+        const int8_t * pw0 = w_blk0;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda4;
+            const uint32_t * p0  = base + static_cast<size_t>(0)  * lda4;
+            const uint32_t * p1  = base + static_cast<size_t>(1)  * lda4;
+            const uint32_t * p2  = base + static_cast<size_t>(2)  * lda4;
+            const uint32_t * p3  = base + static_cast<size_t>(3)  * lda4;
+            const uint32_t * p4  = base + static_cast<size_t>(4)  * lda4;
+            const uint32_t * p5  = base + static_cast<size_t>(5)  * lda4;
+            const uint32_t * p6  = base + static_cast<size_t>(6)  * lda4;
+            const uint32_t * p7  = base + static_cast<size_t>(7)  * lda4;
+            const uint32_t * p8  = base + static_cast<size_t>(8)  * lda4;
+            const uint32_t * p9  = base + static_cast<size_t>(9)  * lda4;
+            const uint32_t * p10 = base + static_cast<size_t>(10) * lda4;
+            const uint32_t * p11 = base + static_cast<size_t>(11) * lda4;
+            const uint32_t * p12 = base + static_cast<size_t>(12) * lda4;
+            const uint32_t * p13 = base + static_cast<size_t>(13) * lda4;
+            const uint32_t * p14 = base + static_cast<size_t>(14) * lda4;
+            const uint32_t * p15 = base + static_cast<size_t>(15) * lda4;
+            for (int k = 0; k < seg_k4; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                pw0 += 64;
+                a0  = wake_dpbusd_zmm(a0,  _mm512_set1_epi32(static_cast<int32_t>(p0[k])),  w0);
+                a1  = wake_dpbusd_zmm(a1,  _mm512_set1_epi32(static_cast<int32_t>(p1[k])),  w0);
+                a2  = wake_dpbusd_zmm(a2,  _mm512_set1_epi32(static_cast<int32_t>(p2[k])),  w0);
+                a3  = wake_dpbusd_zmm(a3,  _mm512_set1_epi32(static_cast<int32_t>(p3[k])),  w0);
+                a4  = wake_dpbusd_zmm(a4,  _mm512_set1_epi32(static_cast<int32_t>(p4[k])),  w0);
+                a5  = wake_dpbusd_zmm(a5,  _mm512_set1_epi32(static_cast<int32_t>(p5[k])),  w0);
+                a6  = wake_dpbusd_zmm(a6,  _mm512_set1_epi32(static_cast<int32_t>(p6[k])),  w0);
+                a7  = wake_dpbusd_zmm(a7,  _mm512_set1_epi32(static_cast<int32_t>(p7[k])),  w0);
+                a8  = wake_dpbusd_zmm(a8,  _mm512_set1_epi32(static_cast<int32_t>(p8[k])),  w0);
+                a9  = wake_dpbusd_zmm(a9,  _mm512_set1_epi32(static_cast<int32_t>(p9[k])),  w0);
+                a10 = wake_dpbusd_zmm(a10, _mm512_set1_epi32(static_cast<int32_t>(p10[k])), w0);
+                a11 = wake_dpbusd_zmm(a11, _mm512_set1_epi32(static_cast<int32_t>(p11[k])), w0);
+                a12 = wake_dpbusd_zmm(a12, _mm512_set1_epi32(static_cast<int32_t>(p12[k])), w0);
+                a13 = wake_dpbusd_zmm(a13, _mm512_set1_epi32(static_cast<int32_t>(p13[k])), w0);
+                a14 = wake_dpbusd_zmm(a14, _mm512_set1_epi32(static_cast<int32_t>(p14[k])), w0);
+                a15 = wake_dpbusd_zmm(a15, _mm512_set1_epi32(static_cast<int32_t>(p15[k])), w0);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(0)  * ldc, a0);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(1)  * ldc, a1);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(2)  * ldc, a2);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(3)  * ldc, a3);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(4)  * ldc, a4);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(5)  * ldc, a5);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(6)  * ldc, a6);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(7)  * ldc, a7);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(8)  * ldc, a8);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(9)  * ldc, a9);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(10) * ldc, a10);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(11) * ldc, a11);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(12) * ldc, a12);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(13) * ldc, a13);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(14) * ldc, a14);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(15) * ldc, a15);
+    }
+    for (; m + 4 <= M; m += 4) {
+        __m512i a0 = _mm512_setzero_si512(), a1 = _mm512_setzero_si512();
+        __m512i a2 = _mm512_setzero_si512(), a3 = _mm512_setzero_si512();
+        const int8_t * pw0 = w_blk0;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * base = a_segs[s] + static_cast<size_t>(m) * lda4;
+            const uint32_t * p0 = base + static_cast<size_t>(0) * lda4;
+            const uint32_t * p1 = base + static_cast<size_t>(1) * lda4;
+            const uint32_t * p2 = base + static_cast<size_t>(2) * lda4;
+            const uint32_t * p3 = base + static_cast<size_t>(3) * lda4;
+            for (int k = 0; k < seg_k4; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                pw0 += 64;
+                a0 = wake_dpbusd_zmm(a0, _mm512_set1_epi32(static_cast<int32_t>(p0[k])), w0);
+                a1 = wake_dpbusd_zmm(a1, _mm512_set1_epi32(static_cast<int32_t>(p1[k])), w0);
+                a2 = wake_dpbusd_zmm(a2, _mm512_set1_epi32(static_cast<int32_t>(p2[k])), w0);
+                a3 = wake_dpbusd_zmm(a3, _mm512_set1_epi32(static_cast<int32_t>(p3[k])), w0);
+            }
+        }
+        float * cd = C + static_cast<size_t>(m) * ldc;
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(0) * ldc, a0);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(1) * ldc, a1);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(2) * ldc, a2);
+        WAKE_VNNI_STORE16(cd + static_cast<size_t>(3) * ldc, a3);
+    }
+    for (; m < M; ++m) {
+        __m512i a0 = _mm512_setzero_si512();
+        const int8_t * pw0 = w_blk0;
+        for (int s = 0; s < NSegs; ++s) {
+            const uint32_t * p0 = a_segs[s] + static_cast<size_t>(m) * lda4;
+            for (int k = 0; k < seg_k4; ++k) {
+                const __m512i w0 = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(pw0));
+                pw0 += 64;
+                a0 = wake_dpbusd_zmm(a0, _mm512_set1_epi32(static_cast<int32_t>(p0[k])), w0);
+            }
+        }
+        WAKE_VNNI_STORE16(C + static_cast<size_t>(m) * ldc, a0);
+    }
+#undef WAKE_VNNI_STORE16
+}
+
+void conv2d_nhwc_vnni_avx512(
+    const float * in, int H, int W, int Cin,
+    const int8_t * w_pack16, const float * w_scale, const float * w_sum, const float * bias,
+    int Cout, int Kh, int Kw,
+    bool pad_same, bool apply_emb_act,
+    uint8_t * u8_in, uint8_t * u8_pad,
+    float * out, int & out_H, int & out_W) noexcept {
+
+    out_H = pad_same ? H : (H - Kh + 1);
+    out_W = pad_same ? W : (W - Kw + 1);
+    const int K   = Kh * Kw * Cin;
+    const int K4  = K >> 2;
+    const int M   = out_H * out_W;
+    const int n_blk16 = (Cout + 15) >> 4;
+    const size_t blk_bytes = static_cast<size_t>(K4) << 6;
+
+    float s_a = 1.0f, amin_ex = 0.0f;
+    uint8_t u_zero = 0;
+    quantize_layer_u8_avx512(in, static_cast<size_t>(H) * W * Cin, u8_in, s_a, amin_ex, u_zero);
+
+    alignas(64) float eff_sc[112]{};
+    alignas(64) float eff_eb[112]{};
+    for (int oc = 0; oc < Cout; ++oc) {
+        eff_sc[oc] = s_a * w_scale[oc];
+        eff_eb[oc] = bias[oc] + amin_ex * w_sum[oc];
+    }
+
+    if (Kh == 3 && Kw == 1 && !pad_same) {
+        const int cin4 = Cin >> 2;
+        const uint32_t * u32 = reinterpret_cast<const uint32_t *>(u8_in);
+        const uint32_t * segs[3] = {
+            u32,
+            u32 + static_cast<size_t>(W) * cin4,
+            u32 + static_cast<size_t>(2 * W) * cin4
+        };
+        int b = 0;
+        for (; b + 2 <= n_blk16 && (b + 2) * 16 <= Cout; b += 2) {
+            const int n0 = b * 16;
+            sgemm_vnni_32x12_avx512<3>(
+                segs, cin4, cin4,
+                w_pack16 + static_cast<size_t>(b) * blk_bytes,
+                w_pack16 + static_cast<size_t>(b + 1) * blk_bytes,
+                eff_sc + n0, eff_sc + n0 + 16, eff_eb + n0, eff_eb + n0 + 16,
+                out + n0, Cout, M, apply_emb_act);
+        }
+        for (; b < n_blk16; ++b) {
+            const int n0 = b * 16;
+            const int rem = std::min(16, Cout - n0);
+            const __mmask16 mask = (rem == 16) ? static_cast<__mmask16>(0xFFFFu) : static_cast<__mmask16>((1u << rem) - 1u);
+            sgemm_vnni_16x16_avx512<3>(
+                segs, cin4, cin4,
+                w_pack16 + static_cast<size_t>(b) * blk_bytes,
+                eff_sc + n0, eff_eb + n0,
+                out + n0, Cout, M, mask, apply_emb_act);
+        }
+        return;
+    }
+
+    // Kh == 1 && Kw == 3 && pad_same: row-pad quantized uint8_t buffer with exact u_zero (4x smaller than FP32!)
+    const int row_bytes = W * Cin;
+    const int pad_stride = (W + 2) * Cin;
+    const int pad_stride4 = pad_stride >> 2;
+    const int cin4 = Cin >> 2;
+    for (int y = 0; y < H; ++y) {
+        uint8_t * dst = u8_pad + static_cast<size_t>(y) * pad_stride;
+        std::memset(dst, u_zero, static_cast<size_t>(Cin));
+        std::memcpy(dst + Cin, u8_in + static_cast<size_t>(y) * row_bytes, static_cast<size_t>(row_bytes));
+        std::memset(dst + static_cast<size_t>(W + 1) * Cin, u_zero, static_cast<size_t>(Cin));
+    }
+    const uint32_t * u32_pad = reinterpret_cast<const uint32_t *>(u8_pad);
+    int b = 0;
+    for (; b + 2 <= n_blk16 && (b + 2) * 16 <= Cout; b += 2) {
+        const int n0 = b * 16;
+        const int8_t * wb0 = w_pack16 + static_cast<size_t>(b) * blk_bytes;
+        const int8_t * wb1 = w_pack16 + static_cast<size_t>(b + 1) * blk_bytes;
+        for (int y = 0; y < H; ++y) {
+            const uint32_t * seg0 = u32_pad + static_cast<size_t>(y) * pad_stride4;
+            sgemm_vnni_32x12_avx512<1>(
+                &seg0, K4, cin4, wb0, wb1,
+                eff_sc + n0, eff_sc + n0 + 16, eff_eb + n0, eff_eb + n0 + 16,
+                out + static_cast<size_t>(y * W) * Cout + n0, Cout, W, apply_emb_act);
+        }
+    }
+    for (; b < n_blk16; ++b) {
+        const int n0 = b * 16;
+        const int rem = std::min(16, Cout - n0);
+        const __mmask16 mask = (rem == 16) ? static_cast<__mmask16>(0xFFFFu) : static_cast<__mmask16>((1u << rem) - 1u);
+        const int8_t * wb0 = w_pack16 + static_cast<size_t>(b) * blk_bytes;
+        for (int y = 0; y < H; ++y) {
+            const uint32_t * seg0 = u32_pad + static_cast<size_t>(y) * pad_stride4;
+            sgemm_vnni_16x16_avx512<1>(
+                &seg0, K4, cin4, wb0,
+                eff_sc + n0, eff_eb + n0,
+                out + static_cast<size_t>(y * W) * Cout + n0, Cout, W, mask, apply_emb_act);
+        }
+    }
+}
+
 bool wake_has_avx2_fma() noexcept {
     static const bool ok =
         __builtin_cpu_supports("avx2") &&
@@ -953,9 +1821,13 @@ struct MlpHead {
 
 struct ConvWeights {
     int cout = 0, kh = 0, kw = 0, cin = 0;
-    std::vector<float> w_packed; // [Kh * Kw * Cin, Cout] (fallback / ABBA kill-switch)
-    std::vector<float> w_panels; // [Cout / 24, Kh * Kw * Cin, 24] L1-resident SIMD panels
-    std::vector<float> b;
+    std::vector<float>    w_packed;   // [Kh * Kw * Cin, Cout] (fallback / ABBA kill-switch)
+    std::vector<float>    w_panels;   // [Cout / 24, Kh * Kw * Cin, 24] L1-resident FP32 SIMD panels
+    std::vector<uint16_t> w_bf16_p16; // [(Cout+15)/16, (K/2), 16, 2] hardware AVX-512 BF16 Pack16
+    std::vector<int8_t>   w_pack16;   // [(Cout+15)/16, (K/4), 16, 4] opt-in INT8 VNNI512 Pack16
+    std::vector<float>    w_scale16;  // [Cout_pad16] per-channel weight scale
+    std::vector<float>    w_sum16;    // [Cout_pad16] precomputed sum_k W[k, oc] for exact zero-point bias
+    std::vector<float>    b;
 };
 
 struct ClassifierEntry {
@@ -1126,6 +1998,65 @@ bool WakeWordEngine::load(const std::string & gguf_path, std::string * err) {
                 }
             }
         }
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+        // Prepack hardware AVX-512 BF16 Pack16 weights for Conv 1..18 (Cin % 2 == 0, Kh*Kw == 3):
+        // full FP32 exponent range -> 2x speed with near-bit-exact (< 0.002) score parity!
+        if (i >= 1 && i <= 18 && wake_bf16_enabled() && (c.cin % 2) == 0 && (K % 2) == 0 &&
+            ((c.kh == 3 && c.kw == 1) || (c.kh == 1 && c.kw == 3))) {
+            const int n_blk16 = (c.cout + 15) >> 4;
+            const int K2      = K >> 1;
+            const size_t blk_u16 = static_cast<size_t>(K2) * 32u;
+            c.w_bf16_p16.assign(static_cast<size_t>(n_blk16) * blk_u16, 0);
+            for (int oc = 0; oc < c.cout; ++oc) {
+                const float * src = raw_w.data() + static_cast<size_t>(oc) * K;
+                const int b_idx = oc >> 4;
+                const int lane  = oc & 15;
+                uint16_t * pb = c.w_bf16_p16.data() + static_cast<size_t>(b_idx) * blk_u16;
+                for (int kb = 0; kb < K2; ++kb) {
+                    uint16_t * d2 = pb + static_cast<size_t>(kb) * 32u + static_cast<size_t>(lane) * 2u;
+                    d2[0] = f32_to_bf16_rne(src[(kb << 1) + 0]);
+                    d2[1] = f32_to_bf16_rne(src[(kb << 1) + 1]);
+                }
+            }
+        }
+        // Prepack opt-in per-channel symmetric INT8 Pack16 weights for Conv 1..18 (GGML_ARIFI_WAKE_VNNI=1)
+        if (i >= 1 && i <= 18 && wake_vnni_enabled() && (c.cin % 4) == 0 && (K % 4) == 0 &&
+            ((c.kh == 3 && c.kw == 1) || (c.kh == 1 && c.kw == 3))) {
+            const int n_blk16 = (c.cout + 15) >> 4;
+            const int cout16  = n_blk16 * 16;
+            const int K4      = K >> 2;
+            const size_t blk_bytes = static_cast<size_t>(K4) << 6;
+            c.w_pack16.assign(static_cast<size_t>(n_blk16) * blk_bytes, 0);
+            c.w_scale16.assign(static_cast<size_t>(cout16), 0.0f);
+            c.w_sum16.assign(static_cast<size_t>(cout16), 0.0f);
+            for (int oc = 0; oc < c.cout; ++oc) {
+                const float * src = raw_w.data() + static_cast<size_t>(oc) * K;
+                float amax = 0.0f;
+                double wsum = 0.0;
+                for (int k = 0; k < K; ++k) {
+                    const float av = std::fabs(src[k]);
+                    if (av > amax) amax = av;
+                    wsum += static_cast<double>(src[k]);
+                }
+                const float sc  = amax * (1.0f / 127.0f);
+                const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+                c.w_scale16[static_cast<size_t>(oc)] = sc;
+                c.w_sum16[static_cast<size_t>(oc)]   = static_cast<float>(wsum);
+                const int b_idx = oc >> 4;
+                const int lane  = oc & 15;
+                int8_t * pb = c.w_pack16.data() + static_cast<size_t>(b_idx) * blk_bytes;
+                for (int kb = 0; kb < K4; ++kb) {
+                    int8_t * d4 = pb + (static_cast<size_t>(kb) << 6) + (static_cast<size_t>(lane) << 2);
+                    for (int j = 0; j < 4; ++j) {
+                        int q = static_cast<int>(std::lrintf(src[(kb << 2) + j] * inv));
+                        if (q > 127) q = 127;
+                        if (q < -127) q = -127;
+                        d4[j] = static_cast<int8_t>(q);
+                    }
+                }
+            }
+        }
+#endif
     }
 
     const int64_t mid = gguf_find_key(gctx, "oww.models");
@@ -1275,10 +2206,15 @@ void WakeWordEngine::compute_embedding(const float * mel_76x32, float * out_96) 
     // Max activation size: 74 * 32 * 24 = 56,832 floats (222 KB)
     // Max im2col size:     74 * 32 * 72 = 170,496 floats (666 KB)
     struct EmbScratch {
-        std::vector<float> a;
-        std::vector<float> b;
-        std::vector<float> col;
-        EmbScratch() : a(65536, 0.0f), b(65536, 0.0f), col(196608, 0.0f) {}
+        std::vector<float>    a;
+        std::vector<float>    b;
+        std::vector<float>    col;
+        std::vector<uint16_t> bf_in;
+        std::vector<uint16_t> bf_pad;
+        std::vector<uint8_t>  u8_in;
+        std::vector<uint8_t>  u8_pad;
+        EmbScratch() : a(65536, 0.0f), b(65536, 0.0f), col(196608, 0.0f),
+                       bf_in(65536, 0), bf_pad(65536, 0), u8_in(65536, 0), u8_pad(65536, 0) {}
     };
     thread_local EmbScratch sc;
 
@@ -1295,6 +2231,23 @@ void WakeWordEngine::compute_embedding(const float * mel_76x32, float * out_96) 
     auto run_conv = [&](int idx, bool pad_same, bool act) {
         const auto & c = impl_->emb_convs[static_cast<size_t>(idx)];
         int oh = 0, ow = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_MSC_VER)
+        if (!c.w_bf16_p16.empty() &&
+            ((c.kh == 3 && c.kw == 1 && !pad_same) || (c.kh == 1 && c.kw == 3 && pad_same))) {
+            conv2d_nhwc_bf16_avx512(
+                cur, H, W, C,
+                c.w_bf16_p16.data(), c.b.data(),
+                c.cout, c.kh, c.kw, pad_same, act,
+                sc.bf_in.data(), sc.bf_pad.data(), nxt, oh, ow);
+        } else if (!c.w_pack16.empty() &&
+            ((c.kh == 3 && c.kw == 1 && !pad_same) || (c.kh == 1 && c.kw == 3 && pad_same))) {
+            conv2d_nhwc_vnni_avx512(
+                cur, H, W, C,
+                c.w_pack16.data(), c.w_scale16.data(), c.w_sum16.data(), c.b.data(),
+                c.cout, c.kh, c.kw, pad_same, act,
+                sc.u8_in.data(), sc.u8_pad.data(), nxt, oh, ow);
+        } else
+#endif
         if (!c.w_panels.empty()) {
             conv2d_nhwc_panels24(cur, H, W, C, c.w_panels.data(), c.b.data(), c.cout, c.kh, c.kw, pad_same, act, sc.col.data(), nxt, oh, ow);
         } else {
@@ -1446,6 +2399,41 @@ void WakeWordSession::FeaturePipe::push(
         new_audio = (new_audio >= kChunkSamples) ? (new_audio - kChunkSamples) : 0;
 
         // Shift mels left by 8 frames and append
+        std::memmove(mels.data(), mels.data() + 8 * 32, (kMaxMels - 8) * 32 * sizeof(float));
+        std::memcpy(mels.data() + (kMaxMels - 8) * 32, mel_chunk, 8 * 32 * sizeof(float));
+        new_mels = std::min(kMaxMels, new_mels + 8);
+
+        while (new_mels >= kEmbFrames) {
+            const size_t mstart = kMaxMels - new_mels;
+            std::array<float, 96> emb{};
+            eng.compute_embedding(mels.data() + mstart * 32, emb.data());
+            out_embs.push_back(emb);
+            new_mels = (new_mels >= kEmbStep) ? (new_mels - kEmbStep) : 0;
+        }
+    }
+}
+
+void WakeWordSession::FeaturePipe::push_f32(
+    const WakeWordEngine &               eng,
+    std::span<const float>               audio_f32,
+    std::vector<std::array<float, 96>> & out_embs) {
+    if (audio_f32.empty()) return;
+    const size_t n = std::min(audio_f32.size(), kMaxSamples);
+    if (n < kMaxSamples) {
+        std::memmove(audio.data(), audio.data() + n, (kMaxSamples - n) * sizeof(float));
+    }
+    const size_t src_off = audio_f32.size() - n;
+    for (size_t i = 0; i < n; ++i) {
+        audio[kMaxSamples - n + i] = std::clamp(audio_f32[src_off + i] * 32767.0f, -32768.0f, 32767.0f);
+    }
+    new_audio = std::min(kMaxSamples, new_audio + n);
+
+    float mel_chunk[8 * 32];
+    while (new_audio >= kMelSamples) {
+        const size_t start = kMaxSamples - new_audio;
+        eng.compute_mels_1760(audio.data() + start, mel_chunk);
+        new_audio = (new_audio >= kChunkSamples) ? (new_audio - kChunkSamples) : 0;
+
         std::memmove(mels.data(), mels.data() + 8 * 32, (kMaxMels - 8) * 32 * sizeof(float));
         std::memcpy(mels.data() + (kMaxMels - 8) * 32, mel_chunk, 8 * 32 * sizeof(float));
         new_mels = std::min(kMaxMels, new_mels + 8);
@@ -1688,21 +2676,10 @@ std::vector<WakeWordDetection> WakeWordSession::process(
             if (dpdf_agc_active_) {
                 dpdf_agc_.process_inplace(clean_f32);
             }
-            std::array<int16_t, 2048> stack_pcm16{};
-            std::vector<int16_t> heap_pcm16;
-            int16_t * dst_pcm = stack_pcm16.data();
-            if (clean_f32.size() > stack_pcm16.size()) {
-                heap_pcm16.resize(clean_f32.size());
-                dst_pcm = heap_pcm16.data();
-            }
-            for (size_t i = 0; i < clean_f32.size(); ++i) {
-                const float v = std::clamp(clean_f32[i] * 32767.0f, -32768.0f, 32767.0f);
-                dst_pcm[i] = static_cast<int16_t>(std::lround(v));
-            }
             total_dpdf_samples_ += clean_f32.size();
             std::vector<std::array<float, 96>> embs_dpdf;
             embs_dpdf.reserve(2);
-            pipe_dpdf_.push(engine_, std::span<const int16_t>(dst_pcm, clean_f32.size()), embs_dpdf);
+            pipe_dpdf_.push_f32(engine_, clean_f32, embs_dpdf);
             eval_embs(embs_dpdf, Branch::DpdfNet);
         }
     }

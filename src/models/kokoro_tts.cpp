@@ -1836,6 +1836,27 @@ bool KokoroTtsModel::is_kokoro_gguf(const std::string & gguf_path) {
     return ok;
 }
 
+std::vector<KokoroVoiceInfo> KokoroTtsModel::peek_voices(const std::string & gguf_path) {
+    std::vector<KokoroVoiceInfo> out;
+    gguf_init_params gp{true, nullptr};
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!gctx) return out;
+    const int64_t kn = gguf_find_key(gctx, "kokoro.voices.names");
+    const int64_t kl = gguf_find_key(gctx, "kokoro.voices.langs");
+    if (kn >= 0) {
+        const size_t n = gguf_get_arr_n(gctx, kn);
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            KokoroVoiceInfo vi;
+            vi.id       = gguf_get_arr_str(gctx, kn, i);
+            vi.language = (kl >= 0 && i < gguf_get_arr_n(gctx, kl)) ? gguf_get_arr_str(gctx, kl, i) : "en-us";
+            out.push_back(std::move(vi));
+        }
+    }
+    gguf_free(gctx);
+    return out;
+}
+
 bool KokoroTtsModel::is_loaded() const noexcept {
     return impl_ && impl_->backend != nullptr && impl_->buf_weights != nullptr;
 }

@@ -94,9 +94,9 @@ To avoid any ambiguity between GPU VRAM, steady host CPU RAM (`VmRSS`), and brie
 
 | Deployment Mode / Component | GPU VRAM | Steady Host RAM (`VmRSS`) | Startup Peak (`VmHWM`) | 24/7 Idle Wake CPU | Notes |
 |---|---:|---:|---:|---:|---|
-| **CPU-Only / Always-On Engines** (`DPDFNet8`, `Silero VAD v5`, `openWakeWord`, `MMSE-LSA`, `Dereverb`, `AEC`, `Beamformer`, `Kale-TTS`) | **`0 MB`** | **`~25–113 MiB`** | `~60–120 MB` | **`~6–7%` of 1 core** (`DPDFNet8` + `VAD` + `OWW`) | Never allocates GPU memory; stays hot 24/7 while leaving 100% of VRAM for your LLM. |
-| **Unified Multi-Engine Server (`--idle-sleep-s 300`, Idle)** | **`0 MB`** | **`~194 MiB`** | `~690 MB` (brief boot upload) | **`~6–7%` of 1 core** | GPU models evict to `0 MB` VRAM after idle timeout; per-engine lazy GPU wake takes `196 ms`. |
-| **Unified 8-Engine Hub (`--idle-sleep-s 0`, Always-Hot Production)** | **`~1.1–1.2 GB`** | **`~194 MiB`** | `~690 MB` (brief boot staging) | **`~6–7%` of 1 core** | Keeps `Reverb Q8_0`, `HiggsDAC F16`, `Moonshine Q5_0`, and `WeSpeaker F16` permanently hot on GPU for `< 400 ms` replies; `VmHWM` is transient GGUF load staging, not sustained RAM. |
+| **CPU-Only / Always-On Engines** (`DPDFNet8`, `Silero VAD v5`, `openWakeWord`, `MMSE-LSA`, `Dereverb`, `AEC`, `Beamformer`, `Kale-TTS`) | **`0 MB`** | **`~59–113 MiB`** (`20–65 MiB` anon) | `~85–120 MB` | **`~5–6%` of 1 core** (`DPDFNet8 OPT3` + `VAD 8.2×` + `OWW BF16`) | Never allocates GPU memory; stays hot 24/7 while leaving 100% of VRAM for your LLM. |
+| **Unified Multi-Engine Server (`--idle-sleep-s 300`, Idle)** | **`0 MB`** | **`~165–194 MiB`** | `~544 MB` (brief boot upload) | **`~5–6%` of 1 core** | GPU models evict to `0 MB` VRAM after idle timeout; `malloc_trim(0)` releases staging arenas; lazy GPU wake takes `196 ms`. |
+| **Unified 8-Engine Hub (`--idle-sleep-s 0 --lazy-kokoro`, Always-Hot Production)** | **`~1.1–1.2 GB`** | **`~204 MiB`** (`110 MiB` anon) | **`~544 MB`** (`-110..-182 MB` vs eager) | **`~5–6%` of 1 core** | Keeps `Reverb Q8_0`, `HiggsDAC F16`, `Moonshine Q5_0`, and `WeSpeaker F16` permanently hot on GPU for `< 400 ms` replies; all `54` Kokoro voices stay indexed (`0` idle RAM/VRAM) via metadata-only `peek_voices()` and auto-evict after `--lazy-idle-s` (`300 s`). |
 
 ### 2. Text-to-Speech & Native Voice Cloning A/B (`Kokoro-82M`, `Reverb-TTS`, `HiggsDAC`, `Kale-Nano`)
 

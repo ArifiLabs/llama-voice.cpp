@@ -54,7 +54,9 @@ public:
     KokoroTtsModel(KokoroTtsModel &&) noexcept;
     KokoroTtsModel & operator=(KokoroTtsModel &&) noexcept;
 
-    static bool is_kokoro_gguf(const std::string & gguf_path);
+    static bool                         is_kokoro_gguf(const std::string & gguf_path);
+    // Zero-VRAM / zero-weight metadata-only voice list read (< 1 ms) for lazy Kokoro loading.
+    static std::vector<KokoroVoiceInfo> peek_voices(const std::string & gguf_path);
 
     bool load(const std::string & gguf_path, KokoroLoadOptions opts = {}, std::string * err = nullptr);
     void unload();

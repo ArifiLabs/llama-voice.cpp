@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -79,6 +80,21 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    // 0b. Zero-weight metadata-only KokoroTtsModel::peek_voices() check (used by --lazy-kokoro)
+    std::vector<llama_voice::KokoroVoiceInfo> peeked_voices;
+    {
+        const auto tp0 = std::chrono::steady_clock::now();
+        peeked_voices = llama_voice::KokoroTtsModel::peek_voices(model_path);
+        const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        if (peeked_voices.size() < 10) {
+            std::fprintf(stderr, "FAIL: KokoroTtsModel::peek_voices returned %zu voices\n",
+                         peeked_voices.size());
+            return 1;
+        }
+        std::printf("[PASS] KokoroTtsModel::peek_voices: %zu voices in %.2f ms (0 RAM/VRAM)\n",
+                    peeked_voices.size(), pms);
+    }
+
     llama_voice::KokoroTtsModel kokoro;
     llama_voice::KokoroLoadOptions lopts;
     lopts.use_vulkan = use_vulkan;
@@ -93,6 +109,19 @@ int main(int argc, char ** argv) {
     if (kokoro.voices().size() < 10) {
         std::fprintf(stderr, "FAIL: expected voices embedded in GGUF, got %zu\n", kokoro.voices().size());
         return 1;
+    }
+    if (peeked_voices.size() != kokoro.voices().size()) {
+        std::fprintf(stderr, "FAIL: peek_voices (%zu) != loaded voices (%zu)\n",
+                     peeked_voices.size(), kokoro.voices().size());
+        return 1;
+    }
+    for (size_t i = 0; i < peeked_voices.size(); ++i) {
+        if (peeked_voices[i].id != kokoro.voices()[i].id ||
+            peeked_voices[i].language != kokoro.voices()[i].language) {
+            std::fprintf(stderr, "FAIL: peek_voices[%zu] mismatch (%s vs %s)\n",
+                         i, peeked_voices[i].id.c_str(), kokoro.voices()[i].id.c_str());
+            return 1;
+        }
     }
 
     // 1. Optional exact ONNX Runtime reference parity check (length, RMS, spectral correlation)

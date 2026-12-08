@@ -9,8 +9,10 @@ namespace llama_voice {
 
 struct StreamChunkerConfig {
     // Flush the very first spoken clause early for minimal Time-To-First-Audio (TTFA).
-    size_t first_sentence_min_chars = 28;
-    size_t first_clause_min_chars   = 56;
+    size_t first_sentence_min_chars  = 28;
+    size_t first_clause_min_chars    = 56;
+    // Optional sub-clause comma/conjunction fast first flush (0 = disabled; e.g. 20 for low-TTFA LLM streaming).
+    size_t first_subclause_min_chars = 0;
     // Buffer subsequent sentences for smooth multi-clause prosody.
     size_t next_sentence_min_chars  = 140;
     // Split very long non-streaming text into natural sentence chunks.
@@ -73,6 +75,36 @@ public:
         };
 
         size_t cut = find_sentence_cut(min_sent);
+
+        // Optional fast first-burst sub-clause flush (for live LLM->TTS SSE streaming):
+        // Flush the first natural comma/semicolon/colon or conjunction boundary once >= first_subclause_min_chars
+        // so TTS starts synthesizing immediately while the LLM is still streaming the opening sentence.
+        if (cut == std::string::npos && first_chunk &&
+            cfg.first_subclause_min_chars > 0 && pending.size() >= cfg.first_subclause_min_chars) {
+            for (size_t i = cfg.first_subclause_min_chars; i < pending.size(); ++i) {
+                const char prev = pending[i - 1];
+                const char cur  = pending[i];
+                if ((prev == ',' || prev == ';' || prev == ':') &&
+                    std::isspace(static_cast<unsigned char>(cur))) {
+                    // Guard against numeric lists like "1, 2, 3"
+                    if (prev == ',' && i >= 2 && std::isdigit(static_cast<unsigned char>(pending[i - 2])) &&
+                        i + 1 < pending.size() && std::isdigit(static_cast<unsigned char>(pending[i + 1]))) {
+                        continue;
+                    }
+                    cut = i;
+                    break;
+                }
+            }
+            if (cut == std::string::npos && pending.size() >= cfg.first_subclause_min_chars + 16) {
+                for (const char * conj : {" and ", " but ", " so ", " because ", " while "}) {
+                    const size_t p = pending.find(conj, cfg.first_subclause_min_chars);
+                    if (p != std::string::npos) {
+                        cut = p;
+                        break;
+                    }
+                }
+            }
+        }
 
         // For the very first chunk only, also allow flushing on a strong clause break (';' or ':') once long enough
         if (cut == std::string::npos && first_chunk && pending.size() >= cfg.first_clause_min_chars) {

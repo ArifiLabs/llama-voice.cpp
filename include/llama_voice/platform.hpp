@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdio>
 #include <ctime>
 
 #ifdef _WIN32
@@ -19,6 +20,12 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #endif
 
 namespace llama_voice::platform {
@@ -51,6 +58,16 @@ inline double peak_rss_mb() noexcept {
     return 0.0;
 }
 
+inline double current_rss_mb() noexcept {
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+    }
+    return 0.0;
+}
+
+inline void trim_heap() noexcept {}
+
 inline void local_time(std::time_t t, std::tm & out) noexcept {
     localtime_s(&out, &t);
 }
@@ -78,6 +95,33 @@ inline double peak_rss_mb() noexcept {
     return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
 #else
     return static_cast<double>(ru.ru_maxrss) / 1024.0;
+#endif
+}
+
+inline double current_rss_mb() noexcept {
+#ifdef __APPLE__
+    mach_task_basic_info info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        return static_cast<double>(info.resident_size) / (1024.0 * 1024.0);
+    }
+    return 0.0;
+#else
+    FILE * f = std::fopen("/proc/self/statm", "r");
+    if (!f) return 0.0;
+    unsigned long size_pages = 0, resident_pages = 0;
+    const int ok = std::fscanf(f, "%lu %lu", &size_pages, &resident_pages);
+    std::fclose(f);
+    if (ok != 2) return 0.0;
+    const long pg = ::sysconf(_SC_PAGESIZE);
+    return (pg > 0) ? (static_cast<double>(resident_pages) * static_cast<double>(pg) / (1024.0 * 1024.0)) : 0.0;
+#endif
+}
+
+inline void trim_heap() noexcept {
+#ifdef __GLIBC__
+    (void) ::malloc_trim(0);
 #endif
 }
 

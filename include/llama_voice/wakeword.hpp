@@ -165,6 +165,8 @@ private:
         void reset(const WakeWordEngine & eng);
         // Push PCM16 samples; emits zero or more 96-dim embeddings into `out_embs`.
         void push(const WakeWordEngine & eng, std::span<const int16_t> pcm16, std::vector<std::array<float, 96>> & out_embs);
+        // Zero-copy normalized float32 [-1, 1] push (skips float->int16->float round-trip on DPDFNet branch).
+        void push_f32(const WakeWordEngine & eng, std::span<const float> audio_f32, std::vector<std::array<float, 96>> & out_embs);
     };
 
     struct DetectorState {

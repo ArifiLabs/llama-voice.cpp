@@ -108,6 +108,34 @@ int main() {
         CHECK(!StreamChunker::is_utterance_complete("Kitchen"), "ambiguous single noun must wait");
     }
 
-    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA & Smart-EOS checks passed)\n");
+    // 6. Sub-clause fast first-burst streaming for low-TTFA LLM->TTS SSE streaming
+    {
+        StreamChunkerConfig fast_cfg;
+        fast_cfg.first_subclause_min_chars = 20;
+
+        // Opening sentence with comma flushes immediately once comma + space arrives (>= 20 chars)
+        std::string p1 = "Good evening everyone, ";
+        auto r1 = StreamChunker::pop_ready_clause(p1, /*first_chunk=*/true, fast_cfg);
+        CHECK(r1 == "Good evening everyone,", "expected fast first-burst flush on comma >= 20 chars");
+        CHECK(p1.empty(), "expected remainder empty after exact comma flush");
+
+        // Numeric list guard ("Count 1, 2, 3") must NOT split inside numbers
+        std::string p2 = "Please count to 1, 2, 3 ";
+        auto r2 = StreamChunker::pop_ready_clause(p2, /*first_chunk=*/true, fast_cfg);
+        CHECK(r2.empty(), "must not split inside numeric comma list");
+
+        // Long unpunctuated opening clause flushes cleanly before conjunction
+        std::string p3 = "I have dimmed the living room lights and turned on the porch lamp";
+        auto r3 = StreamChunker::pop_ready_clause(p3, /*first_chunk=*/true, fast_cfg);
+        CHECK(r3 == "I have dimmed the living room lights", "expected fast first-burst conjunction flush");
+        CHECK(p3 == "and turned on the porch lamp", "expected conjunction preserved in chunk 2");
+
+        // Subsequent chunks (first_chunk=false) must NOT split mid-sentence on commas
+        std::string p4 = "Meanwhile, the thermostat is set to seventy degrees, ";
+        auto r4 = StreamChunker::pop_ready_clause(p4, /*first_chunk=*/false, fast_cfg);
+        CHECK(r4.empty(), "chunk 2+ must not split prematurely on commas");
+    }
+
+    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

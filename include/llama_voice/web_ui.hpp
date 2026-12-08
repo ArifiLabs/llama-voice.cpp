@@ -497,9 +497,10 @@ audio{width:100%;margin-top:10px}
         h.vad_enabled ? `<span class="pill ok">Silero VAD v5</span>` : `<span class="pill">RMS VAD</span>`,
         `<span class="pill">Voices <b>${(h.voices || []).length}</b></span>`,
         `<span class="pill">People <b>${(h.enrolled_speakers || []).length}</b></span>`,
-        `<span class="pill">RSS <b>${Math.round(h.peak_rss_mb || 0)} MB</b></span>`,
+        `<span class="pill" title="Live host RSS (VmRSS) | Peak (VmHWM): ${Math.round(h.peak_rss_mb || 0)} MB">RSS <b>${Math.round((h.rss_mb > 0 ? h.rss_mb : h.peak_rss_mb) || 0)} MB</b></span>`,
+        h.kokoro_lazy ? `<span class="pill ok" title="Kokoro-82M voices indexed at 0 idle RAM/VRAM and auto-evicted when idle">Kokoro Lazy</span>` : ``,
         `<span class="pill">Hot: <b>${engs}</b></span>`
-      ].join('');
+      ].filter(Boolean).join('');
       populateVoices(h.voices || [], h.default_voice);
       if ($('cloneAvail')) {
         $('cloneAvail').className = 'pill ' + (h.clone_enabled ? 'ok' : '');
@@ -1000,8 +1001,9 @@ audio{width:100%;margin-top:10px}
             const spk = ev.speaker ? ` spk=${ev.speaker}(${(ev.owner_cos||0).toFixed(2)})` : '';
             const sc = ev.self_cos ? ` self=${ev.self_cos.toFixed(2)}` : '';
             const rsn = ev.reason ? ` [${ev.reason}]` : '';
+            const llr = (typeof ev.llr_avg === 'number' && ev.llr_avg > -90) ? ` llr=${ev.llr_avg.toFixed(1)}` : '';
             const txt = ev.wake_stt ? ` "${ev.wake_stt}"` : '';
-            return `${ev.time || ''} ${st} ${src} peak=${pk}${spk}${sc}${rsn}${txt}`;
+            return `${ev.time || ''} ${st} ${src} peak=${pk}${spk}${sc}${rsn}${llr}${txt}`;
           }).join('\n');
         }
       }
