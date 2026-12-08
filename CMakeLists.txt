@@ -162,6 +162,7 @@ add_library(llama_voice_models STATIC
     src/models/sidechat.cpp
     src/models/voice_isolator.cpp
     src/models/whisper_stt.cpp
+    src/models/cohere_asr.cpp
     src/models/speaker_id.cpp
     src/models/kokoro_tts.cpp
     src/models/silero_vad.cpp
@@ -417,4 +418,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_gguf_quantize COMMAND test_gguf_quantize WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_cohere_asr tests/test_cohere_asr.cpp)
+    target_link_libraries(test_cohere_asr PRIVATE llama_voice_models)
+    target_compile_options(test_cohere_asr PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_cohere_asr COMMAND test_cohere_asr WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

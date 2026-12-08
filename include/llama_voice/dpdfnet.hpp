@@ -39,6 +39,23 @@ struct DpdfNetStats {
     int    n_frames    = 0;
 };
 
+// Physics-based Zero-Metallic Perceptual Naturalness Post-Filter executed directly inside
+// DPDFNet's native STFT domain on exact 4-hop aligned (spec_in, spec_out) with zero extra
+// FFT, zero extra latency, and zero GPU VRAM:
+//   1. 2D time-frequency musical-noise sparkle suppression (kills narrowband metallic blips)
+//   2. Exact MMSE-shrinkage cancellation (restores the -2 dB 1.4-8.5 kHz formant/consonant
+//      scoop caused by L2/MSE neural shrinkage without lifting background noise)
+//   3. Gauss-Markov optimal neural + physical mic fusion (preserves untouched mic harmonics
+//      and phase when local SNR exceeds the neural model's distortion ceiling)
+//   4. Hum-free pink room-air comfort floor (eliminates abrupt -85 dB vacuum gating)
+struct DpdfNetNaturalOptions {
+    bool  enabled          = false;
+    float eps_nn           = 0.06f;  // Neural distortion variance ratio for Gauss-Markov fusion
+    float beta_shrink      = 0.35f;  // MMSE shrinkage recovery exponent shift in 1.4-8.5 kHz
+    float sparkle_damp     = 0.75f;  // 2D TF isolated musical-noise chirp damping [0..1]
+    float comfort_floor_db = -50.0f; // Hum-free pink room-air floor below speech (-90 = off)
+};
+
 // Pure C++20 / SIMD (AVX-512 VNNI + AVX-512F + AVX2 + NEON) native implementation of
 // Apache-2.0 Ceva-IP/DPDFNet speech enhancement (8 kHz, 16 kHz ERB+DF, and 48 kHz HR).
 // Zero Python, zero ONNX Runtime, 0 Bytes GPU VRAM, ~150-360 KB per-stream state.
@@ -66,6 +83,9 @@ public:
     const DpdfNetConfig & config() const noexcept;
     const std::string &   backend_name() const noexcept;
 
+    void                         set_default_natural_options(const DpdfNetNaturalOptions & opts) noexcept;
+    const DpdfNetNaturalOptions & default_natural_options() const noexcept;
+
     // Create an isolated per-stream state (~150-360 KB, thread-safe across concurrent streams).
     StatePtr make_state() const;
     void reset_state(State & state) const;
@@ -82,6 +102,13 @@ public:
     // Resamples to `config().sample_rate` only when `sample_rate != config().sample_rate`
     // (so 48 kHz HR models preserve full 48 kHz studio bandwidth with zero downsampling!).
     // `attn_limit_db < 0` disables attenuation limiting (full suppression); >= 0 blends in STFT domain.
+    std::vector<float> denoise(
+        std::span<const float>       audio_mono,
+        int                          sample_rate,
+        float                        attn_limit_db,
+        const DpdfNetNaturalOptions & natural_opts,
+        DpdfNetStats *               stats = nullptr) const;
+
     std::vector<float> denoise(
         std::span<const float> audio_mono,
         int                    sample_rate,

@@ -98,6 +98,24 @@ int main(int argc, char ** argv) {
             std::printf("  target: \"%s\"\n  output: \"%s\"\n", target.c_str(), res.text.c_str());
             check(norm_words(res.text) == norm_words(target), "Whisper round-trip exact 0% WER match");
 
+            // 2b. GPT-2 BPE round-trip + Tree-KV Beam Search (beam=3) + Refund-on-Abort Hotwords
+            {
+                auto bpe_toks = whisper.encode_phrase("ArifiLabs Ecobee", true);
+                check(!bpe_toks.empty(), "Whisper encode_phrase non-empty");
+                check(whisper.decode_tokens(bpe_toks) == "ArifiLabs Ecobee", "Whisper BPE encode/decode exact round-trip");
+
+                whisper.set_hotwords({"ArifiLabs", "Ecobee", "Wojciech"});
+                check(whisper.hotword_count() == 3, "Whisper hotword_count == 3");
+                llama_voice::WhisperTranscribeOptions bopts;
+                bopts.beam_size = 3;
+                (void) whisper.transcribe(kres.audio, kres.sample_rate, bopts);
+                auto bres = whisper.transcribe(kres.audio, kres.sample_rate, bopts);
+                std::printf("[test_whisper_stt] tree-beam=3 + 3 hotwords: enc=%.1fms dec=%.1fms TOTAL=%.1fms -> \"%s\"\n",
+                            bres.encode_ms, bres.decode_ms, bres.total_ms, bres.text.c_str());
+                check(norm_words(bres.text) == norm_words(target), "Whisper tree-beam=3 exact 0% WER + 0 hallucinations");
+                whisper.clear_hotwords();
+            }
+
             // 3. Timestamp mode + SRT/VTT/verbose_json formatters
             llama_voice::WhisperTranscribeOptions ts_opts;
             ts_opts.timestamps = true;

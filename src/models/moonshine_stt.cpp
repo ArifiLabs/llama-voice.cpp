@@ -503,11 +503,21 @@ struct MoonshineSttModel::Impl {
             std::sort(active.begin(), active.end(), [](const Beam & a, const Beam & b) {
                 return a.score > b.score;
             });
-            const float cutoff = active[0].score - prune_m;
-            size_t keep = 1;
-            const size_t limit = static_cast<size_t>(eff_beam);
-            while (keep < active.size() && keep < limit && active[keep].score >= cutoff) ++keep;
-            active.resize(keep);
+            float lead_raw = -std::numeric_limits<float>::infinity();
+            for (const auto & b : active) lead_raw = std::max(lead_raw, b.raw_lp_sum);
+            const float eff_m = has_hw
+                ? std::max(prune_m, decode_opts.hotword_max_boost + 3.0f)
+                : prune_m;
+            const float cutoff = active[0].score - eff_m;
+            std::vector<Beam> kept;
+            kept.reserve(static_cast<size_t>(eff_beam));
+            for (auto & b : active) {
+                if (kept.size() >= static_cast<size_t>(eff_beam)) break;
+                if (kept.empty() || b.score >= cutoff || b.raw_lp_sum >= lead_raw - prune_m) {
+                    kept.push_back(std::move(b));
+                }
+            }
+            active = std::move(kept);
         };
         prune_active();
 

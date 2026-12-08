@@ -1,6 +1,7 @@
 #include "llama_voice/whisper_stt.hpp"
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/higgs_encoder.hpp"
+#include "llama_voice/hotwords.hpp"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -197,9 +198,56 @@ struct WhisperSttModel::Impl {
     float tw25_re[5][5]{}, tw25_im[5][5]{};
     float w5_re[5][5]{}, w5_im[5][5]{};
 
-    // Tokenizer
-    std::vector<std::string>              vocab_raw;
-    std::unordered_map<uint32_t, uint8_t> u2b;
+    // Tokenizer + exact GPT-2 BPE encoder + weighted hotword Trie
+    std::vector<std::string>                 vocab_raw;
+    std::unordered_map<uint32_t, uint8_t>    u2b;
+    std::unordered_map<std::string, int32_t> bytes_to_id;
+
+    struct HotwordTrieNode {
+        std::vector<std::pair<int32_t, int>> children;
+        float step_scale = 1.0f;
+        float phrase_cap = 1.0f;
+        bool  terminal   = false;
+    };
+    std::vector<std::pair<std::string, float>> hotword_phrases;
+    std::vector<HotwordTrieNode>               hotword_trie;
+
+    // Lazy Tree-KV buffer + static-shape batched decoder graphs (allocated ONLY when beam/hotwords active!)
+    ggml_context *             tree_kv_ctx = nullptr;
+    ggml_backend_buffer_t      tree_kv_buf = nullptr;
+    int                        tree_kv_cap = 0;
+    std::vector<ggml_tensor *> tree_k; // [Dh, tree_kv_cap, H] F16
+    std::vector<ggml_tensor *> tree_v; // [Dh, tree_kv_cap, H] F16
+
+    struct CachedTreeGraph {
+        ggml_gallocr_t        allocr = nullptr;
+        std::vector<uint8_t>  buf;
+        ggml_context *        ctx    = nullptr;
+        ggml_cgraph *         gf     = nullptr;
+        ggml_context *        io_ctx = nullptr;
+        ggml_backend_buffer_t io_buf = nullptr;
+        ggml_tensor *         t_tok  = nullptr;
+        ggml_tensor *         t_pos  = nullptr;
+        ggml_tensor *         t_slot = nullptr;
+        ggml_tensor *         t_mask = nullptr;
+        ggml_tensor *         t_out  = nullptr;
+        int                   B      = 0;
+        int                   cap    = 0;
+        bool                  last_only = false;
+        void reset() {
+            if (ctx) { ggml_free(ctx); ctx = nullptr; }
+            if (io_buf) { ggml_backend_buffer_free(io_buf); io_buf = nullptr; }
+            if (io_ctx) { ggml_free(io_ctx); io_ctx = nullptr; }
+            gf = nullptr; t_tok = t_pos = t_slot = t_mask = t_out = nullptr;
+            B = cap = 0; last_only = false;
+        }
+        void destroy() {
+            reset();
+            if (allocr) { ggml_gallocr_free(allocr); allocr = nullptr; }
+        }
+    };
+    CachedTreeGraph tree_prefill_cache;
+    CachedTreeGraph tree_step_cache[7]; // index B in [1..6]
 
     // Weight pointers
     ggml_tensor * enc_conv1_w = nullptr, * enc_conv1_b = nullptr;
@@ -354,7 +402,18 @@ struct WhisperSttModel::Impl {
         }
     }
 
+    void free_tree_kv() {
+        tree_prefill_cache.destroy();
+        for (auto & c : tree_step_cache) c.destroy();
+        tree_k.clear();
+        tree_v.clear();
+        if (tree_kv_buf) { ggml_backend_buffer_free(tree_kv_buf); tree_kv_buf = nullptr; }
+        if (tree_kv_ctx) { ggml_free(tree_kv_ctx); tree_kv_ctx = nullptr; }
+        tree_kv_cap = 0;
+    }
+
     void reset() {
+        free_tree_kv();
         auto free_a = [](ggml_gallocr_t & a) { if (a) { ggml_gallocr_free(a); a = nullptr; } };
         if (enc_cache_ctx)  { ggml_free(enc_cache_ctx);  enc_cache_ctx  = nullptr; }
         enc_cache_gf = nullptr; enc_cache_mel = nullptr;
@@ -887,6 +946,468 @@ struct WhisperSttModel::Impl {
         ggml_free(ctx);
         return out;
     }
+
+    void build_bpe_index() {
+        bytes_to_id.clear();
+        const size_t lim = std::min<size_t>(vocab_raw.size(), static_cast<size_t>(std::max<int32_t>(0, cfg.eot_id)));
+        bytes_to_id.reserve(lim * 2);
+        for (size_t id = 0; id < lim; ++id) {
+            std::string raw = decode_gpt2_bpe_string(vocab_raw[id], u2b);
+            if (!raw.empty() && bytes_to_id.find(raw) == bytes_to_id.end()) {
+                bytes_to_id.emplace(std::move(raw), static_cast<int32_t>(id));
+            }
+        }
+    }
+
+    std::vector<int32_t> encode_bpe(const std::string & phrase, bool leading_space) const {
+        if (phrase.empty() || bytes_to_id.empty()) return {};
+        std::string s = (leading_space && phrase[0] != ' ') ? (" " + phrase) : phrase;
+        std::vector<std::string> pieces;
+        pieces.reserve(s.size());
+        for (char c : s) pieces.emplace_back(1, c);
+        while (pieces.size() > 1) {
+            int32_t best_id  = std::numeric_limits<int32_t>::max();
+            size_t  best_idx = std::string::npos;
+            for (size_t i = 0; i + 1 < pieces.size(); ++i) {
+                auto it = bytes_to_id.find(pieces[i] + pieces[i + 1]);
+                if (it != bytes_to_id.end() && it->second < best_id) {
+                    best_id  = it->second;
+                    best_idx = i;
+                }
+            }
+            if (best_idx == std::string::npos) break;
+            pieces[best_idx] += pieces[best_idx + 1];
+            pieces.erase(pieces.begin() + static_cast<std::ptrdiff_t>(best_idx + 1));
+        }
+        std::vector<int32_t> out;
+        out.reserve(pieces.size());
+        for (const auto & p : pieces) {
+            auto it = bytes_to_id.find(p);
+            if (it != bytes_to_id.end()) out.push_back(it->second);
+        }
+        return out;
+    }
+
+    void rebuild_hotword_trie() {
+        hotword_trie.clear();
+        if (hotword_phrases.empty() || bytes_to_id.empty()) return;
+        hotword_trie.push_back(HotwordTrieNode{});
+
+        auto insert_tokens = [&](const std::vector<int32_t> & toks, float weight_mult) {
+            if (toks.empty()) return;
+            int node = 0;
+            for (size_t idx = 0; idx < toks.size(); ++idx) {
+                const int32_t tok = toks[idx];
+                int next = -1;
+                for (const auto & kv : hotword_trie[static_cast<size_t>(node)].children) {
+                    if (kv.first == tok) { next = kv.second; break; }
+                }
+                if (next < 0) {
+                    next = static_cast<int>(hotword_trie.size());
+                    hotword_trie[static_cast<size_t>(node)].children.emplace_back(tok, next);
+                    hotword_trie.push_back(HotwordTrieNode{});
+                }
+                node = next;
+                auto & nd = hotword_trie[static_cast<size_t>(node)];
+                nd.step_scale = std::max(nd.step_scale, weight_mult);
+                nd.phrase_cap = std::max(nd.phrase_cap, weight_mult);
+                if (idx + 1 == toks.size()) nd.terminal = true;
+            }
+        };
+
+        auto add_variants = [&](const std::string & p, float wm) {
+            insert_tokens(encode_bpe(p, true), wm);
+            insert_tokens(encode_bpe(p, false), wm);
+        };
+        for (const auto & [raw_phrase, w_mult] : hotword_phrases) {
+            if (raw_phrase.empty()) continue;
+            const float wm = std::clamp(w_mult, 0.25f, 3.0f);
+            add_variants(raw_phrase, wm);
+            std::string lo = raw_phrase;
+            for (char & ch : lo) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+            if (lo != raw_phrase) add_variants(lo, wm);
+            std::string ti = lo;
+            if (!ti.empty() && ti[0] >= 'a' && ti[0] <= 'z') ti[0] = static_cast<char>(ti[0] - 'a' + 'A');
+            if (ti != raw_phrase && ti != lo) add_variants(ti, wm);
+        }
+    }
+
+    int trie_step(int node, int32_t tok) const noexcept {
+        if (node < 0 || static_cast<size_t>(node) >= hotword_trie.size()) return 0;
+        for (const auto & kv : hotword_trie[static_cast<size_t>(node)].children) {
+            if (kv.first == tok) return kv.second;
+        }
+        return 0;
+    }
+
+    void ensure_tree_kv(int need_slots) {
+        const int cap = std::max(1024, ((need_slots + 255) / 256) * 256);
+        if (tree_kv_buf && cap <= tree_kv_cap) return;
+        free_tree_kv();
+        tree_kv_cap = cap;
+        const size_t n_tensors = static_cast<size_t>(cfg.n_text_layer) * 2u + 4u;
+        tree_kv_ctx = ggml_init({ggml_tensor_overhead() * n_tensors, nullptr, true});
+        const int64_t DH  = static_cast<int64_t>(cfg.n_text_head);
+        const int64_t DDh = static_cast<int64_t>(cfg.n_text_state) / DH;
+        tree_k.resize(cfg.n_text_layer);
+        tree_v.resize(cfg.n_text_layer);
+        for (uint32_t l = 0; l < cfg.n_text_layer; ++l) {
+            tree_k[l] = ggml_new_tensor_3d(tree_kv_ctx, GGML_TYPE_F16, DDh, tree_kv_cap, DH);
+            tree_v[l] = ggml_new_tensor_3d(tree_kv_ctx, GGML_TYPE_F16, DDh, tree_kv_cap, DH);
+        }
+        tree_kv_buf = ggml_backend_alloc_ctx_tensors(tree_kv_ctx, backend);
+        if (!tree_kv_buf) throw std::runtime_error("WhisperSttModel: failed to allocate Tree-KV cache");
+        ggml_backend_buffer_clear(tree_kv_buf, 0);
+    }
+
+    void ensure_tree_graph(CachedTreeGraph & cg, int B, bool last_only) {
+        if (cg.gf && cg.B == B && cg.cap == tree_kv_cap && cg.last_only == last_only) return;
+        cg.reset();
+        if (!cg.allocr) cg.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+
+        const int64_t D     = static_cast<int64_t>(cfg.n_text_state);
+        const int64_t H     = static_cast<int64_t>(cfg.n_text_head);
+        const int64_t Dh    = D / H;
+        const float   scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+        const int     q_pad = std::max(64, ((B + 15) / 16) * 16);
+
+        const size_t max_nodes = 1024 + static_cast<size_t>(cfg.n_text_layer) * 48;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        cg.buf.resize(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, cg.buf.data(), true});
+
+        cg.io_ctx = ggml_init({ggml_tensor_overhead() * 8, nullptr, true});
+        ggml_tensor * t_tok  = ggml_new_tensor_1d(cg.io_ctx, GGML_TYPE_I32, B);
+        ggml_tensor * t_pos  = ggml_new_tensor_1d(cg.io_ctx, GGML_TYPE_I32, B);
+        ggml_tensor * t_slot = ggml_new_tensor_1d(cg.io_ctx, GGML_TYPE_I64, B);
+        ggml_tensor * t_mask = ggml_new_tensor_4d(cg.io_ctx, GGML_TYPE_F16, tree_kv_cap, q_pad, 1, 1);
+        cg.io_buf = ggml_backend_alloc_ctx_tensors(cg.io_ctx, backend);
+        if (!cg.io_buf) {
+            ggml_free(ctx);
+            cg.reset();
+            throw std::runtime_error("WhisperSttModel: failed to allocate Tree-KV io_buf");
+        }
+        ggml_backend_buffer_clear(cg.io_buf, 0);
+
+        ggml_tensor * x  = ggml_add(ctx, ggml_get_rows(ctx, dec_tok_emb, t_tok), ggml_get_rows(ctx, dec_pos_emb, t_pos));
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+
+        for (size_t l = 0; l < dec_layers.size(); ++l) {
+            const auto & dl = dec_layers[l];
+            ggml_tensor * h  = ln_2d(ctx, x, dl.ln1_w, dl.ln1_b);
+            ggml_tensor * sq = nullptr, * sk = nullptr, * sv = nullptr;
+            if (dl.sqkv_w) {
+                ggml_tensor * qkv = lin_2d(ctx, h, dl.sqkv_w, dl.sqkv_b);
+                sq = (B == 1) ? ggml_view_3d(ctx, qkv, Dh, H, 1, Dh * sizeof(float), qkv->nb[1], 0)
+                              : ggml_cont(ctx, ggml_view_3d(ctx, qkv, Dh, H, B, Dh * sizeof(float), qkv->nb[1], 0));
+                sk = (B == 1) ? ggml_view_3d(ctx, qkv, Dh, H, 1, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(D) * sizeof(float))
+                              : ggml_cont(ctx, ggml_view_3d(ctx, qkv, Dh, H, B, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(D) * sizeof(float)));
+                sv = (B == 1) ? ggml_view_3d(ctx, qkv, Dh, H, 1, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(2 * D) * sizeof(float))
+                              : ggml_cont(ctx, ggml_view_3d(ctx, qkv, Dh, H, B, Dh * sizeof(float), qkv->nb[1], static_cast<size_t>(2 * D) * sizeof(float)));
+            } else {
+                sq = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sq_w, dl.sq_b), Dh, H, B);
+                sk = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sk_w, nullptr), Dh, H, B);
+                sv = ggml_reshape_3d(ctx, lin_2d(ctx, h, dl.sv_w, dl.sv_b), Dh, H, B);
+            }
+
+            ggml_tensor * sk_rows = (B == 1) ? ggml_reshape_3d(ctx, sk, Dh, 1, H)
+                                             : ggml_cont(ctx, ggml_permute(ctx, sk, 0, 2, 1, 3));
+            ggml_tensor * sv_rows = (B == 1) ? ggml_reshape_3d(ctx, sv, Dh, 1, H)
+                                             : ggml_cont(ctx, ggml_permute(ctx, sv, 0, 2, 1, 3));
+            ggml_tensor * sk_upd  = ggml_set_rows(ctx, tree_k[l], sk_rows, t_slot);
+            ggml_tensor * sv_upd  = ggml_set_rows(ctx, tree_v[l], sv_rows, t_slot);
+            ggml_build_forward_expand(gf, sk_upd);
+            ggml_build_forward_expand(gf, sv_upd);
+
+            ggml_tensor * sq_p = (B == 1) ? ggml_reshape_3d(ctx, sq, Dh, 1, H) : ggml_permute(ctx, sq, 0, 2, 1, 3);
+            ggml_tensor * sao  = ggml_flash_attn_ext(ctx, sq_p, sk_upd, sv_upd, t_mask, scale, 0.0f, 0.0f);
+            sao = ggml_reshape_2d(ctx, sao, D, B);
+            x   = ggml_add(ctx, x, lin_2d(ctx, sao, dl.so_w, dl.so_b));
+
+            ggml_tensor * hx   = ln_2d(ctx, x, dl.ln_x_w, dl.ln_x_b);
+            ggml_tensor * xq   = ggml_reshape_3d(ctx, lin_2d(ctx, hx, dl.xq_w, dl.xq_b), Dh, H, B);
+            ggml_tensor * xq_p = (B == 1) ? ggml_reshape_3d(ctx, xq, Dh, 1, H) : ggml_permute(ctx, xq, 0, 2, 1, 3);
+            ggml_tensor * xao  = ggml_flash_attn_ext(ctx, xq_p, cross_k[l], cross_v[l], nullptr, scale, 0.0f, 0.0f);
+            xao = ggml_reshape_2d(ctx, xao, D, B);
+            x   = ggml_add(ctx, x, lin_2d(ctx, xao, dl.xo_w, dl.xo_b));
+
+            ggml_tensor * h2 = ln_2d(ctx, x, dl.ln2_w, dl.ln2_b);
+            ggml_tensor * ff = ggml_gelu_erf(ctx, lin_2d(ctx, h2, dl.fc1_w, dl.fc1_b));
+            x   = ggml_add(ctx, x, lin_2d(ctx, ff, dl.fc2_w, dl.fc2_b));
+        }
+
+        x = ln_2d(ctx, x, dec_ln_w, dec_ln_b);
+        ggml_tensor * out_h = (last_only && B > 1)
+            ? ggml_cont(ctx, ggml_view_2d(ctx, x, D, 1, x->nb[1], static_cast<size_t>(B - 1) * x->nb[1]))
+            : x;
+        ggml_tensor * logits = ggml_mul_mat(ctx, dec_tok_emb, out_h);
+        ggml_set_output(logits);
+        ggml_build_forward_expand(gf, logits);
+
+        if (!ggml_gallocr_alloc_graph(cg.allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("WhisperSttModel: Tree-KV decoder gallocr failed");
+        }
+        const ggml_fp16_t z0 = ggml_fp32_to_fp16(0.0f);
+        std::vector<ggml_fp16_t> zm(static_cast<size_t>(tree_kv_cap) * static_cast<size_t>(q_pad), z0);
+        ggml_backend_tensor_set(t_mask, zm.data(), 0, zm.size() * sizeof(ggml_fp16_t));
+
+        cg.ctx = ctx; cg.gf = gf; cg.t_tok = t_tok; cg.t_pos = t_pos;
+        cg.t_slot = t_slot; cg.t_mask = t_mask; cg.t_out = logits;
+        cg.B = B; cg.cap = tree_kv_cap; cg.last_only = last_only;
+    }
+
+    std::vector<int32_t> decode_chunk_tree_beam(
+        const std::vector<int32_t> &   prompt,
+        int                            max_gen,
+        const WhisperTranscribeOptions & opts) {
+        const int beam_w   = std::clamp(std::max(opts.beam_size, 2), 2, 6);
+        const int prompt_n = static_cast<int>(prompt.size());
+        const int need_kv  = prompt_n + max_gen * beam_w + 16;
+        ensure_tree_kv(need_kv);
+
+        const int V = static_cast<int>(cfg.n_vocab);
+        const int lim_v = std::min<int>(V, cfg.eot_id + 1);
+        const ggml_fp16_t z0   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+
+        // Prefill prompt into Tree-KV slots 0..prompt_n-1
+        ensure_tree_graph(tree_prefill_cache, prompt_n, /*last_only=*/true);
+        {
+            std::vector<int32_t> ppos(static_cast<size_t>(prompt_n));
+            std::vector<int64_t> pslot(static_cast<size_t>(prompt_n));
+            std::vector<ggml_fp16_t> pmask(static_cast<size_t>(tree_kv_cap) * static_cast<size_t>(prompt_n), ninf);
+            for (int r = 0; r < prompt_n; ++r) {
+                ppos[static_cast<size_t>(r)]  = r;
+                pslot[static_cast<size_t>(r)] = r;
+                ggml_fp16_t * row = pmask.data() + static_cast<size_t>(r) * static_cast<size_t>(tree_kv_cap);
+                for (int c_i = 0; c_i <= r; ++c_i) row[c_i] = z0;
+            }
+            ggml_backend_tensor_set(tree_prefill_cache.t_tok, prompt.data(), 0, prompt.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(tree_prefill_cache.t_pos, ppos.data(), 0, ppos.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(tree_prefill_cache.t_slot, pslot.data(), 0, pslot.size() * sizeof(int64_t));
+            ggml_backend_tensor_set(tree_prefill_cache.t_mask, pmask.data(), 0, pmask.size() * sizeof(ggml_fp16_t));
+            if (ggml_backend_graph_compute(backend, tree_prefill_cache.gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("WhisperSttModel: Tree-KV prefill failed");
+            }
+        }
+        std::vector<float> logits(static_cast<size_t>(V));
+        ggml_backend_tensor_get(tree_prefill_cache.t_out, logits.data(), 0, logits.size() * sizeof(float));
+
+        auto compute_log_softmax = [&](const float * src, std::vector<float> & lp_out) {
+            lp_out.resize(static_cast<size_t>(lim_v));
+            float mx = src[0];
+            for (int v = 1; v < lim_v; ++v) mx = std::max(mx, src[v]);
+            double se = 0.0;
+            for (int v = 0; v < lim_v; ++v) se += std::exp(static_cast<double>(src[v] - mx));
+            const float lse = mx + static_cast<float>(std::log(se));
+            for (int v = 0; v < lim_v; ++v) lp_out[static_cast<size_t>(v)] = src[v] - lse;
+        };
+
+        struct KvNode { int parent = -1; int32_t tok = 0; };
+        std::vector<KvNode> kv_nodes(static_cast<size_t>(prompt_n));
+        for (int i = 0; i < prompt_n; ++i) kv_nodes[static_cast<size_t>(i)] = {i - 1, prompt[static_cast<size_t>(i)]};
+
+        struct Beam {
+            int                  kv_slot       = 0;
+            int                  pos           = 0;
+            float                raw_lp        = 0.0f;
+            float                total_boost   = 0.0f;
+            float                pending_boost = 0.0f;
+            int                  hw_node       = 0;
+            std::vector<int32_t> tokens;
+            float score(float alpha) const {
+                const float len  = static_cast<float>(std::max<size_t>(1, tokens.size()));
+                const float norm = std::pow((5.0f + len) / 6.0f, alpha);
+                return (raw_lp + total_boost + pending_boost) / norm;
+            }
+            float active_score() const { return raw_lp + total_boost + pending_boost; }
+        };
+
+        std::vector<Beam> beams(1);
+        beams[0].kv_slot = prompt_n - 1;
+        beams[0].pos     = prompt_n - 1;
+        std::vector<Beam> completed;
+        const bool has_hw = !hotword_trie.empty() && opts.hotword_boost > 0.0f;
+        std::vector<float> lp;
+
+        for (int step = 0; step < max_gen && !beams.empty(); ++step) {
+            const int n_act = static_cast<int>(beams.size());
+            std::vector<Beam> cands;
+            cands.reserve(static_cast<size_t>(n_act * (beam_w + 4)));
+
+            for (int bi = 0; bi < n_act; ++bi) {
+                const Beam & bm = beams[static_cast<size_t>(bi)];
+                compute_log_softmax(logits.data() + static_cast<size_t>(bi) * static_cast<size_t>(V), lp);
+
+                const int k_top = beam_w + 2;
+                std::vector<std::pair<float, int32_t>> top;
+                top.reserve(static_cast<size_t>(k_top + 16));
+                for (int v = 0; v < lim_v; ++v) {
+                    const float lpv = lp[static_cast<size_t>(v)];
+                    if (static_cast<int>(top.size()) < k_top) {
+                        top.emplace_back(lpv, v);
+                        if (static_cast<int>(top.size()) == k_top) {
+                            std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                        }
+                    } else if (lpv > top.back().first) {
+                        top.back() = {lpv, v};
+                        for (int j = k_top - 1; j > 0 && top[static_cast<size_t>(j)].first > top[static_cast<size_t>(j - 1)].first; --j) {
+                            std::swap(top[static_cast<size_t>(j)], top[static_cast<size_t>(j - 1)]);
+                        }
+                    }
+                }
+
+                auto ensure_tok = [&](int32_t tok) {
+                    if (tok < 0 || tok >= lim_v) return;
+                    for (const auto & p : top) if (p.second == tok) return;
+                    if (lp[static_cast<size_t>(tok)] >= top[0].first - 9.0f) {
+                        top.emplace_back(lp[static_cast<size_t>(tok)], tok);
+                    }
+                };
+                if (has_hw) {
+                    if (bm.hw_node > 0) {
+                        for (const auto & ch : hotword_trie[static_cast<size_t>(bm.hw_node)].children) ensure_tok(ch.first);
+                    }
+                    for (const auto & ch : hotword_trie[0].children) ensure_tok(ch.first);
+                }
+
+                for (const auto & [tok_lp, tok] : top) {
+                    Beam nb = bm;
+                    nb.raw_lp += tok_lp;
+                    if (tok == cfg.eot_id) {
+                        nb.pending_boost = 0.0f;
+                        nb.hw_node       = 0;
+                        completed.push_back(std::move(nb));
+                        continue;
+                    }
+                    nb.tokens.push_back(tok);
+                    const size_t gsz = nb.tokens.size();
+                    if (gsz >= 6 && nb.tokens[gsz - 1] == nb.tokens[gsz - 2] && nb.tokens[gsz - 2] == nb.tokens[gsz - 3] &&
+                        nb.tokens[gsz - 3] == nb.tokens[gsz - 4] && nb.tokens[gsz - 4] == nb.tokens[gsz - 5]) {
+                        nb.pending_boost = 0.0f;
+                        completed.push_back(std::move(nb));
+                        continue;
+                    }
+                    if (has_hw) {
+                        int nxt = (bm.hw_node > 0) ? trie_step(bm.hw_node, tok) : 0;
+                        if (nxt > 0) {
+                            const auto & nd    = hotword_trie[static_cast<size_t>(nxt)];
+                            const float step_b = opts.hotword_boost * nd.step_scale;
+                            const float cap_b  = opts.hotword_max_boost * nd.phrase_cap;
+                            nb.pending_boost   = std::min(cap_b, nb.pending_boost + step_b);
+                            nb.hw_node         = nxt;
+                            if (nd.terminal) {
+                                nb.total_boost  += nb.pending_boost;
+                                nb.pending_boost = 0.0f;
+                                if (nd.children.empty()) nb.hw_node = 0;
+                            }
+                        } else {
+                            nb.pending_boost = 0.0f; // Refund-on-abort!
+                            int r_nxt = trie_step(0, tok);
+                            if (r_nxt > 0) {
+                                const auto & nd    = hotword_trie[static_cast<size_t>(r_nxt)];
+                                const float step_b = opts.hotword_boost * nd.step_scale;
+                                const float cap_b  = opts.hotword_max_boost * nd.phrase_cap;
+                                nb.pending_boost   = std::min(cap_b, step_b);
+                                nb.hw_node         = r_nxt;
+                                if (nd.terminal) {
+                                    nb.total_boost  += nb.pending_boost;
+                                    nb.pending_boost = 0.0f;
+                                    if (nd.children.empty()) nb.hw_node = 0;
+                                }
+                            } else {
+                                nb.hw_node = 0;
+                            }
+                        }
+                    }
+                    cands.push_back(std::move(nb));
+                }
+            }
+
+            if (cands.empty()) break;
+            std::sort(cands.begin(), cands.end(), [](const Beam & a, const Beam & b) {
+                return a.active_score() > b.active_score();
+            });
+            const float lead = cands[0].active_score();
+            float lead_raw = -1e30f;
+            for (const auto & c_bm : cands) lead_raw = std::max(lead_raw, c_bm.raw_lp);
+            const float eff_margin = has_hw
+                ? std::max(opts.beam_prune_margin, opts.hotword_max_boost + 3.0f)
+                : opts.beam_prune_margin;
+            beams.clear();
+            for (auto & c_bm : cands) {
+                if (static_cast<int>(beams.size()) >= beam_w) break;
+                if (beams.empty() ||
+                    c_bm.active_score() >= lead - eff_margin ||
+                    c_bm.raw_lp >= lead_raw - opts.beam_prune_margin) {
+                    beams.push_back(std::move(c_bm));
+                }
+            }
+            if (!completed.empty()) {
+                float best_comp = -1e30f, best_act = -1e30f;
+                for (const auto & cb : completed) best_comp = std::max(best_comp, cb.score(opts.length_penalty));
+                for (const auto & ab : beams)     best_act  = std::max(best_act,  ab.score(opts.length_penalty));
+                if (best_comp > best_act + 1.5f) break;
+            }
+            if (step + 1 >= max_gen) break;
+
+            const int slot_base = static_cast<int>(kv_nodes.size());
+            const int n_next    = static_cast<int>(beams.size());
+            if (slot_base + n_next > tree_kv_cap) break;
+
+            auto & cg = tree_step_cache[static_cast<size_t>(n_next)];
+            ensure_tree_graph(cg, n_next, /*last_only=*/false);
+
+            std::vector<int32_t>     step_toks(static_cast<size_t>(n_next));
+            std::vector<int32_t>     step_pos(static_cast<size_t>(n_next));
+            std::vector<int64_t>     step_slot(static_cast<size_t>(n_next));
+            std::vector<ggml_fp16_t> smask(static_cast<size_t>(tree_kv_cap) * static_cast<size_t>(n_next), ninf);
+            const int max_pos = static_cast<int>(cfg.n_text_ctx) - 1;
+
+            for (int bi = 0; bi < n_next; ++bi) {
+                const int new_slot = slot_base + bi;
+                const int par_slot = beams[static_cast<size_t>(bi)].kv_slot;
+                const int32_t tok  = beams[static_cast<size_t>(bi)].tokens.back();
+                kv_nodes.push_back({par_slot, tok});
+                beams[static_cast<size_t>(bi)].kv_slot = new_slot;
+                beams[static_cast<size_t>(bi)].pos     = std::min(max_pos, beams[static_cast<size_t>(bi)].pos + 1);
+                step_toks[static_cast<size_t>(bi)]     = tok;
+                step_pos[static_cast<size_t>(bi)]      = beams[static_cast<size_t>(bi)].pos;
+                step_slot[static_cast<size_t>(bi)]     = static_cast<int64_t>(new_slot);
+
+                ggml_fp16_t * row = smask.data() + static_cast<size_t>(bi) * static_cast<size_t>(tree_kv_cap);
+                for (int cur = new_slot; cur >= 0; cur = kv_nodes[static_cast<size_t>(cur)].parent) {
+                    row[cur] = z0;
+                }
+            }
+            ggml_backend_tensor_set(cg.t_tok, step_toks.data(), 0, step_toks.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(cg.t_pos, step_pos.data(), 0, step_pos.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(cg.t_slot, step_slot.data(), 0, step_slot.size() * sizeof(int64_t));
+            ggml_backend_tensor_set(cg.t_mask, smask.data(), 0, smask.size() * sizeof(ggml_fp16_t));
+            if (ggml_backend_graph_compute(backend, cg.gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("WhisperSttModel: Tree-KV beam step failed");
+            }
+            logits.resize(static_cast<size_t>(n_next) * static_cast<size_t>(V));
+            ggml_backend_tensor_get(cg.t_out, logits.data(), 0, logits.size() * sizeof(float));
+        }
+
+        const Beam * winner = nullptr;
+        float best_sc = -1e30f;
+        if (!completed.empty()) {
+            for (const auto & cb : completed) {
+                const float sc = cb.score(opts.length_penalty);
+                if (sc > best_sc) { best_sc = sc; winner = &cb; }
+            }
+        } else {
+            for (auto & ab : beams) {
+                ab.pending_boost = 0.0f;
+                const float sc = ab.score(opts.length_penalty);
+                if (sc > best_sc) { best_sc = sc; winner = &ab; }
+            }
+        }
+        return winner ? winner->tokens : std::vector<int32_t>{};
+    }
 };
 
 WhisperSttModel::WhisperSttModel() : impl_(std::make_unique<Impl>()) {}
@@ -989,6 +1510,8 @@ bool WhisperSttModel::load(const std::string & gguf_path, WhisperLoadOptions opt
         }
     }
     impl_->u2b = build_gpt2_unicode_to_byte();
+    impl_->build_bpe_index();
+    impl_->rebuild_hotword_trie();
     impl_->init_dft_tables();
 
     // Load-time zero-VRAM raw-byte QKV/KV fusion (GGML_ARIFI_WHISPER_FUSED_QKV=0|1, works on F16/Q8_0/Q5_0/etc.)
@@ -1333,6 +1856,41 @@ std::string WhisperSttModel::decode_tokens(std::span<const int32_t> tokens) cons
     return out.substr(a, b - a);
 }
 
+std::vector<int32_t> WhisperSttModel::encode_phrase(const std::string & phrase, bool leading_space) const {
+    if (!impl_) return {};
+    return impl_->encode_bpe(phrase, leading_space);
+}
+
+void WhisperSttModel::set_hotwords(const std::vector<std::string> & phrases) {
+    if (!impl_) return;
+    impl_->hotword_phrases.clear();
+    impl_->hotword_phrases.reserve(phrases.size());
+    for (const auto & p : phrases) {
+        if (!p.empty()) impl_->hotword_phrases.emplace_back(p, 1.0f);
+    }
+    impl_->rebuild_hotword_trie();
+}
+
+void WhisperSttModel::set_weighted_hotwords(const std::vector<std::pair<std::string, float>> & phrases) {
+    if (!impl_) return;
+    impl_->hotword_phrases.clear();
+    impl_->hotword_phrases.reserve(phrases.size());
+    for (const auto & [p, w] : phrases) {
+        if (!p.empty()) impl_->hotword_phrases.emplace_back(p, w);
+    }
+    impl_->rebuild_hotword_trie();
+}
+
+void WhisperSttModel::clear_hotwords() {
+    if (!impl_) return;
+    impl_->hotword_phrases.clear();
+    impl_->hotword_trie.clear();
+}
+
+size_t WhisperSttModel::hotword_count() const noexcept {
+    return impl_ ? impl_->hotword_phrases.size() : 0;
+}
+
 namespace {
 
 std::string format_ts_srt(double sec, char sep) {
@@ -1584,31 +2142,38 @@ WhisperResult WhisperSttModel::transcribe(
             return best_text;
         };
 
-        // Prefill prompt tokens -> first generated token
-        auto logits = impl_->run_decoder_step(prompt, 0);
-        int n_past  = static_cast<int>(prompt.size());
+        const bool use_tree_beam = !use_ts &&
+            ((opts.beam_size > 1) || (!impl_->hotword_trie.empty() && opts.hotword_boost > 0.0f));
         std::vector<int32_t> gen;
-        int32_t next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
+        if (use_tree_beam) {
+            gen = impl_->decode_chunk_tree_beam(prompt, max_gen, opts);
+            total_res.tokens.insert(total_res.tokens.end(), gen.begin(), gen.end());
+        } else {
+            // Prefill prompt tokens -> first generated token
+            auto logits = impl_->run_decoder_step(prompt, 0);
+            int n_past  = static_cast<int>(prompt.size());
+            int32_t next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
 
-        for (int step = 0; step < max_gen && next_tok != c.eot_id; ++step) {
-            gen.push_back(next_tok);
-            total_res.tokens.push_back(next_tok);
-            if (use_ts && next_tok >= c.ts_begin_id) {
-                last_ts_id = next_tok;
+            for (int step = 0; step < max_gen && next_tok != c.eot_id; ++step) {
+                gen.push_back(next_tok);
+                total_res.tokens.push_back(next_tok);
+                if (use_ts && next_tok >= c.ts_begin_id) {
+                    last_ts_id = next_tok;
+                }
+                const size_t gsz = gen.size();
+                if (gsz >= 6 && gen[gsz - 1] == gen[gsz - 2] && gen[gsz - 2] == gen[gsz - 3] &&
+                    gen[gsz - 3] == gen[gsz - 4] && gen[gsz - 4] == gen[gsz - 5]) {
+                    break;
+                }
+                if (gsz >= 9 &&
+                    gen[gsz - 1] == gen[gsz - 4] && gen[gsz - 2] == gen[gsz - 5] && gen[gsz - 3] == gen[gsz - 6] &&
+                    gen[gsz - 4] == gen[gsz - 7] && gen[gsz - 5] == gen[gsz - 8] && gen[gsz - 6] == gen[gsz - 9]) {
+                    break;
+                }
+                logits   = impl_->run_decoder_step({next_tok}, n_past);
+                n_past  += 1;
+                next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
             }
-            const size_t gsz = gen.size();
-            if (gsz >= 6 && gen[gsz - 1] == gen[gsz - 2] && gen[gsz - 2] == gen[gsz - 3] &&
-                gen[gsz - 3] == gen[gsz - 4] && gen[gsz - 4] == gen[gsz - 5]) {
-                break;
-            }
-            if (gsz >= 9 &&
-                gen[gsz - 1] == gen[gsz - 4] && gen[gsz - 2] == gen[gsz - 5] && gen[gsz - 3] == gen[gsz - 6] &&
-                gen[gsz - 4] == gen[gsz - 7] && gen[gsz - 5] == gen[gsz - 8] && gen[gsz - 6] == gen[gsz - 9]) {
-                break;
-            }
-            logits   = impl_->run_decoder_step({next_tok}, n_past);
-            n_past  += 1;
-            next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
         }
         const auto td1 = std::chrono::steady_clock::now();
 
@@ -1670,7 +2235,10 @@ WhisperResult WhisperSttModel::transcribe(
                 }
             }
         } else {
-            const std::string chunk_text = decode_tokens(gen);
+            std::string chunk_text = decode_tokens(gen);
+            if (opts.phonetic_snap && !impl_->hotword_phrases.empty() && !chunk_text.empty()) {
+                chunk_text = apply_phonetic_keyterm_snap(chunk_text, impl_->hotword_phrases);
+            }
             if (!chunk_text.empty()) {
                 WhisperSegment seg;
                 seg.start_s = chunk_off_s;

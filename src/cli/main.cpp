@@ -15,6 +15,8 @@
 #include "llama_voice/audio_codecs.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/whisper_stt.hpp"
+#include "llama_voice/cohere_asr.hpp"
+#include "llama_voice/hotwords.hpp"
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/model_hub.hpp"
 
@@ -38,7 +40,7 @@ void print_usage(const char * prog) {
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
-        "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>]\n"
+        "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
         "  AEC:        %s --aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--aec-tail-ms 160] [--aec-delay-ms 0] [--denoise <dpdfnet.gguf>]\n"
         "  Quantize:   %s --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
@@ -60,16 +62,21 @@ void print_usage(const char * prog) {
         "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
         "  --kokoro <kokoro.gguf>   Kokoro-82M Multilingual TTS GGUF (54 voices, Vulkan/Metal/CPU)\n"
         "  --ipa                    Treat --text directly as Kokoro IPA phonemes (all 9 languages)\n"
-        "  --stt <gguf>             Moonshine Streaming or Whisper GGUF (auto-detected) for speech-to-text\n"
-        "  --stt-beam-size <int>    Moonshine prefix-shared Tree-KV beam size 1..6 (default: 1 = greedy)\n"
-        "  --stt-hotwords <csv>     Comma-separated dynamic domain hotwords for Moonshine shallow-fusion biasing\n"
-        "  --stt-hotwords-file <p>  File of newline/comma-separated hotwords for Moonshine biasing\n"
+        "  --stt <gguf>             Cohere Transcribe 2.0, Moonshine Streaming, or Whisper GGUF (auto-detected) for STT\n"
+        "  --stt-beam-size <int>    Prefix-shared Tree-KV beam size 1..6 for Cohere/Whisper/Moonshine (default: 1 = greedy)\n"
+        "  --stt-hotwords <spec>    Dynamic domain hotwords/keyterms (CSV or JSON array) for shallow-fusion + phonetic snap\n"
+        "  --stt-hotwords-file <p>  Hotwords file (CSV, newline, or weighted Voice Use vocabulary.json)\n"
         "  --stt-hotword-boost <f>  Per-token shallow-fusion boost in nats (default: 2.2, refunded on prefix abort)\n"
+        "  --clean                  Clean dictation mode for Cohere Transcribe 2.0 (strips fillers/stutters; default: verbatim)\n"
+        "  --word-timestamps        10 ms sub-word DP word timestamps (Cohere Transcribe 2.0)\n"
+        "  --no-phonetic-snap       Disable post-decode phonetic keyterm snap (shallow-fusion Trie only)\n"
         "  --whisper <whisper.gguf> Alias for --stt with OpenAI Whisper GGUF (99 languages)\n"
         "  --translate              Translate speech to English (Whisper multilingual models)\n"
         "  --denoise <gguf>         Speech enhancer GGUF (auto-detects Ceva-IP DPDFNet 8/16/48 kHz CPU or Inworld Voice Isolator)\n"
         "  --blend <float>          Blend strength for --denoise (default: 1.0 = full clean)\n"
         "  --attn-limit-db <float>  Optional STFT attenuation limit in dB for DPDFNet (e.g. 12.0; default: unlimited)\n"
+        "  --denoise-natural        Enable zero-metallic Gauss-Markov + MMSE-recovery studio post-filter (0 extra FFT/VRAM)\n"
+        "  --denoise-floor-db <f>   Pink room-air comfort floor dB for --denoise-natural (default: -50.0; -90 disables)\n"
         "  --aec                    Enable native C++20 PBFDAF acoustic echo cancellation (0 VRAM, >100x RT)\n"
         "  --aec-ref <ref.wav>      Far-end playback reference audio for --aec\n"
         "  --aec-tail-ms <int>      AEC filter tail length in ms (default: 160)\n"
@@ -115,11 +122,15 @@ int main(int argc, char ** argv) {
     std::string voice_path;
     std::string stt_path;
     llama_voice::MoonshineDecodeOptions stt_decode_opts;
-    std::vector<std::string> stt_hotwords;
+    std::vector<std::pair<std::string, float>> stt_hotwords;
     std::string stt_hotwords_file;
+    bool        stt_clean_mode      = false;
+    bool        stt_word_timestamps = false;
+    bool        stt_phonetic_snap   = true;
     std::string denoise_path;
     float       denoise_blend    = 1.0f;
     float       denoise_attn_db  = -1.0f;
+    llama_voice::DpdfNetNaturalOptions denoise_natural;
     bool        use_aec          = false;
     std::string aec_ref_path;
     int         aec_tail_ms      = 160;
@@ -172,13 +183,13 @@ int main(int argc, char ** argv) {
         else if (a == "--stt-beam-size" && i + 1 < argc) stt_decode_opts.beam_size = std::atoi(argv[++i]);
         else if (a == "--stt-hotword-boost" && i + 1 < argc) stt_decode_opts.hotword_boost = std::strtof(argv[++i], nullptr);
         else if (a == "--stt-hotwords" && i + 1 < argc) {
-            std::stringstream ss(argv[++i]);
-            std::string item;
-            while (std::getline(ss, item, ',')) {
-                if (!item.empty()) stt_hotwords.push_back(item);
-            }
+            auto parsed = llama_voice::parse_hotwords_spec(argv[++i]);
+            stt_hotwords.insert(stt_hotwords.end(), parsed.begin(), parsed.end());
         }
         else if (a == "--stt-hotwords-file" && i + 1 < argc) stt_hotwords_file = argv[++i];
+        else if (a == "--clean") stt_clean_mode = true;
+        else if (a == "--word-timestamps") stt_word_timestamps = true;
+        else if (a == "--no-phonetic-snap") stt_phonetic_snap = false;
         else if (a == "--translate") stt_translate = true;
         else if (a == "--timestamps") stt_timestamps = true;
         else if (a == "--response-format" && i + 1 < argc) response_fmt = argv[++i];
@@ -187,6 +198,11 @@ int main(int argc, char ** argv) {
         else if (a == "--denoise" && i + 1 < argc) denoise_path = argv[++i];
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--attn-limit-db" && i + 1 < argc) denoise_attn_db = std::strtof(argv[++i], nullptr);
+        else if (a == "--denoise-natural") denoise_natural.enabled = true;
+        else if (a == "--denoise-floor-db" && i + 1 < argc) {
+            denoise_natural.enabled = true;
+            denoise_natural.comfort_floor_db = std::strtof(argv[++i], nullptr);
+        }
         else if (a == "--aec") use_aec = true;
         else if (a == "--aec-ref" && i + 1 < argc) { aec_ref_path = argv[++i]; use_aec = true; }
         else if (a == "--aec-tail-ms" && i + 1 < argc) aec_tail_ms = std::clamp(std::atoi(argv[++i]), 32, 480);
@@ -354,7 +370,7 @@ int main(int argc, char ** argv) {
                 return EXIT_FAILURE;
             }
             llama_voice::DpdfNetStats dst{};
-            clean_f = dp.denoise(clean_f, static_cast<int>(mic_sr), denoise_attn_db, &dst);
+            clean_f = dp.denoise(clean_f, static_cast<int>(mic_sr), denoise_attn_db, denoise_natural, &dst);
             dp_ms = dst.total_ms;
         }
         std::vector<int16_t> clean_pcm(clean_f.size());
@@ -403,7 +419,7 @@ int main(int argc, char ** argv) {
                 const float alpha = std::clamp(1.0f - denoise_blend, 1e-4f, 1.0f);
                 eff_attn_db = -20.0f * std::log10(alpha);
             }
-            auto clean_f = dp.denoise(audio, static_cast<int>(sr), eff_attn_db, &st);
+            auto clean_f = dp.denoise(audio, static_cast<int>(sr), eff_attn_db, denoise_natural, &st);
             std::vector<int16_t> clean_pcm(clean_f.size());
             for (size_t i = 0; i < clean_f.size(); ++i) {
                 clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(clean_f[i], -1.0f, 1.0f) * 32767.0f));
@@ -604,6 +620,92 @@ int main(int argc, char ** argv) {
             return EXIT_FAILURE;
         }
         std::string err;
+        if (!stt_hotwords_file.empty()) {
+            auto parsed = llama_voice::parse_hotwords_file(stt_hotwords_file);
+            stt_hotwords.insert(stt_hotwords.end(), parsed.begin(), parsed.end());
+        }
+        auto json_esc = [](const std::string & s) -> std::string {
+            std::string out;
+            out.reserve(s.size() + 8);
+            for (unsigned char c : s) {
+                if (c == '"') out += "\\\"";
+                else if (c == '\\') out += "\\\\";
+                else if (c == '\n') out += "\\n";
+                else if (c == '\r') out += "\\r";
+                else if (c == '\t') out += "\\t";
+                else if (c >= 0x20) out.push_back(static_cast<char>(c));
+            }
+            return out;
+        };
+        if (llama_voice::CohereAsrModel::is_cohere_asr_gguf(stt_path)) {
+            llama_voice::CohereAsrModel cohere;
+            llama_voice::CohereAsrLoadOptions copts;
+            copts.use_vulkan  = lopts.use_vulkan;
+            copts.gpu_device  = lopts.gpu_device;
+            copts.cpu_threads = lopts.cpu_threads;
+            if (!cohere.load(stt_path, copts, &err)) {
+                std::fprintf(stderr, "Error loading Cohere Transcribe 2.0 STT: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            if (!stt_hotwords.empty()) cohere.set_weighted_hotwords(stt_hotwords);
+            llama_voice::CohereAsrDecodeOptions dopts;
+            dopts.language        = lang;
+            dopts.clean_mode      = stt_clean_mode;
+            dopts.word_timestamps = stt_word_timestamps || stt_timestamps ||
+                                    (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
+            dopts.beam_size       = stt_decode_opts.beam_size;
+            dopts.hotword_boost   = stt_decode_opts.hotword_boost;
+            dopts.phonetic_snap   = stt_phonetic_snap;
+            if (warmup) (void) cohere.transcribe(audio, sr, dopts);
+            auto res = cohere.transcribe(audio, sr, dopts);
+            const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
+
+            if (response_fmt == "srt" || response_fmt == "vtt") {
+                std::vector<llama_voice::WhisperSegment> segs;
+                if (!res.words.empty()) {
+                    llama_voice::WhisperSegment seg;
+                    seg.start_s = res.words.front().start_s;
+                    seg.end_s   = res.words.back().end_s;
+                    seg.text    = res.text;
+                    segs.push_back(std::move(seg));
+                } else if (!res.text.empty()) {
+                    segs.push_back({0.0, res.audio_s, res.text, {}});
+                }
+                const std::string out_s = (response_fmt == "srt")
+                    ? llama_voice::WhisperSttModel::format_srt(segs)
+                    : llama_voice::WhisperSttModel::format_vtt(segs);
+                std::printf("%s", out_s.c_str());
+            } else if (json_stats || response_fmt == "json" || response_fmt == "verbose_json") {
+                std::printf("{\"engine\":\"cohere_asr_v2\",\"backend\":\"%s\",\"mode\":\"%s\",\"audio_s\":%.4f,"
+                            "\"mel_ms\":%.2f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"align_ms\":%.2f,\"total_ms\":%.2f,"
+                            "\"rtf\":%.4f,\"tokens\":%zu,\"avg_logprob\":%.4f,\"peak_rss_mb\":%.1f,\"text\":\"%s\"",
+                            cohere.backend_name().c_str(), dopts.clean_mode ? "clean" : "verbatim",
+                            res.audio_s, res.mel_ms, res.encode_ms, res.decode_ms, res.align_ms, res.total_ms, rtf,
+                            res.tokens.size(), res.avg_logprob, max_rss_mb(), json_esc(res.text).c_str());
+                if (!res.words.empty()) {
+                    std::printf(",\"words\":[");
+                    for (size_t wi = 0; wi < res.words.size(); ++wi) {
+                        std::printf("%s{\"word\":\"%s\",\"start\":%.2f,\"end\":%.2f}",
+                                    wi ? "," : "", json_esc(res.words[wi].word).c_str(),
+                                    res.words[wi].start_s, res.words[wi].end_s);
+                    }
+                    std::printf("]");
+                }
+                std::printf("}\n");
+            } else {
+                std::printf("%s\n", res.text.c_str());
+                if (stt_word_timestamps && !res.words.empty()) {
+                    for (const auto & w : res.words) {
+                        std::fprintf(stderr, "  [%.2f -> %.2f] %s\n", w.start_s, w.end_s, w.word.c_str());
+                    }
+                }
+                std::fprintf(stderr, "[CohereASR %s %s] audio=%.2fs | mel=%.1fms enc=%.1fms dec=%.1fms align=%.1fms (%zu tok, %zu words) | TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
+                             cohere.backend_name().c_str(), dopts.clean_mode ? "clean" : "verbatim",
+                             res.audio_s, res.mel_ms, res.encode_ms, res.decode_ms, res.align_ms,
+                             res.tokens.size(), res.words.size(), res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
+            }
+            return EXIT_SUCCESS;
+        }
         if (llama_voice::WhisperSttModel::is_whisper_gguf(stt_path)) {
             llama_voice::WhisperSttModel whisper;
             llama_voice::WhisperLoadOptions wopts;
@@ -614,11 +716,15 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "Error loading Whisper STT: %s\n", err.c_str());
                 return EXIT_FAILURE;
             }
+            if (!stt_hotwords.empty()) whisper.set_weighted_hotwords(stt_hotwords);
             llama_voice::WhisperTranscribeOptions topts;
-            topts.language   = lang;
-            topts.translate  = stt_translate;
-            topts.timestamps = stt_timestamps || diarize || !speaker_id_path.empty() ||
-                               (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
+            topts.language      = lang;
+            topts.translate     = stt_translate;
+            topts.timestamps    = stt_timestamps || diarize || !speaker_id_path.empty() ||
+                                  (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
+            topts.beam_size     = stt_decode_opts.beam_size;
+            topts.hotword_boost = stt_decode_opts.hotword_boost;
+            topts.phonetic_snap = stt_phonetic_snap;
             if (warmup) (void) whisper.transcribe(audio, sr, topts);
             auto res = whisper.transcribe(audio, sr, topts);
             const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
@@ -691,23 +797,18 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "Error loading STT: %s\n", err.c_str());
             return EXIT_FAILURE;
         }
-        if (!stt_hotwords_file.empty()) {
-            std::ifstream hf(stt_hotwords_file);
-            std::string line;
-            while (std::getline(hf, line)) {
-                const size_t hash = line.find('#');
-                if (hash != std::string::npos) line.resize(hash);
-                std::stringstream ss(line);
-                std::string item;
-                while (std::getline(ss, item, ',')) {
-                    if (!item.empty()) stt_hotwords.push_back(item);
-                }
-            }
-        }
         stt.set_decode_options(stt_decode_opts);
-        if (!stt_hotwords.empty()) stt.set_hotwords(stt_hotwords);
+        if (!stt_hotwords.empty()) {
+            std::vector<std::string> plain_hw;
+            plain_hw.reserve(stt_hotwords.size());
+            for (const auto & [term, _] : stt_hotwords) plain_hw.push_back(term);
+            stt.set_hotwords(plain_hw);
+        }
         if (warmup) (void) stt.transcribe(audio, sr);
         auto res = stt.transcribe(audio, sr);
+        if (stt_phonetic_snap && !stt_hotwords.empty() && !res.text.empty()) {
+            res.text = llama_voice::apply_phonetic_keyterm_snap(res.text, stt_hotwords);
+        }
         const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
         if (json_stats) {
             std::printf("{\"engine\":\"moonshine\",\"backend\":\"%s\",\"audio_s\":%.4f,\"encode_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"tokens\":%zu,\"peak_rss_mb\":%.1f,\"text\":\"%s\"}\n",
