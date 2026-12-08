@@ -43,6 +43,48 @@ BiquadState make_peaking_eq(float fs, float f0, float q, float gain_db) noexcept
     return s;
 }
 
+BiquadState make_low_shelf(float fs, float f0, float slope, float gain_db) noexcept {
+    BiquadState s;
+    const float A     = std::pow(10.0f, gain_db / 40.0f);
+    const float w0    = 2.0f * kPi * (f0 / fs);
+    const float cosw  = std::cos(w0);
+    const float sinw  = std::sin(w0);
+    const float alpha = (sinw * 0.5f) * std::sqrt(std::max(0.0f, (A + 1.0f / A) * (1.0f / slope - 1.0f) + 2.0f));
+    const float two_sqrtA_alpha = 2.0f * std::sqrt(A) * alpha;
+
+    const float a0 = (A + 1.0f) + (A - 1.0f) * cosw + two_sqrtA_alpha;
+    s.b0 = (A * ((A + 1.0f) - (A - 1.0f) * cosw + two_sqrtA_alpha)) / a0;
+    s.b1 = (2.0f * A * ((A - 1.0f) - (A + 1.0f) * cosw)) / a0;
+    s.b2 = (A * ((A + 1.0f) - (A - 1.0f) * cosw - two_sqrtA_alpha)) / a0;
+    s.a1 = (-2.0f * ((A - 1.0f) + (A + 1.0f) * cosw)) / a0;
+    s.a2 = ((A + 1.0f) + (A - 1.0f) * cosw - two_sqrtA_alpha) / a0;
+    return s;
+}
+
+BiquadState make_high_shelf(float fs, float f0, float slope, float gain_db) noexcept {
+    BiquadState s;
+    const float A     = std::pow(10.0f, gain_db / 40.0f);
+    const float w0    = 2.0f * kPi * (f0 / fs);
+    const float cosw  = std::cos(w0);
+    const float sinw  = std::sin(w0);
+    const float alpha = (sinw * 0.5f) * std::sqrt(std::max(0.0f, (A + 1.0f / A) * (1.0f / slope - 1.0f) + 2.0f));
+    const float two_sqrtA_alpha = 2.0f * std::sqrt(A) * alpha;
+
+    const float a0 = (A + 1.0f) - (A - 1.0f) * cosw + two_sqrtA_alpha;
+    s.b0 = (A * ((A + 1.0f) + (A - 1.0f) * cosw + two_sqrtA_alpha)) / a0;
+    s.b1 = (-2.0f * A * ((A - 1.0f) + (A + 1.0f) * cosw)) / a0;
+    s.b2 = (A * ((A + 1.0f) + (A - 1.0f) * cosw - two_sqrtA_alpha)) / a0;
+    s.a1 = (2.0f * ((A - 1.0f) - (A + 1.0f) * cosw)) / a0;
+    s.a2 = ((A + 1.0f) - (A - 1.0f) * cosw - two_sqrtA_alpha) / a0;
+    return s;
+}
+
+inline float soft_knee_limit_mag(float mag, float knee, float ceiling) noexcept {
+    if (mag <= knee) return mag;
+    const float span = std::max(ceiling - knee, 1e-5f);
+    return knee + span * std::tanh((mag - knee) / span);
+}
+
 } // namespace
 
 float BiquadState::process(float x) noexcept {
@@ -54,29 +96,49 @@ float BiquadState::process(float x) noexcept {
 }
 
 StudioFxChain::StudioFxChain(StudioFxConfig cfg) : cfg_(cfg) {
-    hp_ = make_highpass(cfg_.sample_rate_hz, cfg_.highpass_hz, cfg_.highpass_q);
-    eq_ = make_peaking_eq(cfg_.sample_rate_hz, cfg_.eq_freq_hz, cfg_.eq_q, cfg_.eq_gain_db);
+    const float fs = std::max(8000.0f, cfg_.sample_rate_hz);
+    hp_ = make_highpass(fs, std::min(cfg_.highpass_hz, 0.40f * fs), cfg_.highpass_q);
+    eq_ = make_peaking_eq(fs, std::min(cfg_.eq_freq_hz, 0.40f * fs), cfg_.eq_q, cfg_.eq_gain_db);
 
-    const float attack_samples  = std::max(1.0f, cfg_.sample_rate_hz * (cfg_.limiter_attack_ms * 1e-3f));
-    const float release_samples = std::max(1.0f, cfg_.sample_rate_hz * (cfg_.limiter_release_ms * 1e-3f));
+    use_warmth_ = (std::fabs(cfg_.warmth_db) > 1e-3f) && (cfg_.warmth_hz > 20.0f) && (cfg_.warmth_hz < 0.40f * fs);
+    if (use_warmth_) {
+        warmth_ = make_low_shelf(fs, cfg_.warmth_hz, 0.7071f, cfg_.warmth_db);
+    }
+
+    use_de_harsh_ = (std::fabs(cfg_.de_harsh_db) > 1e-3f) && (cfg_.de_harsh_hz > 500.0f) && (cfg_.de_harsh_hz < 0.45f * fs);
+    if (use_de_harsh_) {
+        de_harsh_ = make_high_shelf(fs, cfg_.de_harsh_hz, 0.7071f, cfg_.de_harsh_db);
+    }
+
+    const float attack_samples  = std::max(1.0f, fs * (cfg_.limiter_attack_ms * 1e-3f));
+    const float release_samples = std::max(1.0f, fs * (cfg_.limiter_release_ms * 1e-3f));
     attack_coeff_               = std::exp(-1.0f / attack_samples);
     release_coeff_              = std::exp(-1.0f / release_samples);
 }
 
 void StudioFxChain::reset() noexcept {
     hp_.reset();
+    warmth_.reset();
     eq_.reset();
+    de_harsh_.reset();
     env_ = 0.0f;
 }
 
 void StudioFxChain::process_inplace(std::span<float> samples) noexcept {
-    const float ceiling = cfg_.limiter_ceiling;
+    const float ceiling = std::clamp(cfg_.limiter_ceiling, 0.1f, 0.999f);
+    const float knee    = ceiling * std::clamp(cfg_.limiter_knee, 0.5f, 0.98f);
     for (float & s : samples) {
         if (!std::isfinite(s)) {
             s = 0.0f;
         }
         float y = hp_.process(s);
-        y       = eq_.process(y);
+        if (use_warmth_) {
+            y = warmth_.process(y);
+        }
+        y = eq_.process(y);
+        if (use_de_harsh_) {
+            y = de_harsh_.process(y);
+        }
 
         const float mag = std::fabs(y);
         if (mag > env_) {
@@ -85,12 +147,104 @@ void StudioFxChain::process_inplace(std::span<float> samples) noexcept {
             env_ = release_coeff_ * env_ + (1.0f - release_coeff_) * mag;
         }
 
-        const float peak = std::max(mag, env_);
-        if (peak > ceiling && peak > 1e-9f) {
-            y *= (ceiling / peak);
+        // Smooth envelope gain reduction above knee
+        if (env_ > knee && env_ > 1e-9f) {
+            const float target = soft_knee_limit_mag(env_, knee, ceiling);
+            y *= (target / env_);
+        }
+        // Sample-level smooth tanh soft-knee saturation for instantaneous peaks (zero hard flat-top clipping)
+        const float ymag = std::fabs(y);
+        if (ymag > knee) {
+            const float limited = soft_knee_limit_mag(ymag, knee, ceiling);
+            y = (y >= 0.0f) ? limited : -limited;
         }
         s = std::clamp(y, -ceiling, ceiling);
     }
+}
+
+void StudioFxChain::apply_edge_fades(
+    std::span<float> samples,
+    float            sample_rate_hz,
+    float            fade_in_ms,
+    float            fade_out_ms) noexcept {
+    if (samples.size() < 4 || sample_rate_hz <= 0.0f) return;
+    const size_t n = samples.size();
+    const size_t n_in = std::min(
+        n / 2,
+        static_cast<size_t>(std::max(0.0f, fade_in_ms) * 1e-3f * sample_rate_hz));
+    const size_t n_out = std::min(
+        n / 2,
+        static_cast<size_t>(std::max(0.0f, fade_out_ms) * 1e-3f * sample_rate_hz));
+
+    if (n_in > 0) {
+        const float inv = kPi / static_cast<float>(n_in);
+        for (size_t i = 0; i < n_in; ++i) {
+            const float w = 0.5f * (1.0f - std::cos((static_cast<float>(i) + 0.5f) * inv));
+            samples[i] *= w;
+        }
+    }
+    if (n_out > 0) {
+        const float inv = kPi / static_cast<float>(n_out);
+        for (size_t i = 0; i < n_out; ++i) {
+            const float w = 0.5f * (1.0f - std::cos((static_cast<float>(i) + 0.5f) * inv));
+            samples[n - 1 - i] *= w;
+        }
+    }
+}
+
+float StudioFxChain::compute_speech_gain(
+    std::span<const float> samples,
+    float                  target_rms,
+    float                  max_gain_db,
+    float                  min_gain_db,
+    float                  peak_headroom) noexcept {
+    if (samples.empty() || target_rms <= 0.0f) return 1.0f;
+
+    double all_sum = 0.0;
+    double act_sum = 0.0;
+    size_t act_cnt = 0;
+    float  peak    = 0.0f;
+
+    for (float x : samples) {
+        if (!std::isfinite(x)) continue;
+        const float ax = std::fabs(x);
+        if (ax > peak) peak = ax;
+        const double x2 = static_cast<double>(x) * static_cast<double>(x);
+        all_sum += x2;
+        if (ax > 0.01f) {
+            act_sum += x2;
+            ++act_cnt;
+        }
+    }
+    if (peak < 1e-4f) return 1.0f;
+
+    const float all_rms = static_cast<float>(std::sqrt(all_sum / static_cast<double>(samples.size())));
+    const float active_rms = (act_cnt >= 160)
+        ? static_cast<float>(std::sqrt(act_sum / static_cast<double>(act_cnt)))
+        : all_rms;
+    if (active_rms < 1e-4f) return 1.0f;
+
+    const float max_g = std::pow(10.0f, max_gain_db / 20.0f);
+    const float min_g = std::pow(10.0f, min_gain_db / 20.0f);
+    float gain = std::clamp(target_rms / active_rms, min_g, max_g);
+    const float peak_cap = peak_headroom / std::max(peak, 1e-6f);
+    if (gain > peak_cap) gain = peak_cap;
+    return std::max(gain, min_g);
+}
+
+float StudioFxChain::level_speech_rms(
+    std::span<float> samples,
+    float            target_rms,
+    float            max_gain_db,
+    float            min_gain_db,
+    float            peak_headroom) noexcept {
+    const float gain = compute_speech_gain(samples, target_rms, max_gain_db, min_gain_db, peak_headroom);
+    if (std::fabs(gain - 1.0f) > 1e-4f) {
+        for (float & x : samples) {
+            if (std::isfinite(x)) x *= gain;
+        }
+    }
+    return gain;
 }
 
 void StudioFxChain::float_to_pcm16(std::span<const float> in, std::vector<int16_t> & out) {

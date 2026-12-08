@@ -5933,7 +5933,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
 
         if (state.use_kokoro_for(voice_name, model_name)) {
             llama_voice::KokoroSynthOptions kopts;
-            kopts.voice = voice_name.empty() ? "af_heart" : voice_name;
+            kopts.voice     = voice_name.empty() ? "af_heart" : voice_name;
+            kopts.studio_fx = state.default_reverb_opts.studio_fx;
             double dval = 0.0;
             bool bval = false;
             if (json_get_number(body, "speed", dval) && dval > 0.25 && dval < 4.0) kopts.speed = static_cast<float>(dval);
@@ -6000,7 +6001,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
 
         if (state.use_kale_for(voice_name, model_name)) {
             llama_voice::KaleSynthOptions kopts;
-            kopts.voice = voice_name.empty() ? "kenzie" : voice_name;
+            kopts.voice     = voice_name.empty() ? "kenzie" : voice_name;
+            kopts.studio_fx = state.default_reverb_opts.studio_fx;
             double dval = 0.0;
             bool bval = false;
             if (json_get_number(body, "speed", dval) && dval > 0.25 && dval < 4.0) {
@@ -6881,7 +6883,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         char lbuf[256];
         if (!force_kale && state.use_kokoro_for(voice_name)) {
             llama_voice::KokoroSynthOptions kopts;
-            kopts.voice = voice_name.empty() ? "af_heart" : voice_name;
+            kopts.voice     = voice_name.empty() ? "af_heart" : voice_name;
+            kopts.studio_fx = state.default_reverb_opts.studio_fx;
             auto kres = state.synthesize_kokoro_locked(text, kopts);
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
             item.synth_ms = kres.total_ms;
@@ -6894,7 +6897,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         }
         if (force_kale || state.use_kale_for(voice_name)) {
             llama_voice::KaleSynthOptions kopts;
-            kopts.voice = voice_name.empty() ? "kenzie" : voice_name;
+            kopts.voice     = voice_name.empty() ? "kenzie" : voice_name;
+            kopts.studio_fx = state.default_reverb_opts.studio_fx;
             auto kres = state.synthesize_kale_locked(text, kopts);
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
             item.synth_ms = kres.total_ms;
@@ -7650,10 +7654,14 @@ void print_usage(const char * prog) {
         "  --chatter-drop-below <f>   Chatter gate respond threshold (default: 0.15)\n"
         "  --chatter-open-below <f>   Chatter gate open threshold (default: 0.15)\n"
         "  --wake-events <jsonl>      Optional wake-word events JSONL for strong-wake bypass\n"
+        "  --profile <name>           Turnkey hardware-agnostic preset: smart-home | dictation | voice-chat | studio-denoise\n"
+        "  --models-dir <dir>         Model directory for --profile auto-discovery (default: $LLAMA_VOICE_MODELS_DIR or models)\n"
+        "  --stt-no-align             Skip loading 10 ms word-alignment head weights (saves VRAM when timestamps unused)\n"
+        "  --realtime-lead-ms <ms>    Audio-paced TTS clause lead buffer for /v1/realtime (default: 1200; 0 = unpaced)\n"
         "  --idle-sleep-s <sec>       Unload GPU weights after N idle seconds (default: 0 = off)\n"
         "  --cpu                      Force CPU backend\n"
         "  --device <int>             Vulkan GPU device index (default: 0)\n"
-        "  --threads <int>            CPU threads (default: 8)\n",
+        "  --threads <int>            CPU threads (default: auto-detected from CPU cores, capped at 8)\n",
         prog);
 }
 
@@ -7745,6 +7753,18 @@ int main(int argc, char ** argv) {
     std::vector<WyomingBindSpec> wyoming_binds;
 
     llama_voice::ReverbLoadOptions lopts;
+    {
+        // Hardware-agnostic default CPU thread count (avoids oversubscription on 4-core N100/Pi or 32-thread desktops)
+        const unsigned hc = std::thread::hardware_concurrency();
+        if (hc == 0)      lopts.cpu_threads = 4;
+        else if (hc <= 4) lopts.cpu_threads = static_cast<int>(hc);
+        else              lopts.cpu_threads = static_cast<int>(std::clamp<unsigned>(hc / 2u, 4u, 8u));
+    }
+    std::string                    profile_name;
+    std::string                    models_dir_arg = "models";
+    if (const char * ev_md = std::getenv("LLAMA_VOICE_MODELS_DIR"); ev_md && ev_md[0] != '\0') {
+        models_dir_arg = ev_md;
+    }
     llama_voice::SynthesisOptions  def_sopts;
     int                            idle_sleep_s = 0;
     std::string                    audio_filter_model;
@@ -7769,9 +7789,94 @@ int main(int argc, char ** argv) {
     std::string                    wake_events_path;
     llama_voice::LlmStreamConfig   llm_cfg;
 
+    // Pass 0: scan for --profile / --models-dir so turnkey presets populate defaults BEFORE
+    // explicit CLI flags (any user-provided flag cleanly overrides the profile!).
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--profile" && i + 1 < argc) profile_name = argv[++i];
+        else if (a == "--models-dir" && i + 1 < argc) models_dir_arg = argv[++i];
+    }
+    if (!profile_name.empty()) {
+        const std::filesystem::path mdir(models_dir_arg);
+        auto pick_first = [&](std::initializer_list<const char *> names) -> std::string {
+            for (const char * nm : names) {
+                const auto p = mdir / nm;
+                if (std::filesystem::exists(p)) return p.string();
+            }
+            return {};
+        };
+        if (profile_name == "smart-home" || profile_name == "smart-home-cpu") {
+            if (profile_name == "smart-home-cpu") lopts.use_vulkan = false;
+            stt_path = (profile_name == "smart-home-cpu")
+                ? pick_first({"cohere-transcribe-2.0-nano-q4_k.gguf", "cohere-transcribe-2.0-nano-q5_0.gguf", "whisper-tiny-q5_0.gguf"})
+                : pick_first({"cohere-transcribe-2.0-nano-q5_0.gguf", "cohere-transcribe-2.0-nano-q4_k.gguf", "whisper-tiny-q5_0.gguf"});
+            kale_path          = pick_first({"kale-nano.gguf"});
+            kokoro_path        = pick_first({"kokoro-82m-f16.gguf"});
+            kokoro_lazy        = !kokoro_path.empty(); // 0 MB idle RAM/VRAM for 54 voices until first spoken reply
+            vad_path           = pick_first({"silero-vad-v5.gguf"});
+            wake_path          = pick_first({"openwakeword.gguf"});
+            speaker_id_path    = pick_first({"wespeaker-resnet34-f16.gguf"});
+            audio_filter_model = pick_first({"dpdfnet8-q8_0.gguf", "dpdfnet2-q8_0.gguf", "dpdfnet-baseline-q8_0.gguf"});
+            audio_filter_adaptive        = !audio_filter_model.empty();
+            audio_filter_natural.enabled = !audio_filter_model.empty();
+            aec_enabled                  = true;
+            aec_cfg.post_filter          = true;
+            stt_load_align = false; // word timestamps rarely needed for HA smart-home; saves GPU VRAM
+            if (profile_name == "smart-home") idle_sleep_s = 300;
+            if (!wake_path.empty()) {
+                wake_cfg.threshold               = 0.27f;
+                wake_cfg.filtered_threshold      = 0.40f;
+                wake_cfg.dpdfnet_threshold       = 0.38f;
+                wake_cfg.nearmiss_threshold      = 0.12f;
+                wake_cfg.dpdfnet_mmse_pre        = true;
+                wake_denoise                     = !audio_filter_model.empty();
+                wake_denoise_model               = audio_filter_model;
+                wake_verify                      = true;
+                wake_verify_strong               = true;
+                wake_strong_thresh               = 0.62f;
+                wake_nearmiss_min_logprob        = -0.60f;
+                wake_vad_spotter                 = !vad_path.empty();
+            }
+            wyoming_server_vad = !vad_path.empty();
+            wyoming_smart_eos  = !vad_path.empty();
+        } else if (profile_name == "dictation") {
+            stt_path = pick_first({"cohere-transcribe-2.0-q5_0.gguf", "cohere-transcribe-2.0-nano-q5_0.gguf",
+                                   "cohere-transcribe-2.0-nano-q4_k.gguf", "whisper-tiny-q5_0.gguf"});
+            audio_filter_model = pick_first({"dpdfnet8-48khz-hr-q8_0.gguf", "dpdfnet2-48khz-hr-q8_0.gguf", "dpdfnet8-q8_0.gguf"});
+            audio_filter_natural.enabled = !audio_filter_model.empty();
+            stt_decode_opts.beam_size    = 3;
+            stt_clean_mode               = true;
+            stt_word_timestamps          = true;
+            stt_load_align               = true;
+            wyoming_port                 = 0;
+        } else if (profile_name == "voice-chat") {
+            stt_path           = pick_first({"cohere-transcribe-2.0-nano-q5_0.gguf", "cohere-transcribe-2.0-nano-q4_k.gguf", "whisper-tiny-q5_0.gguf"});
+            kokoro_path        = pick_first({"kokoro-82m-f16.gguf"});
+            vad_path           = pick_first({"silero-vad-v5.gguf"});
+            audio_filter_model = pick_first({"dpdfnet8-q8_0.gguf", "dpdfnet2-q8_0.gguf"});
+            audio_filter_natural.enabled = !audio_filter_model.empty();
+            stt_load_align               = false;
+            realtime_lead_ms             = 1200;
+            wyoming_port                 = 0;
+        } else if (profile_name == "studio-denoise") {
+            audio_filter_model = pick_first({"dpdfnet8-48khz-hr-q8_0.gguf", "dpdfnet2-48khz-hr-q8_0.gguf",
+                                             "dpdfnet8-q8_0.gguf", "dpdfnet2-q8_0.gguf"});
+            audio_filter_natural.enabled = true;
+            wyoming_port                 = 0;
+        } else {
+            std::fprintf(stderr, "Unknown --profile: %s (expected smart-home, smart-home-cpu, dictation, voice-chat, or studio-denoise)\n",
+                         profile_name.c_str());
+            return EXIT_FAILURE;
+        }
+        std::fprintf(stderr, "[Server] Applied --profile %s (models-dir=%s, threads=%d)\n",
+                     profile_name.c_str(), models_dir_arg.c_str(), lopts.cpu_threads);
+    }
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
+        if (a == "--profile" && i + 1 < argc) { ++i; continue; }
+        else if (a == "--models-dir" && i + 1 < argc) { ++i; continue; }
+        else if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];

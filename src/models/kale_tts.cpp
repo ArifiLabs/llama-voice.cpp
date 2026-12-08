@@ -1,5 +1,6 @@
 #include "llama_voice/kale_tts.hpp"
 #include "llama_voice/platform.hpp"
+#include "llama_voice/stream_chunker.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/text_normalizer.hpp"
 
@@ -657,7 +658,8 @@ std::vector<std::string> split_sentences(const std::string & text) {
         }
         cur.push_back(c);
         if ((c == '.' || c == '!' || c == '?') &&
-            (i + 1 == text.size() || std::isspace(static_cast<unsigned char>(text[i + 1])))) {
+            (i + 1 == text.size() || std::isspace(static_cast<unsigned char>(text[i + 1]))) &&
+            !(c == '.' && StreamChunker::is_abbreviation_dot(text, i))) {
             raw_parts.push_back(cur);
             cur.clear();
         }
@@ -1832,7 +1834,21 @@ KaleSynthResult KaleTtsModel::synthesize(const std::string & text, const KaleSyn
     const std::string norm = TextNormalizer::normalize(text);
     const auto sents = split_sentences(norm);
 
-    const int gap_samples = std::max(0, static_cast<int>(std::lround(opts.sentence_gap_s * impl_->sample_rate)));
+    auto pause_samples_after = [&](const std::string & prev_sent) -> size_t {
+        if (opts.sentence_gap_s <= 0.0f) return 0;
+        char tail = 0;
+        for (auto it = prev_sent.rbegin(); it != prev_sent.rend(); ++it) {
+            if (!std::isspace(static_cast<unsigned char>(*it)) && *it != '"' && *it != '\'' && *it != ')') {
+                tail = *it;
+                break;
+            }
+        }
+        float gap_s = opts.sentence_gap_s;
+        if (tail == '.' || tail == '!' || tail == '?') gap_s = std::max(opts.sentence_gap_s, 0.18f);
+        else if (tail == ';' || tail == ':')           gap_s = std::min(opts.sentence_gap_s, 0.11f);
+        else if (tail == ',')                          gap_s = 0.055f;
+        return static_cast<size_t>(std::lround(gap_s * impl_->sample_rate));
+    };
     uint64_t seed = opts.rng_seed;
 
     for (size_t si = 0; si < sents.size(); ++si) {
@@ -1854,15 +1870,23 @@ KaleSynthResult KaleTtsModel::synthesize(const std::string & text, const KaleSyn
         total.vocoder_ms += part.vocoder_ms;
         total.num_frames += part.num_frames;
 
+        if ((opts.studio_fx || sents.size() > 1) && !part.audio.empty()) {
+            dsp::StudioFxChain::apply_edge_fades(part.audio, static_cast<float>(impl_->sample_rate), 6.0f, 8.0f);
+        }
+        const size_t gap_samples = (si > 0) ? pause_samples_after(sents[si - 1]) : 0;
         if (!total.audio.empty() && gap_samples > 0) {
-            total.audio.insert(total.audio.end(), static_cast<size_t>(gap_samples), 0.0f);
+            total.audio.insert(total.audio.end(), gap_samples, 0.0f);
         }
         total.audio.insert(total.audio.end(), part.audio.begin(), part.audio.end());
     }
 
     if (opts.studio_fx && !total.audio.empty()) {
-        dsp::StudioFxChain fx(dsp::StudioFxConfig{});
+        dsp::StudioFxChain::level_speech_rms(total.audio);
+        dsp::StudioFxConfig fxc;
+        fxc.sample_rate_hz = static_cast<float>(impl_->sample_rate);
+        dsp::StudioFxChain fx(fxc);
         fx.process_inplace(total.audio);
+        dsp::StudioFxChain::apply_edge_fades(total.audio, fxc.sample_rate_hz, 6.0f, 8.0f);
     }
     const auto t1 = std::chrono::steady_clock::now();
     total.total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2671,8 +2695,12 @@ KaleSynthResult KaleTtsModel::synthesize_ids(
     }
 
     if (opts.studio_fx && !res.audio.empty()) {
-        dsp::StudioFxChain fx(dsp::StudioFxConfig{});
+        dsp::StudioFxChain::level_speech_rms(res.audio);
+        dsp::StudioFxConfig fxc;
+        fxc.sample_rate_hz = static_cast<float>(impl_->sample_rate);
+        dsp::StudioFxChain fx(fxc);
         fx.process_inplace(res.audio);
+        dsp::StudioFxChain::apply_edge_fades(res.audio, fxc.sample_rate_hz, 6.0f, 8.0f);
     }
 
     const auto t_end = std::chrono::steady_clock::now();

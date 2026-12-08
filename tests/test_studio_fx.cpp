@@ -77,6 +77,53 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_studio_fx (HPF + 240Hz EQ + 0.92 limiter + PCM16)\n");
+    // 3. High-shelf de-harshing attenuates 8 kHz metallic buzz while keeping 1 kHz voice band intact.
+    {
+        std::vector<float> hi(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            hi[i] = 0.4f * std::sin(2.0f * std::numbers::pi_v<float> * 8000.0f * static_cast<float>(i) / kFs);
+        }
+        const float before = rms(hi, kN / 4);
+        StudioFxChain fx;
+        fx.process_inplace(hi);
+        const float after = rms(hi, kN / 4);
+        const float db = 20.0f * std::log10((after + 1e-9f) / (before + 1e-9f));
+        if (db > -0.7f || db < -2.6f) {
+            std::fprintf(stderr, "FAIL: 8kHz de-harsh shelf out of range (%.2f dB)\n", db);
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 4. Raised-cosine edge fades eliminate hard splice steps while preserving interior signal.
+    {
+        std::vector<float> seg(kN, 0.5f);
+        StudioFxChain::apply_edge_fades(seg, kFs, 6.0f, 8.0f);
+        if (std::fabs(seg.front()) > 0.01f || std::fabs(seg.back()) > 0.01f ||
+            std::fabs(seg[kN / 2] - 0.5f) > 1e-5f) {
+            std::fprintf(stderr, "FAIL: edge fades invalid (first=%.5f mid=%.5f last=%.5f)\n",
+                         seg.front(), seg[kN / 2], seg.back());
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 5. Speech RMS leveling lifts quiet Kokoro-like audio (~0.05 RMS) smoothly without exceeding headroom.
+    {
+        std::vector<float> quiet(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            quiet[i] = 0.07f * std::sin(2.0f * std::numbers::pi_v<float> * 440.0f * static_cast<float>(i) / kFs);
+        }
+        const float before = rms(quiet);
+        const float gain = StudioFxChain::level_speech_rms(quiet, 0.12f, 7.5f, -3.0f, 0.88f);
+        const float after = rms(quiet);
+        float pk = 0.0f;
+        for (float v : quiet) pk = std::max(pk, std::fabs(v));
+        if (gain < 1.8f || after < before * 1.8f || pk > 0.881f) {
+            std::fprintf(stderr, "FAIL: speech RMS leveling invalid (gain=%.3f before=%.4f after=%.4f pk=%.4f)\n",
+                         gain, before, after, pk);
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + tanh soft-knee + edge fades + RMS leveling)\n");
     return EXIT_SUCCESS;
 }

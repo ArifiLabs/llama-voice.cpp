@@ -21,6 +21,7 @@ ports_description:
 map:
   - share:rw
 options:
+  profile: smart-home
   default_voice: af_heart
   stt_language: en
   idle_sleep_s: 300
@@ -28,6 +29,7 @@ options:
   llm_url: ""
   llm_model: ""
 schema:
+  profile: list(smart-home|smart-home-cpu|starter)
   default_voice: str
   stt_language: str
   idle_sleep_s: int(0,86400)

@@ -38,20 +38,26 @@ RUN ldconfig
 
 RUN mkdir -p /data/models /data/speakers
 ENV LLAMA_VOICE_MODELS_DIR=/data/models
+ENV LLAMA_VOICE_PROFILE=smart-home
 
 EXPOSE 10208 10207
 
 ENTRYPOINT ["/bin/sh", "-c", "\
-  if [ ! -f /data/models/kokoro-82m-f16.gguf ]; then \
-    llama-voice-cli --download starter-pack --models-dir /data/models; \
+  PROFILE=\"${LLAMA_VOICE_PROFILE:-smart-home}\"; \
+  case \"$PROFILE\" in \
+    smart-home)     PACK=smart-home-pack;     SENTINEL=cohere-transcribe-2.0-nano-q5_0.gguf ;; \
+    smart-home-cpu) PACK=smart-home-cpu-pack; SENTINEL=cohere-transcribe-2.0-nano-q4_k.gguf ;; \
+    dictation)      PACK=dictation-pack;      SENTINEL=cohere-transcribe-2.0-q5_0.gguf ;; \
+    voice-chat)     PACK=smart-home-pack;     SENTINEL=cohere-transcribe-2.0-nano-q5_0.gguf ;; \
+    studio-denoise) PACK=dpdfnet8-48khz-hr;   SENTINEL=dpdfnet8-48khz-hr-q8_0.gguf ;; \
+    *)              PACK=starter-pack;        SENTINEL=whisper-tiny-q5_0.gguf; PROFILE=smart-home ;; \
+  esac; \
+  if [ ! -f \"/data/models/${SENTINEL}\" ]; then \
+    llama-voice-cli --download \"${PACK}\" --models-dir /data/models; \
   fi && \
   exec llama-voice-server \
-    --kokoro /data/models/kokoro-82m-f16.gguf \
-    --stt /data/models/whisper-tiny-q5_0.gguf \
-    --vad /data/models/silero-vad-v5.gguf \
-    --speaker-id /data/models/wespeaker-resnet34-f16.gguf \
+    --profile \"${PROFILE}\" --models-dir /data/models \
     --speaker-dir /data/speakers \
-    --wake /data/models/openwakeword.gguf \
     --http-host 0.0.0.0 --http-port 10208 \
     --wyoming-host 0.0.0.0 --wyoming-port 10207 \
     --idle-sleep-s 300 \"$@\"", "--"]

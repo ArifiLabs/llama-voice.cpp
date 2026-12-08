@@ -143,12 +143,26 @@ We never conflate **GPU VRAM** with **Host CPU RAM (`VmRSS`)** or **Private Anon
 
 ## Copy-Paste Launch Recipes
 
-### 0. Zero-Python 60-Second Quickstart (Download Starter Pack + Open Web Voice Console)
-```bash
-# 1. Pull open-license MIT/Apache-2.0 GGUFs directly from Hugging Face (SHA-256 verified, zero Python!)
-./build/llama-voice-cli --download starter-pack --models-dir models
+For full hardware-agnostic recipes across CPU-only boxes (N100, Raspberry Pi 5, laptops), AMD/Intel Vulkan mini-PCs, Apple Silicon Metal Macs, and NVIDIA CUDA GPUs, see **[`docs/RECIPES.md`](./docs/RECIPES.md)**.
 
-# 2. Launch the unified 5-Tab Web Console + Adaptive DPDFNet + OpenAI HTTP/WS + Home Assistant Wyoming server
+### 0. Zero-Python 2-Command Quickstart (Download Pack + Built-In `--profile`)
+```bash
+# 1. Pull non-redundant MIT/Apache-2.0 GGUFs directly from Hugging Face (SHA-256 verified, zero Python!)
+./build/llama-voice-cli --download smart-home-pack --models-dir models
+#    (CPU-only / no-GPU box? Use: --download smart-home-cpu-pack)
+#    (Offline dictation / meetings? Use: --download dictation-pack or dictation-lite-pack)
+
+# 2. Launch with one built-in profile (auto-detects CPU threads + tuned defaults; any flag can still be overridden)
+./build/llama-voice-server --profile smart-home --models-dir models
+#    Other built-in profiles: --profile smart-home-cpu | dictation | voice-chat | studio-denoise
+
+# 3. Open http://127.0.0.1:10208/ in your browser, or run via Docker Compose:
+LLAMA_VOICE_PROFILE=smart-home docker compose up -d
+```
+
+### 0b. Custom Explicit Flags (Starter Pack + Manual Overrides)
+```bash
+./build/llama-voice-cli --download starter-pack --models-dir models
 ./build/llama-voice-server \
   --kokoro models/kokoro-82m-f16.gguf --lazy-kokoro \
   --stt models/whisper-tiny-q5_0.gguf \
@@ -158,9 +172,6 @@ We never conflate **GPU VRAM** with **Host CPU RAM (`VmRSS`)** or **Private Anon
   --wake models/openwakeword.gguf --wake-denoise --wake-verify --wake-verify-strong \
   --aec-res \
   --http-port 10208 --wyoming-port 10207 --idle-sleep-s 300
-
-# 3. Open http://127.0.0.1:10208/ in your browser, or run via Docker Compose:
-docker compose up -d
 ```
 
 ### 1. Always-On Smart-Home Hub (Multi-Port Wyoming + Dynamic Hotword Beam + Adaptive Denoise + Follow-Up)
@@ -255,7 +266,7 @@ ctest --test-dir build --output-on-failure
 - **[R-016 `v0.4.3-rc1`: Always-On `DPDFNet` Wake, Software `AEC`, Portable `Pack16` SIMD & Native `--quantize`](./docs/receipts/2026-12-07-v0.4.3-rc1-wake-aec-quant-report.md)**
 - **[R-015 `v0.4.2`: Native `Ceva-IP/DPDFNet` 8/16/48 kHz HR & Coupled Streaming Report](./docs/receipts/2026-12-07-v0.4.2-dpdfnet-benchmark-report.md)**
 - **[R-012 `v0.4.0` Report](./docs/receipts/2026-12-06-v0.4.0-benchmark-report.md)** · **[R-011 `v0.3.0` Report](./docs/receipts/2026-12-06-v0.3.0-benchmark-report.md)** · **[R-008..R-010 `v0.2.0` Report](./docs/receipts/2026-12-06-v0.2.0-benchmark-report.md)** · **[R-007 `v0.1.0` Baseline A/B Report](./docs/receipts/2026-12-05-ab-benchmark-report.md)**
-- **[Architecture Blueprint](./ARCHITECTURE.md)** · **[Tooling & Benchmarking Methodology](./docs/TOOLING-AND-METHODOLOGY.md)**
+- **[Turnkey Hardware-Agnostic Recipes & Profiles (`docs/RECIPES.md`)](./docs/RECIPES.md)** · **[Architecture Blueprint](./ARCHITECTURE.md)** · **[Tooling & Benchmarking Methodology](./docs/TOOLING-AND-METHODOLOGY.md)**
 
 ---
 

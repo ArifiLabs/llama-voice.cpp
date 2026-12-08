@@ -11,11 +11,16 @@ struct StudioFxConfig {
     float sample_rate_hz     = 24000.0f;
     float highpass_hz        = 75.0f;
     float highpass_q         = 0.70710678f;  // 2nd-order Butterworth
+    float warmth_hz          = 160.0f;
+    float warmth_db          = 1.0f;         // Gentle low-shelf vocal warmth (0 = bypass)
     float eq_freq_hz         = 240.0f;
     float eq_q               = 1.2f;
-    float eq_gain_db         = -1.0f;
+    float eq_gain_db         = -1.0f;        // Clear low-mid boxiness
+    float de_harsh_hz        = 6500.0f;
+    float de_harsh_db        = -1.8f;        // Tame neural vocoder upper-harmonic buzz (0 = bypass)
     float limiter_ceiling    = 0.92f;
-    float limiter_attack_ms  = 1.0f;
+    float limiter_knee       = 0.80f;        // Fraction of ceiling where smooth tanh soft-knee begins
+    float limiter_attack_ms  = 0.5f;
     float limiter_release_ms = 50.0f;
 };
 
@@ -34,8 +39,31 @@ public:
 
     void reset() noexcept;
 
-    // In-place mono float32 processing (replaces ffmpeg STUDIO_AF subprocess).
+    // In-place mono float32 mastering (HPF + warmth + de-mud + de-harsh + smooth tanh soft-knee limiter).
     void process_inplace(std::span<float> samples) noexcept;
+
+    // Smooth raised-cosine fade-in/fade-out on chunk edges to eliminate hard splice clicks/pops.
+    static void apply_edge_fades(
+        std::span<float> samples,
+        float            sample_rate_hz,
+        float            fade_in_ms  = 6.0f,
+        float            fade_out_ms = 8.0f) noexcept;
+
+    // Compute peak-safe speech loudness makeup gain (active-frame RMS targeting ~-18.4 dBFS).
+    static float compute_speech_gain(
+        std::span<const float> samples,
+        float                  target_rms    = 0.12f,
+        float                  max_gain_db   = 7.5f,
+        float                  min_gain_db   = -3.0f,
+        float                  peak_headroom = 0.88f) noexcept;
+
+    // Apply peak-safe speech loudness leveling in-place and return the applied linear gain.
+    static float level_speech_rms(
+        std::span<float> samples,
+        float            target_rms    = 0.12f,
+        float            max_gain_db   = 7.5f,
+        float            min_gain_db   = -3.0f,
+        float            peak_headroom = 0.88f) noexcept;
 
     // Convert processed/raw mono float32 [-1, 1] audio to little-endian PCM16.
     static void float_to_pcm16(std::span<const float> in, std::vector<int16_t> & out);
@@ -43,7 +71,11 @@ public:
 private:
     StudioFxConfig cfg_;
     BiquadState    hp_;
+    BiquadState    warmth_;
     BiquadState    eq_;
+    BiquadState    de_harsh_;
+    bool           use_warmth_     = false;
+    bool           use_de_harsh_   = false;
     float          env_            = 0.0f;
     float          attack_coeff_   = 0.0f;
     float          release_coeff_  = 0.0f;

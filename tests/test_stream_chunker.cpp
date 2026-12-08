@@ -136,6 +136,34 @@ int main() {
         CHECK(r4.empty(), "chunk 2+ must not split prematurely on commas");
     }
 
-    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause & Smart-EOS checks passed)\n");
+    // 7. Abbreviation-safe sentence splitting (Dr., St., T. rex, U.K., e.g., J. K.)
+    {
+        const std::string dino =
+            "In 1842, Dr. Richard Owen named T. rex relatives in the U.K. and studied fossils from the early 1800s. "
+            "Later, J. K. Smith found footprints near St. Louis, e.g. in Missouri. "
+            "Drive past 123 Main St. Turn left at the museum.";
+        auto parts = StreamChunker::split_for_synthesis(dino, {}, /*low_ttfa_first=*/true);
+        CHECK(parts.size() >= 2, "expected multi-sentence dinosaur paragraph to split at real sentence boundaries");
+        CHECK(parts[0].find("Dr. Richard Owen") != std::string::npos ||
+              (parts[0].find("In 1842,") == 0 && parts[1].find("Dr. Richard Owen named T. rex") != std::string::npos),
+              "must not split mid-sentence after Dr. or T.");
+
+        StreamChunkerConfig small_cfg;
+        small_cfg.max_oneshot_chars = 80;
+        auto full_parts = StreamChunker::split_for_synthesis(dino, small_cfg, /*low_ttfa_first=*/false);
+        CHECK(full_parts.size() == 3, "expected exactly 3 real sentences despite Dr., T., U.K., J. K., St., e.g.");
+        CHECK(full_parts[0] == "In 1842, Dr. Richard Owen named T. rex relatives in the U.K. and studied fossils from the early 1800s.",
+              "sentence 1 must stay intact across Dr., T. rex, and U.K.");
+        CHECK(full_parts[1] == "Later, J. K. Smith found footprints near St. Louis, e.g. in Missouri.",
+              "sentence 2 must stay intact across J. K., St. Louis, and e.g.");
+        CHECK(full_parts[2] == "Drive past 123 Main St. Turn left at the museum.",
+              "short trailing sentences group cleanly");
+
+        std::string p_dr = "The fossils were classified by Dr.";
+        auto r_dr = StreamChunker::pop_ready_clause(p_dr, /*first_chunk=*/true);
+        CHECK(r_dr.empty(), "must not flush streaming buffer ending on 'Dr.'");
+    }
+
+    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

@@ -44,7 +44,10 @@ inline const std::vector<ModelPreset> & builtin_presets() {
          "Ceva-IP DPDFNet Baseline Q8_0 16 kHz speech denoiser (184x RT, 0 VRAM)"},
         {"dpdfnet2", kDefaultRepo, "dpdfnet2-q8_0.gguf", "Apache-2.0", "2.8 MiB",
          "eb33943664d0a665c95edfcea1afec8a4556decf90accc2051953db4ae5298eb",
-         "Ceva-IP DPDFNet-2 Q8_0 16 kHz default speech denoiser (76x RT, 0 VRAM)"},
+         "Ceva-IP DPDFNet-2 Q8_0 16 kHz lightweight speech denoiser (76x RT, 0 VRAM)"},
+        {"dpdfnet8", kDefaultRepo, "dpdfnet8-q8_0.gguf", "Apache-2.0", "3.9 MiB",
+         "cfc30769a7d7e1384bacdf7f28fda5567b8dbe63f97f3d1d76986bfb96d3d642",
+         "Ceva-IP DPDFNet-8 Q8_0 16 kHz max-quality kitchen/wake denoiser (35x RT, 0 VRAM)"},
         {"dpdfnet2-48khz-hr", kDefaultRepo, "dpdfnet2-48khz-hr-q8_0.gguf", "Apache-2.0", "3.1 MiB",
          "d08102e8a7a59559d7693cf17d7b40e66e52dd83dbe0ac848e19cf23def1416f",
          "Ceva-IP DPDFNet-2 48 kHz HR Q8_0 studio speech denoiser (35x RT, 0 VRAM)"},
@@ -69,6 +72,15 @@ inline const std::vector<ModelPreset> & builtin_presets() {
         {"kokoro-82m", kDefaultRepo, "kokoro-82m-f16.gguf", "Apache-2.0", "216.0 MiB",
          "d51b19295b1169e7914e2f77ec459f0e4e46ed7c9e7099f3be97de734d948fde",
          "Kokoro-82M Multilingual TTS F16 (54 voices across 9 languages)"},
+        {"cohere-nano-q4", kDefaultRepo, "cohere-transcribe-2.0-nano-q4_k.gguf", "Apache-2.0", "273.4 MiB",
+         "ef8463f409b479817408a03f2d974ffedb3e822bae4a5c96a5318476c776a0bd",
+         "Cohere Transcribe 2.0 Nano Q4_K (best CPU-only/compact STT, 14 langs, 10 ms timestamps)"},
+        {"cohere-nano", kDefaultRepo, "cohere-transcribe-2.0-nano-q5_0.gguf", "Apache-2.0", "315.2 MiB",
+         "40c2963b0d04779e0e7476fac600e44831a8a576cc0f6efe0fcd30cbd7be4a5f",
+         "Cohere Transcribe 2.0 Nano Q5_0 (default GPU/unified STT + Stage-2 Wake LLR, 14 langs)"},
+        {"cohere-full", kDefaultRepo, "cohere-transcribe-2.0-q5_0.gguf", "Apache-2.0", "1.43 GiB",
+         "d029383a41d01687f6615530133c88d8cb372e808acd90b96870ac9e5a7832c6",
+         "Cohere Transcribe 2.0 Full 2B Q5_0 (max-accuracy dictation, 14 langs, 10 ms timestamps)"},
     };
     return kPresets;
 }
@@ -280,10 +292,18 @@ inline void print_presets() {
         std::printf("  %-19s %-10s %-11s %s\n", p.preset, p.size_str, p.license, p.description);
     }
     std::printf("\nBundle presets:\n");
+    std::printf("  %-19s %-10s %-11s %s\n", "smart-home-pack", "~552 MiB", "MIT/Apache",
+                "Recommended smart-home / Wyoming stack: cohere-nano + kokoro-82m + dpdfnet8 + silero-vad + openwakeword + wespeaker");
+    std::printf("  %-19s %-10s %-11s %s\n", "smart-home-cpu-pack", "~510 MiB", "MIT/Apache",
+                "CPU-only / low-RAM smart-home stack: cohere-nano-q4 + kokoro-82m + dpdfnet8 + silero-vad + openwakeword + wespeaker");
+    std::printf("  %-19s %-10s %-11s %s\n", "dictation-pack", "~1.43 GiB", "Apache-2.0",
+                "Max-accuracy dictation & studio denoise: cohere-full + dpdfnet8-48khz-hr");
+    std::printf("  %-19s %-10s %-11s %s\n", "dictation-lite-pack", "~319 MiB", "Apache-2.0",
+                "Fast lightweight dictation & studio denoise: cohere-nano + dpdfnet8-48khz-hr");
     std::printf("  %-19s %-10s %-11s %s\n", "starter-pack", "~275 MiB", "MIT/Apache",
-                "Downloads kokoro-82m + whisper-tiny-q5_0 + silero-vad + dpdfnet2 + wespeaker + openwakeword");
-    std::printf("\nUsage:\n  llama-voice-cli --download starter-pack [--models-dir models]\n"
-                "  llama-voice-cli --download dpdfnet2-48khz-hr\n"
+                "Ultra-tiny 99-language starter stack: kokoro-82m + whisper-tiny-q5_0 + silero-vad + dpdfnet2 + wespeaker + openwakeword");
+    std::printf("\nUsage:\n  llama-voice-cli --download smart-home-pack --models-dir models\n"
+                "  llama-voice-server --profile smart-home --models-dir models\n"
                 "  llama-voice-cli --hf <org/repo:filename.gguf> [--models-dir models]\n");
 }
 

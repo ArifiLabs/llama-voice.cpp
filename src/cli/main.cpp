@@ -28,6 +28,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <thread>
 #include <string>
 
 namespace {
@@ -46,9 +47,9 @@ void print_usage(const char * prog) {
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
-        "  Models Hub: %s --download <preset|starter-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
+        "  Models Hub: %s --download <preset|smart-home-pack|smart-home-cpu-pack|dictation-pack|dictation-lite-pack|starter-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
-        "  --download <preset>      Download pre-converted MIT/Apache-2.0 GGUF (zero Python; e.g. starter-pack, kokoro-82m, silero-vad)\n"
+        "  --download <preset>      Download pre-converted MIT/Apache-2.0 GGUF or pack (smart-home-pack, smart-home-cpu-pack, dictation-pack, dictation-lite-pack, starter-pack)\n"
         "  --hf <repo:file.gguf>    Download any GGUF directly from Hugging Face (e.g. angeloarifi/llama-voice-gguf:silero-vad-v5.gguf)\n"
         "  --models-dir <dir>       Destination directory for --download / --hf (default: models)\n"
         "  --list-models            List built-in pre-converted GGUF presets & licenses\n"
@@ -100,7 +101,7 @@ void print_usage(const char * prog) {
         "  --no-trim                Disable silence trimming\n"
         "  --cpu                    Force CPU backend instead of Vulkan\n"
         "  --device <int>           Vulkan GPU device index (default: 0)\n"
-        "  --threads <int>          CPU thread count (default: 8)\n"
+        "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
         prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
@@ -166,6 +167,10 @@ int main(int argc, char ** argv) {
     }
 
     llama_voice::ReverbLoadOptions lopts;
+    {
+        const unsigned hw = std::thread::hardware_concurrency();
+        lopts.cpu_threads = hw > 0 ? std::clamp(static_cast<int>(hw / 2), 2, 8) : 4;
+    }
     llama_voice::SynthesisOptions  sopts;
     bool speed_set  = false;
     bool warmup     = false;
@@ -282,7 +287,15 @@ int main(int argc, char ** argv) {
             return EXIT_SUCCESS;
         }
         std::vector<std::string> targets;
-        if (download_preset == "starter-pack" || download_preset == "all") {
+        if (download_preset == "smart-home-pack") {
+            targets = {"cohere-nano", "kokoro-82m", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker"};
+        } else if (download_preset == "smart-home-cpu-pack") {
+            targets = {"cohere-nano-q4", "kokoro-82m", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker"};
+        } else if (download_preset == "dictation-pack") {
+            targets = {"cohere-full", "dpdfnet8-48khz-hr"};
+        } else if (download_preset == "dictation-lite-pack") {
+            targets = {"cohere-nano", "dpdfnet8-48khz-hr"};
+        } else if (download_preset == "starter-pack" || download_preset == "all") {
             targets = {"kokoro-82m", "whisper-tiny-q5_0", "silero-vad", "dpdfnet2", "wespeaker", "openwakeword"};
         } else {
             targets.push_back(download_preset);
@@ -887,7 +900,7 @@ int main(int argc, char ** argv) {
         ks.voice     = voice_path.empty() ? "kenzie" : voice_path;
         ks.speed     = speed_set ? sopts.sampler.speed : 1.0f;
         ks.rng_seed  = static_cast<uint64_t>(sopts.sampler.seed);
-        ks.studio_fx = false;
+        ks.studio_fx = sopts.studio_fx;
         if (warmup) (void) kale.synthesize("Ready.", ks);
         auto res = kale.synthesize(text, ks);
         std::vector<int16_t> pcm;
@@ -931,7 +944,7 @@ int main(int argc, char ** argv) {
         ks.speed       = speed_set ? sopts.sampler.speed : 1.0f;
         ks.rng_seed    = static_cast<uint64_t>(sopts.sampler.seed);
         ks.is_phonemes = is_ipa;
-        ks.studio_fx   = false;
+        ks.studio_fx   = sopts.studio_fx;
         if (warmup) (void) kokoro.synthesize("Ready.", ks);
         auto res = kokoro.synthesize(text, ks);
         std::vector<int16_t> pcm;

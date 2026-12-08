@@ -1,0 +1,141 @@
+# llama-voice.cpp Turnkey Recipes & Hardware Guide
+
+This guide gives you exact **2-command setups** that reproduce our benchmarked voice quality without memorizing 20+ CLI flags and without needing an AI assistant to configure anything.
+
+Every model referenced below is **MIT or Apache-2.0 licensed**, pre-converted to GGUF, checksum-verified (FIPS-180-4 SHA-256), and hosted with zero redundant quants at [`huggingface.co/angeloarifi/llama-voice-gguf`](https://huggingface.co/angeloarifi/llama-voice-gguf).
+
+---
+
+## 1. Which Hardware & Pack Should I Pick?
+
+`llama-voice.cpp` automatically detects your GPU backend (**Vulkan** on AMD/Intel/NVIDIA Linux & Windows, **Metal** on Apple Silicon macOS, or **CUDA** when built with `-DLLAMA_VOICE_CUDA=ON`), falls back cleanly to **CPU** when no GPU is present, and auto-tunes default CPU threads from your core count (`--threads` overrides it).
+
+| Your Hardware | Recommended Download Pack | Recommended Server Command | Notes & Honest Verification Status |
+| :--- | :--- | :--- | :--- |
+| **Mini PC / Laptop / Desktop with GPU** (AMD/Intel Vulkan, NVIDIA Vulkan/CUDA, Apple Silicon Mac, `>= 8 GB` RAM) | `smart-home-pack` (`~552 MiB`) or `dictation-pack` (`~1.43 GiB`) | `llama-voice-server --profile smart-home --models-dir models` | Benchmarked end-to-end on SER7 (Ryzen 7 7840HS / Radeon 780M Vulkan + AVX-512 Linux x64). Portable builds verified in CI on Linux x64 Vulkan, Windows x64 Vulkan, and macOS Apple Silicon Metal. |
+| **CPU-Only / No GPU / 4-8 GB RAM** (Intel N100, older laptop, Linux server, Docker without GPU passthrough) | `smart-home-cpu-pack` (`~510 MiB`) | `llama-voice-server --profile smart-home-cpu --models-dir models` | Uses `cohere-nano-q4` (`273 MiB`, `+32%` faster on CPU than `Q5_0`, `7.0%` WER). Measured `39.5x RT` on AVX-512 CPU; expect slower (still real-time) speeds on AVX2/4-core CPUs (not individually timed on every CPU SKU). |
+| **Ultra-Tiny / 2-4 GB RAM / 99-Language Fallback** (minimal Docker or low-RAM single-board PC) | `starter-pack` (`~275 MiB`) | `llama-voice-server --profile smart-home-cpu --models-dir models` | Uses `whisper-tiny-q5_0` (`37 MiB`, 99 languages) + `dpdfnet2` (`2.8 MiB`) + `kokoro-82m` (`216 MiB`). |
+| **Studio Audio Denoising Only** (any PC, `0` GPU VRAM needed) | `dpdfnet8-48khz-hr` (`4.2 MiB`) or `dpdfnet2-48khz-hr` (`3.1 MiB`) | `llama-voice-server --profile studio-denoise --models-dir models` | Pure CPU SIMD (`0` VRAM). Pick `dpdfnet2-48khz-hr` (`35x RT` on SER7) for older CPUs or `dpdfnet8-48khz-hr` (`15x RT`) for maximum quality. |
+
+> **Honest Hardware Note:** All latency numbers in our receipts (`docs/receipts/`) were measured locally on an AMD Ryzen 7 7840HS / Radeon 780M (`SER7`, Linux x64). Portable releases compile with `-march=x86-64-v3` (Linux/Windows) and `arm64` Metal (macOS), and CUDA Docker builds target `sm_75..sm_90`, though individual latency numbers on unbenchmarked GPUs/CPUs (such as Intel Arc, Raspberry Pi, or specific NVIDIA/Apple Silicon models) will scale with your hardware bandwidth.
+
+---
+
+## 2. Copy-Paste 2-Command Recipes
+
+### Recipe A: Smart Home & Home Assistant Wyoming (`92.2%` Hard Wake, `0%` False Alarms, `3.4%` Kitchen WER)
+
+Loads Cohere Transcribe 2.0 Nano, Kokoro-82M (54 voices), 16 kHz DPDFNet8 (zero-metallic natural mode), Silero VAD v5, openWakeWord, WeSpeaker voice biometrics, and all tuned Stage-2 wake verification + Wyoming Semantic Smart-EOS defaults in one flag:
+
+```bash
+# Step 1: Download verified MIT/Apache-2.0 models (~552 MiB; use smart-home-cpu-pack on CPU-only boxes)
+llama-voice-cli --download smart-home-pack --models-dir models
+
+# Step 2: Launch Web Voice Console (:18208) + Home Assistant Wyoming (:18207)
+llama-voice-server --profile smart-home --models-dir models --speaker-dir ./speakers --idle-sleep-s 300
+```
+
+- Open `http://127.0.0.1:18208/` to enroll household voices, test voices, and inspect wake telemetry.
+- In Home Assistant: **Settings -> Devices & Services -> Add Integration -> Wyoming Protocol**, point to `<host>:18207`.
+- **Custom wake phrases** (no training required): append `--wake-phrases "hey atlas,hey computer"`.
+- **Smart-home device/room hotwords** (live-reloaded when file changes, zero restart): create `hotwords.txt` (one term per line, optional `:weight`) and append `--stt-beam-size 3 --stt-hotwords-file hotwords.txt`.
+
+---
+
+### Recipe B: Max-Accuracy Local Dictation with Custom Names & 10 ms Word Timestamps (`$0/hr`)
+
+Loads Cohere Transcribe 2.0 Full 2B (`1.43 GiB`, Rank #8 overall on the 120-clip Voice Use benchmark, tied #1 `6.5%` WER) with `beam=3`, clean dictation mode, and 10 ms word timestamps:
+
+```bash
+# Step 1: Download Full 2B (~1.43 GiB), or use dictation-lite-pack (~319 MiB) for faster Nano
+llama-voice-cli --download dictation-pack --models-dir models
+
+# Step 2: Launch OpenAI-compatible HTTP dictation server (:18208)
+llama-voice-server --profile dictation --models-dir models
+```
+
+Transcribe with per-request custom names, acronyms, or a Voice Use `vocabulary.json` file:
+
+```bash
+# Via HTTP (OpenAI-compatible /v1/audio/transcriptions):
+curl -s http://127.0.0.1:18208/v1/audio/transcriptions \
+  -F "file=@recording.wav" \
+  -F "response_format=verbose_json" \
+  -F "dictation_mode=clean" \
+  -F "word_timestamps=true" \
+  -F "keyterms=Niamh,Tinybird,ClickHouse Cloud,PostHog,Wojciech"
+
+# Or one-shot CLI (auto-skips alignment head weights when timestamps aren't requested):
+llama-voice-cli --stt models/cohere-transcribe-2.0-q5_0.gguf \
+  --clean --stt-beam-size 3 --stt-hotwords-file vocabulary.json \
+  --in recording.wav
+```
+
+---
+
+### Recipe C: Zero-Metallic 48 kHz Studio Speech Denoising (`0` VRAM)
+
+Removes kitchen fans, HVAC hum, keyboard clicks, and room hiss without metallic/robotic pumping or vacuum silence drops:
+
+```bash
+# Step 1: Download 48 kHz HR DPDFNet8 (4.2 MiB)
+llama-voice-cli --download dpdfnet8-48khz-hr --models-dir models
+
+# Step 2a: One-shot CLI file denoise (preserves full 48 kHz; WAV/FLAC/MP3/Opus input)
+llama-voice-cli --denoise models/dpdfnet8-48khz-hr-q8_0.gguf \
+  --denoise-natural --denoise-floor-db -52 \
+  --in noisy_48k.wav --out studio_clean_48k.wav
+
+# Step 2b: Or run as a lightweight HTTP denoise service (:18208, 0 VRAM)
+llama-voice-server --profile studio-denoise --models-dir models
+curl -s "http://127.0.0.1:18208/v1/audio/denoise?natural=true&floor_db=-52" \
+  -F "file=@noisy_48k.wav" -o studio_clean_48k.wav
+```
+
+---
+
+### Recipe D: Full-Duplex Realtime Voice Chat with Any Local `llama.cpp` LLM (Reasoning Safe)
+
+Bridges `/v1/realtime` WebSocket directly to a local `llama-server` (`Qwen3`, `Gemma`, `DeepSeek`, `Llama`, etc.). Internal `reasoning_content` / `<think>...</think>` blocks are automatically stripped from spoken TTS and streamed to clients as `response.thought.delta`, while TTS clauses pace cleanly at `1.2 s` ahead of playback for instant barge-in:
+
+```bash
+# Step 1: Download voice models (if not already downloaded)
+llama-voice-cli --download smart-home-pack --models-dir models
+
+# Step 2: Launch voice-chat server pointed at your local llama.cpp server
+llama-voice-server --profile voice-chat --models-dir models \
+  --llm-url http://127.0.0.1:8080/v1 --llm-model default \
+  --realtime-lead-ms 1200 --http-port 18208
+```
+
+Open `http://127.0.0.1:18208/` and use the **Live Voice Chat** tab (includes barge-in and spoken-prose normalization for numbers, dates, acronyms, currencies, and Markdown).
+
+---
+
+### Recipe E: Docker & Home Assistant Add-on (Zero Manual Flags)
+
+- **Docker Compose:** Set `LLAMA_VOICE_PROFILE` (`smart-home`, `smart-home-cpu`, `dictation`, `voice-chat`, or `starter`) in `docker-compose.yml` and run `docker compose up -d`. The container downloads only the matching verified pack into `/data/models` on first start.
+- **Home Assistant Add-on:** Select `profile` (`smart-home`, `smart-home-cpu`, or `starter`) in the Add-on Configuration UI and start it.
+
+---
+
+## 3. Overriding Profile Defaults & Useful Flags
+
+Every `--profile` sets sensible defaults first, and **any explicit CLI flag overrides it**:
+
+- `--cpu` : Force CPU execution even if Vulkan/CUDA/Metal is available.
+- `--device <N>` : Pick a specific Vulkan/CUDA GPU index (default `0`).
+- `--threads <N>` : Override auto-detected CPU thread count.
+- `--idle-sleep-s <sec>` : Unload GPU weights to `0` VRAM after `N` idle seconds (default `0` = stay hot; use `300` for shared-GPU desktops).
+- `--stt-no-align` : Skip loading the 10 ms alignment head (`~14-55 MiB` VRAM saved when timestamps are not needed).
+- `--stt-hotwords-file <path>` : Live `mtime`-reloaded CSV, newline (`term:weight`), JSON array, or Voice Use `vocabulary.json`.
+- `--default-voice <id>` : Choose any of Kokoro's 54 voices (`af_heart`, `af_bella`, `am_adam`, `bm_george`, `ef_dora`, `ff_siwis`, etc.).
+
+---
+
+## 4. Reproducing Our Benchmarks & Converting Custom Models
+
+- **All native parity & DSP tests (`29/29`):** `ctest --test-dir build --output-on-failure`
+- **Zero-Python local quantization:** `llama-voice-cli --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>`
+- **Offline model converters:** Every converter used to create the Hugging Face packs is in [`tools/`](../tools/) (e.g. `tools/convert_cohere_asr_to_gguf.py`, `tools/convert_dpdfnet_to_gguf.py`, `tools/convert_kokoro_to_gguf.py`).
+- **Full benchmark receipts:** [`docs/receipts/`](./receipts/) contains exact numbers, methodology, and before/after tables for every release candidate.

@@ -1328,6 +1328,9 @@ SynthesisResult ReverbPipeline::synthesize(
         std::vector<float> piece_audio = opts.trim_silence
             ? io::trim_silence(raw_wav, res.sample_rate)
             : std::move(raw_wav);
+        if ((opts.studio_fx || pieces.size() > 1) && !piece_audio.empty()) {
+            dsp::StudioFxChain::apply_edge_fades(piece_audio, static_cast<float>(res.sample_rate), 5.0f, 8.0f);
+        }
         res.audio_f32.insert(res.audio_f32.end(), piece_audio.begin(), piece_audio.end());
         const auto td1 = std::chrono::steady_clock::now();
         res.dsp_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();

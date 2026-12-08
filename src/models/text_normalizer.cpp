@@ -236,7 +236,18 @@ std::string clean_prose_and_unicode(const std::string & text) {
             if (b1 == 0x80) {
                 if (b2 == 0x98 || b2 == 0x99) { out += '\''; i += 3; continue; } // ‘ ’
                 if (b2 == 0x9C || b2 == 0x9D) { out += '"';  i += 3; continue; } // “ ”
-                if (b2 == 0x93 || b2 == 0x94) { out += ", "; i += 3; continue; } // – —
+                if (b2 == 0x93) {
+                    // En-dash directly between digits is a numeric/year range (e.g. "1800–1850", "65–66 million")
+                    if (i > 0 && std::isdigit(static_cast<unsigned char>(md[i - 1])) &&
+                        i + 3 < md.size() && std::isdigit(static_cast<unsigned char>(md[i + 3]))) {
+                        out += '-';
+                    } else {
+                        out += ", ";
+                    }
+                    i += 3;
+                    continue;
+                }
+                if (b2 == 0x94) { out += ", "; i += 3; continue; } // —
                 if (b2 == 0xA6) { out += "..."; i += 3; continue; }              // …
             }
             if (b1 == 0x86 && b2 == 0x92) { out += " to "; i += 3; continue; }   // →
@@ -363,6 +374,12 @@ std::string clean_prose_and_unicode(const std::string & text) {
     return out;
 }
 
+enum class YearMode {
+    Never,
+    ModernOnly,    // 1900..2099
+    AnyHistorical, // 1000..2099
+};
+
 std::string speak_year(int year) {
     if (year >= 2000 && year <= 2009) {
         return "two thousand" + (year == 2000 ? std::string("") : " " + std::string(kOnes[year - 2000]));
@@ -370,13 +387,50 @@ std::string speak_year(int year) {
     if (year >= 2010 && year <= 2099) {
         return "twenty " + under_1000(year - 2000);
     }
-    if (year >= 1900 && year <= 1999) {
-        int lo = year % 100;
-        if (lo == 0) return "nineteen hundred";
-        if (lo < 10) return "nineteen oh " + std::string(kOnes[lo]);
-        return "nineteen " + under_1000(lo);
+    if (year >= 1000 && year <= 1009) {
+        return "one thousand" + (year == 1000 ? std::string("") : " " + std::string(kOnes[year - 1000]));
+    }
+    if (year >= 1010 && year <= 1999) {
+        const int hi = year / 100;
+        const int lo = year % 100;
+        if (lo == 0) return std::string(kOnes[hi]) + " hundred";
+        if (lo < 10) return std::string(kOnes[hi]) + " oh " + std::string(kOnes[lo]);
+        return std::string(kOnes[hi]) + " " + under_1000(lo);
     }
     return TextNormalizer::int_to_words(year);
+}
+
+const char * decade_tens_plural(int tens) {
+    switch (tens) {
+        case 0:  return "hundreds";
+        case 10: return "tens";
+        case 20: return "twenties";
+        case 30: return "thirties";
+        case 40: return "forties";
+        case 50: return "fifties";
+        case 60: return "sixties";
+        case 70: return "seventies";
+        case 80: return "eighties";
+        case 90: return "nineties";
+        default: return nullptr;
+    }
+}
+
+std::string speak_decade(int year_decade) {
+    if (year_decade == 2000) return "two thousands";
+    if (year_decade >= 2010 && year_decade <= 2090 && (year_decade % 10) == 0) {
+        if (const char * p = decade_tens_plural(year_decade - 2000)) {
+            return std::string("twenty ") + p;
+        }
+    }
+    if (year_decade >= 1100 && year_decade <= 1990 && (year_decade % 10) == 0) {
+        const int hi = year_decade / 100;
+        const int lo = year_decade % 100;
+        if (const char * p = decade_tens_plural(lo)) {
+            return std::string(kOnes[hi]) + " " + p;
+        }
+    }
+    return {};
 }
 
 const char * month_name(int m) {
@@ -543,7 +597,7 @@ bool parse_signed_number(const std::string & core, int & sign, std::string & cle
     return !clean_num.empty();
 }
 
-std::string speak_parsed_number(int sign, const std::string & clean_num, bool allow_year) {
+std::string speak_parsed_number(int sign, const std::string & clean_num, YearMode year_mode) {
     std::string spoken;
     if (sign == -1) spoken = "minus ";
     else if (sign == 1) spoken = "plus ";
@@ -552,7 +606,10 @@ std::string speak_parsed_number(int sign, const std::string & clean_num, bool al
     if (dot == std::string::npos) {
         if (clean_num.size() <= 12) {
             const int64_t val = std::stoll(clean_num);
-            if (allow_year && sign == 0 && clean_num.size() == 4 && val >= 1900 && val <= 2099) {
+            const bool as_year = (sign == 0 && clean_num.size() == 4) &&
+                ((year_mode == YearMode::ModernOnly && val >= 1900 && val <= 2099) ||
+                 (year_mode == YearMode::AnyHistorical && val >= 1000 && val <= 2099));
+            if (as_year) {
                 spoken += speak_year(static_cast<int>(val));
             } else {
                 spoken += TextNormalizer::int_to_words(val);
@@ -636,7 +693,7 @@ std::string speak_currency_amount(
             return pfx_word + TextNormalizer::int_to_words(std::stoll(num)) + " " + scale_word + " " + major_pl + rate_tail;
         }
         if (dot != std::string::npos && is_all_digits(num.substr(0, dot)) && is_all_digits(num.substr(dot + 1))) {
-            return pfx_word + speak_parsed_number(0, num, false) + " " + scale_word + " " + major_pl + rate_tail;
+            return pfx_word + speak_parsed_number(0, num, YearMode::Never) + " " + scale_word + " " + major_pl + rate_tail;
         }
         return {};
     }
@@ -666,9 +723,9 @@ std::string speak_currency_amount(
 }
 
 // Forward declaration for recursive compound expansion
-std::string expand_token_en(const std::string & raw, bool allow_year = true, bool is_last_tok = false);
+std::string expand_token_en(const std::string & raw, YearMode year_mode = YearMode::ModernOnly, bool is_last_tok = false);
 
-std::string expand_token_en(const std::string & raw, bool allow_year, bool is_last_tok) {
+std::string expand_token_en(const std::string & raw, YearMode year_mode, bool is_last_tok) {
     if (raw.empty()) return raw;
 
     const SplitToken st = split_punct(raw);
@@ -686,6 +743,7 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
             {"u.s.", "U S"}, {"u.s.a.", "U S A"}, {"u.k.", "U K"}, {"e.u.", "E U"}, {"u.n.", "U N"},
             {"ph.d.", "P H D"}, {"m.d.", "M D"}, {"b.s.", "B S"}, {"m.s.", "M S"}, {"m.b.a.", "M B A"},
             {"a.m.", "A M"}, {"p.m.", "P M"},
+            {"b.c.", "B C"}, {"b.c.e.", "B C E"}, {"a.d.", "A D"}, {"c.e.", "C E"},
             {"e.g.", "for example"}, {"i.e.", "that is"},
             {"vs.", "versus"}, {"etc.", "et cetera"}, {"approx.", "approximately"},
             {"mr.", "Mister"}, {"mrs.", "Missus"}, {"ms.", "Miss"}, {"dr.", "Doctor"},
@@ -806,6 +864,8 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
     if (core == "NVMe") return pfx + "N V M E" + sfx;
     if (core == "PCIe") return pfx + "P C I express" + sfx;
     if (core == "gRPC") return pfx + "G R P C" + sfx;
+    if (core == "T-Rex" || core == "T-rex" || core == "t-rex") return pfx + "T rex" + sfx;
+    if (core == "T-Rex's" || core == "T-rex's" || core == "t-rex's") return pfx + "T rex's" + sfx;
 
     {
         // Note: Plural initialisms use "'s" (e.g. "A P I's", "G P U's") so TTS G2P NEVER reads
@@ -853,6 +913,8 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
             {"UTC", "U T C"}, {"GMT", "G M T"}, {"EST", "E S T"}, {"EDT", "E D T"},
             {"CST", "C S T"}, {"CDT", "C D T"}, {"MST", "M S T"}, {"PST", "P S T"}, {"PDT", "P D T"},
             {"AM", "A M"}, {"PM", "P M"}, {"BIOS", "bye oss"},
+            {"BC", "B C"}, {"BCE", "B C E"}, {"AD", "A D"}, {"CE", "C E"},
+            {"DNA", "D N A"}, {"RNA", "R N A"}, {"MRI", "M R I"},
         };
         auto it = kTechAcronyms.find(core);
         if (it != kTechAcronyms.end()) {
@@ -920,7 +982,7 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
                 } else if (tlow.rfind("alpha", 0) == 0 && tlow.size() > 5 && is_all_digits(tlow.substr(5))) {
                     spoken += ", alpha " + TextNormalizer::int_to_words(std::stoll(tlow.substr(5)));
                 } else {
-                    spoken += ", " + expand_token_en(tag_part, false);
+                    spoken += ", " + expand_token_en(tag_part, YearMode::Never);
                 }
             }
             return pfx + spoken + sfx;
@@ -1046,7 +1108,7 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
     // 7. Percentage: 24%, +15%, -28.6%, 10-20%
     if (core.size() > 1 && core.back() == '%') {
         std::string inner = core.substr(0, core.size() - 1);
-        std::string spoken = expand_token_en(inner, false);
+        std::string spoken = expand_token_en(inner, YearMode::Never);
         return pfx + spoken + " percent" + sfx;
     }
 
@@ -1097,13 +1159,14 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
                 }
                 if (lhs.size() >= 2 && rhs.size() >= 2 && !std::isdigit(static_cast<unsigned char>(lhs[0])) &&
                     !std::isdigit(static_cast<unsigned char>(rhs[0]))) {
-                    return pfx + expand_token_en(lhs, false) + " or " + expand_token_en(rhs, false) + sfx;
+                    return pfx + expand_token_en(lhs, YearMode::Never) + " or " + expand_token_en(rhs, YearMode::Never) + sfx;
                 }
             }
         }
     }
 
-    // 7c. Number ranges & number-word hyphenated compounds (10-15, 2-8, 68-72, 20-minute, 4-bit, 24-layer)
+    // 7c. Number ranges, year ranges & number-word hyphenated compounds
+    //     (1800-1850, 1939-1945, 10-15, 2-8, 68-72, 20-minute, 4-bit, 24-layer)
     {
         const size_t dash = core.find('-', 1); // start at 1 so leading "-6" stays negative!
         if (dash != std::string::npos && dash + 1 < core.size() && core.find('-', dash + 1) == std::string::npos) {
@@ -1114,18 +1177,53 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
             size_t e0 = 0, e1 = 0;
             if (parse_signed_number(lhs, s0, n0, e0) && e0 == lhs.size()) {
                 if (parse_signed_number(rhs, s1, n1, e1) && e1 == rhs.size()) {
-                    return pfx + speak_parsed_number(s0, n0, false) + " to " + speak_parsed_number(s1, n1, false) + sfx;
+                    if (year_mode != YearMode::Never && s0 == 0 && s1 == 0 &&
+                        n0.size() == 4 && n1.size() == 4 &&
+                        lhs.find(',') == std::string::npos && rhs.find(',') == std::string::npos &&
+                        n0.find('.') == std::string::npos && n1.find('.') == std::string::npos) {
+                        const int y0 = std::stoi(n0);
+                        const int y1 = std::stoi(n1);
+                        if (y0 >= 1100 && y0 <= 2099 && y1 >= 1100 && y1 <= 2099 && y0 < y1) {
+                            return pfx + speak_year(y0) + " to " + speak_year(y1) + sfx;
+                        }
+                    }
+                    return pfx + speak_parsed_number(s0, n0, YearMode::Never) + " to " +
+                           speak_parsed_number(s1, n1, YearMode::Never) + sfx;
                 }
                 // Range with attached unit on rhs (e.g. "2-8kHz", "10-15ms")
                 if (parse_signed_number(rhs, s1, n1, e1) && e1 < rhs.size()) {
                     if (const UnitInfo * ui = lookup_unit(rhs.substr(e1), true)) {
-                        return pfx + speak_parsed_number(s0, n0, false) + " to " +
-                               speak_parsed_number(s1, n1, false) + " " + ui->plural + sfx;
+                        return pfx + speak_parsed_number(s0, n0, YearMode::Never) + " to " +
+                               speak_parsed_number(s1, n1, YearMode::Never) + " " + ui->plural + sfx;
                     }
                 }
                 // Number-word compound (e.g. "20-minute", "4-bit", "24-layer", "120-clip")
                 if (is_all_alpha(rhs)) {
-                    return pfx + speak_parsed_number(s0, n0, false) + " " + expand_token_en(rhs, false) + sfx;
+                    return pfx + speak_parsed_number(s0, n0, YearMode::Never) + " " + expand_token_en(rhs, YearMode::Never) + sfx;
+                }
+            }
+        }
+    }
+
+    // 7d. Decades & centuries: 1800s, 1840s, 1980s, 1990s, 2000s, 2020s, 1800's, '80s, '90s
+    {
+        std::string dec_num;
+        if (core.size() == 5 && core[4] == 's' && is_all_digits(core.substr(0, 4)) && core[3] == '0') {
+            dec_num = core.substr(0, 4);
+        } else if (core.size() == 6 && core.compare(4, 2, "'s") == 0 && is_all_digits(core.substr(0, 4)) && core[3] == '0') {
+            dec_num = core.substr(0, 4);
+        }
+        if (!dec_num.empty()) {
+            const std::string sp = speak_decade(std::stoi(dec_num));
+            if (!sp.empty()) return pfx + sp + sfx;
+        }
+        // Short apostrophe decade: '20s .. '90s (split_punct puts leading '\'' into pfx)
+        if (!pfx.empty() && pfx.back() == '\'' && core.size() == 3 && core[2] == 's' &&
+            std::isdigit(static_cast<unsigned char>(core[0])) && core[1] == '0') {
+            const int d = (core[0] - '0') * 10;
+            if (d >= 20 && d <= 90) {
+                if (const char * p = decade_tens_plural(d)) {
+                    return pfx.substr(0, pfx.size() - 1) + p + sfx;
                 }
             }
         }
@@ -1148,20 +1246,22 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
         if (parse_signed_number(core, sign, clean_num, num_end)) {
             const std::string unit_raw = core.substr(num_end);
             if (unit_raw.empty()) {
-                return pfx + speak_parsed_number(sign, clean_num, allow_year) + sfx;
+                // Comma-formatted 4-digit numbers (e.g. "1,800", "1,024") are ALWAYS cardinal quantities, never years
+                const YearMode eff_mode = (core.find(',') != std::string::npos) ? YearMode::Never : year_mode;
+                return pfx + speak_parsed_number(sign, clean_num, eff_mode) + sfx;
             }
             if (const UnitInfo * ui = lookup_unit(unit_raw, true)) {
                 const char * u_word = is_singular_number(sign, clean_num) ? ui->singular : ui->plural;
-                return pfx + speak_parsed_number(sign, clean_num, false) + " " + u_word + sfx;
+                return pfx + speak_parsed_number(sign, clean_num, YearMode::Never) + " " + u_word + sfx;
             }
             // Decimal scale abbreviations (e.g. 3.5B, 1.7B, 2.5M, 16k, 100k)
             if (sign == 0 && (unit_raw == "k" || unit_raw == "K")) {
-                return pfx + speak_parsed_number(0, clean_num, false) + " thousand" + sfx;
+                return pfx + speak_parsed_number(0, clean_num, YearMode::Never) + " thousand" + sfx;
             }
             if (sign == 0 && clean_num.find('.') != std::string::npos) {
-                if (unit_raw == "B") return pfx + speak_parsed_number(0, clean_num, false) + " billion" + sfx;
-                if (unit_raw == "M") return pfx + speak_parsed_number(0, clean_num, false) + " million" + sfx;
-                if (unit_raw == "T") return pfx + speak_parsed_number(0, clean_num, false) + " trillion" + sfx;
+                if (unit_raw == "B") return pfx + speak_parsed_number(0, clean_num, YearMode::Never) + " billion" + sfx;
+                if (unit_raw == "M") return pfx + speak_parsed_number(0, clean_num, YearMode::Never) + " million" + sfx;
+                if (unit_raw == "T") return pfx + speak_parsed_number(0, clean_num, YearMode::Never) + " trillion" + sfx;
             }
             // Hardware model identifiers: e.g. 780M, 890M, 7840HS, 2B, 4B (uppercase suffix 1-2 letters)
             if (sign == 0 && clean_num.find('.') == std::string::npos && unit_raw.size() <= 2 && is_all_upper_alpha(unit_raw)) {
@@ -1170,7 +1270,7 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
                 if (clean_num.size() == 4 && val >= 1000) {
                     num_spoken = digits_spelled(clean_num);
                 } else {
-                    num_spoken = speak_parsed_number(0, clean_num, false);
+                    num_spoken = speak_parsed_number(0, clean_num, YearMode::Never);
                 }
                 return pfx + num_spoken + " " + spell_letters(unit_raw) + sfx;
             }
@@ -1186,7 +1286,7 @@ std::string expand_token_en(const std::string & raw, bool allow_year, bool is_la
             const std::string part = (u == std::string::npos) ? core.substr(s) : core.substr(s, u - s);
             if (!part.empty()) {
                 if (!out.empty()) out += ' ';
-                out += expand_token_en(part, false);
+                out += expand_token_en(part, YearMode::Never);
             }
             if (u == std::string::npos) break;
             s = u + 1;
@@ -1370,6 +1470,98 @@ bool is_non_year_context(const std::string & prev_low) {
     return kNoYear.count(prev_low) != 0;
 }
 
+bool is_quantity_noun_after_number(const std::string & next_low) {
+    static const std::unordered_set<std::string> kQty = {
+        "year", "years", "month", "months", "week", "weeks", "day", "days",
+        "hour", "hours", "minute", "minutes", "second", "seconds", "ago",
+        "dollar", "dollars", "euro", "euros", "pound", "pounds", "cent", "cents",
+        "watt", "watts", "volt", "volts", "amp", "amps",
+        "meter", "meters", "foot", "feet", "inch", "inches", "mile", "miles",
+        "kilometer", "kilometers", "gram", "grams", "kilogram", "kilograms",
+        "ton", "tons", "liter", "liters", "gallon", "gallons",
+        "token", "tokens", "word", "words", "byte", "bytes", "frame", "frames",
+        "sample", "samples", "pixel", "pixels", "clip", "clips", "item", "items",
+        "people", "person", "species", "dinosaur", "dinosaurs", "animal", "animals",
+        "bird", "birds", "car", "cars", "home", "homes", "house", "houses",
+        "unit", "units", "time", "times", "percent", "degree", "degrees",
+        "calorie", "calories", "point", "points", "step", "steps",
+        "line", "lines", "page", "pages", "layer", "layers", "voice", "voices",
+        "million", "billion", "trillion", "thousand", "hundred",
+    };
+    return kQty.count(next_low) != 0;
+}
+
+bool is_historical_year_cue_prev(const std::string & prev_low) {
+    static const std::unordered_set<std::string> kCue = {
+        "in", "from", "since", "until", "till", "by", "around", "circa", "c", "ca",
+        "about", "before", "after", "during", "year", "early", "mid", "late",
+        "born", "died", "founded", "established", "discovered", "coined", "named",
+        "built", "created", "invented", "published", "written", "released",
+        "started", "ended", "began", "lasted", "between", "through", "thru",
+        "copyright", "of",
+    };
+    return kCue.count(prev_low) != 0;
+}
+
+bool is_historical_year_cue_next(const std::string & next_low) {
+    static const std::unordered_set<std::string> kNext = {
+        "bc", "bce", "ad", "ce", "b.c", "b.c.e", "a.d", "c.e",
+        "was", "marked", "saw", "brought",
+    };
+    return kNext.count(next_low) != 0;
+}
+
+bool is_month_word_any(const std::string & low) {
+    static const std::unordered_set<std::string> kM = {
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+        "january", "february", "march", "april", "june", "july", "august", "september",
+        "october", "november", "december",
+    };
+    return kM.count(low) != 0;
+}
+
+bool is_bare_4digit_year(const std::string & core) {
+    if (core.size() != 4 || !is_all_digits(core)) return false;
+    const int v = std::stoi(core);
+    return v >= 1100 && v <= 2099;
+}
+
+int parse_roman_1_to_20(const std::string & s) {
+    static const std::unordered_map<std::string, int> kRoman = {
+        {"I", 1}, {"II", 2}, {"III", 3}, {"IV", 4}, {"V", 5},
+        {"VI", 6}, {"VII", 7}, {"VIII", 8}, {"IX", 9}, {"X", 10},
+        {"XI", 11}, {"XII", 12}, {"XIII", 13}, {"XIV", 14}, {"XV", 15},
+        {"XVI", 16}, {"XVII", 17}, {"XVIII", 18}, {"XIX", 19}, {"XX", 20},
+    };
+    auto it = kRoman.find(s);
+    return (it != kRoman.end()) ? it->second : 0;
+}
+
+bool is_roman_cardinal_cue(const std::string & prev_low) {
+    static const std::unordered_set<std::string> kCue = {
+        "war", "part", "chapter", "volume", "vol", "section", "book", "act", "scene",
+        "episode", "season", "phase", "stage", "level", "tier", "type", "class", "grade",
+        "mark", "mk", "apollo", "saturn", "voyager", "gemini", "pioneer", "mariner",
+        "article", "amendment", "appendix", "figure", "table", "plate", "opus",
+        "symphony", "sonata", "concerto", "council", "vatican", "olympiad", "bowl",
+        "rocky", "godfather", "shrek", "diablo", "civilization", "fantasy",
+    };
+    return kCue.count(prev_low) != 0;
+}
+
+bool is_roman_monarch_cue(const std::string & prev_low) {
+    static const std::unordered_set<std::string> kMonarch = {
+        "henry", "elizabeth", "edward", "george", "charles", "louis", "philip",
+        "richard", "william", "james", "mary", "anne", "victoria", "peter",
+        "catherine", "alexander", "nicholas", "frederick", "ferdinand", "alfonso",
+        "gustav", "ivan", "john", "paul", "benedict", "francis", "pius", "leo",
+        "gregory", "urban", "innocent", "clement", "king", "queen", "pope",
+        "emperor", "empress", "tsar", "czar", "duke", "prince", "princess",
+        "pharaoh", "ramses", "ptolemy", "cleopatra",
+    };
+    return kMonarch.count(prev_low) != 0;
+}
+
 } // namespace
 
 std::string TextNormalizer::int_to_words(int64_t n) {
@@ -1461,6 +1653,26 @@ std::string TextNormalizer::normalize(const std::string & text, const std::strin
             const SplitToken st1 = split_punct(toks[i + 1]);
             const std::string low1 = to_lower_ascii(st1.core);
 
+            // A0) Circa abbreviation before year: "c. 1800" / "ca. 1842" -> "circa ..."
+            if (st0.had_dot && st0.trail_after_dot.empty() &&
+                (to_lower_ascii(st0.core) == "c" || to_lower_ascii(st0.core) == "ca") &&
+                !st1.core.empty() && std::isdigit(static_cast<unsigned char>(st1.core[0]))) {
+                out += st0.pfx + "circa";
+                continue;
+            }
+
+            // A1) Scientific binomial initial: "T. rex", "E. coli", "H. sapiens", "C. elegans"
+            if (st0.had_dot && st0.trail_after_dot.empty() && st0.core.size() == 1 &&
+                std::isupper(static_cast<unsigned char>(st0.core[0]))) {
+                static const std::unordered_set<std::string> kSpecies = {
+                    "rex", "rex's", "coli", "sapiens", "elegans", "erectus", "neanderthalensis",
+                };
+                if (kSpecies.count(low1)) {
+                    out += st0.pfx + st0.core;
+                    continue;
+                }
+            }
+
             // A) Time + AM/PM pair: "7:00 PM" -> "seven P M", "7 PM" -> "seven P M", "7:30 a.m." -> "seven thirty A M"
             if (st0.sfx.empty() && st1.pfx.empty() &&
                 (low1 == "am" || low1 == "pm" || low1 == "a.m" || low1 == "p.m")) {
@@ -1513,7 +1725,7 @@ std::string TextNormalizer::normalize(const std::string & text, const std::strin
                     size_t num_end = 0;
                     if (parse_signed_number(st0.core, sign, clean_num, num_end) && num_end == st0.core.size()) {
                         const char * u_word = is_singular_number(sign, clean_num) ? ui->singular : ui->plural;
-                        out += st0.pfx + speak_parsed_number(sign, clean_num, false) + " " + u_word + st1.sfx;
+                        out += st0.pfx + speak_parsed_number(sign, clean_num, YearMode::Never) + " " + u_word + st1.sfx;
                         ++i;
                         continue;
                     }
@@ -1526,8 +1738,8 @@ std::string TextNormalizer::normalize(const std::string & text, const std::strin
                         const std::string rhs = st0.core.substr(dash + 1);
                         if (parse_signed_number(lhs, s0, n0, e0) && e0 == lhs.size() &&
                             parse_signed_number(rhs, s1, n1, e1) && e1 == rhs.size()) {
-                            out += st0.pfx + speak_parsed_number(s0, n0, false) + " to " +
-                                   speak_parsed_number(s1, n1, false) + " " + ui->plural + st1.sfx;
+                            out += st0.pfx + speak_parsed_number(s0, n0, YearMode::Never) + " to " +
+                                   speak_parsed_number(s1, n1, YearMode::Never) + " " + ui->plural + st1.sfx;
                             ++i;
                             continue;
                         }
@@ -1536,15 +1748,98 @@ std::string TextNormalizer::normalize(const std::string & text, const std::strin
             }
         }
 
-        // Context-aware year suppression (e.g. "port 2048", "room 1950", "score 2000")
-        bool allow_year = true;
-        if (i > 0) {
-            const SplitToken prev_st = split_punct(toks[i - 1]);
-            if (is_non_year_context(to_lower_ascii(prev_st.core))) {
-                allow_year = false;
+        // Context-aware short decade without apostrophe: "in the 80s", "late 90s", "early 60s"
+        if (st0.core.size() == 3 && st0.core[2] == 's' &&
+            std::isdigit(static_cast<unsigned char>(st0.core[0])) && st0.core[1] == '0' && i > 0) {
+            const int d = (st0.core[0] - '0') * 10;
+            if (d >= 20 && d <= 90) {
+                const SplitToken prev_st = split_punct(toks[i - 1]);
+                const std::string pl = to_lower_ascii(prev_st.core);
+                if (prev_st.sfx.empty() && (pl == "the" || pl == "early" || pl == "mid" || pl == "late")) {
+                    if (const char * p = decade_tens_plural(d)) {
+                        out += st0.pfx + p + st0.sfx;
+                        continue;
+                    }
+                }
             }
         }
-        out += expand_token_en(toks[i], allow_year, i + 1 == toks.size());
+
+        // Context-aware Roman numerals (I..XX):
+        //   - Monarchs/Popes: "Henry VIII" -> "Henry the eighth", "Elizabeth II" -> "Elizabeth the second"
+        //   - Wars/Parts/Chapters/Missions: "World War II" -> "World War two", "Chapter IV" -> "Chapter four"
+        if (i > 0) {
+            const int rval = parse_roman_1_to_20(st0.core);
+            if (rval > 0) {
+                const SplitToken prev_st = split_punct(toks[i - 1]);
+                const std::string pl = to_lower_ascii(prev_st.core);
+                if (prev_st.sfx.empty()) {
+                    if (is_roman_monarch_cue(pl)) {
+                        out += st0.pfx + "the " + ordinal_to_words(rval) + st0.sfx;
+                        continue;
+                    }
+                    if (is_roman_cardinal_cue(pl)) {
+                        out += st0.pfx + int_to_words(rval) + st0.sfx;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Context-aware 4-digit year detection (modern 1900..2099 + historical 1000..1899)
+        YearMode year_mode = YearMode::ModernOnly;
+        std::string prev_low, next_low;
+        SplitToken prev_st{}, next_st{};
+        if (i > 0) {
+            prev_st  = split_punct(toks[i - 1]);
+            prev_low = to_lower_ascii(prev_st.core);
+        }
+        if (i + 1 < toks.size()) {
+            next_st  = split_punct(toks[i + 1]);
+            next_low = to_lower_ascii(next_st.core);
+        }
+
+        if (is_non_year_context(prev_low) || is_quantity_noun_after_number(next_low)) {
+            year_mode = YearMode::Never;
+        } else {
+            bool hist_cue = false;
+            if (is_historical_year_cue_prev(prev_low) || is_month_word_any(prev_low)) {
+                hist_cue = true;
+            }
+            if (!hist_cue && is_historical_year_cue_next(next_low)) {
+                hist_cue = true;
+            }
+            // "July 4, 1776", "July 4th, 1776", "in 1800, 1824, and 1842", "in the year 1800", "from 1800 to 1850"
+            if (!hist_cue && is_bare_4digit_year(prev_st.core)) {
+                hist_cue = true;
+            }
+            if (!hist_cue && i >= 2) {
+                const SplitToken prev2_st = split_punct(toks[i - 2]);
+                const std::string p2_low = to_lower_ascii(prev2_st.core);
+                auto is_day_tok = [](const std::string & s) -> bool {
+                    if (is_all_digits(s) && s.size() <= 2) return true;
+                    if (s.size() >= 3 && s.size() <= 4) {
+                        const std::string h = s.substr(0, s.size() - 2);
+                        const std::string t = to_lower_ascii(s.substr(s.size() - 2));
+                        if (is_all_digits(h) && (t == "st" || t == "nd" || t == "rd" || t == "th")) return true;
+                    }
+                    return false;
+                };
+                if (is_month_word_any(p2_low) && is_day_tok(prev_st.core)) {
+                    hist_cue = true;
+                } else if ((prev_low == "the" || prev_low == "early" || prev_low == "mid" || prev_low == "late" ||
+                            prev_low == "about" || prev_low == "around" || prev_low == "circa") &&
+                           is_historical_year_cue_prev(p2_low)) {
+                    hist_cue = true;
+                } else if ((prev_low == "to" || prev_low == "and" || prev_low == "or") &&
+                           is_bare_4digit_year(prev2_st.core)) {
+                    hist_cue = true;
+                }
+            }
+            if (hist_cue) {
+                year_mode = YearMode::AnyHistorical;
+            }
+        }
+        out += expand_token_en(toks[i], year_mode, i + 1 == toks.size());
     }
     return out;
 }

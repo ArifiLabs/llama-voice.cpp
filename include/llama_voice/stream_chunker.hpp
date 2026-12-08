@@ -36,6 +36,95 @@ public:
         return s.substr(a, b - a);
     }
 
+    // Return true when the '.' at `dot_pos` belongs to a decimal, ellipsis, title/abbreviation
+    // (Dr., Mr., Prof., St., vs., e.g., i.e., U.S., Jan.), or scientific binomial/initial (T. rex, J. K., c. 1800)
+    // and therefore MUST NOT trigger a mid-sentence TTS chunk split.
+    static bool is_abbreviation_dot(const std::string & s, size_t dot_pos) {
+        if (dot_pos >= s.size() || s[dot_pos] != '.') return false;
+
+        // Decimal number: 3.5
+        if (dot_pos > 0 && std::isdigit(static_cast<unsigned char>(s[dot_pos - 1])) &&
+            dot_pos + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[dot_pos + 1]))) {
+            return true;
+        }
+        // Ellipsis: ...
+        if ((dot_pos > 0 && s[dot_pos - 1] == '.') ||
+            (dot_pos + 1 < s.size() && s[dot_pos + 1] == '.')) {
+            return true;
+        }
+
+        // Scan backward over ASCII letters and internal dots
+        size_t w_start = dot_pos;
+        while (w_start > 0) {
+            const unsigned char ch = static_cast<unsigned char>(s[w_start - 1]);
+            if (std::isalpha(ch) || ch == '.') --w_start;
+            else break;
+        }
+        if (w_start == dot_pos) return false;
+
+        std::string low;
+        low.reserve(dot_pos - w_start);
+        for (size_t k = w_start; k < dot_pos; ++k) {
+            low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[k]))));
+        }
+
+        size_t next_pos = dot_pos + 1;
+        while (next_pos < s.size() && std::isspace(static_cast<unsigned char>(s[next_pos]))) ++next_pos;
+        const unsigned char next_ch = (next_pos < s.size()) ? static_cast<unsigned char>(s[next_pos]) : 0;
+
+        // Multi-dot abbreviations (e.g., i.e., U.S., U.K., Ph.D., a.m., p.m., B.C., A.D.)
+        if (low.find('.') != std::string::npos) {
+            if (low == "e.g" || low == "i.e") return true;
+            if (next_ch != 0 && (std::islower(next_ch) || std::isdigit(next_ch))) return true;
+            return false;
+        }
+
+        // Unambiguous non-sentence-final title / prefix abbreviations
+        static const char * const kNeverEnd[] = {
+            "mr", "mrs", "ms", "dr", "prof", "rev", "gen", "col", "lt", "sgt", "capt",
+            "gov", "sen", "rep", "pres", "hon", "vs", "approx", "ca", "fig", "no", "vol",
+            "ch", "pp", "dept", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep",
+            "sept", "oct", "nov", "dec",
+        };
+        for (const char * a : kNeverEnd) {
+            if (low == a) return true;
+        }
+
+        // "St." -> Saint (don't split) when at start or preceded by lowercase word ("near St. Louis") or followed by lowercase
+        if (low == "st") {
+            if (next_ch != 0 && std::islower(next_ch)) return true;
+            if (w_start == 0) return true;
+            size_t p_end = w_start;
+            while (p_end > 0 && std::isspace(static_cast<unsigned char>(s[p_end - 1]))) --p_end;
+            size_t p_start = p_end;
+            while (p_start > 0 && std::isalnum(static_cast<unsigned char>(s[p_start - 1]))) --p_start;
+            if (p_start == p_end || std::islower(static_cast<unsigned char>(s[p_start]))) {
+                return true;
+            }
+            return false;
+        }
+
+        // Abbreviations that can end a sentence, so only suppress split if next word is lowercase
+        static const char * const kMidOnly[] = {"etc", "jr", "sr", "inc", "corp", "ltd", "ave", "blvd", "rd", "ln"};
+        for (const char * a : kMidOnly) {
+            if (low == a) return (next_ch != 0 && std::islower(next_ch));
+        }
+
+        // Single-letter binomials / initials: "T. rex", "E. coli", "c. 1800", "J. K. Rowling"
+        if (low.size() == 1 && next_ch != 0) {
+            if (std::islower(next_ch) || std::isdigit(next_ch)) return true;
+            if (std::isupper(next_ch) && next_pos + 1 < s.size() && s[next_pos + 1] == '.') return true;
+            // Second initial in a chain like "J. K. Rowling"
+            if (std::isupper(next_ch) && w_start >= 3 &&
+                std::isspace(static_cast<unsigned char>(s[w_start - 1])) &&
+                s[w_start - 2] == '.' &&
+                std::isalpha(static_cast<unsigned char>(s[w_start - 3]))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Attempt to extract one ready clause from `pending` (mutating `pending` to keep the remainder).
     // Returns empty string if more text should be buffered.
     static std::string pop_ready_clause(
@@ -52,9 +141,7 @@ public:
                 if (prev == '\n') return i;
                 if ((prev == '.' || prev == '!' || prev == '?') &&
                     std::isspace(static_cast<unsigned char>(cur))) {
-                    // Guard against decimals like "3.5 " (prev is '.' preceded by digit and followed by digit)
-                    if (prev == '.' && i >= 2 && std::isdigit(static_cast<unsigned char>(pending[i - 2])) &&
-                        i + 1 < pending.size() && std::isdigit(static_cast<unsigned char>(pending[i + 1]))) {
+                    if (prev == '.' && is_abbreviation_dot(pending, i - 1)) {
                         continue;
                     }
                     return i;
@@ -67,7 +154,8 @@ public:
                     return pending.size();
                 }
                 if (last == '.' && pending.size() >= 2 &&
-                    !std::isdigit(static_cast<unsigned char>(pending[pending.size() - 2]))) {
+                    !std::isdigit(static_cast<unsigned char>(pending[pending.size() - 2])) &&
+                    !is_abbreviation_dot(pending, pending.size() - 1)) {
                     return pending.size();
                 }
             }
@@ -149,7 +237,8 @@ public:
             const char c = cleaned[i];
             const bool is_nl = (c == '\n');
             const bool is_end_punct = (c == '.' || c == '!' || c == '?') &&
-                                      (i + 1 == cleaned.size() || std::isspace(static_cast<unsigned char>(cleaned[i + 1])));
+                                      (i + 1 == cleaned.size() || std::isspace(static_cast<unsigned char>(cleaned[i + 1]))) &&
+                                      !(c == '.' && is_abbreviation_dot(cleaned, i));
             if (is_nl || is_end_punct) {
                 std::string piece = trim(cleaned.substr(start, i - start + (is_nl ? 0 : 1)));
                 if (has_speech_chars(piece)) sents.push_back(std::move(piece));

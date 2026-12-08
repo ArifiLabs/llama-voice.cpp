@@ -5,6 +5,9 @@ services:
       dockerfile: Dockerfile
     container_name: llama-voice
     restart: unless-stopped
+    environment:
+      # Pick one: smart-home (GPU/unified) | smart-home-cpu (CPU-only) | dictation | voice-chat | starter
+      - LLAMA_VOICE_PROFILE=smart-home
     ports:
       - "10208:10208" # Web Voice Console + OpenAI HTTP + /v1/realtime WS
       - "10207:10207" # Home Assistant Wyoming TCP (TTS + STT + Wake)

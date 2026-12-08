@@ -79,6 +79,20 @@ int main() {
          "Costa quarantotto euros al ventuno per cento."},
         {"pt", "Custa $42 com 100% de carga.",
          "Custa quarenta e dois dolares com cem por cento de carga."},
+
+        // 12. Historical years, decades, year ranges, era markers, T. rex & Roman numerals (dinosaur bug fix!)
+        {"en", "Dinosaurs were named in 1842, after fossils found in 1800 and the early 1800s.",
+         "Dinosaurs were named in eighteen forty two, after fossils found in eighteen hundred and the early eighteen hundreds."},
+        {"en", "From 1800 to 1850, and between 1800-1850 or 1939–1945, science evolved rapidly.",
+         "From eighteen hundred to eighteen fifty, and between eighteen hundred to eighteen fifty or nineteen thirty nine to nineteen forty five, science evolved rapidly."},
+        {"en", "On July 4, 1776 and in 1805, 1492, and 1066, c. 1200 BC.",
+         "On July fourth, seventeen seventy six and in eighteen oh five, fourteen ninety two, and ten sixty six, circa twelve hundred B C."},
+        {"en", "Not a year: 1800 years ago, 1,800 dollars, around 1800 species, and takes 30s.",
+         "Not a year: one thousand eight hundred years ago, one thousand eight hundred dollars, around one thousand eight hundred species, and takes thirty seconds."},
+        {"en", "Decades: the 1840s, the 1980s, the 1990s, the 2000s, the 2020s, '80s music, and in the 90s.",
+         "Decades: the eighteen forties, the nineteen eighties, the nineteen nineties, the two thousands, the twenty twenties, eighties music, and in the nineties."},
+        {"en", "Dr. Owen studied T. rex and T-Rex DNA, while World War II and Chapter IV mention Henry VIII and Queen Elizabeth II.",
+         "Doctor Owen studied T rex and T rex D N A, while World War two and Chapter four mention Henry the eighth and Queen Elizabeth the second."},
     };
 
     bool ok = true;

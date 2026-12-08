@@ -2572,10 +2572,12 @@ KokoroSynthResult KokoroTtsModel::synthesize_ids(
     // Stage E: 20-pt Periodic Hann iSTFT -> 24 kHz float32 audio
     res.audio = impl_->stft20.inverse_from_post_lc(post.data(), n_stft, dsp_threads);
     if (opts.studio_fx && !res.audio.empty()) {
+        dsp::StudioFxChain::level_speech_rms(res.audio);
         dsp::StudioFxConfig fxc;
         fxc.sample_rate_hz = static_cast<float>(res.sample_rate);
         dsp::StudioFxChain fx(fxc);
         fx.process_inplace(res.audio);
+        dsp::StudioFxChain::apply_edge_fades(res.audio, fxc.sample_rate_hz, 6.0f, 8.0f);
     }
     const auto t4 = std::chrono::steady_clock::now();
 
@@ -2603,15 +2605,39 @@ KokoroSynthResult KokoroTtsModel::synthesize_stream(
         if (to_lower_ascii(vi.id) == vname) { vlang = vi.language; break; }
     }
 
+    const bool low_ttfa = (on_chunk != nullptr);
     std::vector<std::string> chunks;
     if (opts.is_phonemes) {
         chunks.push_back(text);
     } else {
-        chunks = StreamChunker::split_for_synthesis(text, {}, /*low_ttfa_first=*/true);
+        chunks = StreamChunker::split_for_synthesis(text, {}, low_ttfa);
         if (chunks.empty()) chunks = split_sentences(text);
     }
-    const size_t gap_samples = static_cast<size_t>(std::max(0.0f, opts.sentence_gap_s) * total.sample_rate);
-    const std::vector<float> gap(gap_samples, 0.0f);
+
+    auto pause_samples_after = [&](const std::string & prev_chunk) -> size_t {
+        if (opts.sentence_gap_s <= 0.0f) return 0;
+        char tail = 0;
+        for (auto it = prev_chunk.rbegin(); it != prev_chunk.rend(); ++it) {
+            if (!std::isspace(static_cast<unsigned char>(*it)) && *it != '"' && *it != '\'' && *it != ')') {
+                tail = *it;
+                break;
+            }
+        }
+        float gap_s = 0.045f;
+        if (tail == '.' || tail == '!' || tail == '?') gap_s = std::max(opts.sentence_gap_s, 0.18f);
+        else if (tail == ';' || tail == ':')           gap_s = std::min(opts.sentence_gap_s, 0.11f);
+        else if (tail == ',')                          gap_s = 0.055f;
+        return static_cast<size_t>(gap_s * static_cast<float>(total.sample_rate));
+    };
+
+    KokoroSynthOptions sub_opts = opts;
+    sub_opts.studio_fx = false; // Master cohesively across chunks (persistent filter + smooth loudness)
+
+    dsp::StudioFxConfig fxc;
+    fxc.sample_rate_hz = static_cast<float>(total.sample_rate);
+    dsp::StudioFxChain stream_fx(fxc);
+    float running_gain = 1.0f;
+    bool  have_gain    = false;
 
     for (size_t ci = 0; ci < chunks.size(); ++ci) {
         const auto tf0 = std::chrono::steady_clock::now();
@@ -2622,23 +2648,52 @@ KokoroSynthResult KokoroTtsModel::synthesize_stream(
         total.frontend_ms += fe_ms;
         if (ids.empty()) continue;
 
-        auto sub = synthesize_ids(ids, opts, nullptr);
+        auto sub = synthesize_ids(ids, sub_opts, nullptr);
         total.bert_ms    += sub.bert_ms;
         total.pred_ms    += sub.pred_ms;
         total.dec_ms     += sub.dec_ms;
         total.istft_ms   += sub.istft_ms;
         total.num_frames += sub.num_frames;
+
+        const size_t gap_n = (ci > 0) ? pause_samples_after(chunks[ci - 1]) : 0;
         if (on_chunk) {
-            if (ci > 0 && !gap.empty()) {
+            if (opts.studio_fx && !sub.audio.empty()) {
+                const float g = dsp::StudioFxChain::compute_speech_gain(sub.audio);
+                running_gain = have_gain ? (0.70f * running_gain + 0.30f * g) : g;
+                have_gain = true;
+                float pk = 0.0f;
+                for (float x : sub.audio) {
+                    if (std::isfinite(x)) pk = std::max(pk, std::fabs(x));
+                }
+                const float safe_g = (pk > 1e-6f) ? std::min(running_gain, 0.88f / pk) : running_gain;
+                if (std::fabs(safe_g - 1.0f) > 1e-4f) {
+                    for (float & x : sub.audio) if (std::isfinite(x)) x *= safe_g;
+                }
+                stream_fx.process_inplace(sub.audio);
+                dsp::StudioFxChain::apply_edge_fades(sub.audio, fxc.sample_rate_hz, 6.0f, 8.0f);
+            } else if (chunks.size() > 1 && !sub.audio.empty()) {
+                dsp::StudioFxChain::apply_edge_fades(sub.audio, fxc.sample_rate_hz, 5.0f, 6.0f);
+            }
+            if (gap_n > 0) {
+                std::vector<float> gap(gap_n, 0.0f);
                 if (!on_chunk(gap, 0.0)) break;
             }
             if (!on_chunk(sub.audio, fe_ms + sub.total_ms)) break;
         } else {
-            if (ci > 0 && !total.audio.empty() && !gap.empty()) {
-                total.audio.insert(total.audio.end(), gap.begin(), gap.end());
+            if ((opts.studio_fx || chunks.size() > 1) && !sub.audio.empty()) {
+                dsp::StudioFxChain::apply_edge_fades(sub.audio, fxc.sample_rate_hz, 6.0f, 8.0f);
+            }
+            if (gap_n > 0 && !total.audio.empty()) {
+                total.audio.insert(total.audio.end(), gap_n, 0.0f);
             }
             total.audio.insert(total.audio.end(), sub.audio.begin(), sub.audio.end());
         }
+    }
+    if (!on_chunk && opts.studio_fx && !total.audio.empty()) {
+        dsp::StudioFxChain::level_speech_rms(total.audio);
+        dsp::StudioFxChain fx(fxc);
+        fx.process_inplace(total.audio);
+        dsp::StudioFxChain::apply_edge_fades(total.audio, fxc.sample_rate_hz, 6.0f, 8.0f);
     }
     total.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
     return total;
