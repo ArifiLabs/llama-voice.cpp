@@ -638,11 +638,14 @@ int main(int argc, char ** argv) {
             return out;
         };
         if (llama_voice::CohereAsrModel::is_cohere_asr_gguf(stt_path)) {
+            const bool want_wts = stt_word_timestamps || stt_timestamps ||
+                                  (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
             llama_voice::CohereAsrModel cohere;
             llama_voice::CohereAsrLoadOptions copts;
             copts.use_vulkan  = lopts.use_vulkan;
             copts.gpu_device  = lopts.gpu_device;
             copts.cpu_threads = lopts.cpu_threads;
+            copts.load_align  = want_wts; // skips alignment head (~20-55 MiB) when word timestamps aren't requested!
             if (!cohere.load(stt_path, copts, &err)) {
                 std::fprintf(stderr, "Error loading Cohere Transcribe 2.0 STT: %s\n", err.c_str());
                 return EXIT_FAILURE;
@@ -651,8 +654,7 @@ int main(int argc, char ** argv) {
             llama_voice::CohereAsrDecodeOptions dopts;
             dopts.language        = lang;
             dopts.clean_mode      = stt_clean_mode;
-            dopts.word_timestamps = stt_word_timestamps || stt_timestamps ||
-                                    (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
+            dopts.word_timestamps = want_wts;
             dopts.beam_size       = stt_decode_opts.beam_size;
             dopts.hotword_boost   = stt_decode_opts.hotword_boost;
             dopts.phonetic_snap   = stt_phonetic_snap;

@@ -56,14 +56,15 @@ inline std::string llm_json_escape(const std::string & s) {
     return out;
 }
 
-inline bool llm_extract_delta_content(const std::string & json, std::string & out) {
-    // Look for "delta":{... "content":"..." ...} (or fallback "message":{... "content":"..." ...})
+inline bool llm_extract_json_string_field(const std::string & json, const char * field_key, std::string & out) {
+    // Look for "delta":{... "<field>":"..." ...} (or fallback "message":{... "<field>":"..." ...})
     size_t anchor = json.find("\"delta\"");
     if (anchor == std::string::npos) anchor = json.find("\"message\"");
     if (anchor == std::string::npos) anchor = 0;
-    const size_t key = json.find("\"content\"", anchor);
+    const size_t klen = std::strlen(field_key);
+    const size_t key = json.find(field_key, anchor);
     if (key == std::string::npos) return false;
-    size_t pos = json.find(':', key + 9);
+    size_t pos = json.find(':', key + klen);
     if (pos == std::string::npos) return false;
     ++pos;
     while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
@@ -106,6 +107,62 @@ inline bool llm_extract_delta_content(const std::string & json, std::string & ou
     return false;
 }
 
+inline bool llm_extract_delta_content(const std::string & json, std::string & out) {
+    return llm_extract_json_string_field(json, "\"content\"", out);
+}
+
+inline bool llm_extract_delta_reasoning(const std::string & json, std::string & out) {
+    return llm_extract_json_string_field(json, "\"reasoning_content\"", out) ||
+           llm_extract_json_string_field(json, "\"reasoning\"", out);
+}
+
+// Streaming splitter for inline <think>...</think> reasoning tags so thinking tokens
+// route to `thought_out` (for response.thought.delta) and are NEVER spoken out loud by TTS!
+struct ThinkTagFilter {
+    bool        in_think = false;
+    std::string carry;
+
+    void feed(const std::string & chunk, std::string & spoken_out, std::string & thought_out) {
+        carry += chunk;
+        while (!carry.empty()) {
+            const std::string tag = in_think ? "</think>" : "<think>";
+            const size_t pos = carry.find(tag);
+            if (pos != std::string::npos) {
+                if (pos > 0) {
+                    if (in_think) thought_out.append(carry, 0, pos);
+                    else          spoken_out.append(carry, 0, pos);
+                }
+                carry.erase(0, pos + tag.size());
+                in_think = !in_think;
+                continue;
+            }
+            // Hold back up to (tag.size() - 1) trailing bytes if they could start a partial tag
+            size_t safe = carry.size();
+            const size_t max_hold = std::min(carry.size(), tag.size() - 1);
+            for (size_t h = max_hold; h > 0; --h) {
+                if (tag.compare(0, h, carry, carry.size() - h, h) == 0) {
+                    safe = carry.size() - h;
+                    break;
+                }
+            }
+            if (safe > 0) {
+                if (in_think) thought_out.append(carry, 0, safe);
+                else          spoken_out.append(carry, 0, safe);
+                carry.erase(0, safe);
+            }
+            break;
+        }
+    }
+
+    void flush(std::string & spoken_out, std::string & thought_out) {
+        if (!carry.empty()) {
+            if (in_think) thought_out += carry;
+            else          spoken_out += carry;
+            carry.clear();
+        }
+    }
+};
+
 inline bool parse_http_url(const std::string & url, std::string & host, std::string & port, std::string & path) {
     std::string s = url;
     if (s.rfind("http://", 0) == 0) s.erase(0, 7);
@@ -132,14 +189,16 @@ inline bool parse_http_url(const std::string & url, std::string & host, std::str
 } // namespace detail
 
 // Pure C++20 streaming HTTP/1.1 SSE OpenAI Chat Completions client (connects directly to llama.cpp server).
-// Calls `on_delta(text)` for each streamed assistant token; stops immediately if `cancel` becomes true.
+// Calls `on_delta(text)` for each streamed spoken assistant token and optional `on_thought(text)` for
+// reasoning_content / <think>...</think> tokens; stops immediately if `cancel` becomes true.
 inline bool stream_openai_chat(
     const LlmStreamConfig &                         cfg,
     const std::vector<ChatMessage> &                messages,
     const std::function<bool(const std::string &)> & on_delta,
     const std::atomic<bool> &                       cancel,
-    std::string *                                   full_out = nullptr,
-    std::string *                                   err      = nullptr) {
+    std::string *                                   full_out   = nullptr,
+    std::string *                                   err        = nullptr,
+    const std::function<bool(const std::string &)> & on_thought = {}) {
     std::string host, port, path;
     if (!detail::parse_http_url(cfg.base_url, host, port, path)) {
         if (err) *err = "Invalid --llm-url (expected http://host:port[/v1]): " + cfg.base_url;
@@ -249,6 +308,24 @@ inline bool stream_openai_chat(
     bool chunk_expect_crlf = false;
     bool done_stream = false;
     std::string accum;
+    detail::ThinkTagFilter think_filter;
+
+    auto emit_spoken_and_thought = [&](const std::string & spoken, const std::string & thought) -> bool {
+        if (!thought.empty() && on_thought) {
+            if (cancel.load() || !on_thought(thought)) {
+                done_stream = true;
+                return false;
+            }
+        }
+        if (!spoken.empty()) {
+            accum += spoken;
+            if (cancel.load() || !on_delta(spoken)) {
+                done_stream = true;
+                return false;
+            }
+        }
+        return true;
+    };
 
     auto handle_body_bytes = [&](const char * data, size_t len) -> bool {
         if (!is_sse) {
@@ -265,16 +342,21 @@ inline bool stream_openai_chat(
             std::string payload = line.substr(5);
             while (!payload.empty() && payload.front() == ' ') payload.erase(payload.begin());
             if (payload == "[DONE]") {
+                std::string sp_rem, th_rem;
+                think_filter.flush(sp_rem, th_rem);
+                (void) emit_spoken_and_thought(sp_rem, th_rem);
                 done_stream = true;
                 return false;
             }
+            std::string r_delta;
+            if (detail::llm_extract_delta_reasoning(payload, r_delta) && !r_delta.empty()) {
+                if (!emit_spoken_and_thought({}, r_delta)) return false;
+            }
             std::string delta;
             if (detail::llm_extract_delta_content(payload, delta) && !delta.empty()) {
-                accum += delta;
-                if (cancel.load() || !on_delta(delta)) {
-                    done_stream = true;
-                    return false;
-                }
+                std::string sp, th;
+                think_filter.feed(delta, sp, th);
+                if (!emit_spoken_and_thought(sp, th)) return false;
             }
         }
         return true;
@@ -355,10 +437,16 @@ inline bool stream_openai_chat(
 
     // Non-streaming JSON fallback if LLM server ignored stream:true
     if (!is_sse && !raw_body.empty() && !cancel.load()) {
+        std::string r_content;
+        if (detail::llm_extract_delta_reasoning(raw_body, r_content) && !r_content.empty() && on_thought) {
+            (void) on_thought(r_content);
+        }
         std::string content;
         if (detail::llm_extract_delta_content(raw_body, content) && !content.empty()) {
-            accum = content;
-            (void) on_delta(content);
+            std::string sp, th;
+            think_filter.feed(content, sp, th);
+            think_filter.flush(sp, th);
+            (void) emit_spoken_and_thought(sp, th);
         }
     }
     if (full_out) *full_out = accum;

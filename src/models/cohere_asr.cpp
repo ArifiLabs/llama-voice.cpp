@@ -281,7 +281,8 @@ struct DecLayerWeights {
     ggml_tensor * ca_q_norm_w = nullptr, * ca_k_norm_w = nullptr;
 
     ggml_tensor * ffn_norm_w = nullptr;
-    ggml_tensor * ffn_gate_w = nullptr, * ffn_up_w = nullptr, * ffn_down_w = nullptr;
+    ggml_tensor * ffn_gu_w   = nullptr; // load-time fused [DD, 2*DFF], 0 extra VRAM!
+    ggml_tensor * ffn_down_w = nullptr;
 };
 
 struct AlignBlockWeights {
@@ -1115,12 +1116,11 @@ struct CohereAsrModel::Impl {
                 x  = ggml_add(ctx, x, ggml_mul_mat(ctx, dl.ca_o_w, ca));
             }
 
-            // 3. Fused SwiGLU FFN on Vulkan!
+            // 3. Load-time fused Gate+Up SwiGLU FFN (1 GEMV instead of 2, 0 extra VRAM!)
             {
                 ggml_tensor * h  = rms_norm_scale(ctx, x, dl.ffn_norm_w, cfg.dec_rms_eps);
-                ggml_tensor * g  = ggml_mul_mat(ctx, dl.ffn_gate_w, h);
-                ggml_tensor * u  = ggml_mul_mat(ctx, dl.ffn_up_w, h);
-                ggml_tensor * ff = ggml_glu_split(ctx, g, u, GGML_GLU_OP_SWIGLU);
+                ggml_tensor * gu = ggml_mul_mat(ctx, dl.ffn_gu_w, h);
+                ggml_tensor * ff = ggml_swiglu(ctx, gu);
                 x = ggml_add(ctx, x, ggml_mul_mat(ctx, dl.ffn_down_w, ff));
             }
         }
@@ -1701,16 +1701,18 @@ struct CohereAsrModel::Impl {
 
                 const int slot_base = static_cast<int>(kv_nodes.size());
                 const int n_next    = static_cast<int>(beams.size());
-                if (slot_base + n_next > kv_win) break;
+                // Reserve top (beam_w) slots as distinct scratch sinks for padded inactive lanes so we
+                // reuse ONE fixed-width dec_beam_cache[beam_w] graph (cutting GPU scratch & warmup ~3x!).
+                if (slot_base + n_next + beam_w > kv_win) break;
 
-                auto & cg = dec_beam_cache[static_cast<size_t>(n_next)];
-                ensure_dec_graph(cg, n_next, enc_bucket, kv_win, /*want_logits=*/true, /*last_only=*/false);
+                auto & cg = dec_beam_cache[static_cast<size_t>(beam_w)];
+                ensure_dec_graph(cg, beam_w, enc_bucket, kv_win, /*want_logits=*/true, /*last_only=*/false);
                 update_cmask_if_needed(cg, L3);
 
-                std::vector<int32_t>     step_toks(static_cast<size_t>(n_next));
-                std::vector<int32_t>     step_pos(static_cast<size_t>(n_next));
-                std::vector<int64_t>     step_slot(static_cast<size_t>(n_next));
-                std::vector<ggml_fp16_t> smask(static_cast<size_t>(kv_win) * static_cast<size_t>(n_next), ninf);
+                std::vector<int32_t>     step_toks(static_cast<size_t>(beam_w), cfg.tok_eos);
+                std::vector<int32_t>     step_pos(static_cast<size_t>(beam_w), 0);
+                std::vector<int64_t>     step_slot(static_cast<size_t>(beam_w), 0);
+                std::vector<ggml_fp16_t> smask(static_cast<size_t>(kv_win) * static_cast<size_t>(beam_w), ninf);
 
                 for (int bi = 0; bi < n_next; ++bi) {
                     const int new_slot = slot_base + bi;
@@ -1727,6 +1729,12 @@ struct CohereAsrModel::Impl {
                     for (int cur = new_slot; cur >= 0; cur = kv_nodes[static_cast<size_t>(cur)].parent) {
                         row[cur] = z0;
                     }
+                }
+                for (int bi = n_next; bi < beam_w; ++bi) {
+                    const int sink_slot = kv_win - 1 - (bi - n_next);
+                    step_slot[static_cast<size_t>(bi)] = static_cast<int64_t>(sink_slot);
+                    ggml_fp16_t * row = smask.data() + static_cast<size_t>(bi) * static_cast<size_t>(kv_win);
+                    row[0] = z0;
                 }
                 ggml_backend_tensor_set(cg.t_tok, step_toks.data(), 0, step_toks.size() * sizeof(int32_t));
                 ggml_backend_tensor_set(cg.t_pos, step_pos.data(), 0, step_pos.size() * sizeof(int32_t));
@@ -1966,6 +1974,11 @@ bool CohereAsrModel::load(const std::string & gguf_path, CohereAsrLoadOptions op
         fused_groups.push_back({p + "sa_qkv.w", {p + "sa_q.w", p + "sa_k.w", p + "sa_v.w"}, false, nullptr});
         skipped[p + "ca_k.w"] = skipped[p + "ca_v.w"] = true;
         fused_groups.push_back({p + "ca_kv.w", {p + "ca_k.w", p + "ca_v.w"}, false, nullptr});
+        skipped[p + "ffn_gate.w"] = skipped[p + "ffn_up.w"] = true;
+        fused_groups.push_back({p + "ffn_gu.w", {p + "ffn_gate.w", p + "ffn_up.w"}, false, nullptr});
+    }
+    if (!opts.load_align) {
+        c.has_align = false;
     }
 
     const int64_t n_t = gguf_get_n_tensors(gctx);
@@ -1977,6 +1990,10 @@ bool CohereAsrModel::load(const std::string & gguf_path, CohereAsrLoadOptions op
     for (int64_t i = 0; i < n_t; ++i) {
         const char * cname = gguf_get_tensor_name(gctx, i);
         name_to_idx[cname] = i;
+        if (!opts.load_align && std::strncmp(cname, "align.", 6) == 0) {
+            skipped[cname] = true;
+            continue;
+        }
         if (skipped.count(cname)) continue;
         ggml_tensor * src = ggml_get_tensor(ctx_meta, cname);
         if (!src) continue;
@@ -2126,8 +2143,8 @@ bool CohereAsrModel::load(const std::string & gguf_path, CohereAsrLoadOptions op
         l.ca_o_w      = req(p + "ca_o.w");
         l.ca_q_norm_w = req(p + "ca_q_norm.w"); l.ca_k_norm_w = req(p + "ca_k_norm.w");
         l.ffn_norm_w  = req(p + "ffn_norm.w");
-        l.ffn_gate_w  = req(p + "ffn_gate.w"); l.ffn_up_w = req(p + "ffn_up.w"); l.ffn_down_w = req(p + "ffn_down.w");
-        if (!l.sa_qkv_w || !l.ca_kv_w || !l.ffn_down_w) { impl_->clear(); return false; }
+        l.ffn_gu_w    = req(p + "ffn_gu.w"); l.ffn_down_w = req(p + "ffn_down.w");
+        if (!l.sa_qkv_w || !l.ca_kv_w || !l.ffn_gu_w || !l.ffn_down_w) { impl_->clear(); return false; }
     }
     impl_->dec_out_norm_w = req("dec.out_norm.w");
     if (!impl_->enc_proj_w || !impl_->dec_emb_w || !impl_->dec_out_norm_w) { impl_->clear(); return false; }

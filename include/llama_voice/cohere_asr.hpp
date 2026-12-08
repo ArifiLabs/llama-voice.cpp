@@ -70,6 +70,7 @@ struct CohereAsrLoadOptions {
     int    cpu_threads    = 8;
     void * shared_backend = nullptr;
     void * shared_allocr  = nullptr;
+    bool   load_align     = true; // set false to skip 10 ms alignment head weights (~20-55 MiB saved)
 };
 
 struct CohereAsrDecodeOptions {

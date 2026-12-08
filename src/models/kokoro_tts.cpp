@@ -396,8 +396,57 @@ struct AccentFrontend {
         return "d";
     }
 
-    std::string lookup_word(const std::string & raw) const {
+    static std::string spell_letter_ipa(char upper_c, bool primary, bool is_gb) {
+        const char * s = primary ? "ˈ" : "ˌ";
+        switch (upper_c) {
+            case 'A': return std::string(s) + "eɪ";
+            case 'B': return std::string("b") + s + "iː";
+            case 'C': return std::string("s") + s + "iː";
+            case 'D': return std::string("d") + s + "iː";
+            case 'E': return std::string(s) + "iː";
+            case 'F': return std::string(s) + "ɛf";
+            case 'G': return std::string("dʒ") + s + "iː";
+            case 'H': return std::string(s) + "eɪtʃ";
+            case 'I': return std::string(s) + "aɪ";
+            case 'J': return std::string("dʒ") + s + "eɪ";
+            case 'K': return std::string("k") + s + "eɪ";
+            case 'L': return std::string(s) + "ɛl";
+            case 'M': return std::string(s) + "ɛm";
+            case 'N': return std::string(s) + "ɛn";
+            case 'O': return std::string(s) + (is_gb ? "əʊ" : "oʊ");
+            case 'P': return std::string("p") + s + "iː";
+            case 'Q': return std::string("kj") + s + "uː";
+            case 'R': return std::string(s) + (is_gb ? "ɑː" : "ɑːɹ");
+            case 'S': return std::string(s) + "ɛs";
+            case 'T': return std::string("t") + s + "iː";
+            case 'U': return std::string("j") + s + "uː";
+            case 'V': return std::string("v") + s + "iː";
+            case 'W': return std::string("d") + s + "ʌbəljuː";
+            case 'X': return std::string(s) + "ɛks";
+            case 'Y': return std::string("w") + s + "aɪ";
+            case 'Z': return std::string("z") + s + (is_gb ? "ɛd" : "iː");
+            default:  return {};
+        }
+    }
+
+    static bool is_single_upper_letter(const std::string & tok, char & out_c, bool & out_pl) {
+        if (tok.size() == 1 && tok[0] >= 'A' && tok[0] <= 'Z') {
+            out_c = tok[0]; out_pl = false; return true;
+        }
+        if (tok.size() == 3 && tok[0] >= 'A' && tok[0] <= 'Z' && tok[1] == '\'' && (tok[2] == 's' || tok[2] == 'S')) {
+            out_c = tok[0]; out_pl = true; return true;
+        }
+        return false;
+    }
+
+    std::string lookup_word(const std::string & raw, bool is_gb = false) const {
         if (raw.empty()) return {};
+        // Single uppercase letter plural/possessive (e.g. "U's", "I's", "A's") -> true alphabet letter + /z/
+        char sc = 0; bool spl = false;
+        if (is_single_upper_letter(raw, sc, spl) && spl) {
+            std::string b = spell_letter_ipa(sc, true, is_gb);
+            return b + plural_suffix(b);
+        }
         std::string found;
         if (find_lex(raw, found)) return found;
         const std::string low = to_lower_ascii(raw);
@@ -406,17 +455,13 @@ struct AccentFrontend {
         if (all_upper && !find_lex(low, found)) {
             std::string spelled;
             for (size_t i = 0; i < raw.size(); ++i) {
-                char letter[2] = { static_cast<char>(raw[i] - 'A' + 'a'), 0 };
-                if (find_lex(std::string_view(letter, 1), found)) {
-                    if (!spelled.empty()) spelled += " ";
-                    spelled += found;
-                }
+                spelled += spell_letter_ipa(raw[i], i + 1 == raw.size(), is_gb);
             }
             if (!spelled.empty()) return spelled;
         }
         if (find_lex(low, found)) return found;
-        if (ends_with(low, "'s") && low.size() > 2) {
-            std::string base = lookup_word(low.substr(0, low.size() - 2));
+        if (ends_with(low, "'s") && raw.size() > 2) {
+            std::string base = lookup_word(raw.substr(0, raw.size() - 2), is_gb);
             if (!base.empty()) return base + plural_suffix(base);
         }
         if (ends_with(low, "s") && low.size() > 3 && find_lex(std::string_view(low.data(), low.size() - 1), found))
@@ -433,22 +478,23 @@ struct AccentFrontend {
         if (!g.empty()) return g;
         const size_t dash = low.find('-');
         if (dash != std::string::npos && dash > 0 && dash + 1 < low.size()) {
-            std::string a = lookup_word(low.substr(0, dash));
-            std::string b = lookup_word(low.substr(dash + 1));
+            std::string a = lookup_word(low.substr(0, dash), is_gb);
+            std::string b = lookup_word(low.substr(dash + 1), is_gb);
             if (!a.empty() && !b.empty()) return a + " " + b;
         }
         return {};
     }
 
-    std::string sentence_to_ipa(const std::string & sentence) const {
-        std::vector<std::string> out;
+    std::string sentence_to_ipa(const std::string & sentence, bool is_gb = false) const {
+        struct Item { std::string text; bool is_punct = false; };
+        std::vector<Item> items;
         size_t i = 0;
         const size_t n = sentence.size();
         while (i < n) {
             const unsigned char c = static_cast<unsigned char>(sentence[i]);
             if (std::isspace(c)) { ++i; continue; }
             if (c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':') {
-                if (!out.empty()) out.back().push_back(static_cast<char>(c));
+                items.push_back({std::string(1, static_cast<char>(c)), true});
                 ++i;
                 continue;
             }
@@ -471,14 +517,53 @@ struct AccentFrontend {
                 }
                 while (!tok.empty() && (tok.front() == '\'' || tok.front() == '-')) tok.erase(tok.begin());
                 while (!tok.empty() && (tok.back() == '\'' || tok.back() == '-')) tok.pop_back();
-                if (!tok.empty()) {
-                    std::string p = lookup_word(tok);
-                    if (!p.empty()) out.push_back(std::move(p));
-                }
+                if (!tok.empty()) items.push_back({std::move(tok), false});
                 i = j;
                 continue;
             }
             ++i;
+        }
+
+        std::vector<std::string> out;
+        for (size_t idx = 0; idx < items.size(); ) {
+            if (items[idx].is_punct) {
+                if (!out.empty()) out.back() += items[idx].text;
+                ++idx;
+                continue;
+            }
+            // Join consecutive single-uppercase-letter initialisms (e.g. "A P I's" -> "ˌeɪpˌiːˈaɪz", "G P U's" -> "dʒˌiːpˌiːjˈuːz")
+            char c0 = 0; bool pl0 = false;
+            if (is_single_upper_letter(items[idx].text, c0, pl0) && !pl0) {
+                size_t end = idx + 1;
+                bool last_pl = false;
+                while (end < items.size() && end - idx < 6 && !items[end].is_punct) {
+                    char ck = 0; bool plk = false;
+                    if (!is_single_upper_letter(items[end].text, ck, plk)) break;
+                    ++end;
+                    if (plk) { last_pl = true; break; }
+                }
+                if (end - idx >= 2) {
+                    std::string joined;
+                    for (size_t k = idx; k < end; ++k) {
+                        char ck = 0; bool plk = false;
+                        is_single_upper_letter(items[k].text, ck, plk);
+                        joined += spell_letter_ipa(ck, k + 1 == end, is_gb);
+                    }
+                    if (last_pl) joined += plural_suffix(joined);
+                    out.push_back(std::move(joined));
+                    idx = end;
+                    continue;
+                }
+                // Standalone mid-sentence uppercase "A" (e.g. "Plan A", "Grade A") -> letter "ˈeɪ", not schwa "ɐ"
+                if (c0 == 'A' && idx > 0 && !items[idx - 1].is_punct) {
+                    out.push_back(spell_letter_ipa('A', true, is_gb));
+                    ++idx;
+                    continue;
+                }
+            }
+            std::string p = lookup_word(items[idx].text, is_gb);
+            if (!p.empty()) out.push_back(std::move(p));
+            ++idx;
         }
         std::string res;
         for (size_t k = 0; k < out.size(); ++k) {
@@ -2343,11 +2428,12 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
 std::string KokoroTtsModel::text_to_ipa(const std::string & sentence, const std::string & lang) const {
     if (!impl_) return {};
     if (g2p::is_romance_lang(lang)) {
-        return g2p::romance_sentence_to_ipa(sentence, lang);
+        const std::string norm = TextNormalizer::normalize(sentence, lang);
+        return g2p::romance_sentence_to_ipa(norm, lang);
     }
-    const std::string norm = TextNormalizer::normalize(sentence);
-    if (lang == "en-gb" && !impl_->fe_gb.empty()) return impl_->fe_gb.sentence_to_ipa(norm);
-    if (!impl_->fe_us.empty()) return impl_->fe_us.sentence_to_ipa(norm);
+    const std::string norm = TextNormalizer::normalize(sentence, lang);
+    if (lang == "en-gb" && !impl_->fe_gb.empty()) return impl_->fe_gb.sentence_to_ipa(norm, /*is_gb=*/true);
+    if (!impl_->fe_us.empty()) return impl_->fe_us.sentence_to_ipa(norm, /*is_gb=*/false);
     return norm;
 }
 

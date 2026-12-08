@@ -75,7 +75,10 @@ ggml_type resolve_tensor_quant_type(
         }
     }
 
-    // Preserve norms, biases, scales, positional embeddings, and frontend G2P tables
+    // Preserve norms, biases, scales, mel filterbanks, positional embeddings, and frontend G2P tables.
+    // Note: 2D Conformer pointwise 1x1 linear projections (conv_pw1.w / conv_pw2.w) are standard GEMMs
+    // and quantize cleanly; true spatial/depthwise conv kernels (conv0, conv_dw, conv1_dw, ...) stay untouched.
+    const bool is_pointwise_gemm = ends_with_ci(name, "conv_pw1.w") || ends_with_ci(name, "conv_pw2.w");
     if (contains_ci(name, "norm") ||
         contains_ci(name, "bias") ||
         ends_with_ci(name, ".b") ||
@@ -86,16 +89,19 @@ ggml_type resolve_tensor_quant_type(
         contains_ci(name, "g2p") ||
         contains_ci(name, "window") ||
         contains_ci(name, "filterbank") ||
+        contains_ci(name, "mel_filter") ||
+        contains_ci(name, "align.sub") ||
         contains_ci(name, "alpha") ||
         contains_ci(name, "beta") ||
         contains_ci(name, "gamma") ||
-        contains_ci(name, "conv")) {
+        (contains_ci(name, "conv") && !is_pointwise_gemm)) {
         return GGML_TYPE_COUNT;
     }
     const bool is_embd = contains_ci(name, "token_embd") ||
                          contains_ci(name, "audio_embd") ||
                          contains_ci(name, "text_embd") ||
                          contains_ci(name, "word_emb") ||
+                         contains_ci(name, "dec.emb") ||
                          contains_ci(name, "embedder.linear");
     if (is_embd && !opts.quantize_embeddings) return GGML_TYPE_COUNT;
 

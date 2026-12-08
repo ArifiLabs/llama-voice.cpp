@@ -3,37 +3,90 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
-#include <utility>
+#include <tuple>
 #include <vector>
 
 int main() {
     using llama_voice::TextNormalizer;
-    const std::vector<std::pair<std::string, std::string>> cases = {
-        {"All systems are online.", "All systems are online."},
-        {"It costs $12.50 today.", "It costs twelve dollars and fifty cents today."},
-        {"Battery is at 98% and 72°F.", "Battery is at ninety eight percent and seventy two degrees Fahrenheit."},
-        {"Meet Dr. Smith at 3:05 on the 21st floor.", "Meet Doctor Smith at three oh five on the twenty first floor."},
-        {"Latency dropped to 150ms at 24kHz (2.5x faster).", "Latency dropped to one hundred fifty milliseconds at twenty four kilohertz two point five times faster."},
-        {"In 2026 we hit 1,024 tokens.", "In twenty twenty six we hit one thousand twenty four tokens."},
+    const std::vector<std::tuple<std::string, std::string, std::string>> cases = {
+        {"en", "All systems are online.", "All systems are online."},
+        {"en", "It costs $12.50 today.", "It costs twelve dollars and fifty cents today."},
+        {"en", "Battery is at 98% and 72°F.", "Battery is at ninety eight percent and seventy two degrees Fahrenheit."},
+        {"en", "Meet Dr. Smith at 3:05 on the 21st floor.", "Meet Doctor Smith at three oh five on the twenty first floor."},
+        {"en", "Latency dropped to 150ms at 24kHz (2.5x faster).",
+         "Latency dropped to one hundred fifty milliseconds at twenty four kilohertz, two point five times faster."},
+        {"en", "In 2026 we hit 1,024 tokens.", "In twenty twenty six we hit one thousand twenty four tokens."},
         // Space-separated units, binary units, singular/plural & UTF-8 math
-        {"Running at 24 kHz in 44.3 ms with 117 MiB RAM and 65 dB SNR.",
+        {"en", "Running at 24 kHz in 44.3 ms with 117 MiB RAM and 65 dB SNR.",
          "Running at twenty four kilohertz in forty four point three milliseconds with one hundred seventeen mebibytes RAM and sixty five decibels S N R."},
-        {"Only 1 ms delay on a 35 W mini PC at 99.4× RT.",
+        {"en", "Only 1 ms delay on a 35 W mini PC at 99.4× RT.",
          "Only one millisecond delay on a thirty five watts mini P C at ninety nine point four times real time."},
         // Hardware identifiers, C++20, AVX-512, acronyms, versions
-        {"Radeon 780M iGPU runs C++20 and AVX-512 in v0.1.0.",
+        {"en", "Radeon 780M iGPU runs C++20 and AVX-512 in v0.1.0.",
          "Radeon seven hundred eighty M I G P U runs C plus plus twenty and A V X five twelve in version zero point one point zero."},
-        {"Turn off the living room TV and AC, and check the GPU VRAM.",
+        {"en", "Turn off the living room TV and AC, and check the GPU VRAM.",
          "Turn off the living room T V and A C, and check the G P U V ram."},
-        {"Stream 128 kbps MP3 or FLAC on x64 and arm64 in Q5_0.",
+        {"en", "Stream 128 kbps MP3 or FLAC on x64 and arm64 in Q5_0.",
          "Stream one hundred twenty eight kilobits per second M P three or flack on X sixty four and arm sixty four in Q five zero."},
+
+        // New v0.5.0-rc2 human spoken-prose verbalizer coverage:
+        // 1. Broken acronym plurals fixed (G P U's / A P I's, never "G P us" / "A P is") + unseen initialisms
+        {"en", "Modern GPUs, CPUs, and cloud APIs run LLMs over HTTPS and MQTT.",
+         "Modern G P U's, C P U's, and cloud A P I's run L L M's over H T T P S and M Q T T."},
+        {"en", "Check the FAQ on NASA, FBI, CEO's, and HBM TDP specs.",
+         "Check the F A Q on NASA, F B I, C E O's, and H B M T D P specs."},
+        {"en", "In the U.S., Dr. Lee has a Ph.D., e.g. in AI.",
+         "In the U S, Doctor Lee has a P H D, for example in A I."},
+        // 2. Times with AM/PM (both attached and spaced)
+        {"en", "Set an alarm for 7:30pm and a reminder at 7:00 AM and 9am.",
+         "Set an alarm for seven thirty P M and a reminder at seven A M and nine A M."},
+        // 3. Dates (ISO, US slash, Month Day)
+        {"en", "Released on 2026-12-08 and 12/08/2026, or Dec 8.",
+         "Released on December eighth, twenty twenty six and December eighth, twenty twenty six, or December eighth."},
+        // 4. Context-aware 4-digit years vs ports/rooms/scores
+        {"en", "Open port 2048 in room 1950 since 1998.",
+         "Open port two thousand forty eight in room one thousand nine hundred fifty since nineteen ninety eight."},
+        // 5. Context-aware St. (Street vs Saint)
+        {"en", "Drive to 123 Main St. near St. Louis Ave.",
+         "Drive to one hundred twenty three Main Street near Saint Louis Avenue."},
+        // 6. Signed numbers (+/-/~/), ranks (#), comparisons, ranges, compounds
+        {"en", "Gain is +3.0 dB at 2-8 kHz (~5 ms) and rank #8.",
+         "Gain is plus three point zero decibels at two to eight kilohertz, about five milliseconds, and rank number eight."},
+        {"en", "Set a 20-minute timer for 10-15 people at 68-72°F.",
+         "Set a twenty minute timer for ten to fifteen people at sixty eight to seventy two degrees Fahrenheit."},
+        {"en", "Scores >= 90% are +15% better than 4-bit baselines.",
+         "Scores greater than or equal to ninety percent are plus fifteen percent better than four bit baselines."},
+        // 7. Currencies with scale suffixes (k/M/B), rates (/hr, /mo), EUR/GBP
+        {"en", "Funding hit $2.5M at $0.25/hr, $0.00/hr local, €25, or £10.50.",
+         "Funding hit two point five million dollars at twenty five cents per hour, zero dollars per hour local, twenty five euros, or ten pounds and fifty pence."},
+        // 8. Fractions, ratios, 24/7, slash pairs
+        {"en", "Add 3/4 cup, runs 24/7, scored 107/116 in clean/verbatim mode.",
+         "Add three quarters cup, runs twenty four seven, scored one hundred seven out of one hundred sixteen in clean or verbatim mode."},
+        // 9. Semver RC tags, scale model sizes, IPv4, phone numbers, URLs, emails, .cpp
+        {"en", "Upgrade llama-voice.cpp to v0.5.0-rc2 on 192.168.1.50 (1.7B, 16k).",
+         "Upgrade llama voice dot C P P to version zero point five point zero, release candidate two on one ninety two dot one sixty eight dot one dot fifty, one point seven billion, sixteen thousand."},
+        {"en", "Call (415) 555-0192 or email hello@arifilabs.com via https://arifilabs.com/voice.",
+         "Call four one five, five five five, zero one nine two or email hello at arifilabs dot com via arifilabs dot com slash voice."},
+        // 10. LLM Markdown stripping + snake_case cleanup
+        {"en", "### Status\n**Ready** with `voice_unified` at [ArifiLabs](https://arifilabs.com).",
+         "Status. Ready with voice unified at ArifiLabs."},
+        // 11. Multi-language Romance number normalization (es, fr, it, pt)
+        {"es", "La temperatura es 24 y bateria al 95% por €12.",
+         "La temperatura es veinticuatro y bateria al noventa y cinco por ciento por doce euros."},
+        {"fr", "Il coute €85 avec 71% de batterie.",
+         "Il coute quatre-vingt-cinq euros avec soixante et onze pour cent de batterie."},
+        {"it", "Costa €48 al 21%.",
+         "Costa quarantotto euros al ventuno per cento."},
+        {"pt", "Custa $42 com 100% de carga.",
+         "Custa quarenta e dois dolares com cem por cento de carga."},
     };
 
     bool ok = true;
-    for (const auto & [in, want] : cases) {
-        const std::string got = TextNormalizer::normalize(in, "en");
+    for (const auto & [lang, in, want] : cases) {
+        const std::string got = TextNormalizer::normalize(in, lang);
         if (got != want) {
-            std::fprintf(stderr, "FAIL:\n  in:   %s\n  got:  %s\n  want: %s\n", in.c_str(), got.c_str(), want.c_str());
+            std::fprintf(stderr, "FAIL [%s]:\n  in:   %s\n  got:  %s\n  want: %s\n",
+                         lang.c_str(), in.c_str(), got.c_str(), want.c_str());
             ok = false;
         }
     }

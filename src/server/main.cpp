@@ -683,6 +683,9 @@ struct ServerState {
     bool                                            stt_is_cohere       = false;
     bool                                            stt_clean_mode      = false;
     bool                                            stt_word_timestamps = false;
+    bool                                            stt_load_align      = true;
+    int                                             realtime_lead_ms    = 1200; // audio-paced TTS lead buffer (ms; 0=unpaced)
+    std::vector<float>                              cohere_stream_pcm;
     std::string                                     stt_lang            = "en";
     bool                                            stt_translate       = false;
     llama_voice::MoonshineDecodeOptions             stt_decode_opts;
@@ -2552,6 +2555,7 @@ struct ServerState {
             copts.cpu_threads    = load_opts.cpu_threads;
             copts.shared_backend = ensure_gpu_backend_locked();
             copts.shared_allocr  = shared_gpu_allocr();
+            copts.load_align     = stt_load_align;
             if (!cohere_stt.load(stt_path, copts, err)) return false;
             refresh_hotwords_locked(true);
         } else if (stt_is_whisper) {
@@ -2980,7 +2984,7 @@ struct ServerState {
     }
 
     bool stt_stream_acquire() {
-        if (!stt_is_moonshine()) return false;
+        if (!stt_is_moonshine() && !stt_is_cohere) return false;
         bool expected = false;
         if (!stt_stream_busy.compare_exchange_strong(expected, true)) return false;
         std::lock_guard<std::mutex> lk(synth_mu);
@@ -2989,17 +2993,50 @@ struct ServerState {
             stt_stream_busy.store(false);
             return false;
         }
-        stt.stream_reset();
+        if (stt_is_cohere) {
+            cohere_stream_pcm.clear();
+            cohere_stream_pcm.reserve(16000 * 8);
+        } else {
+            stt.stream_reset();
+        }
         return true;
     }
 
     void stt_stream_push_locked(std::span<const float> audio_16k) {
         std::lock_guard<std::mutex> lk(synth_mu);
+        if (stt_is_cohere) {
+            if (cohere_stream_pcm.size() + audio_16k.size() <= 16000u * 35u) {
+                cohere_stream_pcm.insert(cohere_stream_pcm.end(), audio_16k.begin(), audio_16k.end());
+            }
+            return;
+        }
         if (stt.is_loaded()) (void) stt.stream_push(audio_16k);
     }
 
     llama_voice::MoonshineResult stt_stream_peek_locked(int max_tokens = 32) {
         std::lock_guard<std::mutex> lk(synth_mu);
+        if (stt_is_cohere) {
+            if (!cohere_stt.is_loaded() || cohere_stream_pcm.size() < 320) return {};
+            llama_voice::CohereAsrDecodeOptions dopts;
+            dopts.language      = stt_lang;
+            dopts.clean_mode    = stt_clean_mode;
+            dopts.max_tokens    = max_tokens > 0 ? max_tokens : 64;
+            dopts.beam_size     = stt_decode_opts.beam_size;
+            dopts.hotword_boost = stt_decode_opts.hotword_boost;
+            auto cr = cohere_stt.transcribe(cohere_stream_pcm, 16000, dopts);
+            last_activity_ms.store(now_ms());
+            llama_voice::MoonshineResult res;
+            res.text        = std::move(cr.text);
+            res.tokens      = std::move(cr.tokens);
+            res.audio_s     = cr.audio_s;
+            res.encode_ms   = cr.mel_ms + cr.encode_ms;
+            res.decode_ms   = cr.decode_ms;
+            res.total_ms    = cr.total_ms;
+            res.enc_frames  = cr.enc_frames;
+            res.avg_logprob = cr.avg_logprob;
+            res.avg_prob    = cr.avg_prob;
+            return res;
+        }
         if (!stt.is_loaded()) return {};
         auto res = stt.stream_peek(max_tokens);
         last_activity_ms.store(now_ms());
@@ -3015,6 +3052,30 @@ struct ServerState {
 
     llama_voice::MoonshineResult stt_stream_finish_locked() {
         std::lock_guard<std::mutex> lk(synth_mu);
+        if (stt_is_cohere) {
+            llama_voice::MoonshineResult res;
+            if (cohere_stt.is_loaded() && cohere_stream_pcm.size() >= 320) {
+                llama_voice::CohereAsrDecodeOptions dopts;
+                dopts.language      = stt_lang;
+                dopts.clean_mode    = stt_clean_mode;
+                dopts.beam_size     = stt_decode_opts.beam_size;
+                dopts.hotword_boost = stt_decode_opts.hotword_boost;
+                auto cr = cohere_stt.transcribe(cohere_stream_pcm, 16000, dopts);
+                res.text        = std::move(cr.text);
+                res.tokens      = std::move(cr.tokens);
+                res.audio_s     = cr.audio_s;
+                res.encode_ms   = cr.mel_ms + cr.encode_ms;
+                res.decode_ms   = cr.decode_ms;
+                res.total_ms    = cr.total_ms;
+                res.enc_frames  = cr.enc_frames;
+                res.avg_logprob = cr.avg_logprob;
+                res.avg_prob    = cr.avg_prob;
+            }
+            cohere_stream_pcm.clear();
+            last_activity_ms.store(now_ms());
+            stt_stream_busy.store(false);
+            return res;
+        }
         auto res = stt.stream_finish();
         last_activity_ms.store(now_ms());
         stt_stream_busy.store(false);
@@ -3022,6 +3083,10 @@ struct ServerState {
     }
 
     void stt_stream_release() {
+        {
+            std::lock_guard<std::mutex> lk(synth_mu);
+            cohere_stream_pcm.clear();
+        }
         stt_stream_busy.store(false);
     }
 
@@ -3719,8 +3784,13 @@ void handle_realtime_websocket(
                 bool llm_done = false;
                 size_t clause_idx = 0;
 
-                // TTS consumer thread synthesizes clauses as soon as LLM produces them!
+                // TTS consumer thread synthesizes clauses with audio-lead pacing ("Speak Early, Commit Late"):
+                // Clause 0 starts at minimum TTFA; subsequent clauses pace to `realtime_lead_ms` (default 1200 ms)
+                // ahead of real-time playback so barge-in cancels instantly with zero wasted future synthesis!
                 std::thread tts_worker([&]() {
+                    bool playback_started = false;
+                    auto playback_t0      = std::chrono::steady_clock::now();
+                    double emitted_ms     = 0.0;
                     while (true) {
                         std::string clause;
                         {
@@ -3731,13 +3801,31 @@ void handle_realtime_websocket(
                             clause = std::move(clause_q.front());
                             clause_q.pop_front();
                         }
+                        if (playback_started && state.realtime_lead_ms > 0) {
+                            while (!cancel->load() && !g_stop.load()) {
+                                const double elapsed_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - playback_t0).count();
+                                const double queued_ms = emitted_ms - elapsed_ms;
+                                if (queued_ms <= static_cast<double>(state.realtime_lead_ms)) break;
+                                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                            }
+                            if (cancel->load() || g_stop.load()) break;
+                        }
                         try {
                             auto item = synth_one_clause(clause_idx++, clause);
                             if (cancel->load() || g_stop.load()) break;
                             total_ms += item.synth_ms;
                             total_s  += item.audio_s;
-                            if (item.index > 0 && !stream_pcm_deltas(gap.data(), gap.size())) { cancel->store(true); break; }
+                            if (!playback_started) {
+                                playback_started = true;
+                                playback_t0 = std::chrono::steady_clock::now();
+                            }
+                            if (item.index > 0) {
+                                if (!stream_pcm_deltas(gap.data(), gap.size())) { cancel->store(true); break; }
+                                emitted_ms += static_cast<double>(gap.size()) * 1000.0 / 24000.0;
+                            }
                             if (!stream_pcm_deltas(item.pcm.data(), item.pcm.size())) { cancel->store(true); break; }
+                            emitted_ms += item.audio_s * 1000.0;
                         } catch (const std::exception & e) {
                             std::fprintf(stderr, "[WS LLM->TTS] clause synth error: %s\n", e.what());
                             break;
@@ -3772,7 +3860,14 @@ void handle_realtime_websocket(
                     },
                     *cancel,
                     &full_transcript,
-                    &llm_err);
+                    &llm_err,
+                    [&](const std::string & thought_delta) -> bool {
+                        if (cancel->load() || g_stop.load()) return false;
+                        (void) send_event("response.thought.delta",
+                                          "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                          "\",\"delta\":\"" + json_escape(thought_delta) + "\"");
+                        return true;
+                    });
 
                 if (!cancel->load() && !pending_text.empty()) {
                     for (auto & tail : llama_voice::StreamChunker::split_for_synthesis(pending_text, {}, false)) {
@@ -7663,6 +7758,8 @@ int main(int argc, char ** argv) {
     std::string                    stt_hotwords_file;
     bool                           stt_clean_mode      = false;
     bool                           stt_word_timestamps = false;
+    bool                           stt_load_align      = true;
+    int                            realtime_lead_ms    = 1200;
     std::string                    transcript_rules_path;
     std::string                    chatter_gate_model;
     llama_voice::SidechatAgent     chatter_agent;
@@ -7794,6 +7891,8 @@ int main(int argc, char ** argv) {
         else if (a == "--stt-hotwords-file" && i + 1 < argc) stt_hotwords_file = argv[++i];
         else if (a == "--stt-clean") stt_clean_mode = true;
         else if (a == "--stt-word-timestamps") stt_word_timestamps = true;
+        else if (a == "--stt-no-align") stt_load_align = false;
+        else if (a == "--realtime-lead-ms" && i + 1 < argc) realtime_lead_ms = std::clamp(std::atoi(argv[++i]), 0, 10000);
         else if (a == "--transcript-rules" && i + 1 < argc) transcript_rules_path = argv[++i];
         else if (a == "--chatter-gate-model" && i + 1 < argc) chatter_gate_model = argv[++i];
         else if (a == "--chatter-agent-name" && i + 1 < argc) chatter_agent.name = argv[++i];
@@ -7855,8 +7954,10 @@ int main(int argc, char ** argv) {
     state.stt_path           = stt_path;
     state.stt_is_cohere      = want_stt && llama_voice::CohereAsrModel::is_cohere_asr_gguf(stt_path);
     state.stt_is_whisper     = want_stt && !state.stt_is_cohere && llama_voice::WhisperSttModel::is_whisper_gguf(stt_path);
-    state.stt_clean_mode     = stt_clean_mode;
+    state.stt_clean_mode      = stt_clean_mode;
     state.stt_word_timestamps = stt_word_timestamps;
+    state.stt_load_align      = stt_load_align;
+    state.realtime_lead_ms    = realtime_lead_ms;
     state.stt_lang           = stt_lang;
     state.stt_translate      = stt_translate;
     state.omni_path          = omni_path;
@@ -7992,6 +8093,7 @@ int main(int argc, char ** argv) {
             copts.cpu_threads    = lopts.cpu_threads;
             copts.shared_backend = state.shared_gpu_backend();
             copts.shared_allocr  = state.shared_gpu_allocr();
+            copts.load_align     = state.stt_load_align;
             if (!state.cohere_stt.load(stt_path, copts, &err)) {
                 std::fprintf(stderr, "Failed to load Cohere Transcribe 2.0 STT model: %s\n", err.c_str());
                 return EXIT_FAILURE;

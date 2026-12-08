@@ -1,4 +1,5 @@
 #include "llama_voice/websocket.hpp"
+#include "llama_voice/llm_client.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -80,6 +81,26 @@ int main() {
         // Verify Pong reply was emitted: 0x8A, 0x05, "ping!"
         check(sent.size() == 7u && sent[0] == 0x8Au && sent[1] == 0x05u &&
               std::memcmp(sent.data() + 2, "ping!", 5) == 0, "auto Pong reply sent");
+    }
+
+    // 4. LLM SSE reasoning_content extraction + streaming <think>...</think> splitter (zero spoken thought leakage!)
+    {
+        std::string r_out, c_out;
+        const std::string sse1 = R"({"choices":[{"delta":{"reasoning_content":"check temp first"}}]})";
+        check(llama_voice::detail::llm_extract_delta_reasoning(sse1, r_out) && r_out == "check temp first",
+              "extract delta.reasoning_content");
+        const std::string sse2 = R"({"choices":[{"delta":{"content":"It is 72 degrees."}}]})";
+        check(llama_voice::detail::llm_extract_delta_content(sse2, c_out) && c_out == "It is 72 degrees.",
+              "extract delta.content");
+
+        llama_voice::detail::ThinkTagFilter tf;
+        std::string spoken, thought;
+        for (const char * piece : {"<thi", "nk>step 1: ", "calc</th", "ink>Hello ", "world!"}) {
+            tf.feed(piece, spoken, thought);
+        }
+        tf.flush(spoken, thought);
+        check(thought == "step 1: calc", "ThinkTagFilter isolates chunk-split <think> content");
+        check(spoken == "Hello world!", "ThinkTagFilter passes only spoken answer to TTS");
     }
 
     if (g_fail == 0) {
