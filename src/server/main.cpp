@@ -2361,14 +2361,15 @@ struct ServerState {
     bool use_kokoro_for(const std::string & voice_name, const std::string & model_name = "") const {
         if (!has_kokoro()) return false;
         if (!has_reverb() && !has_kale()) return true;
+        // Exact Kokoro voice ID always wins over a generic/stale model hint (e.g. model="reverb-tts" from HA Wyoming)
+        if (!voice_name.empty() && !has_reverb_voice(voice_name) && has_kokoro_voice_cached(voice_name)) {
+            return true;
+        }
         if (!model_name.empty()) {
             std::string ml = model_name;
             for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (ml.find("kokoro") != std::string::npos) return true;
             if (ml.find("kale") != std::string::npos || ml.find("reverb") != std::string::npos) return false;
-        }
-        if (!voice_name.empty() && !has_reverb_voice(voice_name) && has_kokoro_voice_cached(voice_name)) {
-            return true;
         }
         return false;
     }
@@ -2377,14 +2378,14 @@ struct ServerState {
         if (!has_kale()) return false;
         if (use_kokoro_for(voice_name, model_name)) return false;
         if (!has_reverb() && !has_kokoro()) return true;
+        if (!voice_name.empty() && !has_reverb_voice(voice_name) && kale.has_voice(voice_name)) {
+            return true;
+        }
         if (!model_name.empty()) {
             std::string ml = model_name;
             for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (ml.find("kale") != std::string::npos) return true;
             if (ml.find("reverb") != std::string::npos || ml.find("kokoro") != std::string::npos) return false;
-        }
-        if (!voice_name.empty() && !has_reverb_voice(voice_name) && kale.has_voice(voice_name)) {
-            return true;
         }
         return !has_reverb();
     }

@@ -396,8 +396,22 @@ public:
             "set", "turn", "switch", "play", "open", "close", "dim", "brighten", "adjust",
             "change", "tell", "show", "give", "make", "put", "add", "remove", "remind", "schedule",
             "is", "are", "was", "were", "be", "been", "have", "has", "had", "do", "does", "did",
-            "can", "could", "will", "would", "should", "may", "might", "please"
+            "can", "could", "will", "would", "should", "may", "might"
         };
+        if (last_w == "please") {
+            // "Can you please" / "Could you please" / "Just please" -> waiting for the command.
+            // "Let's have quiet, please." / "Turn off the lights, please." -> complete polite command!
+            if (words.size() < 3) return false;
+            const std::string & prev_w = words[words.size() - 2];
+            static const char * const kPrePleaseDangling[] = {
+                "you", "just", "now", "also", "then", "uh", "um", "hey", "jarvis", "hal"
+            };
+            if (is_in_list(prev_w, kPrePleaseDangling, sizeof(kPrePleaseDangling) / sizeof(kPrePleaseDangling[0])) ||
+                is_in_list(prev_w, kDangling, sizeof(kDangling) / sizeof(kDangling[0]))) {
+                return false;
+            }
+            return true;
+        }
         for (const char * w : kDangling) {
             if (last_w == w) return false;
         }

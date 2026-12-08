@@ -96,6 +96,10 @@ int main() {
         CHECK(StreamChunker::is_utterance_complete("What is the weather tomorrow?"), "complete question should trigger early EOS");
         CHECK(StreamChunker::is_utterance_complete("Set the thermostat to seventy two degrees"), "complete unpunctuated command");
         CHECK(StreamChunker::is_utterance_complete("Stop."), "complete single-word stop command");
+        CHECK(StreamChunker::is_utterance_complete("Let's have quiet, please."), "complete polite command ending in please must trigger early EOS");
+        CHECK(StreamChunker::is_utterance_complete("Turn off the kitchen lights please"), "unpunctuated polite command ending in please must trigger early EOS");
+        CHECK(!StreamChunker::is_utterance_complete("Can you please"), "dangling 'Can you please' must wait for command");
+        CHECK(!StreamChunker::is_utterance_complete("Please"), "bare 'Please' must wait");
         CHECK(!StreamChunker::is_utterance_complete("Turn on"), "bare 'Turn on' missing object must wait");
         CHECK(!StreamChunker::is_utterance_complete("Turn off"), "bare 'Turn off' missing object must wait");
         CHECK(!StreamChunker::is_utterance_complete("Please turn off"), "dangling 'Please turn off' missing object must wait");
