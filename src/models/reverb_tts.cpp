@@ -1,4 +1,5 @@
 #include "llama_voice/reverb_tts.hpp"
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/text_normalizer.hpp"
 #include "llama_voice/wav_io.hpp"
 
@@ -1290,7 +1291,9 @@ SynthesisResult ReverbPipeline::synthesize(
     SynthesisResult res;
     res.sample_rate = dac_.config().sample_rate;
 
-    const std::string cleaned = TextNormalizer::normalize(text, voice.language);
+    const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
+    const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
+    const std::string cleaned = TextNormalizer::normalize(respelled, voice.language);
     const auto pieces = BpeTokenizer::split_text(cleaned, voice.transcript, voice.pace_frames());
 
     for (size_t p_idx = 0; p_idx < pieces.size(); ++p_idx) {
@@ -1364,7 +1367,9 @@ bool ReverbPipeline::synthesize_streaming(
     SynthesisResult res;
     res.sample_rate = dac_.config().sample_rate;
 
-    const std::string cleaned = TextNormalizer::normalize(text, voice.language);
+    const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
+    const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
+    const std::string cleaned = TextNormalizer::normalize(respelled, voice.language);
     const auto pieces = BpeTokenizer::split_text(cleaned, voice.transcript, voice.pace_frames());
 
     std::unique_ptr<dsp::StudioFxChain> fx;

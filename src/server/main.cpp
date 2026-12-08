@@ -22,7 +22,9 @@
 #include "llama_voice/websocket.hpp"
 #include "llama_voice/whisper_stt.hpp"
 #include "llama_voice/cohere_asr.hpp"
+#include "llama_voice/diarize_utils.hpp"
 #include "llama_voice/hotwords.hpp"
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/silero_vad.hpp"
 #include "llama_voice/wyoming_eos.hpp"
 #include "llama_voice/speaker_id.hpp"
@@ -693,6 +695,9 @@ struct ServerState {
     std::string                                     stt_hotwords_file;
     std::filesystem::file_time_type                 stt_hotwords_mtime{};
     bool                                            stt_hotwords_has_mtime = false;
+    std::string                                     pronunciations_file;
+    std::filesystem::file_time_type                 pronunciations_mtime{};
+    bool                                            pronunciations_has_mtime = false;
     llama_voice::OmniAudioEncoder                   omni;
     llama_voice::SpeakerIdModel                     speaker_id;
     llama_voice::SileroVadModel                     vad;
@@ -2534,6 +2539,23 @@ struct ServerState {
                      stt_decode_opts.beam_size, stt_decode_opts.hotword_boost);
     }
 
+    void refresh_pronunciations_locked(bool force = false) {
+        if (pronunciations_file.empty()) return;
+        std::error_code ec;
+        const auto mt = std::filesystem::last_write_time(pronunciations_file, ec);
+        if (ec) return;
+        if (!force && pronunciations_has_mtime && mt == pronunciations_mtime) return;
+        std::string perr;
+        if (llama_voice::PronunciationLexicon::global().load_from_file(pronunciations_file, &perr)) {
+            pronunciations_mtime     = mt;
+            pronunciations_has_mtime = true;
+            std::fprintf(stderr, "[TTS] Loaded %zu custom pronunciation rule(s) from %s\n",
+                         llama_voice::PronunciationLexicon::global().size(), pronunciations_file.c_str());
+        } else {
+            std::fprintf(stderr, "[TTS] Failed reloading %s: %s\n", pronunciations_file.c_str(), perr.c_str());
+        }
+    }
+
     bool ensure_stt_loaded_locked(std::string * err = nullptr) {
         if (!has_stt()) return true;
         if (stt_is_cohere && cohere_stt.is_loaded()) {
@@ -2648,6 +2670,7 @@ struct ServerState {
         if (!ensure_reverb_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
         }
+        refresh_pronunciations_locked(false);
         auto res = pipeline.synthesize(text, entry.profile, opts);
         last_activity_ms.store(now_ms());
         return res;
@@ -2669,6 +2692,7 @@ struct ServerState {
         if (!ensure_reverb_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
         }
+        refresh_pronunciations_locked(false);
         const bool ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
         last_activity_ms.store(now_ms());
         return ok;
@@ -2687,6 +2711,7 @@ struct ServerState {
             }
         }
         // Kale-TTS is 100% CPU (0 VRAM): never wakes GPU models or resets GPU idle-sleep timer!
+        refresh_pronunciations_locked(false);
         return kale.synthesize(text, opts);
     }
 
@@ -2698,6 +2723,7 @@ struct ServerState {
         if (!ensure_kokoro_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Kokoro-82M after idle sleep: " + err);
         }
+        refresh_pronunciations_locked(false);
         auto res = kokoro.synthesize(text, opts);
         const int64_t tnow = now_ms();
         kokoro_last_used_ms.store(tnow);
@@ -2753,6 +2779,36 @@ struct ServerState {
             dopts.beam_size       = eff_beam;
             dopts.hotword_boost   = eff_boost;
             dopts.phonetic_snap   = eff_snap;
+
+            // If multi-turn timestamps/diarization are requested on a --stt-no-align server,
+            // split the audio on quiet speech pauses and transcribe each turn cleanly!
+            if (want_timestamps && !cohere_stt.config().has_align && sample_rate > 0) {
+                const auto spans = llama_voice::split_audio_speech_turns(audio, sample_rate);
+                if (spans.size() >= 2) {
+                    llama_voice::WhisperResult wr;
+                    wr.audio_s = static_cast<double>(audio.size()) / static_cast<double>(sample_rate);
+                    for (const auto & [s0, s1] : spans) {
+                        auto sub = cohere_stt.transcribe(audio.subspan(s0, s1 - s0), sample_rate, dopts);
+                        wr.mel_ms    += sub.mel_ms;
+                        wr.encode_ms += sub.encode_ms;
+                        wr.decode_ms += sub.decode_ms;
+                        wr.total_ms  += sub.total_ms;
+                        if (!sub.text.empty()) {
+                            if (!wr.text.empty()) wr.text.push_back(' ');
+                            wr.text += sub.text;
+                            llama_voice::WhisperSegment seg;
+                            seg.start_s = static_cast<double>(s0) / static_cast<double>(sample_rate);
+                            seg.end_s   = static_cast<double>(s1) / static_cast<double>(sample_rate);
+                            seg.text    = std::move(sub.text);
+                            wr.segments.push_back(std::move(seg));
+                        }
+                    }
+                    if (restored_hw) refresh_hotwords_locked(true);
+                    last_activity_ms.store(now_ms());
+                    return wr;
+                }
+            }
+
             auto cr = cohere_stt.transcribe(audio, sample_rate, dopts);
             if (restored_hw) refresh_hotwords_locked(true);
             last_activity_ms.store(now_ms());
@@ -2765,11 +2821,12 @@ struct ServerState {
             wr.encode_ms = cr.encode_ms;
             wr.decode_ms = cr.decode_ms;
             wr.total_ms  = cr.total_ms;
-            if (!wr.text.empty()) {
+            auto turns = llama_voice::group_cohere_words_into_turns(cr.words, wr.text, wr.audio_s);
+            for (const auto & [s0, s1, txt] : turns) {
                 llama_voice::WhisperSegment seg;
-                seg.start_s = cr.words.empty() ? 0.0 : cr.words.front().start_s;
-                seg.end_s   = cr.words.empty() ? wr.audio_s : cr.words.back().end_s;
-                seg.text    = wr.text;
+                seg.start_s = s0;
+                seg.end_s   = s1;
+                seg.text    = txt;
                 wr.segments.push_back(std::move(seg));
             }
             return wr;
@@ -4511,6 +4568,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"peak_rss_mb\":" << max_rss_mb()
            << ",\"gpu_scratch_mb\":" << state.shared_gpu_scratch_mb()
            << ",\"kokoro_lazy\":" << (state.kokoro_lazy ? "true" : "false")
+           << ",\"pronunciation_rules\":" << llama_voice::PronunciationLexicon::global().size()
            << ",\"enrolled_speakers\":[";
         {
             std::lock_guard<std::mutex> lk(state.synth_mu);
@@ -5824,7 +5882,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             } else {
                 raw_segs.emplace_back(0.0, res.audio_s, res.text);
             }
-            auto dsegs = state.diarize_locked(samples, sr, raw_segs);
+            auto dsegs = llama_voice::merge_adjacent_same_speaker(state.diarize_locked(samples, sr, raw_segs));
             std::ostringstream js;
             js << "{\"text\":\"" << json_escape(res.text) << "\",\"duration\":" << res.audio_s << ",\"segments\":[";
             for (size_t i = 0; i < dsegs.size(); ++i) {
@@ -7779,6 +7837,7 @@ int main(int argc, char ** argv) {
     llama_voice::MoonshineDecodeOptions stt_decode_opts;
     std::vector<std::pair<std::string, float>> stt_hotwords;
     std::string                    stt_hotwords_file;
+    std::string                    pronunciations_file;
     bool                           stt_clean_mode      = false;
     bool                           stt_word_timestamps = false;
     bool                           stt_load_align      = true;
@@ -7997,6 +8056,7 @@ int main(int argc, char ** argv) {
         else if (a == "--stt-hotword-boost" && i + 1 < argc) stt_decode_opts.hotword_boost = std::strtof(argv[++i], nullptr);
         else if (a == "--stt-hotwords" && i + 1 < argc) ServerState::parse_hotwords_text(argv[++i], stt_hotwords);
         else if (a == "--stt-hotwords-file" && i + 1 < argc) stt_hotwords_file = argv[++i];
+        else if (a == "--pronunciations-file" && i + 1 < argc) pronunciations_file = argv[++i];
         else if (a == "--stt-clean") stt_clean_mode = true;
         else if (a == "--stt-word-timestamps") stt_word_timestamps = true;
         else if (a == "--stt-no-align") stt_load_align = false;
@@ -8088,6 +8148,8 @@ int main(int argc, char ** argv) {
     state.stt_decode_opts            = stt_decode_opts;
     state.stt_base_hotwords          = stt_hotwords;
     state.stt_hotwords_file          = stt_hotwords_file;
+    state.pronunciations_file        = pronunciations_file;
+    state.refresh_pronunciations_locked(true);
     if (state.isolator_is_dpdfnet && audio_filter_attn_limit_db >= 0.0f) {
         state.audio_filter_blend = std::clamp(1.0f - std::pow(10.0f, -audio_filter_attn_limit_db / 20.0f), 0.0f, 1.0f);
     } else {

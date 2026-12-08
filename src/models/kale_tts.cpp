@@ -1,6 +1,7 @@
 #include "llama_voice/homographs.hpp"
 #include "llama_voice/kale_tts.hpp"
 #include "llama_voice/platform.hpp"
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/stream_chunker.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/text_normalizer.hpp"
@@ -496,7 +497,11 @@ struct AccentFrontend {
         return {};
     }
 
-    std::string sentence_to_ipa(const std::string & sentence, bool is_gb = false) const {
+    std::string sentence_to_ipa(
+        const std::string &                                  sentence,
+        bool                                                 is_gb = false,
+        const std::unordered_map<std::string, std::string> * ipa_slots = nullptr,
+        bool                                                 allow_lex_override = true) const {
         struct Item { std::string text; bool is_punct = false; };
         std::vector<Item> items;
         size_t i = 0;
@@ -553,6 +558,30 @@ struct AccentFrontend {
                 if (!out.empty()) out.back() += items[idx].text;
                 ++idx;
                 continue;
+            }
+            if (ipa_slots && !ipa_slots->empty()) {
+                auto sit = ipa_slots->find(PronunciationLexicon::to_lower_ascii(items[idx].text));
+                if (sit != ipa_slots->end()) {
+                    out.push_back(sit->second);
+                    ++idx;
+                    continue;
+                }
+            }
+            if (allow_lex_override && PronunciationLexicon::global().has_entries()) {
+                PronunciationEntry pe;
+                if (PronunciationLexicon::global().lookup(items[idx].text, pe)) {
+                    if (!pe.ipa.empty()) {
+                        out.push_back(pe.ipa);
+                        ++idx;
+                        continue;
+                    }
+                    if (!pe.say.empty()) {
+                        std::string sub = sentence_to_ipa(pe.say, is_gb, nullptr, /*allow_lex_override=*/false);
+                        if (!sub.empty()) out.push_back(std::move(sub));
+                        ++idx;
+                        continue;
+                    }
+                }
             }
             char c0 = 0; bool pl0 = false;
             if (is_single_upper_letter(items[idx].text, c0, pl0) && !pl0) {
@@ -1807,7 +1836,9 @@ std::string KaleTtsModel::text_to_ipa(const std::string & sentence, const std::s
     const auto & fe = (is_gb && !impl_->frontend_gb.empty())
                           ? impl_->frontend_gb
                           : impl_->frontend_us;
-    return fe.sentence_to_ipa(sentence, is_gb);
+    const auto pre = PronunciationLexicon::preprocess_inline(sentence, /*for_phoneme_engine=*/true);
+    const auto * slots = pre.ipa_slots.empty() ? nullptr : &pre.ipa_slots;
+    return fe.sentence_to_ipa(pre.text, is_gb, slots);
 }
 
 std::vector<int32_t> KaleTtsModel::ipa_to_ids(const std::string & ipa, const std::string & accent) const {
@@ -1836,8 +1867,12 @@ KaleSynthResult KaleTtsModel::synthesize(const std::string & text, const KaleSyn
     const auto t0 = std::chrono::steady_clock::now();
     const std::string vid = resolve_voice(opts.voice);
     const VoiceData & v = impl_->voices_by_id.at(vid);
-    const std::string norm = TextNormalizer::normalize(text);
+    const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/true);
+    const std::string norm = TextNormalizer::normalize(pre.text);
     const auto sents = split_sentences(norm);
+    const bool is_gb = (v.info.accent == "en-gb");
+    const auto & fe = (is_gb && !impl_->frontend_gb.empty()) ? impl_->frontend_gb : impl_->frontend_us;
+    const auto * slots = pre.ipa_slots.empty() ? nullptr : &pre.ipa_slots;
 
     auto pause_samples_after = [&](const std::string & prev_sent) -> size_t {
         if (opts.sentence_gap_s <= 0.0f) return 0;
@@ -1858,7 +1893,7 @@ KaleSynthResult KaleTtsModel::synthesize(const std::string & text, const KaleSyn
 
     for (size_t si = 0; si < sents.size(); ++si) {
         const auto tf0 = std::chrono::steady_clock::now();
-        const std::string ipa = text_to_ipa(sents[si], v.info.accent);
+        const std::string ipa = fe.sentence_to_ipa(sents[si], is_gb, slots);
         const auto ids = ipa_to_ids(ipa, v.info.accent);
         const auto tf1 = std::chrono::steady_clock::now();
         total.frontend_ms += std::chrono::duration<double, std::milli>(tf1 - tf0).count();

@@ -16,7 +16,9 @@
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/whisper_stt.hpp"
 #include "llama_voice/cohere_asr.hpp"
+#include "llama_voice/diarize_utils.hpp"
 #include "llama_voice/hotwords.hpp"
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/model_hub.hpp"
 
@@ -98,6 +100,7 @@ void print_usage(const char * prog) {
         "  --polish-bias <float>    Reference attention bias in polish passes (default: 0.8)\n"
         "  --polish-guidance <f>    Polish guidance scale for codebooks 4-7 (default: 0.3)\n"
         "  --no-fx                  Disable StudioFxChain post-processing\n"
+        "  --pronunciations-file <p> Custom TTS pronunciation lexicon ('word = /ipa/ | respelling' or JSON)\n"
         "  --no-trim                Disable silence trimming\n"
         "  --cpu                    Force CPU backend instead of Vulkan\n"
         "  --device <int>           Vulkan GPU device index (default: 0)\n"
@@ -156,6 +159,7 @@ int main(int argc, char ** argv) {
     bool        stt_translate  = false;
     bool        stt_timestamps = false;
     std::string response_fmt   = "text";
+    std::string pronunciations_file;
     std::string text;
     std::string out_path;
     std::string download_preset;
@@ -249,6 +253,7 @@ int main(int argc, char ** argv) {
         else if (a == "--polish-bias" && i + 1 < argc) sopts.sampler.polish_bias = std::strtof(argv[++i], nullptr);
         else if (a == "--polish-guidance" && i + 1 < argc) sopts.sampler.polish_guidance = std::strtof(argv[++i], nullptr);
         else if (a == "--no-fx") sopts.studio_fx = false;
+        else if (a == "--pronunciations-file" && i + 1 < argc) pronunciations_file = argv[++i];
         else if (a == "--no-trim") sopts.trim_silence = false;
         else if (a == "--cpu") lopts.use_vulkan = false;
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
@@ -318,6 +323,14 @@ int main(int argc, char ** argv) {
             std::printf("Ready: %s (%s, %s)\n", saved.string().c_str(), found->size_str, found->license);
         }
         return EXIT_SUCCESS;
+    }
+
+    if (!pronunciations_file.empty()) {
+        std::string perr;
+        if (!llama_voice::PronunciationLexicon::global().load_from_file(pronunciations_file, &perr)) {
+            std::fprintf(stderr, "Error loading pronunciations file: %s\n", perr.c_str());
+            return EXIT_FAILURE;
+        }
     }
 
     if (text == "-") {
@@ -651,8 +664,9 @@ int main(int argc, char ** argv) {
             return out;
         };
         if (llama_voice::CohereAsrModel::is_cohere_asr_gguf(stt_path)) {
-            const bool want_wts = stt_word_timestamps || stt_timestamps ||
-                                  (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
+            const bool want_diar = !speaker_id_path.empty() && (diarize || !speaker_refs.empty());
+            const bool want_wts  = stt_word_timestamps || stt_timestamps || want_diar ||
+                                   (response_fmt == "srt" || response_fmt == "vtt" || response_fmt == "verbose_json");
             llama_voice::CohereAsrModel cohere;
             llama_voice::CohereAsrLoadOptions copts;
             copts.use_vulkan  = lopts.use_vulkan;
@@ -675,16 +689,69 @@ int main(int argc, char ** argv) {
             auto res = cohere.transcribe(audio, sr, dopts);
             const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
 
+            auto raw_turns = llama_voice::group_cohere_words_into_turns(res.words, res.text, res.audio_s);
+            if (want_diar) {
+                llama_voice::SpeakerIdModel spk;
+                llama_voice::SpeakerIdLoadOptions sopts_id;
+                sopts_id.use_vulkan  = lopts.use_vulkan;
+                sopts_id.gpu_device  = lopts.gpu_device;
+                sopts_id.cpu_threads = lopts.cpu_threads;
+                if (!spk.load(speaker_id_path, sopts_id, &err)) {
+                    std::fprintf(stderr, "Error loading Speaker ID model: %s\n", err.c_str());
+                    return EXIT_FAILURE;
+                }
+                for (const auto & kv : speaker_refs) {
+                    std::vector<float> ref_a;
+                    uint32_t ref_sr = 0;
+                    if (llama_voice::io::read_audio_file(kv.second, ref_a, ref_sr)) {
+                        spk.enroll(kv.first, spk.embed(ref_a, ref_sr).embedding);
+                    }
+                }
+                // Fallback to pause-based turn segmentation if model has no alignment head
+                if (raw_turns.size() <= 1 && res.words.empty()) {
+                    const auto spans = llama_voice::split_audio_speech_turns(audio, sr);
+                    if (spans.size() >= 2) {
+                        raw_turns.clear();
+                        for (const auto & [s0, s1] : spans) {
+                            auto sub = cohere.transcribe(std::span<const float>(audio.data() + s0, s1 - s0), sr, dopts);
+                            if (!sub.text.empty()) {
+                                raw_turns.emplace_back(static_cast<double>(s0) / sr, static_cast<double>(s1) / sr, sub.text);
+                            }
+                        }
+                    }
+                }
+                auto dsegs = llama_voice::merge_adjacent_same_speaker(spk.diarize(audio, sr, raw_turns, 0.45f));
+                if (response_fmt == "srt" || response_fmt == "vtt") {
+                    std::vector<llama_voice::WhisperSegment> wsegs;
+                    wsegs.reserve(dsegs.size());
+                    for (const auto & d : dsegs) {
+                        wsegs.push_back({d.start_s, d.end_s, d.speaker + ": " + d.text, {}});
+                    }
+                    const std::string out_s = (response_fmt == "srt")
+                        ? llama_voice::WhisperSttModel::format_srt(wsegs)
+                        : llama_voice::WhisperSttModel::format_vtt(wsegs);
+                    std::printf("%s", out_s.c_str());
+                } else if (response_fmt == "json" || response_fmt == "verbose_json" || json_stats) {
+                    std::printf("{\"engine\":\"cohere_asr_v2+wespeaker\",\"audio_s\":%.4f,\"total_ms\":%.2f,\"segments\":[",
+                                res.audio_s, res.total_ms);
+                    for (size_t i = 0; i < dsegs.size(); ++i) {
+                        std::printf("%s{\"start\":%.2f,\"end\":%.2f,\"speaker\":\"%s\",\"score\":%.4f,\"text\":\"%s\"}",
+                                    i ? "," : "", dsegs[i].start_s, dsegs[i].end_s,
+                                    json_esc(dsegs[i].speaker).c_str(), dsegs[i].score, json_esc(dsegs[i].text).c_str());
+                    }
+                    std::printf("]}\n");
+                } else {
+                    for (const auto & d : dsegs) {
+                        std::printf("[%.2f -> %.2f] %s: %s\n", d.start_s, d.end_s, d.speaker.c_str(), d.text.c_str());
+                    }
+                }
+                return EXIT_SUCCESS;
+            }
+
             if (response_fmt == "srt" || response_fmt == "vtt") {
                 std::vector<llama_voice::WhisperSegment> segs;
-                if (!res.words.empty()) {
-                    llama_voice::WhisperSegment seg;
-                    seg.start_s = res.words.front().start_s;
-                    seg.end_s   = res.words.back().end_s;
-                    seg.text    = res.text;
-                    segs.push_back(std::move(seg));
-                } else if (!res.text.empty()) {
-                    segs.push_back({0.0, res.audio_s, res.text, {}});
+                for (const auto & [s0, s1, txt] : raw_turns) {
+                    segs.push_back({s0, s1, txt, {}});
                 }
                 const std::string out_s = (response_fmt == "srt")
                     ? llama_voice::WhisperSttModel::format_srt(segs)

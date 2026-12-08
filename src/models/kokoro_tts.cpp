@@ -1,5 +1,6 @@
 #include "llama_voice/homographs.hpp"
 #include "llama_voice/kokoro_tts.hpp"
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/romance_g2p.hpp"
 #include "llama_voice/stream_chunker.hpp"
@@ -486,7 +487,11 @@ struct AccentFrontend {
         return {};
     }
 
-    std::string sentence_to_ipa(const std::string & sentence, bool is_gb = false) const {
+    std::string sentence_to_ipa(
+        const std::string &                                    sentence,
+        bool                                                   is_gb = false,
+        const std::unordered_map<std::string, std::string> *   ipa_slots = nullptr,
+        bool                                                   allow_lex_override = true) const {
         struct Item { std::string text; bool is_punct = false; };
         std::vector<Item> items;
         size_t i = 0;
@@ -532,6 +537,32 @@ struct AccentFrontend {
                 if (!out.empty()) out.back() += items[idx].text;
                 ++idx;
                 continue;
+            }
+            // 1. Inline [word](/ipa/) placeholder -> exact IPA verbatim
+            if (ipa_slots && !ipa_slots->empty()) {
+                auto sit = ipa_slots->find(to_lower_ascii(items[idx].text));
+                if (sit != ipa_slots->end()) {
+                    out.push_back(sit->second);
+                    ++idx;
+                    continue;
+                }
+            }
+            // 2. Live --pronunciations-file custom override (O(1) hash lookup, 0 VRAM)
+            if (allow_lex_override && PronunciationLexicon::global().has_entries()) {
+                PronunciationEntry pe;
+                if (PronunciationLexicon::global().lookup(items[idx].text, pe)) {
+                    if (!pe.ipa.empty()) {
+                        out.push_back(pe.ipa);
+                        ++idx;
+                        continue;
+                    }
+                    if (!pe.say.empty()) {
+                        std::string sub = sentence_to_ipa(pe.say, is_gb, nullptr, /*allow_lex_override=*/false);
+                        if (!sub.empty()) out.push_back(std::move(sub));
+                        ++idx;
+                        continue;
+                    }
+                }
             }
             // Join consecutive single-uppercase-letter initialisms (e.g. "A P I's" -> "ˌeɪpˌiːˈaɪz", "G P U's" -> "dʒˌiːpˌiːjˈuːz")
             char c0 = 0; bool pl0 = false;
@@ -2432,13 +2463,23 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
 
 std::string KokoroTtsModel::text_to_ipa(const std::string & sentence, const std::string & lang) const {
     if (!impl_) return {};
+    const auto pre = PronunciationLexicon::preprocess_inline(sentence, /*for_phoneme_engine=*/true);
     if (g2p::is_romance_lang(lang)) {
-        const std::string norm = TextNormalizer::normalize(sentence, lang);
-        return g2p::romance_sentence_to_ipa(norm, lang);
+        const std::string norm = TextNormalizer::normalize(pre.text, lang);
+        std::string ipa = g2p::romance_sentence_to_ipa(norm, lang);
+        for (const auto & [slot, exact] : pre.ipa_slots) {
+            size_t pos = 0;
+            while ((pos = ipa.find(slot, pos)) != std::string::npos) {
+                ipa.replace(pos, slot.size(), exact);
+                pos += exact.size();
+            }
+        }
+        return ipa;
     }
-    const std::string norm = TextNormalizer::normalize(sentence, lang);
-    if (lang == "en-gb" && !impl_->fe_gb.empty()) return impl_->fe_gb.sentence_to_ipa(norm, /*is_gb=*/true);
-    if (!impl_->fe_us.empty()) return impl_->fe_us.sentence_to_ipa(norm, /*is_gb=*/false);
+    const std::string norm = TextNormalizer::normalize(pre.text, lang);
+    const auto * slots = pre.ipa_slots.empty() ? nullptr : &pre.ipa_slots;
+    if (lang == "en-gb" && !impl_->fe_gb.empty()) return impl_->fe_gb.sentence_to_ipa(norm, /*is_gb=*/true, slots);
+    if (!impl_->fe_us.empty()) return impl_->fe_us.sentence_to_ipa(norm, /*is_gb=*/false, slots);
     return norm;
 }
 

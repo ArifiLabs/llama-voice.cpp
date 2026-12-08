@@ -1,4 +1,6 @@
+#include "llama_voice/diarize_utils.hpp"
 #include "llama_voice/homographs.hpp"
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/text_normalizer.hpp"
 
 #include <cstdio>
@@ -135,6 +137,70 @@ int main() {
     check_h("tear",  "single",  "fell",      false, false, "tˈɪɹ");
     if (!ok) return EXIT_FAILURE;
 
-    std::printf("PASS: test_text_normalizer (%zu cases + 13 homograph checks)\n", cases.size());
+    // Custom pronunciation lexicon + inline [word](/ipa/|say) override checks
+    {
+        using llama_voice::PronunciationEntry;
+        using llama_voice::PronunciationLexicon;
+
+        // Inline phoneme slot extraction (preserves Markdown links!)
+        const std::string in_txt = "Welcome to [Arifi](/ɑːɹˈiːfiː/|Ah reef ee) and [ecobee](ee co bee) at [site](https://arifilabs.com).";
+        const auto ph = PronunciationLexicon::preprocess_inline(in_txt, /*for_phoneme_engine=*/true);
+        const auto tx = PronunciationLexicon::preprocess_inline(in_txt, /*for_phoneme_engine=*/false);
+        if (ph.ipa_slots.size() != 1 || ph.ipa_slots.at("lvipaslot" + std::string("a")) != "ɑːɹˈiːfiː" ||
+            ph.text.find("ee co bee") == std::string::npos || ph.text.find("https://arifilabs.com") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: inline phoneme preprocess mismatch: %s\n", ph.text.c_str());
+            return EXIT_FAILURE;
+        }
+        if (tx.text != "Welcome to Ah reef ee and ee co bee at [site](https://arifilabs.com).") {
+            std::fprintf(stderr, "FAIL: inline text preprocess mismatch: %s\n", tx.text.c_str());
+            return EXIT_FAILURE;
+        }
+
+        // Line-based & JSON lexicon parsing + Reverb respelling
+        PronunciationLexicon lex;
+        if (!lex.load_from_string("# comment\nArifi = /ɑːɹˈiːfiː/ | Ah reef ee\nQwen = /tʃwˈɛn/ | chwen\n") || lex.size() != 2) {
+            std::fprintf(stderr, "FAIL: line-format pronunciation parse failed\n");
+            return EXIT_FAILURE;
+        }
+        PronunciationEntry e;
+        if (!lex.lookup("arifi", e) || e.ipa != "ɑːɹˈiːfiː" || e.say != "Ah reef ee") {
+            std::fprintf(stderr, "FAIL: pronunciation lookup mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (lex.apply_text_respellings("Ask Arifi about Qwen today.") != "Ask Ah reef ee about chwen today.") {
+            std::fprintf(stderr, "FAIL: apply_text_respellings mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (!lex.load_from_string("{\"ecobee\":{\"ipa\":\"ˈiːkoʊbiː\",\"say\":\"ee co bee\"},\"ReSpeaker\":\"ree speaker\"}") ||
+            lex.size() != 2 || lex.apply_text_respellings("Check ecobee and ReSpeaker.") != "Check ee co bee and ree speaker.") {
+            std::fprintf(stderr, "FAIL: JSON pronunciation parse failed\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    // Cohere 2.0 word-to-turn grouping & same-speaker merge checks
+    {
+        std::vector<llama_voice::CohereAsrWord> words = {
+            {"Hello", 0.10, 0.40}, {"there.", 0.42, 0.80},
+            {"Welcome", 1.40, 1.85}, {"home.", 1.90, 2.25},
+        };
+        auto turns = llama_voice::group_cohere_words_into_turns(words, "Hello there. Welcome home.", 2.5);
+        if (turns.size() != 2 || std::get<2>(turns[0]) != "Hello there." || std::get<2>(turns[1]) != "Welcome home.") {
+            std::fprintf(stderr, "FAIL: group_cohere_words_into_turns got %zu turns\n", turns.size());
+            return EXIT_FAILURE;
+        }
+        std::vector<llama_voice::DiarizedSegment> raw = {
+            {0.10, 0.80, "Speaker 1", 0.90f, "Hello."},
+            {1.10, 1.80, "Speaker 1", 0.80f, "Still me."},
+            {2.30, 3.10, "Speaker 2", 0.88f, "Hi back."},
+        };
+        auto merged = llama_voice::merge_adjacent_same_speaker(raw, 0.65);
+        if (merged.size() != 2 || merged[0].speaker != "Speaker 1" || merged[0].text != "Hello. Still me." || merged[1].speaker != "Speaker 2") {
+            std::fprintf(stderr, "FAIL: merge_adjacent_same_speaker mismatch (size=%zu)\n", merged.size());
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_text_normalizer (%zu cases + 13 homograph + pronunciation + diarization utils)\n", cases.size());
     return EXIT_SUCCESS;
 }
