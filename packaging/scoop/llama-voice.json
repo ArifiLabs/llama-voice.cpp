@@ -1,12 +1,12 @@
 {
-    "version": "0.4.1",
+    "version": "0.4.3",
     "description": "Local-first pure C++20 + ggml unified voice AI engine (TTS, STT, VAD, wake-word, speaker ID) with Vulkan GPU acceleration",
     "homepage": "https://github.com/ArifiLabs/llama-voice.cpp",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v0.4.1/llama-voice-v0.4.1-windows-x64-vulkan.zip",
-            "extract_dir": "llama-voice-v0.4.1-windows-x64-vulkan"
+            "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v0.4.3/llama-voice-v0.4.3-windows-x64-vulkan.zip",
+            "extract_dir": "llama-voice-v0.4.3-windows-x64-vulkan"
         }
     },
     "bin": [

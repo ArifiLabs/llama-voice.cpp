@@ -1,7 +1,7 @@
 class LlamaVoice < Formula
   desc "Local-first pure C++20 + ggml unified voice AI engine (TTS, STT, VAD, wake-word, speaker ID)"
   homepage "https://github.com/ArifiLabs/llama-voice.cpp"
-  version "0.4.1"
+  version "0.4.3"
   license "MIT"
 
   on_macos do

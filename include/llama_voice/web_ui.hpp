@@ -100,7 +100,7 @@ audio{width:100%;margin-top:10px}
   <div class="brand">
     <div id="hDot" class="dot"></div>
     <span>llama-voice.cpp</span>
-    <span class="ver">v0.4.2</span>
+    <span class="ver">v0.4.3</span>
   </div>
   <div class="pills" id="healthPills">
     <span class="pill">Connecting...</span>

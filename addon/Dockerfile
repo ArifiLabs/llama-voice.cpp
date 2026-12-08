@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates curl jq tar libvulkan1 mesa-vulkan-drivers libgomp1 \
     && rm -rf /var/lib/apt/lists/*
 
-ARG LLAMA_VOICE_VERSION=v0.4.1
+ARG LLAMA_VOICE_VERSION=v0.4.3
 RUN curl -fSL "https://github.com/ArifiLabs/llama-voice.cpp/releases/download/${LLAMA_VOICE_VERSION}/llama-voice-${LLAMA_VOICE_VERSION}-linux-x64-vulkan.tar.gz" \
         -o /tmp/lv.tar.gz \
     && mkdir -p /opt/llama-voice \
