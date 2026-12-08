@@ -135,16 +135,33 @@ public:
 
         auto find_sentence_cut = [&](size_t min_pos) -> size_t {
             if (pending.size() < min_pos) return std::string::npos;
-            for (size_t i = pending.size(); i-- > min_pos; ) {
-                const char prev = pending[i - 1];
-                const char cur  = pending[i];
-                if (prev == '\n') return i;
-                if ((prev == '.' || prev == '!' || prev == '?') &&
-                    std::isspace(static_cast<unsigned char>(cur))) {
-                    if (prev == '.' && is_abbreviation_dot(pending, i - 1)) {
-                        continue;
+            if (first_chunk) {
+                // Scan forward for the opening chunk so a multi-sentence burst emits
+                // sentence 1 immediately for low TTFA instead of buffering every sentence.
+                for (size_t i = min_pos; i < pending.size(); ++i) {
+                    const char prev = pending[i - 1];
+                    const char cur  = pending[i];
+                    if (prev == '\n') return i;
+                    if ((prev == '.' || prev == '!' || prev == '?') &&
+                        std::isspace(static_cast<unsigned char>(cur))) {
+                        if (prev == '.' && is_abbreviation_dot(pending, i - 1)) {
+                            continue;
+                        }
+                        return i;
                     }
-                    return i;
+                }
+            } else {
+                for (size_t i = pending.size(); i-- > min_pos; ) {
+                    const char prev = pending[i - 1];
+                    const char cur  = pending[i];
+                    if (prev == '\n') return i;
+                    if ((prev == '.' || prev == '!' || prev == '?') &&
+                        std::isspace(static_cast<unsigned char>(cur))) {
+                        if (prev == '.' && is_abbreviation_dot(pending, i - 1)) {
+                            continue;
+                        }
+                        return i;
+                    }
                 }
             }
             // Also allow immediate flush when pending ends right on a sentence terminator (e.g., end of a chunk)
@@ -196,7 +213,7 @@ public:
 
         // For the very first chunk only, also allow flushing on a strong clause break (';' or ':') once long enough
         if (cut == std::string::npos && first_chunk && pending.size() >= cfg.first_clause_min_chars) {
-            for (size_t i = pending.size(); i-- > cfg.first_clause_min_chars; ) {
+            for (size_t i = cfg.first_clause_min_chars; i < pending.size(); ++i) {
                 const char prev = pending[i - 1];
                 const char cur  = pending[i];
                 if ((prev == ';' || prev == ':') && std::isspace(static_cast<unsigned char>(cur))) {

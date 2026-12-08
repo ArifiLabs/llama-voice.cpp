@@ -168,6 +168,25 @@ int main() {
         CHECK(r_dr.empty(), "must not flush streaming buffer ending on 'Dr.'");
     }
 
+    // 8. Regression test: multi-sentence single chunk must flush sentence 1 first for low TTFA
+    {
+        WyomingTtsState st;
+        st.on_start();
+        const std::string burst =
+            "I am aware of several interesting facts regarding dinosaurs. "
+            "They dominated the Earth for approximately one hundred and sixty-five million years, "
+            "until a six-kilometre-wide impactor ended their reign sixty-six million years ago. "
+            "It is worth noting that birds are the only lineage to survive that extinction, "
+            "which means technically I have been speaking to dinosaurs all along. "
+            "Is there a particular aspect you would like me to elaborate upon?";
+        auto c1 = st.on_chunk(burst);
+        CHECK(c1 == "I am aware of several interesting facts regarding dinosaurs.",
+              "first streaming chunk on a multi-sentence burst must emit sentence 1 alone");
+        auto rem = st.on_stop();
+        CHECK(rem.size() >= 2, "remaining sentences after chunk 1 should split into pipelined clauses");
+        CHECK(rem[0].find("They dominated the Earth") == 0, "remainder must begin at sentence 2");
+    }
+
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }
