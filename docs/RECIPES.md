@@ -119,6 +119,34 @@ Open `http://127.0.0.1:18208/` and use the **Live Voice Chat** tab (includes bar
 
 ---
 
+### Recipe F: Multi-Mood Cloned Voices, Expressiveness Control & Nonverbal Audio Cues
+
+For cloned `Reverb-TTS` voices, register optional mood sub-profiles using the `<base>__<mood>` naming convention and point `--cues-dir` to a folder of clean 24 kHz audio takes (`<cues_dir>/<voice_base>/<cue>[_<n>].wav`):
+
+```bash
+llama-voice-server \
+  --reverb models/reverb-tts-q8_0.gguf --dac models/higgs-dac-decoder-f16.gguf \
+  --voice narrator=voices/narrator.voice \
+  --voice narrator__warm=voices/narrator_warm.voice \
+  --voice narrator__dramatic=voices/narrator_dramatic.voice \
+  --cues-dir ./cues --seed 0 --http-port 18208
+```
+
+Then drive delivery inline over HTTP `/v1/audio/speech`, `/v1/realtime`, or Wyoming TTS (directives are stripped cleanly on engines that do not use them and never interfere with `[word](/ipa/)` pronunciation overrides):
+
+```bash
+curl -s http://127.0.0.1:18208/v1/audio/speech \
+  -H "Content-Type: application/json" \
+  -d '{"model":"reverb-tts","voice":"narrator_studio","input":"[expr:expressive] [chuckle] [mood:warm] Good evening. Everything is calibrated and ready."}' \
+  -o reply.wav
+```
+
+- **Inline directives:** `[mood:<name>]` (or `[mood:default]` reset), `[expr:steady|balanced|expressive]`, `[chuckle]` / `[laugh]` / `[hmm]` / `[cue:<name>]`, and `[pause:300]`.
+- **Smooth studio joins:** Loaded cues pass through `StudioFxChain` (`+6 dB` max gain cap), shuffle without back-to-back repeats, and blend into speech via `StudioFxChain::join_with_room_air` equal-power crossfades; unbacked `[hmm]` folds natively into spoken `"Hmm... "`.
+- **Inspect live capabilities:** `GET /health` reports `voice_moods` and `voice_cues` maps while keeping `__<mood>` sub-profiles out of standard voice pickers.
+
+---
+
 ## 3. Overriding Profile Defaults & Useful Flags
 
 Every `--profile` sets sensible defaults first, and **any explicit CLI flag overrides it**:
@@ -130,12 +158,14 @@ Every `--profile` sets sensible defaults first, and **any explicit CLI flag over
 - `--stt-no-align` : Skip loading the 10 ms alignment head (`~14-55 MiB` VRAM saved when timestamps are not needed).
 - `--stt-hotwords-file <path>` : Live `mtime`-reloaded CSV, newline (`term:weight`), JSON array, or Voice Use `vocabulary.json`.
 - `--default-voice <id>` : Choose any of Kokoro's 54 voices (`af_heart`, `af_bella`, `am_adam`, `bm_george`, `ef_dora`, `ff_siwis`, etc.).
+- `--cues-dir <dir>` : Optional folder of per-voice nonverbal audio cues (`<dir>/<voice>/<cue>[_<n>].wav`) matched via `StudioFxChain` and room-air crossfades.
+- `--seed <int>` : Reverb-TTS sampler seed (`42` deterministic default; `0` rotates per utterance for natural prosody variation).
 
 ---
 
 ## 4. Reproducing Our Benchmarks & Converting Custom Models
 
-- **All native parity & DSP tests (`29/29`):** `ctest --test-dir build --output-on-failure`
+- **All native parity & DSP tests (`30/30`):** `ctest --test-dir build --output-on-failure`
 - **Zero-Python local quantization:** `llama-voice-cli --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>`
 - **Offline model converters:** Every converter used to create the Hugging Face packs is in [`tools/`](../tools/) (e.g. `tools/convert_cohere_asr_to_gguf.py`, `tools/convert_dpdfnet_to_gguf.py`, `tools/convert_kokoro_to_gguf.py`).
 - **Full benchmark receipts:** [`docs/receipts/`](./receipts/) contains exact numbers, methodology, and before/after tables for every release candidate.

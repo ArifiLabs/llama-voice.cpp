@@ -5,7 +5,7 @@
   "target_release": "v0.5.0",
   "published_release": "v0.4.3",
   "status": "release-candidate-ready",
-  "updated_at": "2026-12-08",
+  "updated_at": "2026-12-09",
   "units_standard": {
     "speed_multiplier": "real-time",
     "latency": "milliseconds",
@@ -22,8 +22,8 @@
   "summary": {
     "headline": "14 native C++20 voice AI engines in one binary on a consumer iGPU mini-PC, with studio speech quality, custom pronunciations, noisy-room wake, and 0.3 second speaker diarization.",
     "engines_total": 14,
-    "ctest_passed": 29,
-    "ctest_total": 29,
+    "ctest_passed": 30,
+    "ctest_total": 30,
     "portable_x86_64_v3_passed": true,
     "compiler_warnings": 0
   },
@@ -92,6 +92,12 @@
       "title": "One-Command Setup & Single Binary Footprint",
       "human_summary": "Download an Apache-2.0 voice pack and start a tuned server profile in two commands, running in under 240 megabytes of RAM on a consumer mini-PC.",
       "proof_pill": "198 MB idle RAM | 99 MB shared GPU scratch | 0 Python"
+    },
+    {
+      "id": "expressive-multimood-tts",
+      "title": "Multi-Mood Voices, Expressiveness & Seamless Cue Splicing",
+      "human_summary": "Switch speaker mood sub-profiles ([mood:...]), dial vocal contrast ([expr:steady|balanced|expressive]), and splice studio-matched nonverbal cues (--cues-dir) with zero-vacuum room-air crossfade joins across HTTP, WebSocket, and Wyoming.",
+      "proof_pill": "0 MB extra VRAM | room-air crossfade | 30/30 ctest"
     }
   ],
   "visual_assets": [
@@ -101,6 +107,6 @@
     "docs/assets/v050/04-meeting-diarization-flow.svg"
   ],
   "roadmap_parked": [
-    "Dynamic character emotions, humor, and expressive tags (investigate Reverb-TTS instruct slot and style blending after v0.5.0)"
+    "Zero-shot single-profile Reverb-TTS instruct-slot style blending without separate mood reference clips (investigate after v0.5.0)"
   ]
 }
