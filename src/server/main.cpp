@@ -2763,42 +2763,21 @@ struct ServerState {
 
         bool last_was_cue = false;
         bool last_was_breathy_cue = false;
-        auto append_joined = [&](const std::vector<float> & part, float gap_s, float overlap_s = 0.0f) {
-            if (part.empty()) return;
-            if (!res.audio_f32.empty()) {
-                if (overlap_s > 0.0f) {
-                    const size_t ov_n = std::min({
-                        static_cast<size_t>(overlap_s * static_cast<float>(res.sample_rate)),
-                        res.audio_f32.size() / 2,
-                        part.size() / 2,
-                    });
-                    if (ov_n > 0) {
-                        const size_t base = res.audio_f32.size() - ov_n;
-                        for (size_t i = 0; i < ov_n; ++i) {
-                            res.audio_f32[base + i] = std::clamp(res.audio_f32[base + i] + part[i], -0.98f, 0.98f);
-                        }
-                        res.audio_f32.insert(res.audio_f32.end(), part.begin() + static_cast<std::ptrdiff_t>(ov_n), part.end());
-                        return;
-                    }
-                }
-                const size_t gap_n = static_cast<size_t>(std::max(0.0f, gap_s) * static_cast<float>(res.sample_rate));
-                if (gap_n > 0) {
-                    res.audio_f32.insert(res.audio_f32.end(), gap_n, 0.0f);
-                }
-            }
-            res.audio_f32.insert(res.audio_f32.end(), part.begin(), part.end());
-        };
         for (const auto & seg : segments) {
             if (seg.kind == llama_voice::VoiceSegment::Kind::Pause) {
                 const size_t n_pad = static_cast<size_t>((static_cast<uint64_t>(std::clamp(seg.pause_ms, 50, 1500)) * res.sample_rate) / 1000u);
-                res.audio_f32.insert(res.audio_f32.end(), n_pad, 0.0f);
+                std::vector<float> pause_buf(n_pad, 0.0f);
+                llama_voice::dsp::StudioFxChain::join_with_room_air(
+                    res.audio_f32, pause_buf, static_cast<float>(res.sample_rate), 0.0f, 20.0f);
                 last_was_cue = false;
                 last_was_breathy_cue = false;
             } else if (seg.kind == llama_voice::VoiceSegment::Kind::Cue) {
                 const auto * cue_f = cue_lib.pick_next(root_base, seg.text);
                 if (cue_f && !cue_f->empty()) {
                     const bool breathy = (seg.text == "sigh" || seg.text == "gasp");
-                    append_joined(*cue_f, breathy ? 0.030f : 0.040f);
+                    llama_voice::dsp::StudioFxChain::join_with_room_air(
+                        res.audio_f32, *cue_f, static_cast<float>(res.sample_rate),
+                        breathy ? 15.0f : 25.0f, breathy ? 30.0f : 22.0f);
                     last_was_cue = true;
                     last_was_breathy_cue = breathy;
                 }
@@ -2821,19 +2800,26 @@ struct ServerState {
                 auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
-                    // Unify loudness and edge padding across mood segments (even when studio_fx=false, e.g. _mild)
-                    // so multi-mood turns sound like one continuous performance with zero volume jumps or gaps.
+                    // Preserve natural acoustic decay tail (65 ms) + breath lead-in (28 ms) while leveling
+                    // active speech RMS to -18.8 dBFS so joins never sound clipped or "cut air".
                     llama_voice::dsp::StudioFxChain::trim_edge_silence(
-                        sub.audio_f32, static_cast<float>(res.sample_rate), 0.008f, 16.0f, 20.0f);
+                        sub.audio_f32, static_cast<float>(res.sample_rate), 0.006f, 28.0f, 65.0f);
                     llama_voice::dsp::StudioFxChain::level_speech_rms(
                         sub.audio_f32, 0.115f, 10.0f, -6.0f, 0.88f);
-                    llama_voice::dsp::StudioFxChain::apply_edge_fades(
-                        sub.audio_f32, static_cast<float>(res.sample_rate),
-                        last_was_breathy_cue ? 12.0f : 7.0f, 10.0f);
-                    if (last_was_breathy_cue) {
-                        append_joined(sub.audio_f32, 0.0f, 0.028f);
+                    if (res.audio_f32.empty()) {
+                        llama_voice::dsp::StudioFxChain::apply_edge_fades(
+                            sub.audio_f32, static_cast<float>(res.sample_rate), 6.0f, 10.0f);
+                        res.audio_f32.insert(res.audio_f32.end(), sub.audio_f32.begin(), sub.audio_f32.end());
+                    } else if (last_was_breathy_cue) {
+                        // Direct 42 ms equal-power overlap-crossfade from breath exhale into first word.
+                        llama_voice::dsp::StudioFxChain::join_with_room_air(
+                            res.audio_f32, sub.audio_f32, static_cast<float>(res.sample_rate), 0.0f, 42.0f);
+                    } else if (last_was_cue) {
+                        llama_voice::dsp::StudioFxChain::join_with_room_air(
+                            res.audio_f32, sub.audio_f32, static_cast<float>(res.sample_rate), 18.0f, 32.0f);
                     } else {
-                        append_joined(sub.audio_f32, last_was_cue ? 0.030f : 0.045f);
+                        llama_voice::dsp::StudioFxChain::join_with_room_air(
+                            res.audio_f32, sub.audio_f32, static_cast<float>(res.sample_rate), 35.0f, 35.0f);
                     }
                 }
                 res.llm_stats.tokenize_ms   += sub.llm_stats.tokenize_ms;

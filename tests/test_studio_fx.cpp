@@ -138,6 +138,31 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + tanh soft-knee + edge fades + silence trim + RMS leveling)\n");
+    // 7. Room-air crossfade join bridges gaps without dead digital zero vacuum and overlaps cleanly when gap=0.
+    {
+        std::vector<float> a(2400, 0.0015f);
+        std::vector<float> b(2400, 0.0015f);
+        StudioFxChain::join_with_room_air(a, b, kFs, 40.0f, 25.0f);
+        if (a.size() != 2400 + 960 + 2400) {
+            std::fprintf(stderr, "FAIL: join_with_room_air gap len mismatch (%zu)\n", a.size());
+            return EXIT_FAILURE;
+        }
+        // Bridge region must contain subtle non-zero room air (no dead digital vacuum)
+        const float gap_rms = rms(std::vector<float>(a.begin() + 2400, a.begin() + 3360));
+        if (gap_rms < 1e-4f || gap_rms > 0.005f) {
+            std::fprintf(stderr, "FAIL: join_with_room_air bridge RMS out of range (%.6f)\n", gap_rms);
+            return EXIT_FAILURE;
+        }
+
+        std::vector<float> c(2400, 0.2f);
+        std::vector<float> d(2400, 0.2f);
+        StudioFxChain::join_with_room_air(c, d, kFs, 0.0f, 30.0f);
+        if (c.size() != 2400 + 2400 - 720) {
+            std::fprintf(stderr, "FAIL: join_with_room_air overlap len mismatch (%zu)\n", c.size());
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + tanh soft-knee + edge fades + silence trim + RMS leveling + room-air join)\n");
     return EXIT_SUCCESS;
 }

@@ -278,6 +278,99 @@ float StudioFxChain::level_speech_rms(
     return gain;
 }
 
+void StudioFxChain::join_with_room_air(
+    std::vector<float> &   dst,
+    std::span<const float> src,
+    float                  sample_rate_hz,
+    float                  gap_ms,
+    float                  xfade_ms) {
+    if (src.empty()) return;
+    if (dst.empty() || sample_rate_hz <= 0.0f) {
+        dst.insert(dst.end(), src.begin(), src.end());
+        return;
+    }
+
+    const size_t xf_req = static_cast<size_t>(std::max(0.0f, xfade_ms) * 1e-3f * sample_rate_hz);
+    const size_t gap_n  = static_cast<size_t>(std::max(0.0f, gap_ms) * 1e-3f * sample_rate_hz);
+
+    if (gap_n == 0) {
+        const size_t ov = std::min({xf_req, dst.size() / 2, src.size() / 2});
+        if (ov >= 8) {
+            const size_t base = dst.size() - ov;
+            const float inv = (0.5f * kPi) / static_cast<float>(ov);
+            for (size_t i = 0; i < ov; ++i) {
+                const float th = (static_cast<float>(i) + 0.5f) * inv;
+                const float y  = dst[base + i] * std::cos(th) + src[i] * std::sin(th);
+                dst[base + i]  = std::clamp(y, -0.98f, 0.98f);
+            }
+            dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(ov), src.end());
+            return;
+        }
+        dst.insert(dst.end(), src.begin(), src.end());
+        return;
+    }
+
+    // Estimate subtle edge room-air level from the quietest samples near the splice boundary.
+    auto edge_floor_rms = [&](std::span<const float> s, bool from_end) -> float {
+        const size_t win = std::min(s.size(), static_cast<size_t>(0.030f * sample_rate_hz));
+        if (win == 0) return 0.0010f;
+        const size_t off = from_end ? (s.size() - win) : 0;
+        double sq = 0.0;
+        for (size_t i = 0; i < win; ++i) {
+            const float v = std::isfinite(s[off + i]) ? s[off + i] : 0.0f;
+            sq += static_cast<double>(v) * static_cast<double>(v);
+        }
+        return static_cast<float>(std::sqrt(sq / static_cast<double>(win)));
+    };
+    const float raw_floor = std::min(edge_floor_rms(dst, true), edge_floor_rms(src, false));
+    const float air_rms   = std::clamp(raw_floor * 0.85f, 0.0005f, 0.0022f);
+
+    const size_t xf_l = std::min(xf_req, dst.size() / 2);
+    const size_t xf_r = std::min(xf_req, src.size() / 2);
+    const size_t bridge_len = xf_l + gap_n + xf_r;
+
+    // Generate gentle warm low-passed room air (~1.2 kHz roll-off, deterministic xorshift).
+    uint32_t rng = 0x51a7c3d1u ^ static_cast<uint32_t>(dst.size() * 2654435761u);
+    const float alpha = std::exp(-2.0f * kPi * 1200.0f / std::max(8000.0f, sample_rate_hz));
+    const float norm  = std::sqrt(std::max(1e-4f, 1.0f - alpha * alpha)) * 1.7320508f * air_rms;
+    float lp = 0.0f;
+    std::vector<float> air(bridge_len);
+    for (size_t i = 0; i < bridge_len; ++i) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        const float u = (static_cast<float>(rng & 0x00ffffffu) / 8388608.0f) - 1.0f;
+        lp = alpha * lp + (1.0f - alpha) * u;
+        air[i] = lp * norm;
+    }
+
+    // Equal-power fade tail of dst into warm room air.
+    if (xf_l >= 8) {
+        const size_t base = dst.size() - xf_l;
+        const float inv = (0.5f * kPi) / static_cast<float>(xf_l);
+        for (size_t i = 0; i < xf_l; ++i) {
+            const float th = (static_cast<float>(i) + 0.5f) * inv;
+            dst[base + i]  = std::clamp(dst[base + i] * std::cos(th) + air[i] * std::sin(th), -0.98f, 0.98f);
+        }
+    }
+    // Insert continuous warm room-air gap (never dead digital zero).
+    dst.insert(dst.end(), air.begin() + static_cast<std::ptrdiff_t>(xf_l),
+               air.begin() + static_cast<std::ptrdiff_t>(xf_l + gap_n));
+
+    // Equal-power fade warm room air into head of src.
+    if (xf_r >= 8) {
+        const float inv = (0.5f * kPi) / static_cast<float>(xf_r);
+        for (size_t i = 0; i < xf_r; ++i) {
+            const float th = (static_cast<float>(i) + 0.5f) * inv;
+            const float y  = air[xf_l + gap_n + i] * std::cos(th) + src[i] * std::sin(th);
+            dst.push_back(std::clamp(y, -0.98f, 0.98f));
+        }
+        dst.insert(dst.end(), src.begin() + static_cast<std::ptrdiff_t>(xf_r), src.end());
+    } else {
+        dst.insert(dst.end(), src.begin(), src.end());
+    }
+}
+
 void StudioFxChain::float_to_pcm16(std::span<const float> in, std::vector<int16_t> & out) {
     out.resize(in.size());
     for (size_t i = 0; i < in.size(); ++i) {

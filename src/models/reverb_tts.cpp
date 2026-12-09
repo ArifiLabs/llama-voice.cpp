@@ -1329,16 +1329,23 @@ SynthesisResult ReverbPipeline::synthesize(
             raw_wav.resize(raw_wav.size() - cut_n);
         }
         std::vector<float> piece_audio = opts.trim_silence
-            ? io::trim_silence(raw_wav, res.sample_rate, 0.035f)
+            ? io::trim_silence(raw_wav, res.sample_rate, 0.065f)
             : std::move(raw_wav);
-        if ((opts.studio_fx || pieces.size() > 1) && !piece_audio.empty()) {
-            dsp::StudioFxChain::apply_edge_fades(piece_audio, static_cast<float>(res.sample_rate), 5.0f, 8.0f);
+        if (pieces.size() > 1 && !piece_audio.empty()) {
+            if (p_idx == 0) {
+                dsp::StudioFxChain::apply_edge_fades(piece_audio, static_cast<float>(res.sample_rate), 5.0f, 0.0f);
+                res.audio_f32.insert(res.audio_f32.end(), piece_audio.begin(), piece_audio.end());
+            } else {
+                dsp::StudioFxChain::join_with_room_air(
+                    res.audio_f32, piece_audio, static_cast<float>(res.sample_rate),
+                    opts.trim_silence ? 40.0f : 0.0f, 30.0f);
+            }
+        } else {
+            if (opts.studio_fx && !piece_audio.empty()) {
+                dsp::StudioFxChain::apply_edge_fades(piece_audio, static_cast<float>(res.sample_rate), 5.0f, 8.0f);
+            }
+            res.audio_f32.insert(res.audio_f32.end(), piece_audio.begin(), piece_audio.end());
         }
-        if (p_idx > 0 && opts.trim_silence && !res.audio_f32.empty() && !piece_audio.empty()) {
-            const size_t pause_n = static_cast<size_t>(0.075f * static_cast<float>(res.sample_rate));
-            res.audio_f32.insert(res.audio_f32.end(), pause_n, 0.0f);
-        }
-        res.audio_f32.insert(res.audio_f32.end(), piece_audio.begin(), piece_audio.end());
         const auto td1 = std::chrono::steady_clock::now();
         res.dsp_ms += std::chrono::duration<double, std::milli>(td1 - td0).count();
     }

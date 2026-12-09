@@ -73,6 +73,16 @@ public:
         float            min_gain_db   = -3.0f,
         float            peak_headroom = 0.88f) noexcept;
 
+    // Join two float32 audio segments without "cut air" digital-zero cliffs:
+    // - gap_ms <= 0: equal-power cosine overlap-crossfade of xfade_ms directly between tail and head.
+    // - gap_ms > 0:  bridges with soft low-passed room-air matched to edge noise floor, crossfaded both sides.
+    static void join_with_room_air(
+        std::vector<float> &   dst,
+        std::span<const float> src,
+        float                  sample_rate_hz,
+        float                  gap_ms   = 45.0f,
+        float                  xfade_ms = 25.0f);
+
     // Convert processed/raw mono float32 [-1, 1] audio to little-endian PCM16.
     static void float_to_pcm16(std::span<const float> in, std::vector<int16_t> & out);
 
