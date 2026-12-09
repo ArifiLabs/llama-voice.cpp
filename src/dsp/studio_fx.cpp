@@ -323,7 +323,8 @@ void StudioFxChain::join_with_room_air(
         return static_cast<float>(std::sqrt(sq / static_cast<double>(win)));
     };
     const float raw_floor = std::min(edge_floor_rms(dst, true), edge_floor_rms(src, false));
-    const float air_rms   = std::clamp(raw_floor * 0.85f, 0.0005f, 0.0022f);
+    // Keep room-air continuity whisper-subtle (-64 to -76 dBFS) so it never sounds like audible hiss.
+    const float air_rms   = std::clamp(raw_floor * 0.35f, 0.00015f, 0.00060f);
 
     const size_t xf_l = std::min(xf_req, dst.size() / 2);
     const size_t xf_r = std::min(xf_req, src.size() / 2);

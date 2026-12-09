@@ -343,15 +343,21 @@ public:
             const std::string cue_key = normalize_cue_stem(wav_path.stem().string());
             if (cue_key.empty()) return;
             const bool is_breathy = (cue_key == "sigh" || cue_key == "gasp");
-            dsp::StudioFxChain::trim_edge_silence(audio, static_cast<float>(target_sr), 0.005f, 12.0f, 20.0f);
-            // Breathy cues like [sigh] sit ~6.5 dB below speech RMS so they blend naturally;
-            // allow up to +18 dB makeup gain so quiet source takes match louder ones cleanly.
-            const float target_rms = is_breathy ? 0.052f : 0.105f;
-            dsp::StudioFxChain::level_speech_rms(audio, target_rms, 18.0f, -10.0f, 0.85f);
+            dsp::StudioFxChain::trim_edge_silence(audio, static_cast<float>(target_sr), 0.005f, 12.0f, 30.0f);
+            // Match cue tonal curve (HPF + warmth + de-mud + de-harsh) to _studio TTS speech so
+            // leading cues share the exact same acoustic signature as synthesized speech.
+            dsp::StudioFxConfig fx_cfg;
+            fx_cfg.sample_rate_hz = static_cast<float>(target_sr);
+            dsp::StudioFxChain fx(fx_cfg);
+            fx.process_inplace(audio);
+            // Keep cues naturally 2.5-6 dB below full speech RMS and cap makeup gain at +6 dB
+            // so quiet takes never get their background noise floor boosted.
+            const float target_rms = is_breathy ? 0.052f : 0.078f;
+            dsp::StudioFxChain::level_speech_rms(audio, target_rms, 6.0f, -10.0f, 0.80f);
             dsp::StudioFxChain::apply_edge_fades(
                 audio, static_cast<float>(target_sr),
                 is_breathy ? 14.0f : 10.0f,
-                is_breathy ? 24.0f : 14.0f);
+                is_breathy ? 28.0f : 24.0f);
             banks_[vbase][cue_key].takes.push_back(std::move(audio));
             ++loaded;
         };
@@ -413,6 +419,18 @@ public:
         };
         if (const auto * hit = try_bank(vb)) return hit;
         return try_bank("*");
+    }
+
+    bool has_cue(const std::string & voice_base, const std::string & cue_name) const {
+        const std::string vb = VoiceDirectives::to_lower_ascii(voice_base);
+        const std::string ck = VoiceDirectives::canonical_cue_name(cue_name);
+        auto check = [&](const std::string & key) -> bool {
+            auto vit = banks_.find(key);
+            if (vit == banks_.end()) return false;
+            auto cit = vit->second.find(ck);
+            return cit != vit->second.end() && !cit->second.takes.empty();
+        };
+        return check(vb) || check("*");
     }
 
     size_t total_cues() const noexcept {
