@@ -13,10 +13,10 @@ struct StreamChunkerConfig {
     size_t first_clause_min_chars    = 56;
     // Optional sub-clause comma/conjunction fast first flush (0 = disabled; e.g. 20 for low-TTFA LLM streaming).
     size_t first_subclause_min_chars = 0;
-    // Buffer subsequent sentences for smooth multi-clause prosody.
-    size_t next_sentence_min_chars  = 140;
-    // Split very long non-streaming text into natural sentence chunks.
-    size_t max_oneshot_chars        = 200;
+    // Buffer subsequent sentences for smooth multi-clause prosody without stretching Reverb-TTS duration.
+    size_t next_sentence_min_chars  = 90;
+    // Split long non-streaming or trailing text into natural sentence chunks (~155 chars max).
+    size_t max_oneshot_chars        = 155;
 };
 
 class StreamChunker {
@@ -182,7 +182,26 @@ public:
                     }
                 }
             } else {
-                for (size_t i = pending.size(); i-- > min_pos; ) {
+                // Scan backward up to max_oneshot_chars first so multi-sentence streaming bursts
+                // never concatenate two long sentences into a single >200-char Reverb-TTS pass.
+                const size_t cap = std::min(pending.size(), cfg.max_oneshot_chars);
+                if (cap > min_pos) {
+                    for (size_t i = cap; i-- > min_pos; ) {
+                        const char prev = pending[i - 1];
+                        const char cur  = pending[i];
+                        if (prev == '\n') return i;
+                        if ((prev == '.' || prev == '!' || prev == '?') &&
+                            std::isspace(static_cast<unsigned char>(cur)) &&
+                            !is_inside_brackets(pending, i - 1)) {
+                            if (prev == '.' && is_abbreviation_dot(pending, i - 1)) {
+                                continue;
+                            }
+                            return i;
+                        }
+                    }
+                }
+                // Fallback if a single sentence exceeded max_oneshot_chars: cut at its earliest terminator.
+                for (size_t i = std::max(min_pos, cap); i < pending.size(); ++i) {
                     const char prev = pending[i - 1];
                     const char cur  = pending[i];
                     if (prev == '\n') return i;

@@ -2810,18 +2810,22 @@ struct ServerState {
                        llama_voice::StreamChunker::has_speech_chars(seg.text)) {
                 VoiceEntry seg_entry;
                 bool used_dedicated_mood = false;
-                if (!resolve_voice_with_mood_locked(voice_name, seg.mood, seg_entry, &used_dedicated_mood)) {
+                const bool steady_expr = (seg.expressiveness == "steady");
+                const std::string eff_mood = steady_expr ? std::string{} : seg.mood;
+                if (!resolve_voice_with_mood_locked(voice_name, eff_mood, seg_entry, &used_dedicated_mood)) {
                     seg_entry = base_entry;
                 }
                 llama_voice::SynthesisOptions opts = override_opts ? *override_opts : seg_entry.defaults;
                 opts.sampler.seed  = resolve_sampler_seed(opts.sampler.seed);
-                // Dedicated <base>__<mood>.voice profiles already encode that mood's natural speaking rate;
-                // only nudge sampler.speed when falling back to the base voice without a mood subprofile.
-                if (!used_dedicated_mood) {
-                    opts.sampler.speed = std::clamp(
-                        opts.sampler.speed * llama_voice::VoiceDirectives::mood_speed_scale(seg.mood),
-                        0.80f, 1.25f);
-                }
+                // Expressiveness modulates mood contrast & diffusion prosody temperature cleanly:
+                // - steady: stays on base voice with calm uniform unmasking (pos_temp 3.5)
+                // - balanced: dedicated mood subprofile at natural 1.0x pace (default)
+                // - expressive: dedicated mood subprofile + lively pace/prosody contrast
+                const float spd_scale = llama_voice::VoiceDirectives::expressive_speed_scale(
+                    seg.expressiveness, eff_mood, used_dedicated_mood);
+                opts.sampler.speed = std::clamp(opts.sampler.speed * spd_scale, 0.80f, 1.25f);
+                opts.sampler.position_temperature = llama_voice::VoiceDirectives::expressive_position_temperature(
+                    seg.expressiveness, eff_mood, opts.sampler.position_temperature);
                 auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
@@ -2877,11 +2881,15 @@ struct ServerState {
         const std::string &                 voice_name,
         const llama_voice::SynthesisOptions * override_opts = nullptr,
         const std::string *                 active_mood_in  = nullptr,
-        std::string *                       active_mood_out = nullptr) {
+        std::string *                       active_mood_out = nullptr,
+        const std::string *                 active_expr_in  = nullptr,
+        std::string *                       active_expr_out = nullptr) {
         const std::string init_mood = active_mood_in ? *active_mood_in : std::string{};
-        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, init_mood);
+        const std::string init_expr = active_expr_in ? *active_expr_in : std::string{};
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, init_mood, init_expr);
         if (active_mood_out) *active_mood_out = parsed.final_mood;
-        if (parsed.had_directives || !init_mood.empty()) {
+        if (active_expr_out) *active_expr_out = parsed.final_expressiveness;
+        if (parsed.had_directives || !init_mood.empty() || !init_expr.empty()) {
             return synthesize_segments_locked(parsed.segments, voice_name, override_opts);
         }
         std::lock_guard<std::mutex> lk(synth_mu);
@@ -4028,6 +4036,8 @@ void handle_realtime_websocket(
                 return true;
             };
 
+            std::string rt_active_mood;
+            std::string rt_active_expr;
             auto synth_one_clause = [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
                 PipelinedClauseAudio item;
                 item.index = ci;
@@ -4057,7 +4067,10 @@ void handle_realtime_websocket(
                     llama_voice::SynthesisOptions opts = entry.defaults;
                     if (speed_snap > 0.0f) opts.sampler.speed = speed_snap;
                     opts.studio_fx = fx_snap;
-                    auto rres = state.synthesize_locked(clause, r_voice, &opts);
+                    auto rres = state.synthesize_locked(
+                        clause, r_voice, &opts,
+                        &rt_active_mood, &rt_active_mood,
+                        &rt_active_expr, &rt_active_expr);
                     item.pcm      = std::move(rres.audio_pcm16);
                     item.synth_ms = rres.total_ms;
                     item.audio_s  = static_cast<double>(rres.audio_f32.size()) / rres.sample_rate;
@@ -4201,7 +4214,10 @@ void handle_realtime_websocket(
                                 "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" + json_escape(full_transcript) + "\"")) {
                     finish_guard(); return;
                 }
-                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(full_transcript, {}, true);
+                const auto probe_rt = llama_voice::VoiceDirectives::parse_segments(full_transcript);
+                const size_t rt_spoken_n = llama_voice::StreamChunker::spoken_char_count(full_transcript);
+                const bool rt_low_ttfa = rt_spoken_n > (probe_rt.had_directives ? 160u : 115u);
+                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(full_transcript, {}, rt_low_ttfa);
                 ok = run_pipelined_clauses(
                     clauses,
                     synth_one_clause,
@@ -6812,6 +6828,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             : state.get_default_voice();
     std::string                  voice_name    = port_def_voice;
     std::string                  wyo_active_mood;
+    std::string                  wyo_active_expr;
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
@@ -7347,15 +7364,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             item.log_line = lbuf;
             return item;
         }
-        auto res = state.synthesize_locked(text, voice_name, nullptr, &wyo_active_mood, &wyo_active_mood);
+        auto res = state.synthesize_locked(
+            text, voice_name, nullptr,
+            &wyo_active_mood, &wyo_active_mood,
+            &wyo_active_expr, &wyo_active_expr);
         item.pcm      = std::move(res.audio_pcm16);
         item.synth_ms = res.total_ms;
         item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         const double rtf = (res.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
-        std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s%s%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
+        std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s%s%s%s%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
                       voice_name.c_str(),
                       wyo_active_mood.empty() ? "" : " mood=",
                       wyo_active_mood.c_str(),
+                      wyo_active_expr.empty() ? "" : " expr=",
+                      wyo_active_expr.c_str(),
                       text.size(), item.audio_s, res.total_ms, rtf);
         item.log_line = lbuf;
         return item;
@@ -7375,7 +7397,6 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             clauses,
             synth_clause_pcm,
             [&](const PipelinedClauseAudio & item) -> bool {
-                if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
                 return send_pcm(item.pcm);
             });
     };
@@ -7950,12 +7971,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             (void) json_get_string(ev.data_json, "name", req_voice);
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
+            wyo_active_expr.clear();
             audio_started   = false;
             const auto probe_dir = llama_voice::VoiceDirectives::parse_segments(text);
             const size_t spoken_n = llama_voice::StreamChunker::spoken_char_count(text);
-            // Keep multi-mood replies / previews up to 240 spoken chars in one cohesive pass so
-            // cross-segment RMS leveling & micro-crossfades eliminate gaps and loudness steps.
-            const bool use_low_ttfa = spoken_n > (probe_dir.had_directives ? 240u : 115u);
+            // Keep short directed previews (<= 160 spoken chars) cohesive in one pass while
+            // splitting longer directed paragraphs at natural sentence boundaries (~155 chars).
+            const bool use_low_ttfa = spoken_n > (probe_dir.had_directives ? 160u : 115u);
             const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, use_low_ttfa);
             if (!speak_clauses_pipelined(clauses)) break;
             if (!text.empty()) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(text));
@@ -7972,6 +7994,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             (void) json_get_string(ev.data_json, "name", req_voice);
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
+            wyo_active_expr.clear();
             audio_started   = false;
             wyo_tts.on_start();
         } else if (ev.type == "synthesize-chunk" && wyo_tts.is_streaming()) {

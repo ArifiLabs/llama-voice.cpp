@@ -23,14 +23,16 @@ namespace llama_voice {
 
 struct VoiceSegment {
     enum class Kind { Text, Cue, Pause } kind = Kind::Text;
-    std::string text;      // spoken text (Text) or normalized cue name (Cue)
-    std::string mood;      // active mood for Text (empty = base voice default)
+    std::string text;           // spoken text (Text) or normalized cue name (Cue)
+    std::string mood;           // active mood for Text (empty = base voice default)
+    std::string expressiveness; // optional expressiveness tier: "steady", "balanced", "expressive", or ""
     int         pause_ms = 0;
 };
 
 struct VoiceDirectiveParseResult {
     std::vector<VoiceSegment> segments;
     std::string               final_mood;
+    std::string               final_expressiveness;
     bool                      had_directives = false;
 };
 
@@ -114,11 +116,52 @@ public:
         return m == "default" || m == "normal" || m == "reset" || m == "base";
     }
 
+    static std::string normalize_expressiveness(const std::string & raw) {
+        const std::string e = to_lower_ascii(trim(raw));
+        if (e == "steady" || e == "calm" || e == "flat" || e == "low") return "steady";
+        if (e == "balanced" || e == "normal" || e == "default" || e == "medium") return "balanced";
+        if (e == "expressive" || e == "lively" || e == "high" || e == "dynamic") return "expressive";
+        return {};
+    }
+
     static float mood_speed_scale(const std::string & mood) {
         const std::string m = to_lower_ascii(mood);
         if (m == "manic" || m == "playful" || m == "cheerful") return 1.04f;
         if (m == "dark" || m == "menacing" || m == "dramatic") return 0.95f;
         return 1.00f;
+    }
+
+    static float expressive_speed_scale(
+        const std::string & expr,
+        const std::string & mood,
+        bool                used_dedicated_mood) {
+        const std::string e = normalize_expressiveness(expr);
+        if (e == "steady") return 1.00f;
+        const std::string m = to_lower_ascii(mood);
+        if (e == "expressive") {
+            if (m == "manic" || m == "playful" || m == "cheerful") {
+                return used_dedicated_mood ? 1.04f : 1.07f;
+            }
+            if (m == "dark" || m == "menacing" || m == "dramatic") {
+                return used_dedicated_mood ? 0.96f : 0.93f;
+            }
+            return 1.00f;
+        }
+        return used_dedicated_mood ? 1.00f : mood_speed_scale(mood);
+    }
+
+    static float expressive_position_temperature(
+        const std::string & expr,
+        const std::string & mood,
+        float               base_pos_temp) {
+        const std::string e = normalize_expressiveness(expr);
+        if (e == "steady") return 3.5f;
+        if (e == "expressive") {
+            const std::string m = to_lower_ascii(mood);
+            if (m == "manic" || m == "playful" || m == "cheerful") return 6.2f;
+            return 5.6f;
+        }
+        return base_pos_temp;
     }
 
     static SplitVoiceName split_voice_name(const std::string & requested) {
@@ -180,10 +223,12 @@ public:
 
     static VoiceDirectiveParseResult parse_segments(
         const std::string & text,
-        const std::string & initial_mood = "") {
+        const std::string & initial_mood = "",
+        const std::string & initial_expr = "") {
         VoiceDirectiveParseResult res;
         std::string cur_mood = to_lower_ascii(trim(initial_mood));
         if (is_reset_mood(cur_mood)) cur_mood.clear();
+        std::string cur_expr = normalize_expressiveness(initial_expr);
 
         std::string buf;
         auto flush_buf = [&]() {
@@ -191,9 +236,10 @@ public:
             buf.clear();
             if (!t.empty()) {
                 VoiceSegment seg;
-                seg.kind = VoiceSegment::Kind::Text;
-                seg.text = std::move(t);
-                seg.mood = cur_mood;
+                seg.kind           = VoiceSegment::Kind::Text;
+                seg.text           = std::move(t);
+                seg.mood           = cur_mood;
+                seg.expressiveness = cur_expr;
                 res.segments.push_back(std::move(seg));
             }
         };
@@ -218,14 +264,24 @@ public:
                             res.had_directives = true;
                             matched = true;
                         }
+                    } else if (low.rfind("expr:", 0) == 0 || low.rfind("express:", 0) == 0) {
+                        const size_t colon = low.find(':');
+                        const std::string e = normalize_expressiveness(low.substr(colon + 1));
+                        if (!e.empty()) {
+                            flush_buf();
+                            cur_expr = e;
+                            res.had_directives = true;
+                            matched = true;
+                        }
                     } else if (low.rfind("cue:", 0) == 0) {
                         const std::string c = canonical_cue_name(low.substr(4));
                         if (is_valid_token(c)) {
                             flush_buf();
                             VoiceSegment seg;
-                            seg.kind = VoiceSegment::Kind::Cue;
-                            seg.text = c;
-                            seg.mood = cur_mood;
+                            seg.kind           = VoiceSegment::Kind::Cue;
+                            seg.text           = c;
+                            seg.mood           = cur_mood;
+                            seg.expressiveness = cur_expr;
                             res.segments.push_back(std::move(seg));
                             res.had_directives = true;
                             matched = true;
@@ -242,9 +298,10 @@ public:
                         }
                         flush_buf();
                         VoiceSegment seg;
-                        seg.kind = VoiceSegment::Kind::Pause;
-                        seg.mood = cur_mood;
-                        seg.pause_ms = ms;
+                        seg.kind           = VoiceSegment::Kind::Pause;
+                        seg.mood           = cur_mood;
+                        seg.expressiveness = cur_expr;
+                        seg.pause_ms       = ms;
                         res.segments.push_back(std::move(seg));
                         res.had_directives = true;
                         matched = true;
@@ -253,9 +310,10 @@ public:
                         if (is_known_shorthand_cue(canon_cue)) {
                             flush_buf();
                             VoiceSegment seg;
-                            seg.kind = VoiceSegment::Kind::Cue;
-                            seg.text = canon_cue;
-                            seg.mood = cur_mood;
+                            seg.kind           = VoiceSegment::Kind::Cue;
+                            seg.text           = canon_cue;
+                            seg.mood           = cur_mood;
+                            seg.expressiveness = cur_expr;
                             res.segments.push_back(std::move(seg));
                             res.had_directives = true;
                             matched = true;
@@ -277,7 +335,8 @@ public:
             ++i;
         }
         flush_buf();
-        res.final_mood = cur_mood;
+        res.final_mood           = cur_mood;
+        res.final_expressiveness = cur_expr;
         return res;
     }
 

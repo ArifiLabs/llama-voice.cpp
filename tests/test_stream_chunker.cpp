@@ -211,6 +211,18 @@ int main() {
               "short setup should merge smoothly into opening clause");
     }
 
+    // 11. Regression test: multi-sentence Chunk 2+ burst (>155 chars) must split at earlier sentence boundary
+    {
+        std::string pending =
+            "Tony Stark builds a suit of armor out of scrap metal in a cave, then spends the rest of his life upgrading it. "
+            "He started as a billionaire arms dealer who had a sudden crisis of conscience and decided to become a flying vigilante.";
+        auto c2 = StreamChunker::pop_ready_clause(pending, /*first_chunk=*/false);
+        CHECK(!c2.empty(), "expected sentence 2 to flush cleanly instead of gluing 230 chars together");
+        CHECK(c2.size() <= 155, "follow-on chunk must stay <= 155 chars to avoid Reverb-TTS duration stretch");
+        CHECK(c2.find("upgrading it.") != std::string::npos, "first follow-on chunk should end at sentence boundary");
+        CHECK(pending.find("He started as a billionaire") == 0, "second sentence must remain intact for next chunk");
+    }
+
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

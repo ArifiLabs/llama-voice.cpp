@@ -151,6 +151,39 @@ int main() {
         std::filesystem::remove_all(tmp, ec);
     }
 
-    std::printf("PASS: test_voice_directives (all mood, cue, pronunciation-safety, and round-robin checks passed)\n");
+    // 7. Expressiveness directives ([expr:steady|balanced|expressive]), persistence & prosody scaling
+    {
+        const auto r1 = VoiceDirectives::parse_segments("[expr:expressive] [mood:manic] Why so serious?");
+        CHECK(r1.had_directives, "expected had_directives=true for expr");
+        CHECK(r1.final_expressiveness == "expressive", "expected final_expressiveness='expressive'");
+        CHECK(r1.final_mood == "manic", "expected final_mood='manic'");
+        CHECK(r1.segments.size() == 1 && r1.segments[0].expressiveness == "expressive",
+              "segment should carry expressive level");
+        CHECK(r1.segments[0].text == "Why so serious?", "expr tag must be stripped from spoken text");
+
+        const auto r2 = VoiceDirectives::parse_segments("All part of the plan.", r1.final_mood, r1.final_expressiveness);
+        CHECK(r2.final_expressiveness == "expressive" && r2.segments[0].expressiveness == "expressive",
+              "expressiveness should persist across streaming chunks");
+
+        const auto r3 = VoiceDirectives::parse_segments("[express:steady] Checking [ecobee](ee co bee) now.");
+        CHECK(r3.final_expressiveness == "steady", "express:steady alias should normalize to steady");
+        CHECK(r3.segments.size() == 1 && r3.segments[0].text == "Checking [ecobee](ee co bee) now.",
+              "pronunciation tag must stay intact alongside expr directive");
+        CHECK(VoiceDirectives::strip_directives("[expr:steady] [mood:dark] Good afternoon.") == "Good afternoon.",
+              "strip_directives must remove expr tags");
+
+        CHECK(VoiceDirectives::expressive_speed_scale("steady", "manic", true) == 1.00f,
+              "steady speed scale must remain 1.00");
+        CHECK(VoiceDirectives::expressive_speed_scale("expressive", "manic", true) > 1.02f,
+              "expressive manic should gently boost pace");
+        CHECK(VoiceDirectives::expressive_speed_scale("expressive", "dark", true) < 0.98f,
+              "expressive dark should gently slow pace");
+        CHECK(VoiceDirectives::expressive_position_temperature("steady", "calm", 5.0f) < 4.0f,
+              "steady position_temperature should tighten");
+        CHECK(VoiceDirectives::expressive_position_temperature("expressive", "manic", 5.0f) > 5.8f,
+              "expressive manic position_temperature should widen");
+    }
+
+    std::printf("PASS: test_voice_directives (all mood, cue, expr, pronunciation-safety, and round-robin checks passed)\n");
     return EXIT_SUCCESS;
 }
