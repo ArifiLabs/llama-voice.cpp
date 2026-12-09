@@ -2762,10 +2762,26 @@ struct ServerState {
         }
 
         bool last_was_cue = false;
-        auto append_joined = [&](const std::vector<float> & part, float gap_s) {
+        bool last_was_breathy_cue = false;
+        auto append_joined = [&](const std::vector<float> & part, float gap_s, float overlap_s = 0.0f) {
             if (part.empty()) return;
             if (!res.audio_f32.empty()) {
-                const size_t gap_n = static_cast<size_t>(gap_s * static_cast<float>(res.sample_rate));
+                if (overlap_s > 0.0f) {
+                    const size_t ov_n = std::min({
+                        static_cast<size_t>(overlap_s * static_cast<float>(res.sample_rate)),
+                        res.audio_f32.size() / 2,
+                        part.size() / 2,
+                    });
+                    if (ov_n > 0) {
+                        const size_t base = res.audio_f32.size() - ov_n;
+                        for (size_t i = 0; i < ov_n; ++i) {
+                            res.audio_f32[base + i] = std::clamp(res.audio_f32[base + i] + part[i], -0.98f, 0.98f);
+                        }
+                        res.audio_f32.insert(res.audio_f32.end(), part.begin() + static_cast<std::ptrdiff_t>(ov_n), part.end());
+                        return;
+                    }
+                }
+                const size_t gap_n = static_cast<size_t>(std::max(0.0f, gap_s) * static_cast<float>(res.sample_rate));
                 if (gap_n > 0) {
                     res.audio_f32.insert(res.audio_f32.end(), gap_n, 0.0f);
                 }
@@ -2777,11 +2793,14 @@ struct ServerState {
                 const size_t n_pad = static_cast<size_t>((static_cast<uint64_t>(std::clamp(seg.pause_ms, 50, 1500)) * res.sample_rate) / 1000u);
                 res.audio_f32.insert(res.audio_f32.end(), n_pad, 0.0f);
                 last_was_cue = false;
+                last_was_breathy_cue = false;
             } else if (seg.kind == llama_voice::VoiceSegment::Kind::Cue) {
                 const auto * cue_f = cue_lib.pick_next(root_base, seg.text);
                 if (cue_f && !cue_f->empty()) {
-                    append_joined(*cue_f, 0.045f);
+                    const bool breathy = (seg.text == "sigh" || seg.text == "gasp");
+                    append_joined(*cue_f, breathy ? 0.030f : 0.040f);
                     last_was_cue = true;
+                    last_was_breathy_cue = breathy;
                 }
             } else if (seg.kind == llama_voice::VoiceSegment::Kind::Text &&
                        llama_voice::StreamChunker::has_speech_chars(seg.text)) {
@@ -2802,7 +2821,20 @@ struct ServerState {
                 auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
-                    append_joined(sub.audio_f32, last_was_cue ? 0.045f : 0.075f);
+                    // Unify loudness and edge padding across mood segments (even when studio_fx=false, e.g. _mild)
+                    // so multi-mood turns sound like one continuous performance with zero volume jumps or gaps.
+                    llama_voice::dsp::StudioFxChain::trim_edge_silence(
+                        sub.audio_f32, static_cast<float>(res.sample_rate), 0.008f, 16.0f, 20.0f);
+                    llama_voice::dsp::StudioFxChain::level_speech_rms(
+                        sub.audio_f32, 0.115f, 10.0f, -6.0f, 0.88f);
+                    llama_voice::dsp::StudioFxChain::apply_edge_fades(
+                        sub.audio_f32, static_cast<float>(res.sample_rate),
+                        last_was_breathy_cue ? 12.0f : 7.0f, 10.0f);
+                    if (last_was_breathy_cue) {
+                        append_joined(sub.audio_f32, 0.0f, 0.028f);
+                    } else {
+                        append_joined(sub.audio_f32, last_was_cue ? 0.030f : 0.045f);
+                    }
                 }
                 res.llm_stats.tokenize_ms   += sub.llm_stats.tokenize_ms;
                 res.llm_stats.prefill_ms    += sub.llm_stats.prefill_ms;
@@ -2820,6 +2852,7 @@ struct ServerState {
                 res.dac_stats.n_samples      += sub.dac_stats.n_samples;
                 res.dsp_ms                   += sub.dsp_ms;
                 last_was_cue = false;
+                last_was_breathy_cue = false;
             }
         }
         llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
@@ -2853,6 +2886,11 @@ struct ServerState {
         }
         refresh_pronunciations_locked(false);
         auto res = pipeline.synthesize(text, entry.profile, opts);
+        if (!res.audio_f32.empty()) {
+            llama_voice::dsp::StudioFxChain::level_speech_rms(
+                res.audio_f32, 0.115f, 10.0f, -6.0f, 0.88f);
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
+        }
         last_activity_ms.store(now_ms());
         return res;
     }
@@ -7379,6 +7417,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             clauses,
             synth_clause_pcm,
             [&](const PipelinedClauseAudio & item) -> bool {
+                if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
                 return send_pcm(item.pcm);
             });
     };
@@ -7954,7 +7993,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             audio_started   = false;
-            const bool use_low_ttfa = llama_voice::StreamChunker::spoken_char_count(text) > 115;
+            const auto probe_dir = llama_voice::VoiceDirectives::parse_segments(text);
+            const size_t spoken_n = llama_voice::StreamChunker::spoken_char_count(text);
+            // Keep multi-mood replies / previews up to 240 spoken chars in one cohesive pass so
+            // cross-segment RMS leveling & micro-crossfades eliminate gaps and loudness steps.
+            const bool use_low_ttfa = spoken_n > (probe_dir.had_directives ? 240u : 115u);
             const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, use_low_ttfa);
             if (!speak_clauses_pipelined(clauses)) break;
             if (!text.empty()) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(text));

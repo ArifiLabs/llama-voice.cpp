@@ -342,11 +342,16 @@ public:
             }
             const std::string cue_key = normalize_cue_stem(wav_path.stem().string());
             if (cue_key.empty()) return;
-            dsp::StudioFxChain::trim_edge_silence(audio, static_cast<float>(target_sr), 0.008f, 15.0f, 25.0f);
-            // Breathy cues like [sigh] sit ~4.5 dB below full speech/laugh RMS so they blend naturally.
-            const float target_rms = (cue_key == "sigh") ? 0.068f : 0.115f;
-            dsp::StudioFxChain::level_speech_rms(audio, target_rms, 8.0f, -8.0f, 0.88f);
-            dsp::StudioFxChain::apply_edge_fades(audio, static_cast<float>(target_sr), 10.0f, 14.0f);
+            const bool is_breathy = (cue_key == "sigh" || cue_key == "gasp");
+            dsp::StudioFxChain::trim_edge_silence(audio, static_cast<float>(target_sr), 0.005f, 12.0f, 20.0f);
+            // Breathy cues like [sigh] sit ~6.5 dB below speech RMS so they blend naturally;
+            // allow up to +18 dB makeup gain so quiet source takes match louder ones cleanly.
+            const float target_rms = is_breathy ? 0.052f : 0.105f;
+            dsp::StudioFxChain::level_speech_rms(audio, target_rms, 18.0f, -10.0f, 0.85f);
+            dsp::StudioFxChain::apply_edge_fades(
+                audio, static_cast<float>(target_sr),
+                is_breathy ? 14.0f : 10.0f,
+                is_breathy ? 24.0f : 14.0f);
             banks_[vbase][cue_key].takes.push_back(std::move(audio));
             ++loaded;
         };
