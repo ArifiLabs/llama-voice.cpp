@@ -125,6 +125,18 @@ public:
         return false;
     }
 
+    // Return true when index `pos` sits inside an unclosed '[' ... ']' directive tag
+    // so StreamChunker never splits mid-directive (e.g. inside "[mood: manic]").
+    static bool is_inside_brackets(const std::string & s, size_t pos) {
+        int depth = 0;
+        const size_t lim = pos < s.size() ? pos : s.size();
+        for (size_t i = 0; i < lim; ++i) {
+            if (s[i] == '[') ++depth;
+            else if (s[i] == ']' && depth > 0) --depth;
+        }
+        return depth > 0;
+    }
+
     // Attempt to extract one ready clause from `pending` (mutating `pending` to keep the remainder).
     // Returns empty string if more text should be buffered.
     static std::string pop_ready_clause(
@@ -143,7 +155,8 @@ public:
                     const char cur  = pending[i];
                     if (prev == '\n') return i;
                     if ((prev == '.' || prev == '!' || prev == '?') &&
-                        std::isspace(static_cast<unsigned char>(cur))) {
+                        std::isspace(static_cast<unsigned char>(cur)) &&
+                        !is_inside_brackets(pending, i - 1)) {
                         if (prev == '.' && is_abbreviation_dot(pending, i - 1)) {
                             continue;
                         }
@@ -156,7 +169,8 @@ public:
                     const char cur  = pending[i];
                     if (prev == '\n') return i;
                     if ((prev == '.' || prev == '!' || prev == '?') &&
-                        std::isspace(static_cast<unsigned char>(cur))) {
+                        std::isspace(static_cast<unsigned char>(cur)) &&
+                        !is_inside_brackets(pending, i - 1)) {
                         if (prev == '.' && is_abbreviation_dot(pending, i - 1)) {
                             continue;
                         }
@@ -165,7 +179,7 @@ public:
                 }
             }
             // Also allow immediate flush when pending ends right on a sentence terminator (e.g., end of a chunk)
-            if (pending.size() >= min_pos) {
+            if (pending.size() >= min_pos && !is_inside_brackets(pending, pending.size())) {
                 const char last = pending.back();
                 if (last == '!' || last == '?' || last == '\n') {
                     return pending.size();
@@ -190,7 +204,8 @@ public:
                 const char prev = pending[i - 1];
                 const char cur  = pending[i];
                 if ((prev == ',' || prev == ';' || prev == ':') &&
-                    std::isspace(static_cast<unsigned char>(cur))) {
+                    std::isspace(static_cast<unsigned char>(cur)) &&
+                    !is_inside_brackets(pending, i - 1)) {
                     // Guard against numeric lists like "1, 2, 3"
                     if (prev == ',' && i >= 2 && std::isdigit(static_cast<unsigned char>(pending[i - 2])) &&
                         i + 1 < pending.size() && std::isdigit(static_cast<unsigned char>(pending[i + 1]))) {
@@ -203,7 +218,7 @@ public:
             if (cut == std::string::npos && pending.size() >= cfg.first_subclause_min_chars + 16) {
                 for (const char * conj : {" and ", " but ", " so ", " because ", " while "}) {
                     const size_t p = pending.find(conj, cfg.first_subclause_min_chars);
-                    if (p != std::string::npos) {
+                    if (p != std::string::npos && !is_inside_brackets(pending, p)) {
                         cut = p;
                         break;
                     }
@@ -216,7 +231,9 @@ public:
             for (size_t i = cfg.first_clause_min_chars; i < pending.size(); ++i) {
                 const char prev = pending[i - 1];
                 const char cur  = pending[i];
-                if ((prev == ';' || prev == ':') && std::isspace(static_cast<unsigned char>(cur))) {
+                if ((prev == ';' || prev == ':') &&
+                    std::isspace(static_cast<unsigned char>(cur)) &&
+                    !is_inside_brackets(pending, i - 1)) {
                     cut = i;
                     break;
                 }

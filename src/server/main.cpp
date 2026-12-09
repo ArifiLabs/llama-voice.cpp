@@ -28,6 +28,7 @@
 #include "llama_voice/silero_vad.hpp"
 #include "llama_voice/wyoming_eos.hpp"
 #include "llama_voice/speaker_id.hpp"
+#include "llama_voice/voice_directives.hpp"
 #include "llama_voice/web_ui.hpp"
 
 #include <atomic>
@@ -714,6 +715,9 @@ struct ServerState {
     std::string                        dac_path;
     std::string                        clone_encoder_path;
     std::string                        voices_dir;
+    std::string                        cues_dir;
+    llama_voice::VoiceCueLibrary       cue_lib;
+    std::atomic<uint32_t>              synth_seed_counter{100};
     llama_voice::SynthesisOptions      default_reverb_opts;
     std::string                        kale_path;
     std::string                        kokoro_path;
@@ -2656,16 +2660,182 @@ struct ServerState {
         return true;
     }
 
+    int resolve_sampler_seed(int cfg_seed) {
+        if (cfg_seed > 0) return cfg_seed;
+        const uint32_t seq = synth_seed_counter.fetch_add(1, std::memory_order_relaxed);
+        return static_cast<int>(((seq * 2654435761u) & 0x7ffffffeu) | 1u);
+    }
+
+    bool resolve_voice_with_mood_locked(
+        const std::string & requested,
+        const std::string & mood,
+        VoiceEntry &        out) const {
+        if (voices.empty()) return false;
+        const std::string eff_req = requested.empty() ? default_voice : requested;
+        if (!mood.empty()) {
+            for (const auto & cand : llama_voice::VoiceDirectives::candidate_voice_keys(eff_req, mood)) {
+                auto it = voices.find(cand);
+                if (it != voices.end()) {
+                    out = it->second;
+                    return true;
+                }
+            }
+        }
+        return resolve_voice_locked(requested, out);
+    }
+
+    std::string voice_moods_summary_json_locked() const {
+        std::map<std::string, std::vector<std::string>> moods_by_base;
+        for (const auto & [k, _v] : voices) {
+            const auto sp = llama_voice::VoiceDirectives::split_voice_name(k);
+            if (sp.root_base.empty() || sp.explicit_mood.empty()) continue;
+            auto & vec = moods_by_base[sp.root_base];
+            if (std::find(vec.begin(), vec.end(), sp.explicit_mood) == vec.end()) {
+                vec.push_back(sp.explicit_mood);
+            }
+        }
+        std::ostringstream js;
+        js << "{";
+        bool fv = true;
+        for (const auto & [b, ms] : moods_by_base) {
+            if (!fv) js << ",";
+            fv = false;
+            js << "\"" << b << "\":[";
+            for (size_t i = 0; i < ms.size(); ++i) {
+                if (i > 0) js << ",";
+                js << "\"" << ms[i] << "\"";
+            }
+            js << "]";
+        }
+        js << "}";
+        return js.str();
+    }
+
+    bool try_pick_cue_pcm_locked(
+        const std::string &    voice_name,
+        const std::string &    cue_name,
+        std::vector<int16_t> & out_pcm) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        const std::string eff = voice_name.empty() ? default_voice : voice_name;
+        const std::string root_base = llama_voice::VoiceDirectives::split_voice_name(eff).root_base;
+        const auto * cue_f = cue_lib.pick_next(root_base, cue_name);
+        if (!cue_f || cue_f->empty()) return false;
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(*cue_f, out_pcm);
+        return !out_pcm.empty();
+    }
+
+    llama_voice::SynthesisResult synthesize_segments_locked(
+        std::span<const llama_voice::VoiceSegment> segments,
+        const std::string &                        voice_name,
+        const llama_voice::SynthesisOptions *      override_opts = nullptr) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        const auto t0 = std::chrono::steady_clock::now();
+        VoiceEntry base_entry;
+        if (!resolve_voice_locked(voice_name, base_entry)) {
+            throw std::runtime_error("No Reverb-TTS voices loaded (pass --voice or clone via POST /v1/audio/voices/clone)");
+        }
+        const std::string eff_voice = voice_name.empty() ? default_voice : voice_name;
+        const std::string root_base = llama_voice::VoiceDirectives::split_voice_name(eff_voice).root_base;
+
+        llama_voice::SynthesisResult res;
+        res.sample_rate = 24000;
+        bool need_reverb = false;
+        for (const auto & seg : segments) {
+            if (seg.kind == llama_voice::VoiceSegment::Kind::Text &&
+                llama_voice::StreamChunker::has_speech_chars(seg.text)) {
+                need_reverb = true;
+                break;
+            }
+        }
+        if (need_reverb) {
+            std::string err;
+            if (!ensure_reverb_loaded_locked(&err)) {
+                throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
+            }
+            refresh_pronunciations_locked(false);
+            res.sample_rate = pipeline.vocoder().config().sample_rate;
+        }
+
+        bool last_was_cue = false;
+        for (const auto & seg : segments) {
+            if (seg.kind == llama_voice::VoiceSegment::Kind::Pause) {
+                const size_t n_pad = static_cast<size_t>((static_cast<uint64_t>(std::clamp(seg.pause_ms, 50, 1500)) * res.sample_rate) / 1000u);
+                res.audio_f32.insert(res.audio_f32.end(), n_pad, 0.0f);
+                last_was_cue = false;
+            } else if (seg.kind == llama_voice::VoiceSegment::Kind::Cue) {
+                const auto * cue_f = cue_lib.pick_next(root_base, seg.text);
+                if (cue_f && !cue_f->empty()) {
+                    if (!res.audio_f32.empty()) {
+                        const size_t gap_n = static_cast<size_t>(0.085f * static_cast<float>(res.sample_rate));
+                        res.audio_f32.insert(res.audio_f32.end(), gap_n, 0.0f);
+                    }
+                    res.audio_f32.insert(res.audio_f32.end(), cue_f->begin(), cue_f->end());
+                    last_was_cue = true;
+                }
+            } else if (seg.kind == llama_voice::VoiceSegment::Kind::Text &&
+                       llama_voice::StreamChunker::has_speech_chars(seg.text)) {
+                VoiceEntry seg_entry;
+                if (!resolve_voice_with_mood_locked(voice_name, seg.mood, seg_entry)) {
+                    seg_entry = base_entry;
+                }
+                llama_voice::SynthesisOptions opts = override_opts ? *override_opts : seg_entry.defaults;
+                opts.sampler.seed  = resolve_sampler_seed(opts.sampler.seed);
+                opts.sampler.speed = std::clamp(
+                    opts.sampler.speed * llama_voice::VoiceDirectives::mood_speed_scale(seg.mood),
+                    0.80f, 1.25f);
+                auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                res.sample_rate = sub.sample_rate;
+                if (!sub.audio_f32.empty()) {
+                    if (!res.audio_f32.empty()) {
+                        const float gap_s = last_was_cue ? 0.085f : 0.130f;
+                        const size_t gap_n = static_cast<size_t>(gap_s * static_cast<float>(res.sample_rate));
+                        res.audio_f32.insert(res.audio_f32.end(), gap_n, 0.0f);
+                    }
+                    res.audio_f32.insert(res.audio_f32.end(), sub.audio_f32.begin(), sub.audio_f32.end());
+                }
+                res.llm_stats.tokenize_ms   += sub.llm_stats.tokenize_ms;
+                res.llm_stats.prefill_ms    += sub.llm_stats.prefill_ms;
+                res.llm_stats.main_steps_ms += sub.llm_stats.main_steps_ms;
+                res.llm_stats.polish_ms     += sub.llm_stats.polish_ms;
+                res.llm_stats.sampler_ms    += sub.llm_stats.sampler_ms;
+                res.llm_stats.total_ms      += sub.llm_stats.total_ms;
+                res.llm_stats.prefix_tokens  = sub.llm_stats.prefix_tokens;
+                res.llm_stats.target_frames += sub.llm_stats.target_frames;
+                res.llm_stats.steps          = sub.llm_stats.steps;
+                res.dac_stats.graph_build_ms += sub.dac_stats.graph_build_ms;
+                res.dac_stats.compute_ms     += sub.dac_stats.compute_ms;
+                res.dac_stats.total_ms       += sub.dac_stats.total_ms;
+                res.dac_stats.n_frames       += sub.dac_stats.n_frames;
+                res.dac_stats.n_samples      += sub.dac_stats.n_samples;
+                res.dsp_ms                   += sub.dsp_ms;
+                last_was_cue = false;
+            }
+        }
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
+        res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        last_activity_ms.store(now_ms());
+        return res;
+    }
+
     llama_voice::SynthesisResult synthesize_locked(
         const std::string &                 text,
         const std::string &                 voice_name,
-        const llama_voice::SynthesisOptions * override_opts = nullptr) {
+        const llama_voice::SynthesisOptions * override_opts = nullptr,
+        const std::string *                 active_mood_in  = nullptr,
+        std::string *                       active_mood_out = nullptr) {
+        const std::string init_mood = active_mood_in ? *active_mood_in : std::string{};
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, init_mood);
+        if (active_mood_out) *active_mood_out = parsed.final_mood;
+        if (parsed.had_directives || !init_mood.empty()) {
+            return synthesize_segments_locked(parsed.segments, voice_name, override_opts);
+        }
         std::lock_guard<std::mutex> lk(synth_mu);
         VoiceEntry entry;
         if (!resolve_voice_locked(voice_name, entry)) {
             throw std::runtime_error("No Reverb-TTS voices loaded (pass --voice or clone via POST /v1/audio/voices/clone)");
         }
         llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
+        opts.sampler.seed = resolve_sampler_seed(opts.sampler.seed);
         std::string err;
         if (!ensure_reverb_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
@@ -2682,12 +2852,22 @@ struct ServerState {
         const llama_voice::SynthesisOptions *                         override_opts,
         const std::function<bool(std::span<const int16_t>, uint32_t)> & on_pcm_chunk,
         llama_voice::SynthesisResult *                                out_stats = nullptr) {
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text);
+        if (parsed.had_directives) {
+            auto res = synthesize_segments_locked(parsed.segments, voice_name, override_opts);
+            const bool ok = (!res.audio_pcm16.empty() && on_pcm_chunk)
+                ? on_pcm_chunk(res.audio_pcm16, res.sample_rate)
+                : true;
+            if (out_stats) *out_stats = std::move(res);
+            return ok;
+        }
         std::lock_guard<std::mutex> lk(synth_mu);
         VoiceEntry entry;
         if (!resolve_voice_locked(voice_name, entry)) {
             throw std::runtime_error("No Reverb-TTS voices loaded (pass --voice or clone via POST /v1/audio/voices/clone)");
         }
         llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
+        opts.sampler.seed = resolve_sampler_seed(opts.sampler.seed);
         std::string err;
         if (!ensure_reverb_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
@@ -2701,6 +2881,8 @@ struct ServerState {
     llama_voice::KaleSynthResult synthesize_kale_locked(
         const std::string & text,
         const llama_voice::KaleSynthOptions & opts) {
+        const std::string clean = llama_voice::VoiceDirectives::strip_directives(text);
+        if (clean.empty()) return {};
         std::lock_guard<std::mutex> lk(synth_mu);
         if (has_kale() && !kale.is_loaded()) {
             llama_voice::KaleLoadOptions kopts;
@@ -2712,19 +2894,21 @@ struct ServerState {
         }
         // Kale-TTS is 100% CPU (0 VRAM): never wakes GPU models or resets GPU idle-sleep timer!
         refresh_pronunciations_locked(false);
-        return kale.synthesize(text, opts);
+        return kale.synthesize(clean, opts);
     }
 
     llama_voice::KokoroSynthResult synthesize_kokoro_locked(
         const std::string & text,
         const llama_voice::KokoroSynthOptions & opts) {
+        const std::string clean = llama_voice::VoiceDirectives::strip_directives(text);
+        if (clean.empty()) return {};
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_kokoro_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Kokoro-82M after idle sleep: " + err);
         }
         refresh_pronunciations_locked(false);
-        auto res = kokoro.synthesize(text, opts);
+        auto res = kokoro.synthesize(clean, opts);
         const int64_t tnow = now_ms();
         kokoro_last_used_ms.store(tnow);
         last_activity_ms.store(tnow);
@@ -4600,11 +4784,14 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.wake.is_loaded()) add_le("wake");
             if (state.vad.is_loaded()) add_le("silero_vad");
         }
-        js << "],\"voices\":[";
         bool first = true;
         {
             std::lock_guard<std::mutex> lk(state.synth_mu);
+            js << "],\"voice_moods\":" << state.voice_moods_summary_json_locked()
+               << ",\"voice_cues\":" << state.cue_lib.summary_json()
+               << ",\"voices\":[";
             for (const auto & [k, v] : state.voices) {
+                if (llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) continue;
                 if (!first) js << ",";
                 first = false;
                 js << "{\"name\":\"" << json_escape(k) << "\",\"engine\":\"reverb-tts\",\"language\":\"" << json_escape(v.profile.language)
@@ -6487,6 +6674,7 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
         if (show_reverb) {
             std::lock_guard<std::mutex> lk(state.synth_mu);
             for (const auto & [k, v] : state.voices) {
+                if (llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) continue;
                 if (!first) js << ",";
                 first = false;
                 js << "{\"name\":\"" << json_escape(k) << "\",\"description\":\"" << json_escape(v.description)
@@ -6563,6 +6751,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             ? (!state.kale_default_voice.empty() ? state.kale_default_voice : state.kale.voices()[0].name)
             : state.get_default_voice();
     std::string                  voice_name    = port_def_voice;
+    std::string                  wyo_active_mood;
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
@@ -7098,18 +7287,51 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             item.log_line = lbuf;
             return item;
         }
-        auto res = state.synthesize_locked(text, voice_name);
+        auto res = state.synthesize_locked(text, voice_name, nullptr, &wyo_active_mood, &wyo_active_mood);
         item.pcm      = std::move(res.audio_pcm16);
         item.synth_ms = res.total_ms;
         item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         const double rtf = (res.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
-        std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
-                      voice_name.c_str(), text.size(), item.audio_s, res.total_ms, rtf);
+        std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s%s%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
+                      voice_name.c_str(),
+                      wyo_active_mood.empty() ? "" : " mood=",
+                      wyo_active_mood.c_str(),
+                      text.size(), item.audio_s, res.total_ms, rtf);
         item.log_line = lbuf;
         return item;
     };
 
     auto speak_clause = [&](const std::string & text) -> bool {
+        const bool force_kale = ((role_mask & kWyoKale) != 0) && ((role_mask & kWyoReverb) == 0);
+        // Zero-latency leading cue fast-path: emit a leading [chuckle]/[laugh]/[hmm] immediately (<5 ms)
+        // while the GPU synthesizes the opening sentence right behind it.
+        if (!audio_started && state.has_reverb() && !force_kale &&
+            !state.use_kokoro_for(voice_name) && !state.use_kale_for(voice_name)) {
+            const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, wyo_active_mood);
+            if (parsed.had_directives && parsed.segments.size() >= 2 &&
+                parsed.segments[0].kind == llama_voice::VoiceSegment::Kind::Cue) {
+                std::vector<int16_t> cue_pcm;
+                if (state.try_pick_cue_pcm_locked(voice_name, parsed.segments[0].text, cue_pcm)) {
+                    if (!send_pcm(cue_pcm)) return false;
+                    wyo_active_mood = parsed.final_mood;
+                    auto rem_span = std::span<const llama_voice::VoiceSegment>(
+                        parsed.segments.data() + 1, parsed.segments.size() - 1);
+                    auto res = state.synthesize_segments_locked(rem_span, voice_name);
+                    if (!res.audio_pcm16.empty()) {
+                        const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
+                        const double rtf = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+                        std::fprintf(stderr, "[Wyoming TTS reverb-tts] voice=%s%s%s cue=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                                     voice_name.c_str(),
+                                     wyo_active_mood.empty() ? "" : " mood=",
+                                     wyo_active_mood.c_str(),
+                                     parsed.segments[0].text.c_str(),
+                                     text.size(), audio_s, res.total_ms, rtf);
+                        return send_pcm(res.audio_pcm16);
+                    }
+                    return true;
+                }
+            }
+        }
         auto item = synth_clause_pcm(0, text);
         if (!item.log_line.empty()) std::fprintf(stderr, "%s\n", item.log_line.c_str());
         return send_pcm(item.pcm);
@@ -7692,11 +7914,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             std::string text, req_voice;
             (void) json_get_string(ev.data_json, "text", text);
             (void) json_get_string(ev.data_json, "name", req_voice);
-            voice_name    = req_voice.empty() ? port_def_voice : req_voice;
-            audio_started = false;
+            voice_name      = req_voice.empty() ? port_def_voice : req_voice;
+            wyo_active_mood.clear();
+            audio_started   = false;
             const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, true);
             if (!speak_clauses_pipelined(clauses)) break;
-            if (!text.empty()) state.record_agent_turn(text);
+            if (!text.empty()) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(text));
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
                 audio_started = false;
@@ -7708,8 +7931,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         } else if (ev.type == "synthesize-start") {
             std::string req_voice;
             (void) json_get_string(ev.data_json, "name", req_voice);
-            voice_name    = req_voice.empty() ? port_def_voice : req_voice;
-            audio_started = false;
+            voice_name      = req_voice.empty() ? port_def_voice : req_voice;
+            wyo_active_mood.clear();
+            audio_started   = false;
             wyo_tts.on_start();
         } else if (ev.type == "synthesize-chunk" && wyo_tts.is_streaming()) {
             std::string chunk;
@@ -7717,13 +7941,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const std::string ready = wyo_tts.on_chunk(chunk);
                 if (!ready.empty()) {
                     if (!speak_clause(ready)) break;
-                    state.record_agent_turn(ready);
+                    state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(ready));
                 }
             }
         } else if (ev.type == "synthesize-stop" && wyo_tts.is_streaming()) {
             const auto rem_clauses = wyo_tts.on_stop();
             if (!speak_clauses_pipelined(rem_clauses)) break;
-            for (const auto & rc : rem_clauses) state.record_agent_turn(rc);
+            for (const auto & rc : rem_clauses) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(rc));
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
                 audio_started = false;
@@ -7806,6 +8030,7 @@ void print_usage(const char * prog) {
         "  --no-wake-room-filter      Disable dual-path RoomNoiseFilter on wake-word stream\n"
         "  --voice <[name=]path>      Load a .json or .voice Reverb speaker profile (repeatable)\n"
         "  --voices-dir <dir>         Auto-load all *.json and *.voice profiles in directory (and save cloned voices)\n"
+        "  --cues-dir <dir>           Optional directory of nonverbal audio cues (<dir>/<voice>/<cue>.wav)\n"
         "  --clone-encoder <gguf>     Higgs Codec Encoder GGUF for on-demand POST /v1/audio/voices/clone (0 MB idle VRAM)\n"
         "  --default-voice <name>     Default voice name\n"
         "  --kale-default-voice <nm>  Default voice for kale-only --wyoming-bind ports\n"
@@ -7822,6 +8047,7 @@ void print_usage(const char * prog) {
         "  --wyoming-smart-eos-dangling-ms <ms> Extended silence patience when Smart-EOS sees a mid-sentence pause (default: 1100)\n"
         "  --steps <int>              Default Reverb diffusion steps (default: 8)\n"
         "  --speed <float>            Default Reverb speed (default: 1.04)\n"
+        "  --seed <int>               Default Reverb sampler seed (default: 42; 0 = rotate per utterance)\n"
         "  --no-fx                    Disable StudioFxChain by default\n"
         "  --audio-filter-model <gguf> Native C++20 denoiser (auto-detects Ceva-IP DPDFNet 0-VRAM CPU or Inworld Voice Isolator)\n"
         "  --audio-filter-cmd <cmd>   Optional legacy subprocess 16kHz PCM denoiser/isolator worker command\n"
@@ -7931,6 +8157,7 @@ int main(int argc, char ** argv) {
     std::vector<std::pair<std::string, std::string>> speaker_refs;
     std::vector<std::string> voice_specs;
     std::string voices_dir;
+    std::string cues_dir;
     std::string clone_encoder_path;
     std::string default_voice_arg;
     std::string kale_default_voice_arg;
@@ -8152,6 +8379,7 @@ int main(int argc, char ** argv) {
         else if (a == "--no-wake-room-filter") wake_cfg.enable_room_filter = false;
         else if (a == "--voice" && i + 1 < argc) voice_specs.push_back(argv[++i]);
         else if (a == "--voices-dir" && i + 1 < argc) voices_dir = argv[++i];
+        else if (a == "--cues-dir" && i + 1 < argc) cues_dir = argv[++i];
         else if (a == "--clone-encoder" && i + 1 < argc) clone_encoder_path = argv[++i];
         else if (a == "--default-voice" && i + 1 < argc) default_voice_arg = argv[++i];
         else if (a == "--kale-default-voice" && i + 1 < argc) kale_default_voice_arg = argv[++i];
@@ -8169,6 +8397,7 @@ int main(int argc, char ** argv) {
         }
         else if (a == "--steps" && i + 1 < argc) def_sopts.sampler.steps = std::atoi(argv[++i]);
         else if (a == "--speed" && i + 1 < argc) def_sopts.sampler.speed = std::strtof(argv[++i], nullptr);
+        else if (a == "--seed" && i + 1 < argc) def_sopts.sampler.seed = std::atoi(argv[++i]);
         else if (a == "--no-fx") def_sopts.studio_fx = false;
         else if (a == "--audio-filter-model" && i + 1 < argc) audio_filter_model = argv[++i];
         else if (a == "--audio-filter-cmd" && i + 1 < argc) audio_filter_cmd = argv[++i];
@@ -8242,6 +8471,7 @@ int main(int argc, char ** argv) {
     state.dac_path       = dac_path;
     state.clone_encoder_path = want_reverb ? clone_encoder_path : "";
     state.voices_dir     = voices_dir;
+    state.cues_dir       = cues_dir;
     state.default_reverb_opts = def_sopts;
     state.kale_path      = kale_path;
     state.kokoro_path    = kokoro_path;
@@ -8594,6 +8824,21 @@ int main(int argc, char ** argv) {
             const auto ext = ent.path().extension().string();
             if (ext == ".json" || ext == ".voice") {
                 register_voice("", ent.path().string());
+            }
+        }
+    }
+    {
+        std::string eff_cues_dir = cues_dir;
+        if (eff_cues_dir.empty() && !voices_dir.empty()) {
+            const auto candidate = std::filesystem::path(voices_dir) / "cues";
+            std::error_code ec;
+            if (std::filesystem::is_directory(candidate, ec)) eff_cues_dir = candidate.string();
+        }
+        if (!eff_cues_dir.empty()) {
+            const size_t n_cues = state.cue_lib.load_dir(eff_cues_dir, 24000);
+            if (n_cues > 0) {
+                std::fprintf(stderr, "[Server] Loaded %zu nonverbal audio cue(s) from %s (0 MB VRAM)\n",
+                             n_cues, eff_cues_dir.c_str());
             }
         }
     }

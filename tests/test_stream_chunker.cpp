@@ -187,6 +187,16 @@ int main() {
         CHECK(rem[0].find("They dominated the Earth") == 0, "remainder must begin at sentence 2");
     }
 
+    // 9. Never split inside bracketed inline directives like "[mood: manic]"
+    {
+        StreamChunkerConfig scfg;
+        scfg.first_subclause_min_chars = 10;
+        std::string pending = "Opening phrase here [mood: manic] and then the punchline.";
+        auto c1 = StreamChunker::pop_ready_clause(pending, true, scfg);
+        CHECK(c1.find("[mood:") == std::string::npos || c1.find(']') != std::string::npos,
+              "StreamChunker must never split mid-bracket inside a directive");
+    }
+
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }
