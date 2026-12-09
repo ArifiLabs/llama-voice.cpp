@@ -2669,14 +2669,19 @@ struct ServerState {
     bool resolve_voice_with_mood_locked(
         const std::string & requested,
         const std::string & mood,
-        VoiceEntry &        out) const {
+        VoiceEntry &        out,
+        bool *              used_dedicated_mood = nullptr) const {
+        if (used_dedicated_mood) *used_dedicated_mood = false;
         if (voices.empty()) return false;
         const std::string eff_req = requested.empty() ? default_voice : requested;
-        if (!mood.empty()) {
+        if (!mood.empty() && !llama_voice::VoiceDirectives::is_reset_mood(mood)) {
             for (const auto & cand : llama_voice::VoiceDirectives::candidate_voice_keys(eff_req, mood)) {
                 auto it = voices.find(cand);
                 if (it != voices.end()) {
                     out = it->second;
+                    if (used_dedicated_mood) {
+                        *used_dedicated_mood = llama_voice::VoiceDirectives::matches_explicit_mood(cand, mood);
+                    }
                     return true;
                 }
             }
@@ -2781,14 +2786,19 @@ struct ServerState {
             } else if (seg.kind == llama_voice::VoiceSegment::Kind::Text &&
                        llama_voice::StreamChunker::has_speech_chars(seg.text)) {
                 VoiceEntry seg_entry;
-                if (!resolve_voice_with_mood_locked(voice_name, seg.mood, seg_entry)) {
+                bool used_dedicated_mood = false;
+                if (!resolve_voice_with_mood_locked(voice_name, seg.mood, seg_entry, &used_dedicated_mood)) {
                     seg_entry = base_entry;
                 }
                 llama_voice::SynthesisOptions opts = override_opts ? *override_opts : seg_entry.defaults;
                 opts.sampler.seed  = resolve_sampler_seed(opts.sampler.seed);
-                opts.sampler.speed = std::clamp(
-                    opts.sampler.speed * llama_voice::VoiceDirectives::mood_speed_scale(seg.mood),
-                    0.80f, 1.25f);
+                // Dedicated <base>__<mood>.voice profiles already encode that mood's natural speaking rate;
+                // only nudge sampler.speed when falling back to the base voice without a mood subprofile.
+                if (!used_dedicated_mood) {
+                    opts.sampler.speed = std::clamp(
+                        opts.sampler.speed * llama_voice::VoiceDirectives::mood_speed_scale(seg.mood),
+                        0.80f, 1.25f);
+                }
                 auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {

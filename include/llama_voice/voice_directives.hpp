@@ -148,6 +148,13 @@ public:
         return !sp.explicit_mood.empty();
     }
 
+    static bool matches_explicit_mood(const std::string & voice_key, const std::string & mood) {
+        const std::string m = to_lower_ascii(trim(mood));
+        if (m.empty() || is_reset_mood(m)) return false;
+        const auto sp = split_voice_name(voice_key);
+        return !sp.explicit_mood.empty() && to_lower_ascii(sp.explicit_mood) == m;
+    }
+
     // Build candidate voice lookup keys for a requested voice + desired mood.
     static std::vector<std::string> candidate_voice_keys(
         const std::string & requested,
@@ -333,11 +340,13 @@ public:
             if (sr != target_sr) {
                 audio = HiggsCodecEncoder::resample_sinc(audio, static_cast<int>(sr), static_cast<int>(target_sr), true);
             }
-            dsp::StudioFxChain::trim_edge_silence(audio, static_cast<float>(target_sr), 0.008f, 15.0f, 25.0f);
-            dsp::StudioFxChain::level_speech_rms(audio, 0.115f, 8.0f, -6.0f, 0.88f);
-            dsp::StudioFxChain::apply_edge_fades(audio, static_cast<float>(target_sr), 10.0f, 14.0f);
             const std::string cue_key = normalize_cue_stem(wav_path.stem().string());
             if (cue_key.empty()) return;
+            dsp::StudioFxChain::trim_edge_silence(audio, static_cast<float>(target_sr), 0.008f, 15.0f, 25.0f);
+            // Breathy cues like [sigh] sit ~4.5 dB below full speech/laugh RMS so they blend naturally.
+            const float target_rms = (cue_key == "sigh") ? 0.068f : 0.115f;
+            dsp::StudioFxChain::level_speech_rms(audio, target_rms, 8.0f, -8.0f, 0.88f);
+            dsp::StudioFxChain::apply_edge_fades(audio, static_cast<float>(target_sr), 10.0f, 14.0f);
             banks_[vbase][cue_key].takes.push_back(std::move(audio));
             ++loaded;
         };

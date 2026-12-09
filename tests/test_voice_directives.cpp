@@ -87,6 +87,14 @@ int main() {
               "split_voice_name(joker__manic_studio) mismatch");
         CHECK(VoiceDirectives::is_mood_subprofile_name("joker__manic_studio"), "joker__manic_studio is a subprofile");
         CHECK(VoiceDirectives::is_mood_subprofile_name("joker__dry"), "joker__dry is a subprofile");
+        CHECK(VoiceDirectives::matches_explicit_mood("joker__dark_studio", "dark"),
+              "dedicated dark subprofile should match explicit mood");
+        CHECK(VoiceDirectives::matches_explicit_mood("hal9000__warm_mild", "warm"),
+              "dedicated warm subprofile should match explicit mood");
+        CHECK(!VoiceDirectives::matches_explicit_mood("joker_studio", "dark"),
+              "base fallback must NOT report dedicated mood match");
+        CHECK(!VoiceDirectives::matches_explicit_mood("joker__dark_studio", "default"),
+              "reset mood must NOT report dedicated mood match");
 
         const auto cands = VoiceDirectives::candidate_voice_keys("joker_studio", "manic");
         CHECK(cands.size() >= 3 &&
