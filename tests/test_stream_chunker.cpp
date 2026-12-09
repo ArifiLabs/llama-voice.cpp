@@ -197,6 +197,20 @@ int main() {
               "StreamChunker must never split mid-bracket inside a directive");
     }
 
+    // 10. Never isolate a tiny setup sentence ("The worst part?") before a long sentence
+    {
+        const std::string story =
+            "The worst part? The dinosaurs had feathers and dominated every continent for over one hundred and "
+            "sixty million years, yet all that mighty empire eventually shrank down into city pigeons begging "
+            "for French fries in the parking lot.";
+        auto parts = StreamChunker::split_for_synthesis(story, {}, false);
+        CHECK(parts.size() >= 2, "expected balanced split for long story tail");
+        CHECK(StreamChunker::spoken_char_count(parts[0]) >= 40,
+              "must not emit tiny 15-char orphan setup chunk by itself");
+        CHECK(parts[0].find("The worst part? The dinosaurs") == 0,
+              "short setup should merge smoothly into opening clause");
+    }
+
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

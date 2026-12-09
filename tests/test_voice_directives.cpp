@@ -105,8 +105,10 @@ int main() {
 
         std::vector<int16_t> w1(2400, 1000);
         std::vector<int16_t> w2(3600, 2000);
+        std::vector<int16_t> w3(4800, 3000);
         auto b1 = llama_voice::io::encode_wav_pcm16(w1, 24000);
         auto b2 = llama_voice::io::encode_wav_pcm16(w2, 24000);
+        auto b3 = llama_voice::io::encode_wav_pcm16(w3, 24000);
         auto write_bytes = [](const std::filesystem::path & p, const std::vector<uint8_t> & data) {
             std::FILE * f = std::fopen(p.string().c_str(), "wb");
             if (!f) return false;
@@ -116,18 +118,26 @@ int main() {
         };
         CHECK(write_bytes(tmp / "joker" / "chuckle_1.wav", b1), "write chuckle_1.wav");
         CHECK(write_bytes(tmp / "joker" / "chuckle_2.wav", b2), "write chuckle_2.wav");
+        CHECK(write_bytes(tmp / "joker" / "chuckle_3.wav", b3), "write chuckle_3.wav");
 
         VoiceCueLibrary lib;
         const size_t n = lib.load_dir(tmp.string(), 24000);
-        CHECK(n == 2, "expected 2 loaded cue files");
-        CHECK(lib.total_cues() == 2, "total_cues should be 2");
+        CHECK(n == 3, "expected 3 loaded cue files");
+        CHECK(lib.total_cues() == 3, "total_cues should be 3");
 
-        const auto * t1 = lib.pick_next("joker", "chuckle");
-        const auto * t2 = lib.pick_next("joker", "chuckles");
-        const auto * t3 = lib.pick_next("joker", "chuckle");
-        CHECK(t1 != nullptr && t1->size() == 2400, "first take should be 2400 samples");
-        CHECK(t2 != nullptr && t2->size() == 3600, "second take should rotate to 3600 samples");
-        CHECK(t3 != nullptr && t3->size() == 2400, "third take should wrap back to 2400 samples");
+        // Shuffled no-immediate-repeat bag: every 3 picks visits all 3 distinct takes and never repeats back-to-back
+        const std::vector<float> * prev = nullptr;
+        size_t seen_2400 = 0, seen_3600 = 0, seen_4800 = 0;
+        for (int i = 0; i < 9; ++i) {
+            const auto * cur = lib.pick_next("joker", i % 2 == 0 ? "chuckle" : "chuckles");
+            CHECK(cur != nullptr, "pick_next should return a take");
+            CHECK(cur != prev, "shuffled cue bag must never repeat the same take back-to-back");
+            prev = cur;
+            if (cur->size() == 2400) ++seen_2400;
+            else if (cur->size() == 3600) ++seen_3600;
+            else if (cur->size() == 4800) ++seen_4800;
+        }
+        CHECK(seen_2400 == 3 && seen_3600 == 3 && seen_4800 == 3, "expected balanced coverage across all 3 cue takes");
         CHECK(lib.pick_next("jarvis", "chuckle") == nullptr, "missing voice cue should return nullptr");
 
         std::filesystem::remove_all(tmp, ec);

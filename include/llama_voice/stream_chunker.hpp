@@ -28,6 +28,24 @@ public:
         return false;
     }
 
+    // Count non-directive spoken characters (ignores inline "[mood:...]" / "[chuckle]" tags).
+    static size_t spoken_char_count(const std::string & s) {
+        size_t n = 0;
+        int depth = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '[') {
+                ++depth;
+                continue;
+            }
+            if (s[i] == ']' && depth > 0) {
+                --depth;
+                continue;
+            }
+            if (depth == 0) ++n;
+        }
+        return n;
+    }
+
     static std::string trim(const std::string & s) {
         size_t a = 0;
         while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
@@ -285,6 +303,62 @@ public:
         }
         if (sents.empty()) return out;
 
+        // Break any single oversized sentence (> max_oneshot_chars) at a natural balanced comma/clause
+        // boundary outside '[...]' so long stories never produce an orphan 15-char setup + 280-char block.
+        if (cfg.max_oneshot_chars >= 120) {
+            std::vector<std::string> balanced;
+            balanced.reserve(sents.size() + 2);
+            for (auto & raw_s : sents) {
+                std::string cur = std::move(raw_s);
+                while (spoken_char_count(cur) > cfg.max_oneshot_chars) {
+                    const size_t target = std::min(cur.size() / 2, cfg.max_oneshot_chars - 20);
+                    const size_t lo = std::max<size_t>(40, target > 60 ? target - 60 : 40);
+                    const size_t hi = std::min(cur.size() - 24, cfg.max_oneshot_chars);
+                    size_t best = std::string::npos;
+                    size_t best_dist = static_cast<size_t>(-1);
+                    for (size_t i = lo; i < hi; ++i) {
+                        const char c = cur[i];
+                        if ((c == ',' || c == ';' || c == ':') && i + 1 < cur.size() &&
+                            std::isspace(static_cast<unsigned char>(cur[i + 1])) &&
+                            !is_inside_brackets(cur, i)) {
+                            if (c == ',' && i > 0 && std::isdigit(static_cast<unsigned char>(cur[i - 1])) &&
+                                i + 2 < cur.size() && std::isdigit(static_cast<unsigned char>(cur[i + 2]))) {
+                                continue;
+                            }
+                            const size_t dist = (i + 1 > target) ? (i + 1 - target) : (target - (i + 1));
+                            if (dist < best_dist) {
+                                best_dist = dist;
+                                best = i + 1;
+                            }
+                        }
+                    }
+                    if (best == std::string::npos) {
+                        for (const char * conj : {" and ", " but ", " so ", " because ", " while ", " which "}) {
+                            size_t p = cur.find(conj, lo);
+                            while (p != std::string::npos && p < hi) {
+                                if (!is_inside_brackets(cur, p)) {
+                                    const size_t dist = (p > target) ? (p - target) : (target - p);
+                                    if (dist < best_dist) {
+                                        best_dist = dist;
+                                        best = p;
+                                    }
+                                }
+                                p = cur.find(conj, p + 1);
+                            }
+                        }
+                    }
+                    if (best == std::string::npos) break;
+                    std::string head = trim(cur.substr(0, best));
+                    std::string tail = trim(cur.substr(best));
+                    if (!has_speech_chars(head) || !has_speech_chars(tail)) break;
+                    balanced.push_back(std::move(head));
+                    cur = std::move(tail);
+                }
+                if (has_speech_chars(cur)) balanced.push_back(std::move(cur));
+            }
+            sents = std::move(balanced);
+        }
+
         // Progressive low-TTFA first-clause split: if the opening sentence is long (> first_clause_min_chars),
         // split it cleanly at the earliest natural comma/semicolon/colon or conjunction boundary (>= 18 chars)
         // so first audio starts playing in ~320-400 ms while the rest synthesizes concurrently!
@@ -330,8 +404,16 @@ public:
                     group.clear();
                 }
             } else if (group.size() + 1 + s.size() > limit) {
-                out.push_back(std::move(group));
-                group = s;
+                // Avoid emitting a jarring tiny orphan sentence (e.g. "The worst part?") by itself
+                // when attaching it to the next balanced clause stays reasonably bounded.
+                if (!low_ttfa_first && spoken_char_count(group) < 36 &&
+                    group.size() + 1 + s.size() <= limit + 45) {
+                    group += " ";
+                    group += s;
+                } else {
+                    out.push_back(std::move(group));
+                    group = s;
+                }
             } else {
                 group += " ";
                 group += s;

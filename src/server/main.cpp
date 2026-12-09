@@ -2757,6 +2757,16 @@ struct ServerState {
         }
 
         bool last_was_cue = false;
+        auto append_joined = [&](const std::vector<float> & part, float gap_s) {
+            if (part.empty()) return;
+            if (!res.audio_f32.empty()) {
+                const size_t gap_n = static_cast<size_t>(gap_s * static_cast<float>(res.sample_rate));
+                if (gap_n > 0) {
+                    res.audio_f32.insert(res.audio_f32.end(), gap_n, 0.0f);
+                }
+            }
+            res.audio_f32.insert(res.audio_f32.end(), part.begin(), part.end());
+        };
         for (const auto & seg : segments) {
             if (seg.kind == llama_voice::VoiceSegment::Kind::Pause) {
                 const size_t n_pad = static_cast<size_t>((static_cast<uint64_t>(std::clamp(seg.pause_ms, 50, 1500)) * res.sample_rate) / 1000u);
@@ -2765,11 +2775,7 @@ struct ServerState {
             } else if (seg.kind == llama_voice::VoiceSegment::Kind::Cue) {
                 const auto * cue_f = cue_lib.pick_next(root_base, seg.text);
                 if (cue_f && !cue_f->empty()) {
-                    if (!res.audio_f32.empty()) {
-                        const size_t gap_n = static_cast<size_t>(0.085f * static_cast<float>(res.sample_rate));
-                        res.audio_f32.insert(res.audio_f32.end(), gap_n, 0.0f);
-                    }
-                    res.audio_f32.insert(res.audio_f32.end(), cue_f->begin(), cue_f->end());
+                    append_joined(*cue_f, 0.045f);
                     last_was_cue = true;
                 }
             } else if (seg.kind == llama_voice::VoiceSegment::Kind::Text &&
@@ -2786,12 +2792,7 @@ struct ServerState {
                 auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
-                    if (!res.audio_f32.empty()) {
-                        const float gap_s = last_was_cue ? 0.085f : 0.130f;
-                        const size_t gap_n = static_cast<size_t>(gap_s * static_cast<float>(res.sample_rate));
-                        res.audio_f32.insert(res.audio_f32.end(), gap_n, 0.0f);
-                    }
-                    res.audio_f32.insert(res.audio_f32.end(), sub.audio_f32.begin(), sub.audio_f32.end());
+                    append_joined(sub.audio_f32, last_was_cue ? 0.045f : 0.075f);
                 }
                 res.llm_stats.tokenize_ms   += sub.llm_stats.tokenize_ms;
                 res.llm_stats.prefill_ms    += sub.llm_stats.prefill_ms;
@@ -7303,8 +7304,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
     auto speak_clause = [&](const std::string & text) -> bool {
         const bool force_kale = ((role_mask & kWyoKale) != 0) && ((role_mask & kWyoReverb) == 0);
-        // Zero-latency leading cue fast-path: emit a leading [chuckle]/[laugh]/[hmm] immediately (<5 ms)
-        // while the GPU synthesizes the opening sentence right behind it.
+        // Zero-latency leading cue fast-path: only emit ahead of synthesis when the cue is long enough
+        // (>= 1.60 s) to keep audio playing smoothly while sentence 1 renders behind it; shorter cues
+        // (< 1.60 s) splice directly inside synthesize_segments_locked so there is zero silent underrun gap.
         if (!audio_started && state.has_reverb() && !force_kale &&
             !state.use_kokoro_for(voice_name) && !state.use_kale_for(voice_name)) {
             const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, wyo_active_mood);
@@ -7312,23 +7314,48 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 parsed.segments[0].kind == llama_voice::VoiceSegment::Kind::Cue) {
                 std::vector<int16_t> cue_pcm;
                 if (state.try_pick_cue_pcm_locked(voice_name, parsed.segments[0].text, cue_pcm)) {
-                    if (!send_pcm(cue_pcm)) return false;
+                    const size_t min_fast_samples = (24000u * 1600u) / 1000u;
+                    if (cue_pcm.size() >= min_fast_samples) {
+                        if (!send_pcm(cue_pcm)) return false;
+                        wyo_active_mood = parsed.final_mood;
+                        auto rem_span = std::span<const llama_voice::VoiceSegment>(
+                            parsed.segments.data() + 1, parsed.segments.size() - 1);
+                        auto res = state.synthesize_segments_locked(rem_span, voice_name);
+                        if (!res.audio_pcm16.empty()) {
+                            const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
+                            const double rtf = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+                            std::fprintf(stderr, "[Wyoming TTS reverb-tts] voice=%s%s%s cue=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                                         voice_name.c_str(),
+                                         wyo_active_mood.empty() ? "" : " mood=",
+                                         wyo_active_mood.c_str(),
+                                         parsed.segments[0].text.c_str(),
+                                         text.size(), audio_s, res.total_ms, rtf);
+                            return send_pcm(res.audio_pcm16);
+                        }
+                        return true;
+                    }
+                    // Short cue: synthesize sentence 1 and prepend cue_pcm seamlessly as one unbroken stream.
                     wyo_active_mood = parsed.final_mood;
                     auto rem_span = std::span<const llama_voice::VoiceSegment>(
                         parsed.segments.data() + 1, parsed.segments.size() - 1);
                     auto res = state.synthesize_segments_locked(rem_span, voice_name);
+                    const size_t gap_n = (res.sample_rate * 45u) / 1000u;
+                    std::vector<int16_t> joined;
+                    joined.reserve(cue_pcm.size() + gap_n + res.audio_pcm16.size());
+                    joined.insert(joined.end(), cue_pcm.begin(), cue_pcm.end());
                     if (!res.audio_pcm16.empty()) {
-                        const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
-                        const double rtf = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-                        std::fprintf(stderr, "[Wyoming TTS reverb-tts] voice=%s%s%s cue=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                                     voice_name.c_str(),
-                                     wyo_active_mood.empty() ? "" : " mood=",
-                                     wyo_active_mood.c_str(),
-                                     parsed.segments[0].text.c_str(),
-                                     text.size(), audio_s, res.total_ms, rtf);
-                        return send_pcm(res.audio_pcm16);
+                        joined.insert(joined.end(), gap_n, 0);
+                        joined.insert(joined.end(), res.audio_pcm16.begin(), res.audio_pcm16.end());
                     }
-                    return true;
+                    const double audio_s = static_cast<double>(joined.size()) / res.sample_rate;
+                    const double rtf = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+                    std::fprintf(stderr, "[Wyoming TTS reverb-tts] voice=%s%s%s cue=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                                 voice_name.c_str(),
+                                 wyo_active_mood.empty() ? "" : " mood=",
+                                 wyo_active_mood.c_str(),
+                                 parsed.segments[0].text.c_str(),
+                                 text.size(), audio_s, res.total_ms, rtf);
+                    return send_pcm(joined);
                 }
             }
         }
@@ -7917,7 +7944,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             audio_started   = false;
-            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, true);
+            const bool use_low_ttfa = llama_voice::StreamChunker::spoken_char_count(text) > 115;
+            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, use_low_ttfa);
             if (!speak_clauses_pipelined(clauses)) break;
             if (!text.empty()) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(text));
             if (audio_started) {

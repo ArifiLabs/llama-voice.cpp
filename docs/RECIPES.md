@@ -2,7 +2,7 @@
 
 This guide gives you exact **2-command setups** that reproduce our benchmarked voice quality without memorizing 20+ CLI flags and without needing an AI assistant to configure anything.
 
-Every model referenced below is **MIT or Apache-2.0 licensed**, pre-converted to GGUF, checksum-verified (FIPS-180-4 SHA-256), and hosted with zero redundant quants at [`huggingface.co/angeloarifi/llama-voice-gguf`](https://huggingface.co/angeloarifi/llama-voice-gguf).
+Every model referenced below is **MIT or Apache-2.0 licensed**, pre-converted to GGUF, checksum-verified (FIPS-180-4 SHA-256), and hosted with zero redundant quants at [`huggingface.co/ArifiLabs/llama-voice-gguf`](https://huggingface.co/ArifiLabs/llama-voice-gguf).
 
 ---
 

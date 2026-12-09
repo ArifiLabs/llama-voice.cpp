@@ -1329,13 +1329,13 @@ SynthesisResult ReverbPipeline::synthesize(
             raw_wav.resize(raw_wav.size() - cut_n);
         }
         std::vector<float> piece_audio = opts.trim_silence
-            ? io::trim_silence(raw_wav, res.sample_rate)
+            ? io::trim_silence(raw_wav, res.sample_rate, 0.035f)
             : std::move(raw_wav);
         if ((opts.studio_fx || pieces.size() > 1) && !piece_audio.empty()) {
             dsp::StudioFxChain::apply_edge_fades(piece_audio, static_cast<float>(res.sample_rate), 5.0f, 8.0f);
         }
         if (p_idx > 0 && opts.trim_silence && !res.audio_f32.empty() && !piece_audio.empty()) {
-            const size_t pause_n = static_cast<size_t>(0.16f * static_cast<float>(res.sample_rate));
+            const size_t pause_n = static_cast<size_t>(0.075f * static_cast<float>(res.sample_rate));
             res.audio_f32.insert(res.audio_f32.end(), pause_n, 0.0f);
         }
         res.audio_f32.insert(res.audio_f32.end(), piece_audio.begin(), piece_audio.end());

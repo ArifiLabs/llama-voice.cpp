@@ -6,10 +6,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
+#include <functional>
 #include <map>
+#include <numeric>
+#include <random>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -289,7 +293,11 @@ class VoiceCueLibrary {
 public:
     struct CueBank {
         std::vector<std::vector<float>> takes;
-        size_t                          next_idx = 0;
+        std::vector<size_t>             bag;
+        size_t                          bag_pos  = 0;
+        size_t                          last_idx = static_cast<size_t>(-1);
+        std::mt19937_64                 rng;
+        bool                            seeded   = false;
     };
 
     static std::string normalize_cue_stem(const std::string & stem) {
@@ -325,6 +333,7 @@ public:
             if (sr != target_sr) {
                 audio = HiggsCodecEncoder::resample_sinc(audio, static_cast<int>(sr), static_cast<int>(target_sr), true);
             }
+            dsp::StudioFxChain::trim_edge_silence(audio, static_cast<float>(target_sr), 0.008f, 15.0f, 25.0f);
             dsp::StudioFxChain::level_speech_rms(audio, 0.115f, 8.0f, -6.0f, 0.88f);
             dsp::StudioFxChain::apply_edge_fades(audio, static_cast<float>(target_sr), 10.0f, 14.0f);
             const std::string cue_key = normalize_cue_stem(wav_path.stem().string());
@@ -365,8 +374,27 @@ public:
             auto cit = vit->second.find(ck);
             if (cit == vit->second.end() || cit->second.takes.empty()) return nullptr;
             auto & bank = cit->second;
-            const size_t idx = bank.next_idx % bank.takes.size();
-            bank.next_idx = idx + 1;
+            const size_t n = bank.takes.size();
+            if (n == 1) return &bank.takes[0];
+            if (!bank.seeded) {
+                const uint64_t seed =
+                    static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                    (std::hash<std::string>{}(key + ":" + ck) * 0x9e3779b97f4a7c15ULL);
+                bank.rng.seed(seed);
+                bank.seeded = true;
+            }
+            if (bank.bag.size() != n || bank.bag_pos >= n) {
+                bank.bag.resize(n);
+                std::iota(bank.bag.begin(), bank.bag.end(), size_t{0});
+                std::shuffle(bank.bag.begin(), bank.bag.end(), bank.rng);
+                // Guarantee no back-to-back repeat across bag refills when >= 2 takes exist.
+                if (bank.last_idx < n && bank.bag.front() == bank.last_idx) {
+                    std::swap(bank.bag[0], bank.bag[1]);
+                }
+                bank.bag_pos = 0;
+            }
+            const size_t idx = bank.bag[bank.bag_pos++];
+            bank.last_idx = idx;
             return &bank.takes[idx];
         };
         if (const auto * hit = try_bank(vb)) return hit;

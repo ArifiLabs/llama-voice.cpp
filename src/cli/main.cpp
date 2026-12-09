@@ -52,7 +52,7 @@ void print_usage(const char * prog) {
         "  Models Hub: %s --download <preset|smart-home-pack|smart-home-cpu-pack|dictation-pack|dictation-lite-pack|starter-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
         "  --download <preset>      Download pre-converted MIT/Apache-2.0 GGUF or pack (smart-home-pack, smart-home-cpu-pack, dictation-pack, dictation-lite-pack, starter-pack)\n"
-        "  --hf <repo:file.gguf>    Download any GGUF directly from Hugging Face (e.g. angeloarifi/llama-voice-gguf:silero-vad-v5.gguf)\n"
+        "  --hf <repo:file.gguf>    Download any GGUF directly from Hugging Face (e.g. ArifiLabs/llama-voice-gguf:silero-vad-v5.gguf)\n"
         "  --models-dir <dir>       Destination directory for --download / --hf (default: models)\n"
         "  --list-models            List built-in pre-converted GGUF presets & licenses\n"
         "  --text <str|->           Text to synthesize ('-' reads stdin)\n"

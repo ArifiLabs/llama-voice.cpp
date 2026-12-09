@@ -32,7 +32,7 @@ struct ModelPreset {
     const char * description;
 };
 
-inline constexpr const char * kDefaultRepo = "angeloarifi/llama-voice-gguf";
+inline constexpr const char * kDefaultRepo = "ArifiLabs/llama-voice-gguf";
 
 inline const std::vector<ModelPreset> & builtin_presets() {
     static const std::vector<ModelPreset> kPresets = {
