@@ -5,8 +5,8 @@
   "hf_repo": "ArifiLabs/llama-voice-gguf",
   "hf_space": "ArifiLabs/llama-voice-showcase",
   "target_release": "v0.5.0",
-  "published_release": "v0.4.3",
-  "status": "release-candidate-ready",
+  "published_release": "v0.5.0",
+  "status": "released",
   "updated_at": "2026-12-10",
   "ggml_vulkan_base": "ArifiLabs llama.cpp v1.2.5-dev (9a53e082fc, automatic RMS_NORM_MUL_ROPE + CSPLIT + Q8_0 SUBROW)",
   "units_standard": {
@@ -74,7 +74,7 @@
     "voice_pre_shrink_true_total_gib": 1.22,
     "shared_gpu_scratch_steady_mib": 92.8,
     "voice_sleep_mode_vram_mib": 0,
-    "human_summary": "Voice engine alone takes 0.39 to 0.42 GiB on pure CPU (0 VRAM) or 1.18 GiB TRUE total post-E2E (200 MiB CPU + 758 MiB VRAM + 248 MiB GTT) with 8 always-hot engines and a 320 MiB auto-shrinking GPU scratch ceiling (zero mid-reply churn, reclaiming >320 MiB long-clip spikes), leaving memory free for whatever local LLM fits your machine."
+    "human_summary": "Voice engine alone takes ~0.40 GiB on pure CPU (0 MiB VRAM) or 1.18 GiB TRUE total post-E2E (200 MiB CPU + 758 MiB VRAM + 248 MiB GTT) with 8 always-hot engines and a 320 MiB auto-shrinking GPU scratch ceiling (zero mid-reply churn, reclaiming >320 MiB long-clip spikes), leaving memory free for whatever local LLM fits your machine."
   },
   "benchmarks": {
     "cohere_2b_q5_0_voice_use_wer_pct": 6.5,
@@ -128,15 +128,15 @@
       "id": "cohere-stt",
       "title": "Cloud-Grade Local Speech Recognition",
       "quality_badge": "Quality Improved",
-      "human_summary": "Understands natural speech, custom names, and smart-home devices locally in 170 to 370 milliseconds at zero API cost, even over a loud kitchen fan.",
-      "proof_pill": "6.5% word error rate | 39.5x real-time on CPU | $0.00"
+      "human_summary": "Understands natural speech, custom names, and smart-home devices locally in 137 milliseconds (56.4x real-time on Vulkan) or 38.9x real-time on pure CPU at zero API cost, even over a loud kitchen fan.",
+      "proof_pill": "6.5% word error rate | 56.4x RT Vulkan · 38.9x RT CPU | $0.00"
     },
     {
       "id": "natural-denoise-wake",
       "title": "Noisy-Room Wake Without Metallic Audio",
       "quality_badge": "Quality Improved",
       "human_summary": "Removes loud fan noise and speaker echo without making voices sound underwater, while catching 92.2% of hard noisy wakes with zero TV false triggers.",
-      "proof_pill": "+5.2 dB high-band clarity | 0/81 false wakes | 0 MiB VRAM"
+      "proof_pill": "DNSMOS 3.17 OVRL (3.41 @ 10 dB) | 0/81 false wakes | 0 MiB VRAM"
     },
     {
       "id": "human-tts-pronunciations",

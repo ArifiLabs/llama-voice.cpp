@@ -82,7 +82,7 @@ def build_diagrams(facts, facts_rel):
          f"{B['wake_hard_recall_pct']}% recall · {B['wake_false_accepts']}/{B['wake_false_accept_total']} FA", "#a78bfa"),
         ("3", "Speech + Hotwords", "Cohere 2.0 + Fusion",
          ["Understands your family", "names and smart devices", "locally with zero cloud."],
-         f"{B['cohere_2b_q5_0_voice_use_wer_pct']}% WER · {B['cohere_nano_q4_k_cpu_speed_realtime']}x real-time", "#ff9e44"),
+         f"{B['cohere_nano_q5_0_vulkan_v125_speed_realtime']}x GPU · {B['cohere_nano_q4_k_cpu_speed_realtime']}x CPU", "#ff9e44"),
         ("4", "Who Is Speaking?", "WeSpeaker Biometrics",
          ["Knows owner vs guest,", "blocks its own playback,", "and tags speaker turns."],
          f"12.7 MiB · {B['diarization_speed_realtime']}x real-time", "#f472b6"),
@@ -94,7 +94,7 @@ def build_diagrams(facts, facts_rel):
         '  <rect x="44" y="148" width="1192" height="66" rx="14" fill="#131c2e" stroke="#2a3a58" stroke-width="1.5" filter="url(#cardShadow)"/>',
         '  <circle cx="82" cy="181" r="18" fill="#ff7a00" fill-opacity="0.2" stroke="#ff7a00" stroke-width="2"/>',
         f'  <text x="82" y="186" text-anchor="middle" font-family="{FONT}" font-size="13.5" font-weight="700" fill="#ffb347">MIC</text>',
-        f'  <text x="116" y="176" font-family="{FONT}" font-size="16" font-weight="700" fill="#f8fafc">Noisy Living Room Input: "Hey Jarvis, check ecobee and read the 1865 CO2 prefill log."</text>',
+        f'  <text x="116" y="176" font-family="{FONT}" font-size="16" font-weight="700" fill="#f8fafc">Noisy Living Room Input: "Hey Assistant, check ecobee and read the 1865 CO2 prefill log."</text>',
         f'  <text x="116" y="198" font-family="{FONT}" font-size="13.5" fill="#94a3b8">Background TV playing + kitchen fan humming at -6 dB SNR -&gt; enters one single local C++20 binary</text>',
         '  <line x1="154" y1="214" x2="154" y2="246" stroke="#ff9e44" stroke-width="2.5" marker-end="url(#arrowAmber)"/>',
     ]
@@ -120,7 +120,7 @@ def build_diagrams(facts, facts_rel):
         '  <circle cx="82" cy="615" r="18" fill="#22c55e" fill-opacity="0.2" stroke="#4ade80" stroke-width="2"/>',
         f'  <text x="82" y="620" text-anchor="middle" font-family="{FONT}" font-size="13" font-weight="700" fill="#4ade80">OUT</text>',
         f'  <text x="116" y="610" font-family="{FONT}" font-size="16" font-weight="700" fill="#ecfdf5">Natural Local Reply in Under 0.5 Seconds: Crisp voice, zero cloud latency, zero API cost</text>',
-        f'  <text x="116" y="632" font-family="{FONT}" font-size="13.5" fill="#86efac">{facts["summary"]["engines_total"]} native C++20 engines · ~0.42 GiB CPU-only or {FP["voice_hot_true_total_gib"]:.2f} GiB TRUE total (CPU + GPU) for 8 hot engines · 0 Python</text>',
+        f'  <text x="116" y="632" font-family="{FONT}" font-size="13.5" fill="#86efac">{facts["summary"]["engines_total"]} native C++20 engines · ~0.40 GiB CPU-only or {FP["voice_hot_true_total_gib"]:.2f} GiB TRUE total (CPU + GPU) for 8 hot engines · 0 Python</text>',
     ])
     svg1 = svg_wrap(
         "How One Spoken Command Flows Through llama-voice.cpp",
@@ -238,14 +238,14 @@ def build_diagrams(facts, facts_rel):
         f'  <text x="722" y="488" font-family="{FONT}" font-size="12.6" fill="#fed7aa">and --idle-sleep-s drops GPU memory to 0 MiB when asleep.</text>',
         pill(722, 500, 468, "Honest total: CPU RSS + GPU VRAM + GPU GTT measured via fdinfo", "#ffb347", "#ff7a00", fs=10.3),
         '  <rect x="704" y="558" width="504" height="62" rx="10" fill="#14532d" fill-opacity="0.55" stroke="#4ade80" stroke-opacity="0.6"/>',
-        f'  <text x="956" y="584" text-anchor="middle" font-family="{FONT}" font-size="14.0" font-weight="700" fill="#ecfdf5">TRUE Total: 0.42 GiB CPU-Only · {FP["voice_hot_true_total_gib"]:.2f} GiB 8-Engine Hot</text>',
+        f'  <text x="956" y="584" text-anchor="middle" font-family="{FONT}" font-size="14.0" font-weight="700" fill="#ecfdf5">TRUE Total: ~0.40 GiB CPU-Only · {FP["voice_hot_true_total_gib"]:.2f} GiB 8-Engine Hot</text>',
         f'  <text x="956" y="606" text-anchor="middle" font-family="{FONT}" font-size="11.6" fill="#86efac">({FP["voice_hot_cpu_rss_mib"]} MiB CPU + {FP["voice_hot_gpu_total_mib"]} MiB GPU) · external LLMs accounted separately</text>',
     ])
     svg3 = svg_wrap(
         "Honest Memory Footprint: Voice Engine vs Python Stack",
         "TRUE total memory (CPU RSS + GPU VRAM + GPU GTT) measured via Linux fdinfo, never hiding GPU weights",
         "\n".join(b3),
-        f"Voice engine alone is 0.42 to {FP['voice_hot_true_total_gib']:.2f} GiB total, leaving your 8 GB, 16 GB, or 48 GB machine free for local LLMs.",
+        f"Voice engine alone is 0.40 to {FP['voice_hot_true_total_gib']:.2f} GiB total, leaving your 8 GB, 16 GB, or 48 GB machine free for local LLMs.",
         f"Source: {facts_rel} | 0 Python in hot path",
     )
 

@@ -267,14 +267,14 @@ def build_extra_visuals(out_dir: Path, facts: dict) -> dict[str, Path]:
         '  <line x1="818" y1="348" x2="872" y2="348" stroke="#4ade80" stroke-width="2.6" marker-end="url(#arrowGreen)"/>',
 
         '  <rect x="880" y="160" width="356" height="376" rx="16" fill="#0e1e18" stroke="#22c55e" stroke-opacity="0.65" stroke-width="1.8" filter="url(#cardShadow)"/>',
-        f'  <text x="904" y="198" font-family="{FONT}" font-size="18.5" font-weight="700" fill="#86efac">3. DPDFNet Natural Mode</text>',
+        f'  <text x="904" y="198" font-family="{FONT}" font-size="18.5" font-weight="700" fill="#86efac">3. Natural Mode v3</text>',
         f'  <text x="904" y="222" font-family="{MONO}" font-size="12" fill="#4ade80">--denoise-natural (0 extra VRAM)</text>',
-        f'  <text x="904" y="264" font-family="{FONT}" font-size="14" fill="#f1f5f9">Gauss-Markov gain smoothing +</text>',
-        f'  <text x="904" y="288" font-family="{FONT}" font-size="14" fill="#f1f5f9">MMSE high-band recovery + pink</text>',
-        f'  <text x="904" y="312" font-family="{FONT}" font-size="14" fill="#f1f5f9">room-air comfort floor (-50 dB).</text>',
-        f'  <text x="904" y="354" font-family="{MONO}" font-size="13.5" font-weight="700" fill="#4ade80">+{B["dpdfnet_natural_sisdr_gain_db"]} dB SI-SDR overall gain</text>',
-        f'  <text x="904" y="382" font-family="{MONO}" font-size="13.5" font-weight="700" fill="#4ade80">+{B["dpdfnet_natural_highband_sdr_gain_db"]} dB high-band clarity</text>',
-        f'  <text x="904" y="410" font-family="{MONO}" font-size="13.5" font-weight="700" fill="#7dd3fc">{B["cohere_kitchen_minus6db_wer_pct"]}% STT WER over -6 dB fan</text>',
+        f'  <text x="904" y="264" font-family="{FONT}" font-size="14" fill="#f1f5f9">Phase-invariant SNR + &gt;4.2 kHz</text>',
+        f'  <text x="904" y="288" font-family="{FONT}" font-size="14" fill="#f1f5f9">gain smoothing + adaptive tilt EQ</text>',
+        f'  <text x="904" y="312" font-family="{FONT}" font-size="14" fill="#f1f5f9">+ pause-gated -58 dB room air.</text>',
+        f'  <text x="904" y="354" font-family="{MONO}" font-size="13.5" font-weight="700" fill="#4ade80">DNSMOS 1.19 -&gt; {B["dpdfnet_natural_v2_dnsmos_ovrl"]} OVRL (5 dB)</text>',
+        f'  <text x="904" y="382" font-family="{MONO}" font-size="13.5" font-weight="700" fill="#4ade80">DNSMOS {B["dpdfnet_natural_v3_10db_dnsmos_ovrl"]} OVRL at 10 dB fan</text>',
+        f'  <text x="904" y="410" font-family="{MONO}" font-size="13.5" font-weight="700" fill="#7dd3fc">{B["cohere_kitchen_minus6db_wer_pct"]}% STT WER · {B["dpdfnet_natural_v2_bark_lsd_wins"]} Bark-LSD</text>',
         pill_svg(904, 474, 308, "15x to 184x Real-Time · 0 VRAM", "#4ade80", "#22c55e", fs=12.0),
 
         '  <rect x="44" y="562" width="1192" height="84" rx="14" fill="#131c2e" stroke="#26324a"/>',
@@ -455,11 +455,11 @@ def generate_audio_demos(cli_bin: Path, models_dir: Path, samples_dir: Path, for
 
     # Build a clean 48 kHz studio speech clip (exact FFT resampling, ZERO linear-interpolation high-band droop),
     # mix realistic pink-spectrum broadband kitchen fan / HVAC noise at +5 dB active-speech SNR,
-    # then denoise with DPDFNet-8 48 kHz HR standard vs --denoise-natural (Natural Mode v2)!
+    # then denoise with DPDFNet-8 48 kHz HR standard vs --denoise-natural (Natural Mode v3)!
     clean_wav = samples_dir / "dpdfnet_00_clean_48k_ref.wav"
     noisy_wav = samples_dir / "dpdfnet_01_noisy_fan_48khz_5db.wav"
     std_wav = samples_dir / "dpdfnet_02_dpdfnet8_48khz_standard.wav"
-    nat_wav = samples_dir / "dpdfnet_03_dpdfnet8_48khz_natural_v2.wav"
+    nat_wav = samples_dir / "dpdfnet_03_dpdfnet8_48khz_natural_v3.wav"
     if force_dpdf or not (clean_wav.exists() and noisy_wav.exists() and std_wav.exists() and nat_wav.exists()):
         with wave.open(str(out["kokoro_uk_george"]), "rb") as w:
             sr = w.getframerate()
@@ -735,7 +735,7 @@ llama-voice-server --stt models/cohere-transcribe-2.0-q5_0.gguf --port 10208
 
 Native C++20 + `ggml` GGUF quantizations of **[CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)** for **[ArifiLabs/llama-voice.cpp]({GITHUB_URL})**.
 
-**What this does for you:** Gives you fast, accurate 14-language speech recognition on any ordinary CPU laptop (`38.9x` real-time at `273 MiB`, `0 MiB` VRAM via `--stt-cpu`) or consumer iGPU (`137 ms` / `56.4x` real-time on Vulkan0, `22.7x` faster than Python PyTorch CPU), while scoring `3.4%` word error rate even over a loud `-6 dB` kitchen exhaust fan when paired with DPDFNet Natural Mode v2.
+**What this does for you:** Gives you fast, accurate 14-language speech recognition on any ordinary CPU laptop (`38.9x` real-time at `273 MiB`, `0 MiB` VRAM via `--stt-cpu`) or consumer iGPU (`137 ms` / `56.4x` real-time on Vulkan0, `22.7x` faster than Python PyTorch CPU), while scoring `3.4%` word error rate even over a loud `-6 dB` kitchen exhaust fan when paired with DPDFNet Natural Mode v3.
 
 ![Cohere Transcribe 2.0 Nano GGUF Benchmarks](assets/cohere-asr-benchmarks.png)
 
@@ -854,8 +854,8 @@ llama-voice-server --kokoro models/kokoro-82m-f16.gguf --lazy-kokoro --port 1020
             "banner_sub": "First native GGUF release of Ceva-IP DPDFNet (16 kHz & 48 kHz, 0 VRAM)",
             "pills": [
                 ("0 MiB VRAM", "#4ade80", "#22c55e", 154),
-                ("15x to 184x RT", "#ffb347", "#ff7a00", 174),
-                ("+5.2 dB Clarity", "#7dd3fc", "#38bdf8", 180),
+                ("19x to 184x RT", "#ffb347", "#ff7a00", 174),
+                ("DNSMOS 3.17 OVRL", "#7dd3fc", "#38bdf8", 196),
                 ("Apache-2.0", "#cbd5e1", "#64748b", 138),
             ],
             "use_crew": False,
@@ -884,23 +884,24 @@ llama-voice-server --kokoro models/kokoro-82m-f16.gguf --lazy-kokoro --port 1020
             "samples": [
                 ("01_noisy_fan_48khz_5db.wav", demos["dpdf_noisy"]),
                 ("02_dpdfnet8_48khz_standard.wav", demos["dpdf_std"]),
+                ("03_dpdfnet8_48khz_natural_v3.wav", demos["dpdf_nat"]),
                 ("03_dpdfnet8_48khz_natural_v2.wav", demos["dpdf_nat"]),
             ],
             "body": f"""# DPDFNet Speech Denoiser (GGUF) by Arifi Labs
 
 First native C++20 + `ggml` GGUF conversion of **[Ceva-IP/DPDFNet](https://huggingface.co/Ceva-IP/DPDFNet)** (all five 16 kHz and 48 kHz HR models, `2.4 to 4.2 MiB` each) for **[ArifiLabs/llama-voice.cpp]({GITHUB_URL})**.
 
-**What this does for you:** Strips loud kitchen fans, AC hum, and room noise from speech at **15x to 184x real-time on pure CPU (`0 MiB` VRAM)** without making voices sound underwater, boomy, or metallic.
+**What this does for you:** Strips loud kitchen fans, AC hum, and room noise from speech at **19x to 184x real-time on pure CPU (`0 MiB` VRAM)** without making voices sound underwater, boomy, or metallic.
 
-## Listen: Loud Kitchen Fan vs Standard vs Natural Mode v2 (48 kHz Studio, Click Play)
+## Listen: Loud Kitchen Fan vs Standard vs Natural Mode v3 (48 kHz Studio, Click Play)
 
-Same 48 kHz studio recording processed by `dpdfnet8-48khz-hr-q8_0.gguf` (`4.2 MiB`, `19x RT` pure CPU, `0 MiB` VRAM, verified with DNSMOS P.835 + PESQ + Bark-LSD):
+Same 48 kHz studio recording processed by `dpdfnet8-48khz-hr-q8_0.gguf` (`4.2 MiB`, `19x RT` pure CPU, `0 MiB` VRAM, verified with DNSMOS P.835 + PESQ + eSTOI + Bark-LSD):
 
 | Stage | Description | Audio Sample |
 | :--- | :--- | :--- |
 | **1. Raw Noisy Input** | 48 kHz speech buried in loud `+5 dB` broadband kitchen fan / HVAC noise (`DNSMOS OVRL 1.19`) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_48khz_5db.wav" type="audio/wav"></audio> |
 | **2. DPDFNet-8 48k Standard** | Default aggressive neural ERB mask (`DNSMOS OVRL 3.13`, `-1.1 dB` high-band rolloff) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/02_dpdfnet8_48khz_standard.wav" type="audio/wav"></audio> |
-| **3. DPDFNet-8 48k Natural Mode v2** | `--denoise-natural`: zero-modulation adaptive presence/de-boom tilt + clean-only Gauss-Markov (`DNSMOS SIG 3.29 / BAK 4.22 / OVRL 3.13`, `Bark-LSD 11.33 vs 12.00`, flat `+/- 0.6 dB` tilt) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_48khz_natural_v2.wav" type="audio/wav"></audio> |
+| **3. DPDFNet-8 48k Natural Mode v3** | `--denoise-natural`: phase-invariant SNR + `>4.2 kHz` gain regularization + adaptive tilt EQ + `-58 dB` room air (`DNSMOS SIG 3.35 / BAK 4.21 / OVRL 3.17` at 5 dB; `3.41 OVRL` at 10 dB; `Bark-LSD 11.78 vs 12.00`, flat `+/- 0.3 dB` tilt) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_48khz_natural_v3.wav" type="audio/wav"></audio> |
 
 ![DPDFNet Natural Mode Before and After](assets/dpdfnet-natural-mode.png)
 

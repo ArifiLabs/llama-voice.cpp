@@ -75,7 +75,7 @@
   <text x="544" y="392" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">names and smart devices</text>
   <text x="544" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">locally with zero cloud.</text>
   <rect x="538" y="498" width="202" height="26" rx="13" fill="#ff9e44" fill-opacity="0.16" stroke="#ff9e44" stroke-opacity="0.45"/>
-  <text x="639.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#ff9e44">56.4x GPU · 38.9x CPU RT</text>
+  <text x="639.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#ff9e44">56.4x GPU · 38.9x CPU</text>
 
   <line x1="752" y1="399.0" x2="766" y2="399.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
   <rect x="770" y="254" width="222" height="290" rx="14" fill="#121826" stroke="#f472b6" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
@@ -115,5 +115,5 @@
   <!-- Footer -->
   <line x1="44" y1="668" x2="1236" y2="668" stroke="#1e293b" stroke-width="1.5"/>
   <text x="44" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">Every stage runs natively in C++20 on CPU SIMD or ggml-vulkan. Lazy engines auto-unload to 0 MB VRAM when idle.</text>
-  <text x="1236" y="696" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">Source: docs/facts/v0.5.0.json | SER7 7840HS / 780M</text>
+  <text x="1236" y="696" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">Source: /home/ahmed/ArifiLabs/products/llama-voice.cpp/docs/facts/v0.5.0.json | SER7 7840HS / 780M</text>
 </svg>

@@ -13,9 +13,9 @@ Every model referenced below is **MIT or Apache-2.0 licensed**, pre-converted to
 | Your Hardware | Recommended Download Pack | Recommended Server Command | Notes & Honest Verification Status |
 | :--- | :--- | :--- | :--- |
 | **Mini PC / Laptop / Desktop with GPU** (AMD/Intel Vulkan, NVIDIA Vulkan/CUDA, Apple Silicon Mac, `>= 8 GB` RAM) | `smart-home-pack` (`~552 MiB`) or `dictation-pack` (`~1.43 GiB`) | `llama-voice-server --profile smart-home --models-dir models` | Benchmarked end-to-end on SER7 (Ryzen 7 7840HS / Radeon 780M Vulkan + AVX-512 Linux x64). Portable builds verified in CI on Linux x64 Vulkan, Windows x64 Vulkan, and macOS Apple Silicon Metal. |
-| **CPU-Only / No GPU / 4-8 GB RAM** (Intel N100, older laptop, Linux server, Docker without GPU passthrough) | `smart-home-cpu-pack` (`~510 MiB`) | `llama-voice-server --profile smart-home-cpu --models-dir models` | Uses `cohere-nano-q4` (`273 MiB`, `+32%` faster on CPU than `Q5_0`, `7.0%` WER). Measured `39.5x RT` on AVX-512 CPU; expect slower (still real-time) speeds on AVX2/4-core CPUs (not individually timed on every CPU SKU). |
+| **CPU-Only / No GPU / 4-8 GB RAM** (Intel N100, older laptop, Linux server, Docker without GPU passthrough) | `smart-home-cpu-pack` (`~510 MiB`) | `llama-voice-server --profile smart-home-cpu --models-dir models` | Uses `cohere-nano-q4` (`273 MiB`, `+32%` faster on CPU than `Q5_0`, `7.0%` WER). Measured `38.9x RT` on AVX-512 CPU; expect slower (still real-time) speeds on AVX2/4-core CPUs (not individually timed on every CPU SKU). |
 | **Ultra-Tiny / 2-4 GB RAM / 99-Language Fallback** (minimal Docker or low-RAM single-board PC) | `starter-pack` (`~275 MiB`) | `llama-voice-server --profile smart-home-cpu --models-dir models` | Uses `whisper-tiny-q5_0` (`37 MiB`, 99 languages) + `dpdfnet2` (`2.8 MiB`) + `kokoro-82m` (`216 MiB`). |
-| **Studio Audio Denoising Only** (any PC, `0` GPU VRAM needed) | `dpdfnet8-48khz-hr` (`4.2 MiB`) or `dpdfnet2-48khz-hr` (`3.1 MiB`) | `llama-voice-server --profile studio-denoise --models-dir models` | Pure CPU SIMD (`0` VRAM). Pick `dpdfnet2-48khz-hr` (`35x RT` on SER7) for older CPUs or `dpdfnet8-48khz-hr` (`15x RT`) for maximum quality. |
+| **Studio Audio Denoising Only** (any PC, `0` GPU VRAM needed) | `dpdfnet8-48khz-hr` (`4.2 MiB`) or `dpdfnet2-48khz-hr` (`3.1 MiB`) | `llama-voice-server --profile studio-denoise --models-dir models` | Pure CPU SIMD (`0` VRAM). Pick `dpdfnet2-48khz-hr` (`35x RT` on SER7) for older CPUs or `dpdfnet8-48khz-hr` (`19x RT`) for maximum quality. |
 
 > **Honest Hardware Note:** All latency numbers in our receipts (`docs/receipts/`) were measured locally on an AMD Ryzen 7 7840HS / Radeon 780M (`SER7`, Linux x64). Portable releases compile with `-march=x86-64-v3` (Linux/Windows) and `arm64` Metal (macOS), and CUDA Docker builds target `sm_75..sm_90`, though individual latency numbers on unbenchmarked GPUs/CPUs (such as Intel Arc, Raspberry Pi, or specific NVIDIA/Apple Silicon models) will scale with your hardware bandwidth.
 
@@ -83,12 +83,12 @@ llama-voice-cli --download dpdfnet8-48khz-hr --models-dir models
 
 # Step 2a: One-shot CLI file denoise (preserves full 48 kHz; WAV/FLAC/MP3/Opus input)
 llama-voice-cli --denoise models/dpdfnet8-48khz-hr-q8_0.gguf \
-  --denoise-natural --denoise-floor-db -52 \
+  --denoise-natural --denoise-floor-db -58 \
   --in noisy_48k.wav --out studio_clean_48k.wav
 
 # Step 2b: Or run as a lightweight HTTP denoise service (:18208, 0 VRAM)
 llama-voice-server --profile studio-denoise --models-dir models
-curl -s "http://127.0.0.1:18208/v1/audio/denoise?natural=true&floor_db=-52" \
+curl -s "http://127.0.0.1:18208/v1/audio/denoise?natural=true&floor_db=-58" \
   -F "file=@noisy_48k.wav" -o studio_clean_48k.wav
 ```
 
@@ -165,7 +165,7 @@ Every `--profile` sets sensible defaults first, and **any explicit CLI flag over
 
 ## 4. Reproducing Our Benchmarks & Converting Custom Models
 
-- **All native parity & DSP tests (`30/30`):** `ctest --test-dir build --output-on-failure`
+- **All native parity & DSP tests (`32/32`):** `ctest --test-dir build --output-on-failure`
 - **Zero-Python local quantization:** `llama-voice-cli --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>`
 - **Offline model converters:** Every converter used to create the Hugging Face packs is in [`tools/`](../tools/) (e.g. `tools/convert_cohere_asr_to_gguf.py`, `tools/convert_dpdfnet_to_gguf.py`, `tools/convert_kokoro_to_gguf.py`).
 - **Full benchmark receipts:** [`docs/receipts/`](./receipts/) contains exact numbers, methodology, and before/after tables for every release candidate.

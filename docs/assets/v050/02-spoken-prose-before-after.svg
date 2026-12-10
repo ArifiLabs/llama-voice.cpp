@@ -88,5 +88,5 @@
   <!-- Footer -->
   <line x1="44" y1="668" x2="1236" y2="668" stroke="#1e293b" stroke-width="1.5"/>
   <text x="44" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">Works automatically with live file reload, REST API (/v1/pronunciations), and inline [word](/ipa/|say) tags.</text>
-  <text x="1236" y="696" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">Source: docs/facts/v0.5.0.json | 0 LLM context tokens</text>
+  <text x="1236" y="696" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">Source: /home/ahmed/ArifiLabs/products/llama-voice.cpp/docs/facts/v0.5.0.json | 0 LLM context tokens</text>
 </svg>

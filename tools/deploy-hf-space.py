@@ -120,12 +120,12 @@ footer{margin-top:34px;padding-top:16px;border-top:1px solid var(--bdr);color:va
 
   <div class="grid2">
     <div class="card">
-      <h3>DPDFNet-8 48 kHz HR Natural Mode v2 (0 MiB VRAM, 19x RT CPU)</h3>
-      <p class="sub">Switch live between roaring +5 dB kitchen fan audio, standard neural masking, and Natural Mode v2 (DNSMOS P.835 &amp; Bark-LSD verified, flat spectral tilt, zero boom).</p>
+      <h3>DPDFNet-8 48 kHz HR Natural Mode v3 (0 MiB VRAM, 19x RT CPU)</h3>
+      <p class="sub">Switch live between roaring +5 dB kitchen fan audio, standard neural masking, and Natural Mode v3 (DNSMOS P.835, PESQ &amp; Bark-LSD verified, flat +/-0.3 dB tilt, zero boom or metallic jar).</p>
       <div class="ab-row" id="dpdfBtns">
         <button class="ab-btn on" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_48khz_5db.wav" data-note="Raw 48 kHz mic input buried in roaring +5 dB broadband kitchen fan &amp; 120 Hz motor hum (DNSMOS OVRL 1.19).">1. Raw Noisy (+5 dB)</button>
         <button class="ab-btn" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/02_dpdfnet8_48khz_standard.wav" data-note="Standard DPDFNet-8 48 kHz HR Q8_0 mask (4.2 MiB, 0 VRAM): strips fan cleanly with slight -1.1 dB high-band rolloff.">2. Standard Mask</button>
-        <button class="ab-btn" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_48khz_natural_v2.wav" data-note="Natural Mode v2 (--denoise-natural): zero-modulation adaptive presence &amp; de-boom tilt restoration (DNSMOS SIG 3.29 / BAK 4.22, Bark-LSD 11.33 vs 12.00, flat +/-0.6 dB tilt).">3. Natural Mode v2</button>
+        <button class="ab-btn" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_48khz_natural_v3.wav" data-note="Natural Mode v3 (--denoise-natural): phase-invariant SNR + >4.2 kHz gain regularization + adaptive tilt EQ + -58 dB room air (DNSMOS SIG 3.35 / BAK 4.21 / OVRL 3.17 at 5 dB; 3.41 OVRL at 10 dB; Bark-LSD 11.78 vs 12.00; +/-0.3 dB flat tilt).">3. Natural Mode v3</button>
       </div>
       <div id="dpdfNote" class="sub" style="margin:6px 0 4px">Raw 48 kHz mic input buried in roaring +5 dB broadband kitchen fan &amp; 120 Hz motor hum (DNSMOS OVRL 1.19).</div>
       <audio id="dpdfPlayer" controls src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_48khz_5db.wav"></audio>
@@ -157,7 +157,7 @@ footer{margin-top:34px;padding-top:16px;border-top:1px solid var(--bdr);color:va
     <div class="grid2">
       <div>
         <div class="sub" id="tierLabel" style="margin-bottom:2px">Tier 1: Lean CPU-Only (0 MiB VRAM)</div>
-        <div class="stat-big" id="tierMem">0.40 to 0.42 GiB TRUE total</div>
+        <div class="stat-big" id="tierMem">~0.40 GiB TRUE total</div>
         <div id="tierBreak" class="sub">396 to 420 MiB Host CPU RSS + 0 MiB GPU VRAM. Leaves room for a 4B to 8B local LLM.</div>
         <div id="tierEng" class="pill sky">Cohere Nano Q4_K (38.9x RT CPU) + DPDFNet8 + Silero VAD + openWakeWord + WeSpeaker</div>
       </div>
@@ -222,7 +222,7 @@ bindAudioGroup('kokoroBtns', 'kokoroNote', 'kokoroPlayer');
 const tiers = {
   t1: {
     label: 'Tier 1: Lean CPU-Only (Any 8 GB laptop or mini-PC)',
-    mem: '0.40 to 0.42 GiB TRUE total',
+    mem: '~0.40 GiB TRUE total',
     brk: '396 to 420 MiB Host CPU RSS + 0 MiB GPU VRAM. Leaves room for a 3 to 5 GiB local 4B to 8B LLM.',
     eng: 'Cohere Nano Q4_K (38.9x RT CPU) + DPDFNet8 + Silero VAD + openWakeWord + WeSpeaker',
     cmd: 'llama-voice-cli --download smart-home-cpu-pack --models-dir models\nllama-voice-server --profile smart-home-cpu --models-dir models'
@@ -297,10 +297,18 @@ def stage_static_space(dst: Path) -> None:
         check=True,
     )
     shutil.rmtree(dst / "_svgs_tmp", ignore_errors=True)
-    if BANNER_CACHE.exists():
-        shutil.copy2(BANNER_CACHE, assets / "hero-banner.png")
+    banner_src = None
+    for cand in (
+        Path("/tmp/hf-v050-final/llama-voice-gguf/assets/hero-banner.png"),
+        BANNER_CACHE,
+        REPO_ROOT / "docs" / "assets" / "arifi-llamavoice-hero.png",
+    ):
+        if cand.exists():
+            banner_src = cand
+            break
+    if banner_src is not None:
+        shutil.copy2(banner_src, assets / "hero-banner.png")
     else:
-        # Fallback: copy pipeline diagram if hero banner cache is absent
         shutil.copy2(assets / "01-voice-pipeline-flow.png", assets / "hero-banner.png")
 
 

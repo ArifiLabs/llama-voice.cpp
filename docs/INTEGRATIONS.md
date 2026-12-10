@@ -96,8 +96,8 @@ Connect via WebSocket (`ws://127.0.0.1:10208/v1/realtime`) and configure style-a
 
 When running a large local LLM on `:8080` (`Qwen4-35B-A3B`, `Llama`, etc.) on the same consumer AMD/Intel iGPU machine:
 
-1. **Hide cold LLM wake latency behind your voice (`--wake-prewarm-url`):** When your `llama-server` uses `--sleep-idle-seconds 3600`, pass `--wake-prewarm-url http://127.0.0.1:8080`. On `"Hey Jarvis"`, `llama-voice-server` checks `GET /props` (`< 1 ms`, zero KV touch when awake) and wakes cold experts in the background while you speak your question.
-2. **Optional zero-GPU-contention CPU pinning (`--stt-cpu`, `--speaker-id-cpu`, `--cpu-affinity`):** Pin STT (`Cohere Nano Q4_K` runs at `39.5x` real-time on AVX-512 CPU!) and WeSpeaker strictly to dedicated CPU cores (`0 MiB` VRAM) so the iGPU stays 100% dedicated to your LLM:
+1. **Hide cold LLM wake latency behind your voice (`--wake-prewarm-url`):** When your `llama-server` uses `--sleep-idle-seconds 3600`, pass `--wake-prewarm-url http://127.0.0.1:8080`. The moment your wake word fires, `llama-voice-server` checks `GET /props` (`< 1 ms`, zero KV touch when awake) and wakes cold experts in the background while you speak your question.
+2. **Optional zero-GPU-contention CPU pinning (`--stt-cpu`, `--speaker-id-cpu`, `--cpu-affinity`):** Pin STT (`Cohere Nano Q4_K` runs at `38.9x` real-time on AVX-512 CPU!) and WeSpeaker strictly to dedicated CPU cores (`0 MiB` VRAM) so the iGPU stays 100% dedicated to your LLM:
 
 ```bash
 llama-voice-server \
