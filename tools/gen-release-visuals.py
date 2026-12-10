@@ -233,7 +233,7 @@ def build_diagrams(facts, facts_rel):
         '  <rect x="704" y="372" width="504" height="164" rx="12" fill="#1f1810" stroke="#ff9e44" stroke-opacity="0.55"/>',
         f'  <text x="722" y="398" font-family="{FONT}" font-size="14.5" font-weight="700" fill="#fdba74">Shared GPU Pool (Auto-Shrinking {FP["shared_gpu_scratch_steady_mib"]:.1f} MiB Scratch)</text>',
         f'  <text x="722" y="422" font-family="{FONT}" font-size="12.6" fill="#e2e8f0">Hot GPU weights + scratch: ~{FP["voice_hot_gpu_total_mib"]} MiB (Reverb + Cohere + WeSpeaker)</text>',
-        f'  <text x="722" y="444" font-family="{FONT}" font-size="12.6" fill="#e2e8f0">Auto-shrinks scratch after long-clip spikes (-160 to -200 MiB saved)</text>',
+        f'  <text x="722" y="444" font-family="{FONT}" font-size="12.6" fill="#e2e8f0">Auto-shrinks scratch after long-clip spikes (up to 752 MiB reclaimed)</text>',
         f'  <text x="722" y="468" font-family="{FONT}" font-size="12.6" font-weight="700" fill="#ffb347">Kokoro-82M (54 voices): lazy-loaded on demand in 160 ms,</text>',
         f'  <text x="722" y="488" font-family="{FONT}" font-size="12.6" fill="#fed7aa">and --idle-sleep-s drops GPU memory to 0 MiB when asleep.</text>',
         pill(722, 500, 468, "Honest total: CPU RSS + GPU VRAM + GPU GTT measured via fdinfo", "#ffb347", "#ff7a00", fs=10.3),
@@ -245,7 +245,7 @@ def build_diagrams(facts, facts_rel):
         "Honest Memory Footprint: Voice Engine vs Python Stack",
         "TRUE total memory (CPU RSS + GPU VRAM + GPU GTT) measured via Linux fdinfo, never hiding GPU weights",
         "\n".join(b3),
-        "Voice engine alone is 0.42 to 1.01 GiB total, leaving your 8 GB, 16 GB, or 48 GB machine free for local LLMs.",
+        f"Voice engine alone is 0.42 to {FP['voice_hot_true_total_gib']:.2f} GiB total, leaving your 8 GB, 16 GB, or 48 GB machine free for local LLMs.",
         f"Source: {facts_rel} | 0 Python in hot path",
     )
 

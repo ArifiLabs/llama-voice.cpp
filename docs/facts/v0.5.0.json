@@ -53,9 +53,9 @@
       {
         "id": "tier3-house-48gb",
         "label": "Tier 3: Power Smart-Home Reference Rig (48 GB SER7)",
-        "voice_true_total_mib": 1030,
-        "voice_cpu_rss_mib": 245,
-        "voice_gpu_mib": 785,
+        "voice_true_total_mib": 1056,
+        "voice_cpu_rss_mib": 178,
+        "voice_gpu_mib": 878,
         "voice_gpu_scratch_steady_mib": 99.1,
         "voice_gpu_scratch_auto_shrink_threshold_mib": 140.0,
         "external_llms_true_total_gib": 27.0,
@@ -63,13 +63,13 @@
         "engines": "8 always-hot voice engines (Reverb Q8_0 + 16 mood profiles + Kale + lazy Kokoro + Cohere Nano + DPDFNet + AEC + WeSpeaker + Wake + VAD + Sidechat)"
       }
     ],
-    "voice_hot_cpu_rss_mib": 245,
-    "voice_hot_gpu_total_mib": 785,
-    "voice_hot_true_total_gib": 1.01,
+    "voice_hot_cpu_rss_mib": 178,
+    "voice_hot_gpu_total_mib": 878,
+    "voice_hot_true_total_gib": 1.03,
     "voice_pre_shrink_true_total_gib": 1.21,
     "shared_gpu_scratch_steady_mib": 99.1,
     "voice_sleep_mode_vram_mib": 0,
-    "human_summary": "Voice engine alone takes about 0.42 GiB on pure CPU (0 VRAM) or 1.01 GiB TRUE total (245 MiB CPU + 785 MiB GPU VRAM/GTT) with 8 always-hot engines and auto-shrinking 99 MiB shared GPU scratch, leaving memory free for whatever local LLM fits your machine."
+    "human_summary": "Voice engine alone takes about 0.42 GiB on pure CPU (0 VRAM) or 1.03 GiB TRUE total (178 MiB CPU + 878 MiB GPU VRAM/GTT) with 8 always-hot engines and auto-shrinking shared GPU scratch (reclaiming up to 752 MiB after long synthesis spikes), leaving memory free for whatever local LLM fits your machine."
   },
   "benchmarks": {
     "cohere_2b_q5_0_voice_use_wer_pct": 6.5,
@@ -98,7 +98,11 @@
     "pronunciation_vram_mib": 0,
     "pronunciation_overhead_ms": 0.1,
     "wyoming_ttfa_before_ms": 3065,
-    "wyoming_ttfa_after_ms": 652,
+    "wyoming_ttfa_after_ms": 637,
+    "gpu_scratch_peak_reverb_before_shrink_mib": 791.0,
+    "gpu_scratch_peak_kokoro_before_shrink_mib": 229.1,
+    "gpu_scratch_peak_wyoming_before_shrink_mib": 225.7,
+    "gpu_scratch_after_shrink_steady_mib": 39.0,
     "gpu_scratch_before_shrink_mib": 260.5,
     "gpu_scratch_after_shrink_mib": 99.1
   },

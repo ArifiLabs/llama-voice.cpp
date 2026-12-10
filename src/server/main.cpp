@@ -3001,6 +3001,7 @@ struct ServerState {
         }
         refresh_pronunciations_locked(false);
         auto res = kokoro.synthesize(clean, opts);
+        maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
         kokoro_last_used_ms.store(tnow);
         last_activity_ms.store(tnow);
@@ -3128,6 +3129,7 @@ struct ServerState {
             else if (!stt_base_hotwords.empty()) mr.text = llama_voice::apply_phonetic_keyterm_snap(mr.text, stt_base_hotwords);
         }
         if (restored_hw) refresh_hotwords_locked(true);
+        maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         llama_voice::WhisperResult wr;
         wr.text      = std::move(mr.text);
@@ -3194,6 +3196,7 @@ struct ServerState {
             return res;
         }
         auto res = stt.transcribe(audio, sample_rate, max_tokens, use_context);
+        maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         return res;
     }
@@ -3316,6 +3319,7 @@ struct ServerState {
             *out_llr = std::move(best);
             if (out_best_phrase) *out_best_phrase = std::move(best_ph);
         }
+        maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         return res;
     }
