@@ -1,10 +1,12 @@
 #include "llama_voice/voice_directives.hpp"
+#include "llama_voice/voice_profile.hpp"
 #include "llama_voice/wav_io.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -184,6 +186,45 @@ int main() {
               "expressive manic position_temperature should widen");
     }
 
-    std::printf("PASS: test_voice_directives (all mood, cue, expr, pronunciation-safety, and round-robin checks passed)\n");
+    // 8. Per-voice .expr.json sidecar calibration (poised Jarvis calibrated, Joker untouched)
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path tmp = fs::temp_directory_path() / "llama_voice_expr_sidecar_test";
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+
+        llama_voice::VoiceProfile vp;
+        vp.name = "jarvis__dry";
+        vp.transcript = "Good evening, sir.";
+        vp.language = "en";
+        vp.n_codebooks = 8;
+        vp.n_frames = 2;
+        vp.speech_frames = 2;
+        vp.codes.assign(16, 1);
+        const std::string jarvis_bin = (tmp / "jarvis__dry.voice").string();
+        const std::string joker_bin  = (tmp / "joker__manic.voice").string();
+        CHECK(vp.save_binary(jarvis_bin), "save_binary jarvis__dry.voice should succeed");
+        vp.name = "joker__manic";
+        CHECK(vp.save_binary(joker_bin), "save_binary joker__manic.voice should succeed");
+
+        {
+            std::ofstream ef(tmp / "jarvis.expr.json");
+            ef << "{\"steady_pos_temp\": 3.8, \"balanced_pos_temp\": 4.9, \"expressive_pos_temp\": 4.85, \"expressive_speed_min\": 0.96, \"expressive_speed_max\": 1.05}\n";
+        }
+
+        llama_voice::VoiceProfile loaded_jarvis, loaded_joker;
+        CHECK(loaded_jarvis.load_auto(jarvis_bin), "load_auto jarvis__dry.voice should succeed");
+        CHECK(loaded_jarvis.expr_cfg.has_override(), "jarvis__dry should inherit jarvis.expr.json sidecar");
+        CHECK(std::abs(loaded_jarvis.expr_cfg.expressive_pos_temp - 4.85f) < 1e-4f, "jarvis expressive_pos_temp should be 4.85");
+        CHECK(std::abs(loaded_jarvis.expr_cfg.expressive_speed_max - 1.05f) < 1e-4f, "jarvis expressive_speed_max should be 1.05");
+
+        CHECK(loaded_joker.load_auto(joker_bin), "load_auto joker__manic.voice should succeed");
+        CHECK(!loaded_joker.expr_cfg.has_override(), "joker without sidecar must remain 100% untouched");
+
+        fs::remove_all(tmp, ec);
+    }
+
+    std::printf("PASS: test_voice_directives (all mood, cue, expr, per-voice sidecar, pronunciation-safety, and round-robin checks passed)\n");
     return EXIT_SUCCESS;
 }

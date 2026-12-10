@@ -122,6 +122,42 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_turn_controller (5/5 suites: styles, backchannel filter, sustained BI, grace window, FIFO defer)\n");
+    // 6. Neural stereo turn-taking decisions (Srota-Turn backchannel vs barge-in + prosody EoT + speculative prefill)
+    {
+        TurnController tc(TurnControllerConfig::for_style(TurnStyle::Balanced));
+        tc.on_response_started();
+
+        auto bc = tc.observe_neural_turn(0.10f, 0.14f, /*assistant_speaking=*/true, /*vad=*/true, /*spoken=*/false, 0.0);
+        if (bc.action != TurnAction::BC || !bc.is_backchannel || bc.fire_barge_in || tc.backchannels_ignored() != 1) {
+            std::fprintf(stderr, "FAIL: neural backchannel should emit BC without firing barge-in\n");
+            return EXIT_FAILURE;
+        }
+
+        auto bi = tc.observe_neural_turn(0.05f, 0.92f, /*assistant_speaking=*/true, /*vad=*/true, /*spoken=*/false, 0.0);
+        if (bi.action != TurnAction::BI || !bi.fire_barge_in) {
+            std::fprintf(stderr, "FAIL: neural interruption must fire BI\n");
+            return EXIT_FAILURE;
+        }
+
+        auto hold = tc.observe_neural_turn(0.28f, 0.05f, /*assistant_speaking=*/false, /*vad=*/false, /*spoken=*/true, 300.0);
+        if (hold.fire_end_of_turn || hold.speculative_prefill_ready) {
+            std::fprintf(stderr, "FAIL: low p_eot mid-thought pause must not fire EoT\n");
+            return EXIT_FAILURE;
+        }
+
+        auto pre = tc.observe_neural_turn(0.58f, 0.04f, /*assistant_speaking=*/false, /*vad=*/false, /*spoken=*/true, 80.0);
+        if (pre.fire_end_of_turn || !pre.speculative_prefill_ready) {
+            std::fprintf(stderr, "FAIL: approaching p_eot should arm speculative_prefill_ready\n");
+            return EXIT_FAILURE;
+        }
+
+        auto eot = tc.observe_neural_turn(0.80f, 0.02f, /*assistant_speaking=*/false, /*vad=*/false, /*spoken=*/true, 200.0);
+        if (eot.action != TurnAction::NTT || !eot.fire_end_of_turn || tc.neural_eots_fired() != 1) {
+            std::fprintf(stderr, "FAIL: high p_eot post-sentence should fire NTT\n");
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_turn_controller (6/6 suites: styles, backchannel filter, sustained BI, grace window, FIFO defer, Srota-Turn neural)\n");
     return EXIT_SUCCESS;
 }

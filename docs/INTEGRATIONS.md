@@ -124,3 +124,83 @@ curl -s -F "file=@meeting.wav" \
   -F "diarize=true" \
   http://127.0.0.1:10208/v1/audio/transcriptions > meeting.srt
 ```
+
+---
+
+## 6. Pure C++20 Push-to-Talk Desktop Dictation (`llama-voice-dictate`)
+
+Dictate directly into any app on Linux (Wayland/X11), macOS, or Windows with zero Python and zero extra RAM when pointing at a running `llama-voice-server` (or standalone with `--stt` + `--denoise`):
+
+```bash
+# Against a running server (fastest, 0 extra RAM, 268 ms on 4s speech):
+llama-voice-dictate --server http://127.0.0.1:10208 --copy --type
+
+# Standalone offline mode (no server required, 0 MiB VRAM):
+llama-voice-dictate --stt models/cohere-transcribe-2.0-nano-q4_k.gguf \
+  --denoise models/dpdfnet8-q8_0.gguf --cpu --copy --type
+
+# Transcribe a recorded WAV directly to stdout:
+llama-voice-dictate --server http://127.0.0.1:10208 --wav note.wav --quiet
+```
+
+- **KDE Plasma / GNOME / Hyprland Global Hotkey (Press once to start, press again to stop and paste):**
+  ```bash
+  pkill -USR1 llama-voice-dictate || llama-voice-dictate --server http://127.0.0.1:10208 --copy --type
+  ```
+
+---
+
+## 7. Engine #16 `Srota-Turn` Stereo Full-Duplex, WebRTC Signaling & Proactive Turns
+
+Add causal neural turn-taking (`Suraj527/srota-turn`, Apache-2.0, `123 MiB` `Q4_K`, `1.000` barge-in vs backchannel ROC-AUC, `56.4 ms` Vulkan / `169 ms` CPU `0 MiB` VRAM) alongside WebRTC SDP signaling and room-quiet proactive announcements:
+
+```bash
+llama-voice-server \
+  --stt models/cohere-transcribe-2.0-nano-q4_k.gguf --stt-no-align --stt-cpu \
+  --kokoro models/kokoro-82m-f16.gguf \
+  --vad models/silero-vad-v5.gguf \
+  --srota-turn models/srota-turn-q4_k.gguf --srota-turn-cpu \
+  --llm-url http://127.0.0.1:8080 --llm-reasoning-mode auto \
+  --http-port 10208
+```
+
+- **WebRTC Realtime Session & SDP Offer/Answer:**
+  - `POST /v1/realtime/sessions` returns a session token, WebSocket URL, WebRTC URL, and active `turn_engine` (`"srota-turn"`).
+  - `POST /v1/realtime/webrtc` accepts either `Content-Type: application/sdp` or JSON `{"sdp": "..."}` and returns an ICE-Lite `opus/48000/2` SDP answer (`201 Created`).
+- **Direct Turn Probability Endpoint:** `POST /v1/turn/analyze` accepts base64 PCM16 `user_pcm16_b64` + `agent_pcm16_b64` and returns `{eot_prob, int_prob, infer_ms}`.
+- **Room-Quiet Proactive Spoken Turns (`arXiv:2608.28630`):**
+  ```bash
+  curl -s -X POST http://127.0.0.1:10208/v1/realtime/proactive \
+    -H "Content-Type: application/json" \
+    -d '{"text":"The garage door has been open for twenty minutes.","urgency":"normal","cooldown_s":60}'
+  ```
+  Queued alerts wait until the room is quiet on an active `/v1/realtime` session, emit `proactive.spoken`, and enforce cooldown rate-limiting (`429`) for non-urgent repeats (`"urgency":"high"` bypasses cooldown).
+- **Live Voice Context Headers to Upstream LLMs:** When bridged via `--llm-url`, `llama-voice-server` automatically forwards `X-Voice-Speaker`, `X-Voice-Prosody` (live speaking rate, energy, pitch trend), and `X-Voice-Turn-Style`, runs speculative KV pre-warm from stabilized partial transcripts, speaks a sub-600 ms thinking bridge on complex queries (`--no-llm-bridge-ack` to disable), and couples `--llm-reasoning-mode auto|on|off|server` with `ArifiLabs/llama.cpp`.
+
+---
+
+## 8. Engine #15 `LavaSR v2` 48 kHz Generative Studio Speech Restoration
+
+Upscale narrowband 8/16 kHz audio to crisp 48 kHz studio speech or chain `DPDFNet-8 -> LavaSR v2` (`14.6 MiB` `Q8_0`, `58.8x` RT Vulkan / `41.1x` RT CPU `0 MiB` VRAM, `FastLRMerge` Linkwitz-Riley low-band preservation):
+
+```bash
+# CLI coupled denoise + 48 kHz studio restore:
+llama-voice-cli \
+  --denoise models/dpdfnet8-q8_0.gguf --denoise-natural \
+  --restore models/lavasr-v2-q8_0.gguf --cpu \
+  --in noisy_16k.wav --out studio_48k.wav
+
+# HTTP standalone 48 kHz upscale or coupled denoise+restore:
+curl -s -X POST "http://127.0.0.1:10208/v1/audio/restore?mode=upscale" \
+  -H "Content-Type: audio/wav" --data-binary @mic_16k.wav -o studio_48k.wav
+
+curl -s -X POST "http://127.0.0.1:10208/v1/audio/denoise?mode=restore&natural=1" \
+  -H "Content-Type: audio/wav" --data-binary @fan_0db.wav -o clean_48k.wav
+```
+
+---
+
+## 9. Opt-In AMD XDNA 2 NPU Sidecar & Per-Voice Expressiveness Calibration
+
+- **AMD XDNA 2 NPU Probing (`--npu-sidecar`):** Zero compile-time SDK dependency. Probes `VitisAIExecutionProvider` on Windows 11 and `/dev/accel/accel0` (`amdxdna`) on Linux, reports status under `GET /health` -> `"npu"`, and falls back cleanly to isolated AVX-512 CPU cores when no vendor runtime is loaded. See **[`docs/NPU-XDNA2.md`](./NPU-XDNA2.md)**.
+- **Per-Voice Expressiveness Override (`<voice>.expr.json`):** Place a small JSON file next to any Reverb `.voice` file (for example `jarvis.expr.json` with `{"expressive_pos_temp": 4.85}`) to calibrate a poised voice's `[expr:expressive]` temperature without touching global expressive presets for theatrical voices.

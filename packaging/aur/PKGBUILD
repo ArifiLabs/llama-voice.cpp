@@ -1,0 +1,36 @@
+# Maintainer: Arifi Labs <hello@arifilabs.com>
+pkgname=llama-voice-cpp-bin
+pkgver=0.6.0
+pkgrel=1
+pkgdesc="Local-first pure C++20 + ggml-vulkan unified voice AI engine (16 neural engines + 5 DSP stages)"
+arch=('x86_64')
+url="https://arifilabs.com/llama-voice-cpp/"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'vulkan-icd-loader')
+optdepends=(
+  'pipewire: live microphone capture for llama-voice-dictate (pw-record)'
+  'wl-clipboard: Wayland clipboard output for llama-voice-dictate (--copy)'
+  'wtype: Wayland auto-type output for llama-voice-dictate (--type)'
+  'vulkan-radeon: AMD RDNA Vulkan acceleration'
+)
+provides=('llama-voice-cpp')
+conflicts=('llama-voice-cpp')
+source=("https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v${pkgver}/llama-voice-v${pkgver}-linux-x64-vulkan.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "${srcdir}/llama-voice-v${pkgver}-linux-x64-vulkan"
+  install -dm755 "${pkgdir}/usr/lib/llama-voice" "${pkgdir}/usr/bin"
+  install -m755 llama-voice-cli "${pkgdir}/usr/lib/llama-voice/llama-voice-cli"
+  install -m755 llama-voice-server "${pkgdir}/usr/lib/llama-voice/llama-voice-server"
+  if [ -f llama-voice-dictate ]; then
+    install -m755 llama-voice-dictate "${pkgdir}/usr/lib/llama-voice/llama-voice-dictate"
+    ln -s /usr/lib/llama-voice/llama-voice-dictate "${pkgdir}/usr/bin/llama-voice-dictate"
+  fi
+  for so in libggml*.so*; do
+    [ -e "$so" ] && cp -a "$so" "${pkgdir}/usr/lib/llama-voice/"
+  done
+  ln -s /usr/lib/llama-voice/llama-voice-cli "${pkgdir}/usr/bin/llama-voice-cli"
+  ln -s /usr/lib/llama-voice/llama-voice-server "${pkgdir}/usr/bin/llama-voice-server"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE" 2>/dev/null || true
+}

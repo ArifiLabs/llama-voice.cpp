@@ -256,8 +256,25 @@ std::string clean_prose_and_unicode(const std::string & text) {
             if (b1 == 0x89 && b2 == 0xA5) { out += " greater than or equal to "; i += 3; continue; } // ≥
             if (b1 == 0x89 && b2 == 0xA0) { out += " not equal to "; i += 3; continue; } // ≠
             if (b1 == 0x89 && b2 == 0x88) { out += " about "; i += 3; continue; } // ≈
+            if (b1 == 0x88 && b2 == 0x9A) { out += " square root of "; i += 3; continue; } // √
+            if (b1 == 0x88 && b2 == 0x9E) { out += " infinity "; i += 3; continue; } // ∞
         }
-        // UTF-8 2-byte sequences: ° (C2 B0), ± (C2 B1), £ (C2 A3), µ (C2 B5), × (C3 97)
+        // UTF-8 2-byte Greek math symbols: α (CE B1), β (CE B2), π (CF 80), Ω (CE A9)
+        if (b0 == 0xCE && i + 1 < md.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(md[i + 1]);
+            if (b1 == 0xB1) { out += " alpha "; i += 2; continue; }
+            if (b1 == 0xB2) { out += " beta ";  i += 2; continue; }
+            if (b1 == 0xA9) { out += " ohms ";  i += 2; continue; }
+        }
+        if (b0 == 0xCF && i + 1 < md.size() && static_cast<unsigned char>(md[i + 1]) == 0x80) {
+            out += " pi "; i += 2; continue;
+        }
+        // UTF-8 2-byte sequences: ° (C2 B0), ± (C2 B1), ² (C2 B2), ³ (C2 B3), £ (C2 A3), µ (C2 B5), × (C3 97)
+        if (b0 == 0xC2 && i + 1 < md.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(md[i + 1]);
+            if (b1 == 0xB2) { out += " squared"; i += 2; continue; }
+            if (b1 == 0xB3) { out += " cubed";   i += 2; continue; }
+        }
         if (b0 == 0xC2 && i + 1 < md.size()) {
             const uint8_t b1 = static_cast<uint8_t>(md[i + 1]);
             if (b1 == 0xA3) { out += "GBP_SYM"; i += 2; continue; } // £ sentinel
@@ -292,7 +309,35 @@ std::string clean_prose_and_unicode(const std::string & text) {
             i += 2;
             continue;
         }
-        // ASCII arrows & comparison operators
+        // ASCII arrows, C++, exponents & comparison operators
+        if (b0 == '+' && i + 2 < md.size() && md[i + 1] == '/' && md[i + 2] == '-') {
+            out += " plus or minus "; i += 3; continue;
+        }
+        if ((b0 == 'C' || b0 == 'c') && i + 2 < md.size() && md[i + 1] == '+' && md[i + 2] == '+' &&
+            (i == 0 || !std::isalnum(static_cast<unsigned char>(md[i - 1])))) {
+            out += "C plus plus";
+            if (i + 3 < md.size() && std::isdigit(static_cast<unsigned char>(md[i + 3]))) out += ' ';
+            i += 3; continue;
+        }
+        if (b0 == '=' && i + 1 < md.size() && md[i + 1] == '>') { out += " implies "; i += 2; continue; }
+        if (b0 == '^' && i + 1 < md.size() && std::isdigit(static_cast<unsigned char>(md[i + 1]))) {
+            size_t j = i + 1;
+            while (j < md.size() && std::isdigit(static_cast<unsigned char>(md[j]))) ++j;
+            const std::string exp_s = md.substr(i + 1, j - (i + 1));
+            if (exp_s == "2") out += " squared";
+            else if (exp_s == "3") out += " cubed";
+            else out += " to the power of " + exp_s;
+            i = j; continue;
+        }
+        if ((b0 == 's' || b0 == 'S') && i + 5 <= md.size() &&
+            to_lower_ascii(md.substr(i, 5)) == "sqrt(" &&
+            (i == 0 || !std::isalnum(static_cast<unsigned char>(md[i - 1])))) {
+            const size_t close = md.find(')', i + 5);
+            if (close != std::string::npos && close > i + 5 && close - (i + 5) <= 24) {
+                out += "square root of " + md.substr(i + 5, close - (i + 5));
+                i = close + 1; continue;
+            }
+        }
         if (b0 == '-' && i + 1 < md.size() && md[i + 1] == '>') { out += " to "; i += 2; continue; }
         if (b0 == '>' && i + 1 < md.size() && md[i + 1] == '=') { out += " greater than or equal to "; i += 2; continue; }
         if (b0 == '<' && i + 1 < md.size() && md[i + 1] == '=') { out += " less than or equal to "; i += 2; continue; }
@@ -524,8 +569,11 @@ const UnitInfo * lookup_unit(const std::string & raw_unit, bool allow_single_let
         {"fps",  {"frame per second", "frames per second"}},
         {"rpm",  {"revolution per minute", "revolutions per minute"}},
         {"psi",  {"P S I", "P S I"}},
-        {"t/s",  {"token per second", "tokens per second"}},
-        {"tok/s", {"token per second", "tokens per second"}},
+        {"t/s",    {"token per second", "tokens per second"}},
+        {"tok/s",  {"token per second", "tokens per second"}},
+        {"tops",   {"TOPS", "TOPS"}},
+        {"tflops", {"teraflop", "teraflops"}},
+        {"gflops", {"gigaflop", "gigaflops"}},
     };
     auto it = kUnits.find(low);
     return (it != kUnits.end()) ? &it->second : nullptr;

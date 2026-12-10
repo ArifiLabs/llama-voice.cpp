@@ -2,6 +2,34 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## v0.6.0-dev (Unreleased, verified on SER7)
+
+**16 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-043..L-049`, `35/35` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings):**
+
+- **Day-0 Live Voice & UX Fixes (`L-043`):**
+  - Per-voice expressiveness override sidecars (`<voice>.expr.json`, e.g., `jarvis.expr.json` `expressive_pos_temp = 4.85`) so poised voices stay crisp (`DNSMOS SIG 3.58 / BAK 4.00 / OVRL 3.24`) while theatrical voices (`joker_studio`) remain 100% bit-for-bit untouched.
+  - Added `/v1/realtime` `client_id` response echo for non-overlapping UI playback cancellation (`test_voice_directives` PASS, verified live on SER7 `voice-unified.service` with `wyoming_tts_ttfa = 536 ms` and `1.14 GiB` post-E2E `fdinfo` TRUE total).
+- **Engine #16: Native `Srota-Turn` Causal Stereo Full-Duplex Turn-Taking (`L-044`, Apache-2.0):**
+  - Native C++20/ggml port of `Suraj527/srota-turn` (`Qwen3-ASR-0.6B` causal stereo encoder + 4-layer causal RoPE fusion transformer) + zero-PyTorch converter (`tools/convert_srota_turn_to_gguf.py`: `F16` `381.7 MiB`, `Q5_0` `137.5 MiB`, `Q4_K` `123.3 MiB`).
+  - `test_srota_turn` passes 4/4 backends/quants (`F16` Vulkan0 `61.6 ms` / `118x RT`, `max_err <= 0.0055`; `Q4_K` Vulkan0 `56.4 ms` / `129x RT`; `Q4_K` CPU `169.2 ms` / `43x RT`, `0 MiB` VRAM).
+  - Integrated `TurnController::observe_neural_turn`, `POST /v1/turn/analyze`, `/v1/realtime` neural duplex loop, and automated 16-clip benchmark (`tools/eval-srota-turn.py`: **`int_vs_backchannel_auc = 1.000`**, **`eot_auc = 0.875`**, **`4/4` mid-thought pauses held vs `0/4` static timer**, **`4/4` barge-ins caught**).
+- **Streaming Partial STT & Speculative LLM Prefill (`L-045`):**
+  - Added `StreamingSttStabilizer` (`LocalAgreement-2`) emitting live `conversation.item.input_audio_transcription.delta` events (8 live deltas verified on `/v1/realtime`) and non-blocking `prewarm_chat_prefix` speculative LLM KV pre-warm before EOS (`--no-speculative-prefill` kill-switch).
+- **Engine #15: Native `LavaSR v2` Generative 48 kHz Studio Speech Restorer & Expanded Spoken Math/Code (`L-046`, Apache-2.0):**
+  - Native C++20/ggml port of `YatharthS/LavaSR` v2 (`14.07M` Vocos ConvNeXt + `ISTFTHead` + `FastLRMerge` Linkwitz-Riley crossover, `tools/convert_lavasr_to_gguf.py`: `F16` `27.13 MiB`, `Q8_0` `14.95 MiB`).
+  - `test_speech_restorer` passes 3/3 backends/quants (`F16` Vulkan0 `53.5 ms` / `56.1x RT`, `corr = 0.999830`; `Q8_0` Vulkan0 `51.0 ms` / `58.8x RT`; `Q8_0` CPU `73.0 ms` / `41.1x RT`, `0 MiB` VRAM). Coupled `DPDFNet-8 -> LavaSR v2` on `0 dB` fan slashes Bark-LSD `14.09 -> 9.95` and lifts noisy dialogue DNSMOS OVRL `2.44 -> 2.90`.
+  - Wired `--restore` / `--restore-cutoff-hz` in CLI and `/v1/audio/restore` & `/v1/audio/denoise?mode=restore|upscale` in server; expanded `text_normalizer.cpp` (`C++20`, `x^2`, `sqrt(16)`, `=>`, `+/-`, Greek symbols, `TOPS`/`TFLOPS`/`GFLOPS`, `38/38` cases PASS).
+- **Smarter Thinking Answers, Live Prosody Context & Proactive Turns (`L-047`):**
+  - Added sub-600 ms Sophon-style spoken thinking bridge (`select_thinking_bridge_phrase`, `--no-llm-bridge-ack`), `--llm-reasoning-mode auto|on|off|server` coupling with `ArifiLabs/llama.cpp`, zero-VRAM `ProsodyAnalyzer` forwarding `X-Voice-Speaker`/`X-Voice-Prosody`/`X-Voice-Turn-Style`, and room-quiet VAD-gated `POST /v1/realtime/proactive` (`arXiv:2608.28630`, verified live `proactive.spoken`, `429` cooldown, and `high` urgency `202` bypass).
+- **Heterogeneous Co-Execution, Opt-In AMD XDNA 2 NPU Sidecar & `MINE` Entropy Study (`L-048`):**
+  - Verified isolated 6-engine CPU-pinned server (`0.0 MiB` GPU VRAM/GTT under 100% saturated voice hammering) via ABBA against `:8080` `Qwen4-35B` (`19.19 -> 16.62 tok/s`, `-13.39%` unified UMA DDR5 sharing with zero GPU queue stalls).
+  - Added zero-SDK-dep dynamic `NpuSidecarBackend` (`--npu-sidecar`, probes Windows `VitisAIExecutionProvider` and Linux `/dev/accel/accel0` `amdxdna`, auto-detected SER7 `/dev/accel/accel0` with clean AVX-512 fallback, `test_npu_backend` PASS) + `docs/NPU-XDNA2.md`.
+  - Empirical `MINE` (`arXiv:2611.09424`) Shannon entropy study across 7 production voice GGUFs (`tools/bench-mine-entropy.py` -> `docs/MINE-ENTROPY-STUDY.md`).
+- **Push-to-Talk Dictation Binary, WebRTC Signaling & Packaging (`L-049`):**
+  - Built pure C++20 `llama-voice-dictate` (`src/dictate/main.cpp`, `268.3 ms` CPU / `295.0 ms` `25.9x RT` Vulkan, global KDE/GNOME/Hyprland `SIGUSR1` hotkey toggle).
+  - Added WebRTC ICE-Lite `opus/48000/2` SDP signaling (`POST /v1/realtime/webrtc`, `POST /v1/realtime/sessions`, `include/llama_voice/webrtc_signaling.hpp`).
+  - Updated Homebrew, Scoop, Arch AUR (`packaging/aur/PKGBUILD`), Docker/GHCR (`.github/workflows/docker.yml`), and release packagers (`tools/package-release.sh`, `.github/workflows/release.yml`).
+
 ## v0.5.0 (2026-12-10)
 
 **Major Release (`v0.5.0`, 22+ commits above `v0.4.3`): Engine #14 Native `Cohere Transcribe 2.0` (`56.4x RT` Vulkan `137 ms` / `38.9x RT` pure CPU `0 MiB` VRAM, `14` languages, `6.5%` WER tied #1, `3.4%` over `-6 dB` fan, `92.2%` hard wake recall at `0/81` TV FA), 48 kHz `DPDFNet Natural Mode v3` (`1.19 -> 3.17` DNSMOS P.835 OVRL at `5 dB` / `3.41` at `10 dB`, `18/18` Bark-LSD anti-boom wins, `0 MiB` VRAM), 4-Stage C++ Spoken-Prose Pronunciation & Live IPA Lexicon (`0` LLM tokens, `<0.1 ms`), Style-Aware Full-Duplex `TurnController`, `0.3 s` (`37.3x RT`) Multi-Speaker Diarization (`.SRT`/`.VTT`/`.JSON`), Heterogeneous CPU/GPU Co-Execution (`--stt-cpu`, `--speaker-id-cpu`, `--tts-cpu`, `--cpu-affinity`, `--wake-prewarm-url`), `ArifiLabs llama.cpp v1.2.5-dev` Fused Vulkan Speedups (`+19%..+69%`), Honest Linux `fdinfo` 3-Tier Memory (`0.40 GiB` CPU-only / `0.78 GiB` 16 GB iGPU / `1.16-1.18 GiB` 8-engine always-hot hub, `320 MiB` auto-shrink GPU scratch), `9` Dedicated Hugging Face GGUF Repos + Interactive Showcase Space, and `32/32` Native & Portable `-march=x86-64-v3` `ctest` PASS (`0` warnings).**

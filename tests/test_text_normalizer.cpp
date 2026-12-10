@@ -99,6 +99,9 @@ int main() {
         // 13. Chemical formulas, media resolutions, currency ranges, mixed fractions, negative temps & ordinal dates
         {"en", "CO2 and H2O levels at -10°F, 4K 1080p 5G video, $10-$20 or €20-€30, 1 1/2 cups and 2 3/4 inches on the 4th of July, 1776.",
          "C O two and H two O levels at minus ten degrees Fahrenheit, four K ten eighty P five G video, ten to twenty dollars or twenty to thirty euros, one and a half cups and two and three quarters inches on the fourth of July, seventeen seventy six."},
+        // 14. Spoken math, exponents, C++20, hardware memory/compute units & Greek symbols
+        {"en", "In C++20, x^2 + sqrt(16) => 55 TOPS and 123 MiB at +/- 0.5 ms.",
+         "In C plus plus twenty, x squared plus square root of sixteen implies fifty five TOPS and one hundred twenty three mebibytes at plus or minus zero point five milliseconds."},
     };
 
     bool ok = true;

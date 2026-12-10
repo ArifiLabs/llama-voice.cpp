@@ -6,10 +6,10 @@
   <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release" /></a>
   <a href="https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723"><img src="https://img.shields.io/badge/Hugging%20Face-9%20GGUF%20Repos%20%2B%20Audio%20Demos-ffb347" alt="ArifiLabs Hugging Face GGUF Collection" /></a>
   <a href="https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase"><img src="https://img.shields.io/badge/Live%20Space-Audio%20Studio%20%2B%20Calculator-ff7a00" alt="ArifiLabs llama-voice-showcase Live Space" /></a>
-  <img src="https://img.shields.io/badge/Engines-14%20Neural%20%2B%205%20DSP-f97316" alt="14 Neural + 5 DSP Engines" />
+  <img src="https://img.shields.io/badge/Engines-16%20Neural%20%2B%205%20DSP-f97316" alt="16 Neural + 5 DSP Engines" />
   <img src="https://img.shields.io/badge/Backends-Vulkan%20%2B%20CUDA%20%2B%20Metal%20%2B%20AVX--512-0ea5e9" alt="Vulkan + CUDA + Metal + AVX-512" />
   <a href="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ArifiLabs/llama-voice.cpp/ci.yml?label=CI" alt="CI Linux + Windows Vulkan + macOS Metal" /></a>
-  <img src="https://img.shields.io/badge/Tests-32%2F32%20ctest%20%C2%B7%200%20Warnings-22c55e" alt="32/32 ctest · 0 Warnings" />
+  <img src="https://img.shields.io/badge/Tests-35%2F35%20ctest%20%C2%B7%200%20Warnings-22c55e" alt="35/35 ctest · 0 Warnings" />
 </p>
 
 ---
@@ -24,7 +24,8 @@ Running a private local voice assistant (Home Assistant, Open-WebUI, or a local 
   <img src="./docs/assets/v050/01-voice-pipeline-flow.svg" alt="llama-voice.cpp End-to-End Local Voice Pipeline" width="100%" />
 </p>
 
-- **14 Native Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Engines** in one single-PID daemon: **Cohere Transcribe 2.0 & 2.0 Nano** (`56.4x` RT Vulkan / `38.9x` RT CPU, `14` langs, `10 ms` timestamps), **Kokoro-82M** (`54` voices, `9` langs, `160 ms` lazy load), **Reverb-TTS** (multi-mood `[mood:...]` personas + `[expr:...]` + nonverbal cue splicing + 1-click zero-Python voice cloning), **Kale-TTS Nano** (`118.5x` RT CPU), **Ceva-IP DPDFNet Natural Mode v3** (`DNSMOS 3.17 OVRL` at 5 dB / `3.41` at 10 dB, `0 MiB` VRAM), **Silero VAD v5/v6.3** (`1,819x` RT), **Style-Aware Full-Duplex `TurnController`** (`patient` / `balanced` / `assertive` barge-in + FIFO zero-clip replay), **openWakeWord 3-Stage Wake Shield** (`92.2%` hard recall, `0/81` TV false wakes), **WeSpeaker ResNet34-LM** (`37.3x` RT diarization to `.SRT`/`.VTT`/`.JSON`), **Moonshine**, **Whisper**, **Sidechat**, **LFM3-Omni**, and 5 zero-VRAM DSP stages (AEC-RES, GSC Beamformer, WPE Dereverb, MMSE-LSA, AGC).
+- **16 Native Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Engines** in one single-PID daemon: **Cohere Transcribe 2.0 & 2.0 Nano** (`56.4x` RT Vulkan / `38.9x` RT CPU, `14` langs, `10 ms` timestamps, streaming partial deltas), **Kokoro-82M** (`54` voices, `9` langs, `160 ms` lazy load), **Reverb-TTS** (multi-mood `[mood:...]` personas + per-voice `<voice>.expr.json` calibration + nonverbal cue splicing + 1-click zero-Python voice cloning), **Kale-TTS Nano** (`118.5x` RT CPU), **Ceva-IP DPDFNet Natural Mode v3** (`DNSMOS 3.17 OVRL` at 5 dB / `3.41` at 10 dB, `0 MiB` VRAM), **LavaSR v2 48 kHz Generative Studio Restorer** (`14.6 MiB Q8_0`, `58.8x` RT Vulkan / `41.1x` RT CPU, `FastLRMerge`), **Srota-Turn Causal Stereo Full-Duplex Turn-Taking** (`123 MiB Q4_K`, `1.000` barge-in vs backchannel ROC-AUC, `129x` RT Vulkan / `43x` RT CPU), **Silero VAD v5/v6.3** (`1,819x` RT), **Style-Aware Full-Duplex `TurnController`** (`patient` / `balanced` / `assertive` barge-in + FIFO zero-clip replay), **openWakeWord 3-Stage Wake Shield** (`92.2%` hard recall, `0/81` TV false wakes), **WeSpeaker ResNet34-LM** (`37.3x` RT diarization to `.SRT`/`.VTT`/`.JSON`), **Moonshine**, **Whisper**, **Sidechat**, **LFM3-Omni**, and 5 zero-VRAM DSP stages (AEC-RES, GSC Beamformer, WPE Dereverb, MMSE-LSA, AGC).
+- **Pure C++20 Push-to-Talk Dictation (`llama-voice-dictate`), WebRTC Signaling & Smarter LLM Bridges:** Global hotkey desktop dictation (`268 to 295 ms`), ICE-Lite `opus/48000` WebRTC SDP signaling (`/v1/realtime/webrtc`), speculative LLM KV pre-warm, sub-600 ms Sophon-style thinking bridges, `--llm-reasoning-mode auto`, live `X-Voice-Prosody` headers, room-quiet `/v1/realtime/proactive` turns, and opt-in dynamic AMD XDNA 2 NPU probing (`--npu-sidecar`, zero SDK dependency).
 - **Human Spoken-Prose & Zero-VRAM Custom Pronunciations:** Reads years (`1865`, `1990s`), homographs (`read`/`live`/`lead`), formulas (`CO2`), and modern tech compounds (`prefill`, `dequantize`) cleanly, plus live-reloading `--pronunciations-file` + `/v1/pronunciations` overrides at `0` LLM context tokens and `0 MiB` VRAM.
 - **Zero-Contention Pairing with Local LLMs:** Supports per-engine CPU pinning (`--stt-cpu`, `--speaker-id-cpu`, `--tts-cpu`), Linux `--cpu-affinity 4-7`, non-blocking `--wake-prewarm-url http://127.0.0.1:8080` (wakes sleeping `llama.cpp` experts behind your voice with zero KV touch when awake), and auto-shrinking shared GPU scratch (reclaiming up to `752 MiB` after long synthesis spikes).
 - **Drop-In Integrations & 5-Tab Web Voice Console (`GET /`):** Ready out of the box for **Home Assistant Wyoming**, **Open-WebUI**, and **OpenAI HTTP + `/v1/realtime` WebSocket**. See **[`docs/INTEGRATIONS.md`](./docs/INTEGRATIONS.md)** and **[`docs/RECIPES.md`](./docs/RECIPES.md)**.
@@ -93,7 +94,9 @@ Every number below is measured on the exact same consumer iGPU mini-PC (**Beelin
 | **DPDFNet-8 Natural Mode v3 (`16 kHz` / `48 kHz`)** | Pure CPU AVX-512 (`0` VRAM) | **`35.8x` RT** (`16 kHz`) / **`19x to 35x` RT** (`48 kHz`) | `DNSMOS 1.19 -> 3.17` (`3.41` @ 10 dB), `Bark-LSD 11.78`, flat `+/-0.3 dB` tilt |
 | **Silero VAD v5 & openWakeWord 3-Stage Shield** | Pure CPU SIMD (`0` VRAM) | **`1,819x` RT** VAD · **`137x` active / `553x` silence** wake | **`92.2%`** (`107/116`) hard recall, **`0/81`** false wakes |
 | **Kale-TTS Nano (`22.6 MiB`)** | Pure CPU SIMD (`0` VRAM) | **`31.9 to 34.7 ms`** (**`118.5x` RT**) | `0.00%` WER, `10` US/UK voices |
-| **Native Verification Suite** | Linux + Windows + macOS | **`32/32` `ctest` PASS** (`0` warnings) | Native + portable `-march=x86-64-v3` |
+| **Engine #15 `LavaSR v2` 48 kHz Restorer (`14.6 MiB Q8_0`)** | Vulkan0 / CPU AVX-512 | **`51.0 ms` (`58.8x` RT)** Vulkan · **`73.0 ms` (`41.1x` RT, `0` VRAM)** CPU | `corr=0.9998`, `0 dB` fan Bark-LSD `14.09 -> 9.95` |
+| **Engine #16 `Srota-Turn` Stereo Duplex (`123 MiB Q4_K`)** | Vulkan0 / CPU AVX-512 | **`56.4 ms` (`129x` RT)** Vulkan · **`169.2 ms` (`43x` RT, `0` VRAM)** CPU | `1.000` barge-in vs backchannel AUC, `4/4` pauses held |
+| **Native Verification Suite** | Linux + Windows + macOS | **`35/35` `ctest` PASS** (`0` warnings) | Native + portable `-march=x86-64-v3` |
 
 ---
 
@@ -201,7 +204,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_VOICE_VULKAN=ON
 
 cmake --build build -j$(nproc)
 
-# Run all 32 native parity, DSP, AEC, AGC, Beamformer, Dereverb, MMSE-LSA, Quantize, EOS, TurnController, Codec, TTS, STT, VAD, SpeakerID, Wake, Server & WS suites
+# Run all 35 native parity, DSP, AEC, AGC, Beamformer, Dereverb, MMSE-LSA, Quantize, EOS, TurnController, Srota-Turn, LavaSR Restorer, NPU Probe, Codec, TTS, STT, VAD, SpeakerID, Wake, Server & WS suites
 ctest --test-dir build --output-on-failure
 ```
 
@@ -213,7 +216,7 @@ ctest --test-dir build --output-on-failure
 
 ## Engineering Docs & Verified Receipts
 
-- **[`v0.5.0` Canonical Benchmark & Quality Facts (`docs/facts/v0.5.0.json`)](./docs/facts/v0.5.0.json)** · **[Product Hub & Live A/B Lab (`arifilabs.com/llama-voice-cpp`)](https://arifilabs.com/llama-voice-cpp/)** · **[Release Story](https://arifilabs.com/news/llamavoice-v0-5-0/)**
+- **[`v0.6.0-dev` Canonical Benchmark & Quality Facts (`docs/facts/v0.6.0.json`)](./docs/facts/v0.6.0.json)** · **[`v0.5.0` Published Facts (`docs/facts/v0.5.0.json`)](./docs/facts/v0.5.0.json)** · **[AMD XDNA 2 NPU Sidecar Guide (`docs/NPU-XDNA2.md`)](./docs/NPU-XDNA2.md)** · **[`MINE` Entropy Study (`docs/MINE-ENTROPY-STUDY.md`)](./docs/MINE-ENTROPY-STUDY.md)** · **[Product Hub & Live A/B Lab (`arifilabs.com/llama-voice-cpp`)](https://arifilabs.com/llama-voice-cpp/)** · **[Release Story](https://arifilabs.com/news/llamavoice-v0-5-0/)**
 - *Historical receipts (`v0.1.0` to `v0.4.3`):*
 
 - **[R-031 `v0.4.3-rc16`: Tree-KV Beam Search, Refund-on-Abort Dynamic Hotwords (`-28.6%` WER) & Silero-VAD Wake Crop (`97/116`, `0/81` FA)](./docs/receipts/2026-12-08-v0.4.3-rc16-tree-beam-hotwords-vad-crop-report.md)**

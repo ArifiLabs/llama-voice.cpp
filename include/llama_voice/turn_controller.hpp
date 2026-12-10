@@ -86,6 +86,9 @@ struct TurnControllerConfig {
     int       min_user_speech_frames  = 7;      // Sustained user speech frames before BI (7 * 32 = 224 ms)
     int       speech_grace_frames     = 7;      // Grace frames after confirmed speech so crisp "Stop!" fires
     size_t    max_deferred_samples    = 40000;  // Up to 2.5 s @ 16 kHz held FIFO while confirming BI
+    float     neural_eot_threshold    = 0.68f;  // Srota-Turn P(EoT) threshold
+    float     neural_int_threshold    = 0.52f;  // Srota-Turn P(Interruption vs Backchannel) threshold
+    double    neural_min_silence_ms   = 160.0;  // Min post-word silence before neural EoT fires
 
     static TurnControllerConfig for_style(TurnStyle s) noexcept {
         TurnControllerConfig c;
@@ -99,6 +102,9 @@ struct TurnControllerConfig {
                 c.yield_threshold        = 0.72f;
                 c.min_user_speech_frames = 11; // 352 ms
                 c.speech_grace_frames    = 8;  // 256 ms
+                c.neural_eot_threshold   = 0.78f;
+                c.neural_int_threshold   = 0.62f;
+                c.neural_min_silence_ms  = 240.0;
                 break;
             case TurnStyle::Balanced:
                 c.silence_ms             = 600.0;
@@ -108,6 +114,9 @@ struct TurnControllerConfig {
                 c.yield_threshold        = 0.65f;
                 c.min_user_speech_frames = 7;  // 224 ms
                 c.speech_grace_frames    = 7;  // 224 ms
+                c.neural_eot_threshold   = 0.68f;
+                c.neural_int_threshold   = 0.52f;
+                c.neural_min_silence_ms  = 160.0;
                 break;
             case TurnStyle::Assertive:
                 c.silence_ms             = 380.0;
@@ -117,6 +126,9 @@ struct TurnControllerConfig {
                 c.yield_threshold        = 0.58f;
                 c.min_user_speech_frames = 5;  // 160 ms
                 c.speech_grace_frames    = 6;  // 192 ms
+                c.neural_eot_threshold   = 0.58f;
+                c.neural_int_threshold   = 0.44f;
+                c.neural_min_silence_ms  = 100.0;
                 break;
         }
         return c;
@@ -178,6 +190,16 @@ struct BargeInStepResult {
     float      yield_score  = 0.0f; // Windowed noisy-OR probability in [0, 1]
     bool       holding      = false; // True while speech detected & waiting to confirm BI
     bool       fired        = false; // True on exact frame BI triggers
+};
+
+struct NeuralTurnDecision {
+    TurnAction action                    = TurnAction::NA;
+    float      p_eot                     = 0.0f;
+    float      p_int                     = 0.0f;
+    bool       fire_barge_in             = false;
+    bool       is_backchannel            = false;
+    bool       fire_end_of_turn          = false;
+    bool       speculative_prefill_ready = false;
 };
 
 class TurnController {
@@ -295,11 +317,55 @@ public:
         return res;
     }
 
+    // Neural stereo turn-taking decision powered by Engine #16 (Srota-Turn).
+    // Distinguishes real barge-in (BI) from listener backchannels ("mm-hm" -> BC)
+    // and fires prosody-aware End-of-Turn (NTT) without cutting off mid-thought pauses.
+    NeuralTurnDecision observe_neural_turn(
+        float  p_eot,
+        float  p_int,
+        bool   assistant_speaking,
+        bool   user_vad_active,
+        bool   user_has_spoken,
+        double silence_ms) {
+        NeuralTurnDecision d;
+        d.p_eot = std::clamp(p_eot, 0.0f, 1.0f);
+        d.p_int = std::clamp(p_int, 0.0f, 1.0f);
+
+        if (assistant_speaking) {
+            if (user_vad_active) {
+                if (d.p_int >= cfg_.neural_int_threshold) {
+                    d.action        = TurnAction::BI;
+                    d.fire_barge_in = true;
+                    ++barge_ins_fired_;
+                    reset_barge_in_state();
+                } else {
+                    d.action         = TurnAction::BC;
+                    d.is_backchannel = true;
+                    ++backchannels_ignored_;
+                }
+            }
+            return d;
+        }
+
+        if (user_has_spoken) {
+            const float pre_thr = std::max(0.35f, cfg_.neural_eot_threshold - 0.14f);
+            d.speculative_prefill_ready = (d.p_eot >= pre_thr);
+            if (silence_ms >= cfg_.neural_min_silence_ms && d.p_eot >= cfg_.neural_eot_threshold) {
+                d.action           = TurnAction::NTT;
+                d.fire_end_of_turn = true;
+                ++neural_eots_fired_;
+            }
+        }
+        return d;
+    }
+
     DeferredAudioQueue & deferred() noexcept { return deferred_; }
     const DeferredAudioQueue & deferred() const noexcept { return deferred_; }
 
     uint64_t yields_held() const noexcept { return yields_held_; }
     uint64_t barge_ins_fired() const noexcept { return barge_ins_fired_; }
+    uint64_t backchannels_ignored() const noexcept { return backchannels_ignored_; }
+    uint64_t neural_eots_fired() const noexcept { return neural_eots_fired_; }
     int user_speech_run() const noexcept { return user_speech_run_; }
 
 private:
@@ -314,6 +380,8 @@ private:
     bool                 yield_pending_        = false;
     uint64_t             yields_held_          = 0;
     uint64_t             barge_ins_fired_      = 0;
+    uint64_t             backchannels_ignored_ = 0;
+    uint64_t             neural_eots_fired_    = 0;
 };
 
 } // namespace llama_voice

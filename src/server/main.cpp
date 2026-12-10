@@ -30,6 +30,12 @@
 #include "llama_voice/wyoming_eos.hpp"
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/voice_directives.hpp"
+#include "llama_voice/srota_turn.hpp"
+#include "llama_voice/speech_restorer.hpp"
+#include "llama_voice/streaming_stt_stabilizer.hpp"
+#include "llama_voice/prosody_analyzer.hpp"
+#include "llama_voice/npu_backend.hpp"
+#include "llama_voice/webrtc_signaling.hpp"
 #include "llama_voice/web_ui.hpp"
 
 #include <atomic>
@@ -708,6 +714,31 @@ struct ServerState {
     llama_voice::DpdfNetModel::StatePtr             dpdfnet_stream_state;
     llama_voice::DpdfNetModel                       wake_dpdfnet;
     bool                                            isolator_is_dpdfnet = false;
+    llama_voice::SpeechRestorerModel                restorer;
+    std::string                                     restorer_path;
+    bool                                            restorer_force_cpu  = false;
+    float                                           restorer_cutoff_hz  = 4000.0f;
+    llama_voice::SrotaTurnModel                     srota_turn;
+    std::string                                     srota_turn_path;
+    bool                                            srota_turn_force_cpu = false;
+    bool                                            srota_turn_va_hint   = true;
+    llama_voice::NpuSidecarBackend                  npu;
+    llama_voice::NpuOffloadPolicy                   npu_policy;
+    bool                                            llm_bridge_ack       = true;
+    bool                                            speculative_prefill  = true;
+    struct ProactiveTurn {
+        std::string text;
+        std::string voice;
+        std::string urgency = "normal"; // "low", "normal", "high"
+        int64_t     queued_ms = 0;
+    };
+    mutable std::mutex                              proactive_mu;
+    std::deque<ProactiveTurn>                       proactive_queue;
+    std::atomic<int64_t>                            proactive_last_spoken_ms{0};
+    int                                             proactive_cooldown_s = 10;
+    std::atomic<uint64_t>                           speculative_prefills_fired{0};
+    std::atomic<uint64_t>                           thinking_bridges_spoken{0};
+    std::atomic<uint64_t>                           proactive_turns_spoken{0};
     llama_voice::WakeWordEngine                     wake;
     std::unique_ptr<llama_voice::StreamingAudioFilter> audio_filter;
     llama_voice::TranscriptPostProcessor            transcript_rules;
@@ -906,13 +937,46 @@ struct ServerState {
         return has_isolator() && isolator_is_dpdfnet && dpdfnet.is_loaded() && dpdfnet.config().sample_rate == 16000;
     }
     bool has_any_audio_filter() const noexcept { return has_isolator() || audio_filter != nullptr; }
+    bool has_restorer() const noexcept         { return !restorer_path.empty() && restorer.is_loaded(); }
+    bool has_srota_turn() const noexcept       { return !srota_turn_path.empty() && srota_turn.is_loaded(); }
+    bool use_gpu_for_restorer() const noexcept { return load_opts.use_vulkan && !restorer_force_cpu; }
+    bool use_gpu_for_srota_turn() const noexcept { return load_opts.use_vulkan && !srota_turn_force_cpu; }
     bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
+
+    bool enqueue_proactive(const std::string & text, const std::string & voice, const std::string & urgency, int cooldown_s) {
+        if (text.empty()) return false;
+        const int64_t now = now_ms();
+        const int eff_cd = (cooldown_s >= 0) ? cooldown_s : proactive_cooldown_s;
+        if (urgency != "high" && eff_cd > 0) {
+            const int64_t last = proactive_last_spoken_ms.load(std::memory_order_relaxed);
+            if (last > 0 && (now - last) < static_cast<int64_t>(eff_cd) * 1000LL) return false;
+        }
+        std::lock_guard<std::mutex> lk(proactive_mu);
+        if (proactive_queue.size() >= 16u) proactive_queue.pop_front();
+        proactive_queue.push_back(ProactiveTurn{text, voice, urgency.empty() ? "normal" : urgency, now});
+        return true;
+    }
+
+    bool pop_proactive(ProactiveTurn & out) {
+        std::lock_guard<std::mutex> lk(proactive_mu);
+        if (proactive_queue.empty()) return false;
+        out = std::move(proactive_queue.front());
+        proactive_queue.pop_front();
+        return true;
+    }
+
+    size_t proactive_depth() const {
+        std::lock_guard<std::mutex> lk(proactive_mu);
+        return proactive_queue.size();
+    }
 
     bool any_gpu_loaded() const noexcept {
         return (use_gpu_for_tts() && (pipeline.is_loaded() || kokoro.is_loaded())) ||
                (use_gpu_for_stt() && (stt.is_loaded() || whisper_stt.is_loaded() || cohere_stt.is_loaded())) ||
                voice_isolator.is_loaded() || omni.is_loaded() ||
-               (use_gpu_for_speaker_id() && speaker_id.is_loaded());
+               (use_gpu_for_speaker_id() && speaker_id.is_loaded()) ||
+               (use_gpu_for_restorer() && restorer.is_loaded()) ||
+               (use_gpu_for_srota_turn() && srota_turn.is_loaded());
     }
 
     void register_voice_profile_unlocked(const std::string & base_name, llama_voice::VoiceProfile vp) {
@@ -2886,11 +2950,25 @@ struct ServerState {
                 // - steady: stays on base voice with calm uniform unmasking (pos_temp 3.5)
                 // - balanced: dedicated mood subprofile at natural 1.0x pace (default)
                 // - expressive: dedicated mood subprofile + lively pace/prosody contrast
+                // Optional per-voice .expr.json overrides allow poised voices (e.g. Jarvis) to stay
+                // crisp without changing global expressive defaults for theatrical voices (e.g. Joker).
+                const auto & ecfg = seg_entry.profile.expr_cfg;
                 const float spd_scale = llama_voice::VoiceDirectives::expressive_speed_scale(
                     seg.expressiveness, eff_mood, used_dedicated_mood);
-                opts.sampler.speed = std::clamp(opts.sampler.speed * spd_scale, 0.80f, 1.25f);
-                opts.sampler.position_temperature = llama_voice::VoiceDirectives::expressive_position_temperature(
-                    seg.expressiveness, eff_mood, opts.sampler.position_temperature);
+                const float spd_min = (ecfg.expressive_speed_min > 0.0f) ? ecfg.expressive_speed_min : 0.80f;
+                const float spd_max = (ecfg.expressive_speed_max > 0.0f) ? ecfg.expressive_speed_max : 1.25f;
+                opts.sampler.speed = std::clamp(opts.sampler.speed * spd_scale, spd_min, spd_max);
+                const std::string norm_expr = llama_voice::VoiceDirectives::normalize_expressiveness(seg.expressiveness);
+                if (norm_expr == "steady" && ecfg.steady_pos_temp > 0.0f) {
+                    opts.sampler.position_temperature = ecfg.steady_pos_temp;
+                } else if (norm_expr == "expressive" && ecfg.expressive_pos_temp > 0.0f) {
+                    opts.sampler.position_temperature = ecfg.expressive_pos_temp;
+                } else if ((norm_expr.empty() || norm_expr == "balanced") && ecfg.balanced_pos_temp > 0.0f) {
+                    opts.sampler.position_temperature = ecfg.balanced_pos_temp;
+                } else {
+                    opts.sampler.position_temperature = llama_voice::VoiceDirectives::expressive_position_temperature(
+                        seg.expressiveness, eff_mood, opts.sampler.position_temperature);
+                }
                 auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
@@ -3991,9 +4069,17 @@ void handle_realtime_websocket(
     double vad_speech_ms      = 0.0;
     double vad_silence_acc_ms = 0.0;
     double vad_total_audio_ms = 0.0;
-    llama_voice::SileroVadModel::State neural_vad_state;
-    llama_voice::TurnController        turn_ctrl;
-    std::vector<float>                 vad_pcm16k_buf;
+    llama_voice::SileroVadModel::State  neural_vad_state;
+    llama_voice::TurnController         turn_ctrl;
+    llama_voice::SrotaTurnStream        rt_srota_stream;
+    llama_voice::StreamingSttStabilizer rt_stt_stab{3};
+    llama_voice::ProsodyFeatures        rt_last_prosody;
+    std::string                         rt_last_speaker;
+    double                              rt_last_partial_ms       = 0.0;
+    double                              rt_last_srota_ms         = 0.0;
+    bool                                rt_spec_prefill_fired    = false;
+    uint64_t                            rt_bridge_seq            = 0;
+    std::vector<float>                  vad_pcm16k_buf;
 
     // Multi-turn chat history (for --llm-url Voice-to-Voice bridge)
     std::mutex chat_mu;
@@ -4073,10 +4159,11 @@ void handle_realtime_websocket(
         resp_active.store(false);
     };
 
-    auto launch_response = [&](std::string explicit_text, std::string r_voice, std::string r_model, bool use_llm_bridge) {
+    auto launch_response = [&](std::string explicit_text, std::string r_voice, std::string r_model, bool use_llm_bridge, std::string client_id = "") {
         join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/false);
         const std::string resp_id = "resp_" + std::to_string(sid_num) + "_" + std::to_string(resp_seq.fetch_add(1));
         const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq.fetch_add(1));
+        const std::string cid_json = client_id.empty() ? std::string{} : (",\"client_id\":\"" + json_escape(client_id) + "\"");
         auto cancel = std::make_shared<std::atomic<bool>>(false);
         active_cancel  = cancel;
         active_resp_id = resp_id;
@@ -4088,16 +4175,16 @@ void handle_realtime_websocket(
         const std::string instr_snap = sess_instructions;
         const std::string user_snap  = last_user_text;
 
-        resp_thread = std::thread([&, resp_id, item_id, cancel, explicit_text, r_voice, r_model,
+        resp_thread = std::thread([&, resp_id, item_id, cid_json, cancel, explicit_text, r_voice, r_model,
                                    use_llm_bridge, speed_snap, fx_snap, instr_snap, user_snap]() {
             auto finish_guard = [&]() { resp_active.store(false); };
             if (!send_event("response.created",
-                            "\"response\":{\"id\":\"" + resp_id + "\",\"object\":\"realtime.response\",\"status\":\"in_progress\"}")) {
+                            "\"response\":{\"id\":\"" + resp_id + "\",\"object\":\"realtime.response\",\"status\":\"in_progress\"" + cid_json + "}" + cid_json)) {
                 finish_guard(); return;
             }
             if (!send_event("response.output_item.added",
                             "\"response_id\":\"" + resp_id + "\",\"output_index\":0,"
-                            "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\"}")) {
+                            "\"item\":{\"id\":\"" + item_id + "\",\"object\":\"realtime.item\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\"}" + cid_json)) {
                 finish_guard(); return;
             }
 
@@ -4117,7 +4204,7 @@ void handle_realtime_websocket(
                         reinterpret_cast<const uint8_t *>(pcm + off), cnt * sizeof(int16_t));
                     std::ostringstream df;
                     df << "\"response_id\":\"" << resp_id << "\",\"item_id\":\"" << item_id
-                       << "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" << b64 << "\"";
+                       << "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" << b64 << "\"" << cid_json;
                     if (!send_event("response.audio.delta", df.str())) return false;
                 }
                 return true;
@@ -4237,12 +4324,26 @@ void handle_realtime_websocket(
 
                 std::string pending_text;
                 bool first_clause = true;
+                bool thought_bridge_fired = false;
+                bool any_spoken_emitted   = false;
+                const auto llm_t0 = std::chrono::steady_clock::now();
                 std::string llm_err;
+                // Attach live zero-VRAM acoustic metadata (speaker + prosody + turn style) to upstream LLM request
+                llama_voice::LlmStreamConfig req_llm_cfg = state.llm_cfg;
+                if (!rt_last_speaker.empty()) {
+                    req_llm_cfg.extra_headers.push_back({"X-Voice-Speaker", rt_last_speaker});
+                }
+                if (rt_last_prosody.duration_s > 0.0f) {
+                    req_llm_cfg.extra_headers.push_back({"X-Voice-Prosody", rt_last_prosody.header_value()});
+                }
+                req_llm_cfg.extra_headers.push_back({"X-Voice-Turn-Style", llama_voice::turn_style_name(turn_ctrl.config().style)});
+
                 const bool llm_ok = llama_voice::stream_openai_chat(
-                    state.llm_cfg,
+                    req_llm_cfg,
                     msgs,
                     [&](const std::string & delta) -> bool {
                         if (cancel->load() || g_stop.load()) return false;
+                        any_spoken_emitted = true;
                         (void) send_event("response.audio_transcript.delta",
                                           "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
                                           "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" + json_escape(delta) + "\"");
@@ -4265,6 +4366,26 @@ void handle_realtime_websocket(
                     &llm_err,
                     [&](const std::string & thought_delta) -> bool {
                         if (cancel->load() || g_stop.load()) return false;
+                        // Sophon-Realtime v2 / AmphionLive dual-stream bridge:
+                        // If deep thinking starts before any spoken tokens arrive (>250 ms), immediately speak
+                        // a crisp natural acknowledgment while thinking runs in background (never invents facts).
+                        if (state.llm_bridge_ack && !thought_bridge_fired && !any_spoken_emitted) {
+                            const double wait_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - llm_t0).count();
+                            if (wait_ms >= 220.0) {
+                                thought_bridge_fired = true;
+                                const std::string bridge = llama_voice::select_thinking_bridge_phrase(
+                                    user_snap, false, rt_bridge_seq++);
+                                state.thinking_bridges_spoken.fetch_add(1, std::memory_order_relaxed);
+                                (void) send_event("response.bridge.spoken",
+                                                  "\"response_id\":\"" + resp_id + "\",\"text\":\"" + json_escape(bridge) + "\"");
+                                {
+                                    std::lock_guard<std::mutex> lk(cq_mu);
+                                    clause_q.push_back(bridge);
+                                }
+                                cq_cv.notify_one();
+                            }
+                        }
                         (void) send_event("response.thought.delta",
                                           "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
                                           "\",\"delta\":\"" + json_escape(thought_delta) + "\"");
@@ -4339,7 +4460,7 @@ void handle_realtime_websocket(
             std::ostringstream rf;
             rf << "\"response\":{\"id\":\"" << resp_id << "\",\"object\":\"realtime.response\",\"status\":\"completed\""
                << ",\"engine\":\"" << eng_nm << "\""
-               << ",\"audio_s\":" << total_s << ",\"total_ms\":" << total_ms << "}";
+               << ",\"audio_s\":" << total_s << ",\"total_ms\":" << total_ms << cid_json << "}" << cid_json;
             (void) send_event("response.done", rf.str());
             if (!full_transcript.empty()) {
                 state.record_agent_turn(full_transcript);
@@ -4391,6 +4512,12 @@ void handle_realtime_websocket(
         if (state.has_enrolled_speakers() && !input_pcm.empty() && !res.text.empty()) {
             spk_identified = state.identify_utterance_speaker_locked(input_pcm, spk_sr, spk_match, &spk_blocked);
         }
+        if (!input_pcm.empty()) {
+            rt_last_prosody = llama_voice::ProsodyAnalyzer::analyze(input_pcm, spk_sr);
+        }
+        rt_last_speaker = spk_identified ? spk_match.name : std::string{};
+        rt_stt_stab.reset();
+        rt_spec_prefill_fired = false;
         input_pcm.clear();
         if (rt_dpdf_state) {
             state.dpdfnet.stream_reset(*rt_dpdf_state, 16000);
@@ -4632,14 +4759,50 @@ void handle_realtime_websocket(
                 if (server_vad_enabled) {
                     auto handle_vad_step = [&](float speech_prob, bool is_speech, double step_ms,
                                                std::span<const float> step_pcm) -> bool {
+                        // Feed causal 16 kHz stereo / VA-hint stream for Engine #16 (Srota-Turn)
+                        if (state.has_srota_turn() && !step_pcm.empty()) {
+                            rt_srota_stream.push_audio(step_pcm, {}, resp_active.load());
+                        }
+                        llama_voice::NeuralTurnDecision ntd;
+                        bool has_ntd = false;
+                        if (state.has_srota_turn() && rt_srota_stream.ready() &&
+                            (vad_total_audio_ms - rt_last_srota_ms) >= 160.0 &&
+                            (resp_active.load() || vad_in_speech)) {
+                            rt_last_srota_ms = vad_total_audio_ms;
+                            llama_voice::SrotaTurnResult sres;
+                            {
+                                std::lock_guard<std::mutex> lk(state.synth_mu);
+                                sres = rt_srota_stream.evaluate(state.srota_turn, state.srota_turn_va_hint);
+                            }
+                            if (sres.n_frames > 0) {
+                                ntd = turn_ctrl.observe_neural_turn(
+                                    sres.latest_user_eot(), sres.latest_user_int(),
+                                    resp_active.load(), is_speech,
+                                    vad_in_speech && vad_speech_ms >= vad_min_speech_ms,
+                                    vad_silence_acc_ms);
+                                has_ntd = true;
+                            }
+                        }
+
                         if (resp_active.load()) {
+                            // If Engine #16 Srota-Turn is active, use neural backchannel vs interruption discrimination!
+                            if (has_ntd && ntd.is_backchannel) {
+                                char bc_buf[192];
+                                std::snprintf(bc_buf, sizeof(bc_buf),
+                                              "\"action\":\"BC\",\"neural\":true,\"style\":\"%s\",\"p_int\":%.4f,\"p_eot\":%.4f",
+                                              llama_voice::turn_style_name(turn_ctrl.config().style),
+                                              static_cast<double>(ntd.p_int), static_cast<double>(ntd.p_eot));
+                                (void) send_event("turn.decision", bc_buf);
+                                return true; // Keep playing smoothly through "mm-hm" / "yeah"!
+                            }
                             const auto bi = turn_ctrl.advance_barge_in(
                                 speech_prob, /*assistant_speaking=*/true, is_speech);
-                            if (bi.holding) {
+                            const bool neural_bi = (has_ntd && ntd.fire_barge_in);
+                            if (!neural_bi && bi.holding) {
                                 turn_ctrl.deferred().push(step_pcm);
                                 return true;
                             }
-                            if (bi.fired) {
+                            if (neural_bi || bi.fired) {
                                 join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
                                 const size_t replayed = turn_ctrl.deferred().size();
                                 input_pcm.clear();
@@ -4657,9 +4820,11 @@ void handle_realtime_websocket(
                                 char td_buf[256];
                                 std::snprintf(
                                     td_buf, sizeof(td_buf),
-                                    "\"action\":\"BI\",\"style\":\"%s\",\"yield_score\":%.4f,\"replayed_samples\":%zu",
+                                    "\"action\":\"BI\",\"neural\":%s,\"style\":\"%s\",\"yield_score\":%.4f,\"p_int\":%.4f,\"replayed_samples\":%zu",
+                                    neural_bi ? "true" : "false",
                                     llama_voice::turn_style_name(turn_ctrl.config().style),
                                     static_cast<double>(bi.yield_score),
+                                    static_cast<double>(ntd.p_int),
                                     replayed);
                                 (void) send_event("turn.decision", td_buf);
                                 (void) send_event("input_audio_buffer.speech_started",
@@ -4677,16 +4842,50 @@ void handle_realtime_websocket(
                             vad_eff_silence_ms  = vad_silence_ms;
                             if (!vad_in_speech && vad_speech_ms >= 60.0) {
                                 vad_in_speech = true;
+                                rt_stt_stab.reset();
+                                rt_spec_prefill_fired = false;
                                 (void) send_event("input_audio_buffer.speech_started",
                                                   "\"audio_start_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
                             }
+                            // Streaming Partial STT (Cohere 2.0 / Moonshine LocalAgreement-2) + Speculative LLM KV Prefill!
+                            if (vad_in_speech && state.has_stt() && !state.stt_is_whisper &&
+                                !iso_streaming && input_pcm.size() >= static_cast<size_t>(input_sr / 2) &&
+                                (vad_total_audio_ms - rt_last_partial_ms) >= 320.0) {
+                                rt_last_partial_ms = vad_total_audio_ms;
+                                auto part = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
+                                if (!part.text.empty()) {
+                                    auto upd = rt_stt_stab.update(part.text);
+                                    if (upd.changed) {
+                                        (void) send_event("conversation.item.input_audio_transcription.delta",
+                                                          "\"confirmed\":\"" + json_escape(upd.confirmed_text) +
+                                                          "\",\"tentative\":\"" + json_escape(upd.tentative_tail) +
+                                                          "\",\"delta\":\"" + json_escape(upd.newly_confirmed) + "\"");
+                                    }
+                                    const bool want_pre = state.speculative_prefill && state.has_llm() &&
+                                                          !rt_spec_prefill_fired &&
+                                                          (upd.ready_for_prefill || (has_ntd && ntd.speculative_prefill_ready && !upd.confirmed_text.empty()));
+                                    if (want_pre) {
+                                        rt_spec_prefill_fired = true;
+                                        state.speculative_prefills_fired.fetch_add(1, std::memory_order_relaxed);
+                                        std::vector<llama_voice::ChatMessage> pmsgs;
+                                        if (!sess_instructions.empty()) pmsgs.push_back({"system", sess_instructions});
+                                        {
+                                            std::lock_guard<std::mutex> clk(chat_mu);
+                                            for (const auto & m : chat_history) pmsgs.push_back(m);
+                                        }
+                                        pmsgs.push_back({"user", upd.confirmed_text});
+                                        const auto pcfg = state.llm_cfg;
+                                        std::thread([pcfg, pmsgs = std::move(pmsgs)]() {
+                                            (void) llama_voice::prewarm_chat_prefix(pcfg, pmsgs, 2000);
+                                        }).detach();
+                                    }
+                                }
+                            }
                         } else if (vad_in_speech) {
                             vad_silence_acc_ms += step_ms;
-                            // Adaptive Smart-EOS: peek at ~320 ms silence; finalize immediately if semantically complete,
-                            // or extend patience per turn_style if the user paused mid-thought ("set the thermostat to...")!
-                            bool smart_triggered = false;
+                            bool smart_triggered = (has_ntd && ntd.fire_end_of_turn);
                             llama_voice::MoonshineResult smart_peek;
-                            if (vad_smart_eos && !vad_smart_checked && state.has_stt() && !state.stt_is_whisper &&
+                            if (!smart_triggered && vad_smart_eos && !vad_smart_checked && state.has_stt() && !state.stt_is_whisper &&
                                 !iso_streaming && vad_silence_ms >= 450.0 && vad_speech_ms >= 350.0 &&
                                 vad_silence_acc_ms >= std::min(320.0, vad_silence_ms * 0.55) && !input_pcm.empty()) {
                                 vad_smart_checked = true;
@@ -4699,6 +4898,7 @@ void handle_realtime_websocket(
                             }
                             if (smart_triggered || vad_silence_acc_ms >= vad_eff_silence_ms) {
                                 const bool enough = (vad_speech_ms >= vad_min_speech_ms);
+                                const bool neural_eot = (has_ntd && ntd.fire_end_of_turn);
                                 vad_in_speech      = false;
                                 vad_speech_ms      = 0.0;
                                 vad_silence_acc_ms = 0.0;
@@ -4707,13 +4907,18 @@ void handle_realtime_websocket(
                                 neural_vad_state.reset();
                                 (void) send_event("input_audio_buffer.speech_stopped",
                                                   "\"audio_end_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)) +
-                                                  ",\"smart_eos\":" + std::string(smart_triggered ? "true" : "false"));
+                                                  ",\"smart_eos\":" + std::string(smart_triggered ? "true" : "false") +
+                                                  ",\"neural_eot\":" + std::string(neural_eot ? "true" : "false"));
                                 if (enough) {
-                                    (void) send_event("turn.decision",
-                                                      "\"action\":\"NTT\",\"style\":\"" +
-                                                      std::string(llama_voice::turn_style_name(turn_ctrl.config().style)) +
-                                                      "\",\"smart_eos\":" + std::string(smart_triggered ? "true" : "false"));
-                                    if (!commit_input_audio(smart_triggered ? &smart_peek : nullptr)) return false;
+                                    char eot_buf[224];
+                                    std::snprintf(eot_buf, sizeof(eot_buf),
+                                                  "\"action\":\"NTT\",\"neural\":%s,\"style\":\"%s\",\"smart_eos\":%s,\"p_eot\":%.4f",
+                                                  neural_eot ? "true" : "false",
+                                                  llama_voice::turn_style_name(turn_ctrl.config().style),
+                                                  smart_triggered ? "true" : "false",
+                                                  static_cast<double>(ntd.p_eot));
+                                    (void) send_event("turn.decision", eot_buf);
+                                    if (!commit_input_audio((smart_triggered && !smart_peek.text.empty()) ? &smart_peek : nullptr)) return false;
                                     if (vad_auto_respond && !last_user_text.empty() && state.has_tts()) {
                                         launch_response(state.has_llm() ? std::string{} : last_user_text,
                                                         sess_voice, sess_model, state.has_llm());
@@ -4724,6 +4929,18 @@ void handle_realtime_websocket(
                                 }
                             }
                         } else {
+                            // Room is quiet: drain any pending event-triggered proactive announcement (arXiv:2608.28630)!
+                            if (!resp_active.load() && state.has_tts()) {
+                                ServerState::ProactiveTurn pt;
+                                if (state.pop_proactive(pt)) {
+                                    state.proactive_last_spoken_ms.store(ServerState::now_ms(), std::memory_order_relaxed);
+                                    state.proactive_turns_spoken.fetch_add(1, std::memory_order_relaxed);
+                                    (void) send_event("proactive.spoken",
+                                                      "\"urgency\":\"" + json_escape(pt.urgency) +
+                                                      "\",\"text\":\"" + json_escape(pt.text) + "\"");
+                                    launch_response(pt.text, pt.voice.empty() ? sess_voice : pt.voice, sess_model, false);
+                                }
+                            }
                             // Trim pre-speech idle buffer to at most 400 ms prefix padding
                             const size_t max_pad = static_cast<size_t>(input_sr) * 2u / 5u;
                             if (!stt_streaming && !iso_streaming && input_pcm.size() > max_pad) {
@@ -4804,8 +5021,10 @@ void handle_realtime_websocket(
             std::string explicit_text;
             std::string r_voice = sess_voice;
             std::string r_model = sess_model;
+            std::string client_id;
             (void) json_get_string(payload, "voice", r_voice);
             (void) json_get_string(payload, "model", r_model);
+            (void) json_get_string(payload, "client_id", client_id);
             const bool has_explicit_text = json_get_string(payload, "text", explicit_text) && !explicit_text.empty();
             bool use_llm = !has_explicit_text && state.has_llm() && !last_user_text.empty();
             if (!has_explicit_text && !use_llm) {
@@ -4817,7 +5036,7 @@ void handle_realtime_websocket(
                 (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no text to synthesize (pass text/instructions or create/commit an item first)\"}");
                 continue;
             }
-            launch_response(std::move(explicit_text), std::move(r_voice), std::move(r_model), use_llm);
+            launch_response(std::move(explicit_text), std::move(r_voice), std::move(r_model), use_llm, std::move(client_id));
         } else if (ev_type == "response.cancel") {
             const bool was_active = resp_active.load() || !active_resp_id.empty();
             join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
@@ -4979,7 +5198,19 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"followup_triggers\":" << state.followup_triggers.load()
            << ",\"followup_chatter_drops\":" << state.followup_chatter_drops.load()
            << ",\"llm_bridge_enabled\":" << (state.has_llm() ? "true" : "false")
-           << ",\"realtime_ws\":true"
+           << ",\"llm_reasoning_mode\":\"" << json_escape(state.llm_cfg.reasoning_mode.empty() ? "server" : state.llm_cfg.reasoning_mode) << "\""
+           << ",\"llm_bridge_ack\":" << (state.llm_bridge_ack ? "true" : "false")
+           << ",\"speculative_prefill\":" << (state.speculative_prefill ? "true" : "false")
+           << ",\"speculative_prefills_fired\":" << state.speculative_prefills_fired.load()
+           << ",\"thinking_bridges_spoken\":" << state.thinking_bridges_spoken.load()
+           << ",\"proactive_queue_depth\":" << state.proactive_depth()
+           << ",\"proactive_turns_spoken\":" << state.proactive_turns_spoken.load()
+           << ",\"srota_turn_enabled\":" << (state.has_srota_turn() ? "true" : "false")
+           << ",\"srota_turn_backend\":\"" << (state.has_srota_turn() ? state.srota_turn.backend_name() : "none") << "\""
+           << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
+           << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
+           << ",\"npu\":" << state.npu.health_json()
+           << ",\"realtime_ws\":true,\"webrtc_signaling\":true"
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.get_default_voice())
            << "\",\"rss_mb\":" << cur_rss_mb()
@@ -5015,6 +5246,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.omni.is_loaded()) add_le("omni");
             if (state.wake.is_loaded()) add_le("wake");
             if (state.vad.is_loaded()) add_le("silero_vad");
+            if (state.restorer.is_loaded()) add_le("restorer");
+            if (state.srota_turn.is_loaded()) add_le("srota_turn");
         }
         bool first = true;
         {
@@ -5264,6 +5497,134 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         const std::string s = serialize_pronunciations_json();
         send_http_response(fd, removed ? 200 : 404, removed ? "OK" : "Not Found", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    // Engine #16 (Srota-Turn): POST /v1/turn/analyze
+    // Accepts JSON {"sample_rate":16000,"user_pcm16_b64":"...","agent_pcm16_b64":"...","va_hint":false}
+    if (method == "POST" && path == "/v1/turn/analyze") {
+        if (!state.has_srota_turn()) {
+            const std::string e = "{\"error\":{\"message\":\"Srota-Turn not loaded (pass --srota-turn <srota-turn.gguf>)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::string u_b64, a_b64;
+        if (!json_get_string(body, "user_pcm16_b64", u_b64) || u_b64.empty()) {
+            const std::string e = "{\"error\":{\"message\":\"missing user_pcm16_b64\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        (void) json_get_string(body, "agent_pcm16_b64", a_b64);
+        auto decode_pcm16_f32 = [](const std::string & b64) -> std::vector<float> {
+            if (b64.empty()) return {};
+            auto raw = llama_voice::ws::base64_decode(b64);
+            const size_t n = raw.size() / 2u;
+            std::vector<float> out(n);
+            const auto * s16 = reinterpret_cast<const int16_t *>(raw.data());
+            for (size_t i = 0; i < n; ++i) out[i] = static_cast<float>(s16[i]) / 32768.0f;
+            return out;
+        };
+        auto u_pcm = decode_pcm16_f32(u_b64);
+        auto a_pcm = decode_pcm16_f32(a_b64);
+        bool use_hint = false;
+        (void) json_get_bool(body, "va_hint", use_hint);
+        llama_voice::SrotaTurnResult tr;
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            if (use_hint) {
+                const size_t n50 = u_pcm.size() / 320u;
+                std::vector<float> va(n50, 0.0f);
+                for (size_t k = 0; k < n50 && (k + 1) * 320u <= a_pcm.size(); ++k) {
+                    double s2 = 0.0;
+                    for (size_t i = 0; i < 320u; ++i) s2 += static_cast<double>(a_pcm[k * 320u + i]) * a_pcm[k * 320u + i];
+                    if (std::sqrt(s2 / 320.0) > 0.015) va[k] = 1.0f;
+                }
+                tr = state.srota_turn.infer_with_agent_va(u_pcm, va);
+            } else {
+                tr = state.srota_turn.infer_stereo(u_pcm, a_pcm);
+            }
+        }
+        std::ostringstream js;
+        js << "{\"n_frames\":" << tr.n_frames
+           << ",\"fps\":" << tr.fps
+           << ",\"backend\":\"" << json_escape(state.srota_turn.backend_name()) << "\""
+           << ",\"used_va_hint\":" << (tr.used_va_hint ? "true" : "false")
+           << ",\"latest_user_eot\":" << tr.latest_user_eot()
+           << ",\"latest_user_int\":" << tr.latest_user_int()
+           << ",\"total_ms\":" << tr.total_ms
+           << ",\"user_eot\":[";
+        for (size_t i = 0; i < tr.user_eot.size(); ++i) { if (i) js << ","; js << tr.user_eot[i]; }
+        js << "],\"user_int\":[";
+        for (size_t i = 0; i < tr.user_int.size(); ++i) { if (i) js << ","; js << tr.user_int[i]; }
+        js << "]}";
+        const std::string out = js.str();
+        send_http_response(fd, 200, "OK", "application/json", out.data(), out.size());
+        close_socket(fd);
+        return;
+    }
+
+    // Proactive Event-Triggered Spoken Turns (arXiv:2608.28630): POST /v1/realtime/proactive
+    if (method == "POST" && path == "/v1/realtime/proactive") {
+        std::string text, voice, urgency = "normal";
+        double cd = -1.0;
+        if (!json_get_string(body, "text", text) || text.empty()) {
+            const std::string e = "{\"error\":{\"message\":\"missing text\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        (void) json_get_string(body, "voice", voice);
+        (void) json_get_string(body, "urgency", urgency);
+        (void) json_get_number(body, "cooldown_s", cd);
+        const bool queued = state.enqueue_proactive(text, voice, urgency, static_cast<int>(cd));
+        std::ostringstream js;
+        js << "{\"queued\":" << (queued ? "true" : "false")
+           << ",\"queue_depth\":" << state.proactive_depth()
+           << ",\"urgency\":\"" << json_escape(urgency) << "\"}";
+        const std::string out = js.str();
+        send_http_response(fd, queued ? 202 : 429, queued ? "Accepted" : "Too Many Requests",
+                           "application/json", out.data(), out.size());
+        close_socket(fd);
+        return;
+    }
+
+    // WebRTC SDP Signaling & Realtime Session Ticket: POST /v1/realtime/webrtc (or /v1/realtime/sessions)
+    if (method == "POST" && (path == "/v1/realtime/webrtc" || path == "/v1/realtime/sessions")) {
+        const std::string tok = llama_voice::WebRtcSignaling::make_session_token();
+        std::string sdp_offer;
+        if (content_type.find("application/sdp") != std::string::npos) {
+            sdp_offer = body;
+        } else {
+            (void) json_get_string(body, "sdp", sdp_offer);
+        }
+        if (!sdp_offer.empty()) {
+            const auto info = llama_voice::WebRtcSignaling::parse_sdp_offer(sdp_offer);
+            if (!info.valid) {
+                const std::string e = "{\"error\":{\"message\":\"invalid SDP offer\"}}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            const std::string ans = llama_voice::WebRtcSignaling::build_sdp_answer(info, "127.0.0.1", 5004, tok);
+            if (content_type.find("application/sdp") != std::string::npos) {
+                send_http_response(fd, 201, "Created", "application/sdp", ans.data(), ans.size());
+            } else {
+                const std::string js = "{\"id\":\"" + tok + "\",\"type\":\"answer\",\"sdp\":\"" + json_escape(ans) +
+                                       "\",\"ws_url\":\"/v1/realtime?token=" + tok + "\",\"codec\":\"opus/48000\"}";
+                send_http_response(fd, 201, "Created", "application/json", js.data(), js.size());
+            }
+            close_socket(fd);
+            return;
+        }
+        const std::string js = "{\"id\":\"" + tok + "\",\"object\":\"realtime.session\","
+                               "\"client_secret\":{\"value\":\"" + tok + "\"},"
+                               "\"ws_url\":\"/v1/realtime?token=" + tok + "\","
+                               "\"webrtc_url\":\"/v1/realtime/webrtc\","
+                               "\"turn_engine\":\"" + std::string(state.has_srota_turn() ? "srota-turn" : "turn-controller") + "\"}";
+        send_http_response(fd, 200, "OK", "application/json", js.data(), js.size());
         close_socket(fd);
         return;
     }
@@ -6150,9 +6511,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return;
     }
 
-    if (method == "POST" && path == "/v1/audio/denoise") {
-        if (!state.has_isolator()) {
-            const std::string e = "{\"error\":{\"message\":\"Audio denoiser not configured (pass --audio-filter-model <dpdfnet_or_isolator.gguf>)\"}}";
+    if (method == "POST" && (path == "/v1/audio/denoise" || path == "/v1/audio/restore")) {
+        const bool is_restore_ep = (path == "/v1/audio/restore");
+        if (!state.has_isolator() && !(is_restore_ep && state.has_restorer())) {
+            const std::string e = "{\"error\":{\"message\":\"Audio denoiser/restorer not configured (pass --audio-filter-model or --restorer)\"}}";
             send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
             close_socket(fd);
             return;
@@ -6204,24 +6566,27 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             nat_opt.comfort_floor_db = std::strtof(req_floor.c_str(), nullptr);
         }
 
+        const std::string req_mode = get_param("mode");
+        const bool want_restore = (is_restore_ep || req_mode == "restore" || req_mode == "upscale") && state.has_restorer();
+        const bool skip_denoise = (req_mode == "upscale") || !state.has_isolator();
+        const std::string req_cut = get_param("cutoff_hz");
+        const float rest_cut = req_cut.empty() ? state.restorer_cutoff_hz : std::strtof(req_cut.c_str(), nullptr);
+
         std::vector<int16_t> clean_pcm;
         double infer_ms = 0.0;
+        uint32_t out_sr = sr;
         const double audio_s = static_cast<double>(samples.size()) / static_cast<double>(std::max<uint32_t>(1, sr));
-        if (state.isolator_is_dpdfnet) {
-            // Pure-CPU DPDFNet uses isolated per-request State (zero GPU lock, full concurrency, preserves native 48 kHz!)
+        std::vector<float> stage_f = samples;
+        if (!skip_denoise && state.isolator_is_dpdfnet) {
             llama_voice::DpdfNetStats dst{};
             float eff_attn_db = attn_db;
             if (eff_attn_db < 0.0f && blend < 0.999f) {
                 const float alpha = std::clamp(1.0f - blend, 1e-4f, 1.0f);
                 eff_attn_db = -20.0f * std::log10(alpha);
             }
-            auto clean_f = state.dpdfnet.denoise(samples, static_cast<int>(sr), eff_attn_db, nat_opt, &dst);
-            clean_pcm.resize(clean_f.size());
-            for (size_t i = 0; i < clean_f.size(); ++i) {
-                clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(clean_f[i], -1.0f, 1.0f) * 32767.0f));
-            }
-            infer_ms = dst.total_ms;
-        } else {
+            stage_f = state.dpdfnet.denoise(samples, static_cast<int>(sr), eff_attn_db, nat_opt, &dst);
+            infer_ms += dst.total_ms;
+        } else if (!skip_denoise && state.has_isolator()) {
             std::lock_guard<std::mutex> lk(state.synth_mu);
             std::string err;
             if (!state.ensure_isolator_loaded_locked(&err)) {
@@ -6235,25 +6600,47 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 in_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(samples[i], -1.0f, 1.0f) * 32767.0f));
             }
             llama_voice::VoiceIsolatorStats ist{};
-            clean_pcm = state.voice_isolator.isolate_pcm16(in_pcm, static_cast<int>(sr), blend, &ist);
-            infer_ms = ist.total_ms;
+            auto iso_pcm = state.voice_isolator.isolate_pcm16(in_pcm, static_cast<int>(sr), blend, &ist);
+            stage_f.resize(iso_pcm.size());
+            for (size_t i = 0; i < iso_pcm.size(); ++i) stage_f[i] = static_cast<float>(iso_pcm[i]) / 32768.0f;
+            infer_ms += ist.total_ms;
             state.last_activity_ms.store(ServerState::now_ms());
+        }
+
+        if (want_restore) {
+            llama_voice::SpeechRestoreOptions ropts;
+            ropts.lr_cutoff_hz = rest_cut;
+            llama_voice::SpeechRestoreResult rres;
+            {
+                std::lock_guard<std::mutex> lk(state.synth_mu);
+                rres = state.restorer.restore(stage_f, out_sr, ropts);
+            }
+            stage_f  = std::move(rres.audio_48k);
+            out_sr   = rres.sample_rate;
+            infer_ms += rres.total_ms;
+        }
+
+        clean_pcm.resize(stage_f.size());
+        for (size_t i = 0; i < stage_f.size(); ++i) {
+            clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(stage_f[i], -1.0f, 1.0f) * 32767.0f));
         }
 
         const auto afmt = llama_voice::io::parse_audio_format(out_fmt);
         const auto use_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
         std::vector<uint8_t> encoded;
         std::string enc_err;
-        if (!llama_voice::io::encode_audio_pcm16(use_fmt, clean_pcm, sr, encoded, &enc_err)) {
+        if (!llama_voice::io::encode_audio_pcm16(use_fmt, clean_pcm, out_sr, encoded, &enc_err)) {
             const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
             return;
         }
         const char * mime = llama_voice::io::audio_format_mime(use_fmt);
-        const char * den_eng = state.isolator_is_dpdfnet ? "dpdfnet" : "voice_isolator";
-        std::fprintf(stderr, "[HTTP] /v1/audio/denoise engine=%s sr=%u fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                     den_eng, sr, out_fmt.c_str(), audio_s, infer_ms,
+        const char * den_eng = want_restore
+            ? (skip_denoise ? "lavasr_v2" : "dpdfnet+lavasr_v2")
+            : (state.isolator_is_dpdfnet ? "dpdfnet" : "voice_isolator");
+        std::fprintf(stderr, "[HTTP] %s engine=%s sr=%u->%u fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                     path.c_str(), den_eng, sr, out_sr, out_fmt.c_str(), audio_s, infer_ms,
                      (infer_ms / 1000.0) / std::max(1e-6, audio_s));
         char den_hdr[160];
         std::snprintf(den_hdr, sizeof(den_hdr), "X-Engine: %s\r\nX-Denoise-Ms: %.1f\r\n", den_eng, infer_ms);
@@ -8303,7 +8690,17 @@ void print_usage(const char * prog) {
         "  --tts-cpu                  Pin Kokoro / Reverb TTS strictly to CPU (0 MiB VRAM)\n"
         "  --cpu-affinity <spec>      Pin process/worker threads to CPU cores on Linux (e.g. 4-7 or 8-15)\n"
         "  --wake-prewarm-url <url>   Non-blocking llama.cpp URL to pre-warm on wake detection (e.g. http://127.0.0.1:8080)\n"
-        "  --wake-prewarm-cooldown-s <int> Minimum seconds between wake pre-warm checks (default: 15)\n",
+        "  --wake-prewarm-cooldown-s <int> Minimum seconds between wake pre-warm checks (default: 15)\n"
+        "  --restorer <gguf>          Engine #15 LavaSR v2 48 kHz neural speech restorer GGUF\n"
+        "  --restorer-cpu             Pin Engine #15 speech restorer strictly to CPU (0 MiB VRAM)\n"
+        "  --restorer-cutoff-hz <Hz>  FastLRMerge Linkwitz-Riley low-band preservation cutoff (default: 4000)\n"
+        "  --srota-turn <gguf>        Engine #16 Srota-Turn causal stereo full-duplex turn/barge-in GGUF\n"
+        "  --srota-turn-cpu           Pin Engine #16 Srota-Turn strictly to CPU (0 MiB VRAM)\n"
+        "  --srota-turn-stereo        Evaluate full stereo user+assistant audio (default: fast va-hint mode)\n"
+        "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
+        "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|on|off|server (default: auto)\n"
+        "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
+        "  --no-speculative-prefill   Disable speculative LLM KV pre-warm from stabilized partial STT\n",
         prog);
 }
 
@@ -8436,6 +8833,15 @@ int main(int argc, char ** argv) {
     bool                           stt_force_cpu        = false;
     bool                           speaker_id_force_cpu = false;
     bool                           tts_force_cpu        = false;
+    std::string                    restorer_path;
+    bool                           restorer_force_cpu   = false;
+    float                          restorer_cutoff_hz   = 4000.0f;
+    std::string                    srota_turn_path;
+    bool                           srota_turn_force_cpu = false;
+    bool                           srota_turn_va_hint   = true;
+    bool                           npu_sidecar_enable   = false;
+    bool                           llm_bridge_ack       = true;
+    bool                           speculative_prefill  = true;
     std::string                    cpu_affinity_spec;
     llama_voice::LlmStreamConfig   llm_cfg;
 
@@ -8650,6 +9056,7 @@ int main(int argc, char ** argv) {
         else handled = false;
         if (handled) continue;
 
+        handled = true;
         if (a == "--stt-beam-size" && i + 1 < argc) stt_decode_opts.beam_size = std::atoi(argv[++i]);
         else if (a == "--stt-hotword-boost" && i + 1 < argc) stt_decode_opts.hotword_boost = std::strtof(argv[++i], nullptr);
         else if (a == "--stt-hotwords" && i + 1 < argc) ServerState::parse_hotwords_text(argv[++i], stt_hotwords);
@@ -8693,10 +9100,25 @@ int main(int argc, char ** argv) {
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) lopts.cpu_threads = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return EXIT_SUCCESS; }
-        else {
-            std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
-            print_usage(argv[0]);
-            return EXIT_FAILURE;
+        else { handled = false; }
+
+        if (!handled) {
+            handled = true;
+            if (a == "--restorer" && i + 1 < argc) restorer_path = argv[++i];
+            else if (a == "--restorer-cpu") restorer_force_cpu = true;
+            else if (a == "--restorer-cutoff-hz" && i + 1 < argc) restorer_cutoff_hz = std::strtof(argv[++i], nullptr);
+            else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
+            else if (a == "--srota-turn-cpu") srota_turn_force_cpu = true;
+            else if (a == "--srota-turn-stereo") srota_turn_va_hint = false;
+            else if (a == "--npu-sidecar") npu_sidecar_enable = true;
+            else if (a == "--llm-reasoning-mode" && i + 1 < argc) llm_cfg.reasoning_mode = argv[++i];
+            else if (a == "--no-llm-bridge-ack") llm_bridge_ack = false;
+            else if (a == "--no-speculative-prefill") speculative_prefill = false;
+            else {
+                std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
+                print_usage(argv[0]);
+                return EXIT_FAILURE;
+            }
         }
     }
 
@@ -8708,7 +9130,9 @@ int main(int argc, char ** argv) {
     const bool want_omni   = !omni_path.empty();
     const bool want_spkid  = !speaker_id_path.empty();
     const bool want_wake   = !wake_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && audio_filter_model.empty()) {
+    const bool want_rest   = !restorer_path.empty();
+    const bool want_srota  = !srota_turn_path.empty();
+    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -8746,6 +9170,22 @@ int main(int argc, char ** argv) {
     state.wyoming_smart_eos_ms         = wyoming_smart_eos_ms;
     state.wyoming_smart_eos_dangling_ms = wyoming_smart_eos_dangling_ms;
     state.isolator_path       = audio_filter_model;
+    state.restorer_path       = restorer_path;
+    state.restorer_force_cpu  = restorer_force_cpu;
+    state.restorer_cutoff_hz  = restorer_cutoff_hz;
+    state.srota_turn_path     = srota_turn_path;
+    state.srota_turn_force_cpu = srota_turn_force_cpu;
+    state.srota_turn_va_hint  = srota_turn_va_hint;
+    state.llm_bridge_ack      = llm_bridge_ack;
+    state.speculative_prefill = speculative_prefill;
+    state.npu_policy.enabled  = npu_sidecar_enable;
+    {
+        std::string npu_msg;
+        const bool npu_ok = state.npu.init(state.npu_policy, &npu_msg);
+        if (npu_sidecar_enable) {
+            std::fprintf(stderr, "[Server] AMD XDNA NPU sidecar: %s (%s)\n", npu_ok ? "READY" : "FALLBACK->CPU", npu_msg.c_str());
+        }
+    }
     state.isolator_is_dpdfnet = !audio_filter_model.empty() && llama_voice::DpdfNetModel::is_dpdfnet_gguf(audio_filter_model);
     state.audio_filter_attn_limit_db = audio_filter_attn_limit_db;
     state.audio_filter_natural       = audio_filter_natural;
@@ -9093,7 +9533,11 @@ int main(int argc, char ** argv) {
     }
     if (!voices_dir.empty() && std::filesystem::is_directory(voices_dir)) {
         for (const auto & ent : std::filesystem::directory_iterator(voices_dir)) {
+            const auto fn  = ent.path().filename().string();
             const auto ext = ent.path().extension().string();
+            if (fn.size() > 10 && fn.compare(fn.size() - 10, 10, ".expr.json") == 0) {
+                continue;
+            }
             if (ext == ".json" || ext == ".voice") {
                 register_voice("", ent.path().string());
             }
@@ -9182,6 +9626,41 @@ int main(int argc, char ** argv) {
         std::vector<float> z(16000, 0.0f);
         llama_voice::SpeakerMatch dm;
         (void) state.embed_speaker_locked(z, 16000, "", dm);
+    }
+    if (want_rest) {
+        const bool rest_gpu = state.use_gpu_for_restorer();
+        llama_voice::SpeechRestorerLoadOptions ropts;
+        ropts.use_vulkan     = rest_gpu;
+        ropts.gpu_device     = lopts.gpu_device;
+        ropts.cpu_threads    = lopts.cpu_threads;
+        ropts.shared_backend = rest_gpu ? state.shared_gpu_backend() : nullptr;
+        if (!state.restorer.load(restorer_path, ropts, &err)) {
+            std::fprintf(stderr, "Failed to load Speech Restorer (Engine #15): %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        if (rest_gpu) state.restorer.set_shared_allocr(state.shared_gpu_allocr());
+        std::vector<float> z(48000, 0.0f);
+        (void) state.restorer.restore(z, 48000);
+        std::fprintf(stderr, "[Server] Loaded Engine #15 LavaSR v2 Restorer (%s, %.1f MiB, cutoff=%.0f Hz)\n",
+                     state.restorer.backend_name().c_str(), state.restorer.weight_bytes() / (1024.0 * 1024.0), restorer_cutoff_hz);
+    }
+    if (want_srota) {
+        const bool sr_gpu = state.use_gpu_for_srota_turn();
+        llama_voice::SrotaTurnLoadOptions sopts_st;
+        sopts_st.use_vulkan     = sr_gpu;
+        sopts_st.gpu_device     = lopts.gpu_device;
+        sopts_st.cpu_threads    = lopts.cpu_threads;
+        sopts_st.shared_backend = sr_gpu ? state.shared_gpu_backend() : nullptr;
+        if (!state.srota_turn.load(srota_turn_path, sopts_st, &err)) {
+            std::fprintf(stderr, "Failed to load Srota-Turn (Engine #16): %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        if (sr_gpu) state.srota_turn.set_shared_allocr(state.shared_gpu_allocr());
+        std::vector<float> z(16640, 0.0f);
+        (void) state.srota_turn.infer_stereo(z, z);
+        std::fprintf(stderr, "[Server] Loaded Engine #16 Srota-Turn (%s, %.1f MiB, mode=%s)\n",
+                     state.srota_turn.backend_name().c_str(), state.srota_turn.weight_bytes() / (1024.0 * 1024.0),
+                     srota_turn_va_hint ? "va_hint" : "stereo");
     }
     const auto t_ready = std::chrono::steady_clock::now();
     // Release freed glibc brk() shader-compile and GGUF staging arenas immediately back to the OS!

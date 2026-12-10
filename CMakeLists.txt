@@ -167,7 +167,10 @@ add_library(llama_voice_models STATIC
     src/models/kokoro_tts.cpp
     src/models/silero_vad.cpp
     src/models/dpdfnet.cpp
+    src/models/srota_turn.cpp
+    src/models/speech_restorer.cpp
     src/models/gguf_quantize.cpp
+    src/core/npu_backend.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -212,6 +215,17 @@ if(WIN32)
     target_link_libraries(llama-voice-server PRIVATE ws2_32 psapi)
 endif()
 target_compile_options(llama-voice-server PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+    $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+)
+
+# Native C++20 Push-to-Talk & One-Shot Desktop Dictation utility (zero Python)
+add_executable(llama-voice-dictate src/dictate/main.cpp)
+target_link_libraries(llama-voice-dictate PRIVATE llama_voice_models)
+if(WIN32)
+    target_link_libraries(llama-voice-dictate PRIVATE ws2_32 psapi)
+endif()
+target_compile_options(llama-voice-dictate PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
     $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
 )
@@ -454,4 +468,28 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_voice_directives COMMAND test_voice_directives WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_srota_turn tests/test_srota_turn.cpp)
+    target_link_libraries(test_srota_turn PRIVATE llama_voice_models)
+    target_compile_options(test_srota_turn PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_srota_turn COMMAND test_srota_turn WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_speech_restorer tests/test_speech_restorer.cpp)
+    target_link_libraries(test_speech_restorer PRIVATE llama_voice_models)
+    target_compile_options(test_speech_restorer PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_speech_restorer COMMAND test_speech_restorer WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_npu_backend tests/test_npu_backend.cpp)
+    target_link_libraries(test_npu_backend PRIVATE llama_voice_models)
+    target_compile_options(test_npu_backend PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_npu_backend COMMAND test_npu_backend WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

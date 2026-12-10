@@ -32,7 +32,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /build/llama-voice-cli /build/llama-voice-server /usr/local/bin/
+COPY --from=builder /build/llama-voice-cli /build/llama-voice-server /build/llama-voice-dictate /usr/local/bin/
 COPY --from=builder /build/ggml/src/libggml*.so* /usr/local/lib/
 RUN ldconfig
 

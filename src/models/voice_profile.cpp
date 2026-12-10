@@ -102,6 +102,20 @@ bool VoiceProfile::load_json(const std::string & path, std::string * err) {
         speech_frames = std::stoi(src.substr(spos));
     }
 
+    auto parse_opt_float = [&](const std::string & src_str, const char * key, float & out_val) {
+        size_t p = find_json_key_value(src_str, key);
+        if (p != std::string::npos &&
+            (std::isdigit(static_cast<unsigned char>(src_str[p])) || src_str[p] == '-' || src_str[p] == '.')) {
+            try { out_val = std::stof(src_str.substr(p)); } catch (...) {}
+        }
+    };
+    expr_cfg = VoiceExpressivenessConfig{};
+    parse_opt_float(src, "steady_pos_temp", expr_cfg.steady_pos_temp);
+    parse_opt_float(src, "balanced_pos_temp", expr_cfg.balanced_pos_temp);
+    parse_opt_float(src, "expressive_pos_temp", expr_cfg.expressive_pos_temp);
+    parse_opt_float(src, "expressive_speed_min", expr_cfg.expressive_speed_min);
+    parse_opt_float(src, "expressive_speed_max", expr_cfg.expressive_speed_max);
+
     // Parse codes (flat or nested 2D array of integers)
     size_t cpos = find_json_key_value(src, "codes");
     if (cpos == std::string::npos || src[cpos] != '[') {
@@ -199,11 +213,53 @@ bool VoiceProfile::load_binary(const std::string & path, std::string * err) {
     return true;
 }
 
-bool VoiceProfile::load_auto(const std::string & path, std::string * err) {
-    if (std::filesystem::path(path).extension() == ".json") {
-        return load_json(path, err);
+bool VoiceProfile::load_expr_sidecar(const std::string & voice_path) {
+    namespace fs = std::filesystem;
+    const fs::path vp(voice_path);
+    const fs::path dir = vp.parent_path();
+    const std::string stem = vp.stem().string();
+    std::vector<fs::path> candidates;
+    candidates.push_back(dir / (stem + ".expr.json"));
+    const size_t sep = stem.find("__");
+    if (sep != std::string::npos && sep > 0) {
+        candidates.push_back(dir / (stem.substr(0, sep) + ".expr.json"));
     }
-    return load_binary(path, err);
+    auto parse_opt_float = [](const std::string & src_str, const char * key, float & out_val) {
+        size_t p = find_json_key_value(src_str, key);
+        if (p != std::string::npos &&
+            (std::isdigit(static_cast<unsigned char>(src_str[p])) || src_str[p] == '-' || src_str[p] == '.')) {
+            try { out_val = std::stof(src_str.substr(p)); } catch (...) {}
+        }
+    };
+    for (const auto & cand : candidates) {
+        std::error_code ec;
+        if (!fs::is_regular_file(cand, ec)) continue;
+        std::ifstream f(cand);
+        if (!f) continue;
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        const std::string src = ss.str();
+        parse_opt_float(src, "steady_pos_temp", expr_cfg.steady_pos_temp);
+        parse_opt_float(src, "balanced_pos_temp", expr_cfg.balanced_pos_temp);
+        parse_opt_float(src, "expressive_pos_temp", expr_cfg.expressive_pos_temp);
+        parse_opt_float(src, "expressive_speed_min", expr_cfg.expressive_speed_min);
+        parse_opt_float(src, "expressive_speed_max", expr_cfg.expressive_speed_max);
+        return expr_cfg.has_override();
+    }
+    return false;
+}
+
+bool VoiceProfile::load_auto(const std::string & path, std::string * err) {
+    bool ok = false;
+    if (std::filesystem::path(path).extension() == ".json") {
+        ok = load_json(path, err);
+    } else {
+        ok = load_binary(path, err);
+    }
+    if (ok) {
+        (void) load_expr_sidecar(path);
+    }
+    return ok;
 }
 
 } // namespace llama_voice

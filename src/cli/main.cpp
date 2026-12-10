@@ -20,6 +20,8 @@
 #include "llama_voice/hotwords.hpp"
 #include "llama_voice/pronunciation.hpp"
 #include "llama_voice/speaker_id.hpp"
+#include "llama_voice/speech_restorer.hpp"
+#include "llama_voice/srota_turn.hpp"
 #include "llama_voice/model_hub.hpp"
 
 #include <algorithm>
@@ -44,6 +46,7 @@ void print_usage(const char * prog) {
         "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
         "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
+        "  Restore:    %s --restore <lavasr-v2.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio.wav> --out <48k.wav> [--restore-cutoff-hz 4000]\n"
         "  AEC:        %s --aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--aec-tail-ms 160] [--aec-delay-ms 0] [--denoise <dpdfnet.gguf>]\n"
         "  Quantize:   %s --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
@@ -80,6 +83,8 @@ void print_usage(const char * prog) {
         "  --attn-limit-db <float>  Optional STFT attenuation limit in dB for DPDFNet (e.g. 12.0; default: unlimited)\n"
         "  --denoise-natural        Enable zero-metallic Gauss-Markov + MMSE-recovery studio post-filter (0 extra FFT/VRAM)\n"
         "  --denoise-floor-db <f>   Pink room-air comfort floor dB for --denoise-natural (default: -50.0; -90 disables)\n"
+        "  --restore <lavasr.gguf>  Engine #15 LavaSR v2 generative 48 kHz studio speech restorer (standalone or after --denoise)\n"
+        "  --restore-cutoff-hz <f>  FastLRMerge Linkwitz-Riley low-band preservation cutoff Hz (default: 4000)\n"
         "  --aec                    Enable native C++20 PBFDAF acoustic echo cancellation (0 VRAM, >100x RT)\n"
         "  --aec-ref <ref.wav>      Far-end playback reference audio for --aec\n"
         "  --aec-tail-ms <int>      AEC filter tail length in ms (default: 160)\n"
@@ -107,7 +112,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -148,6 +153,10 @@ int main(int argc, char ** argv) {
     float       wake_thresh      = 0.5f;
     bool        wake_room_filter = false;
     std::string speaker_id_path;
+    std::string restore_path;
+    float       restore_cutoff_hz = 4000.0f;
+    std::string srota_turn_path;
+    std::string agent_wav_path;
     std::vector<std::pair<std::string, std::string>> speaker_refs;
     bool        diarize          = false;
     std::string in_wav_path;
@@ -208,6 +217,10 @@ int main(int argc, char ** argv) {
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--attn-limit-db" && i + 1 < argc) denoise_attn_db = std::strtof(argv[++i], nullptr);
         else if (a == "--denoise-natural") denoise_natural.enabled = true;
+        else if (a == "--restore" && i + 1 < argc) restore_path = argv[++i];
+        else if (a == "--restore-cutoff" && i + 1 < argc) restore_cutoff_hz = std::strtof(argv[++i], nullptr);
+        else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
+        else if (a == "--agent-in" && i + 1 < argc) agent_wav_path = argv[++i];
         else if (a == "--denoise-floor-db" && i + 1 < argc) {
             denoise_natural.enabled = true;
             denoise_natural.comfort_floor_db = std::strtof(argv[++i], nullptr);
@@ -270,6 +283,106 @@ int main(int argc, char ** argv) {
 
     if (list_models) {
         llama_voice::hub::print_presets();
+        return EXIT_SUCCESS;
+    }
+
+    // Engine #16: Standalone Srota-Turn stereo full-duplex turn-taking evaluation
+    if (!srota_turn_path.empty()) {
+        if (in_wav_path.empty()) {
+            std::fprintf(stderr, "Error: --srota-turn requires --in <user.wav> [--agent-in <agent.wav>]\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> u_audio, a_audio;
+        uint32_t u_sr = 0, a_sr = 0;
+        if (!llama_voice::io::read_audio_file(in_wav_path, u_audio, u_sr)) {
+            std::fprintf(stderr, "Error reading user audio: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        if (!agent_wav_path.empty() && !llama_voice::io::read_audio_file(agent_wav_path, a_audio, a_sr)) {
+            std::fprintf(stderr, "Error reading agent audio: %s\n", agent_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        auto to_16k = [](const std::vector<float> & in, uint32_t sr) -> std::vector<float> {
+            if (in.empty() || sr == 16000) return in;
+            const double ratio = 16000.0 / static_cast<double>(sr);
+            std::vector<float> out(static_cast<size_t>(in.size() * ratio));
+            for (size_t i = 0; i < out.size(); ++i) {
+                const double p = static_cast<double>(i) / ratio;
+                const size_t i0 = std::min(in.size() - 1, static_cast<size_t>(p));
+                const size_t i1 = std::min(in.size() - 1, i0 + 1);
+                const float f = static_cast<float>(p - static_cast<double>(i0));
+                out[i] = in[i0] * (1.0f - f) + in[i1] * f;
+            }
+            return out;
+        };
+        auto u16 = to_16k(u_audio, u_sr);
+        auto a16 = to_16k(a_audio, a_sr);
+        llama_voice::SrotaTurnModel st;
+        llama_voice::SrotaTurnLoadOptions sopts_st;
+        sopts_st.use_vulkan  = lopts.use_vulkan;
+        sopts_st.gpu_device  = lopts.gpu_device;
+        sopts_st.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!st.load(srota_turn_path, sopts_st, &err)) {
+            std::fprintf(stderr, "Error loading Srota-Turn: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        auto r = st.infer_stereo(u16, a16);
+        float max_eot = 0.0f, max_int = 0.0f;
+        for (float v : r.user_eot) max_eot = std::max(max_eot, v);
+        for (float v : r.user_int) max_int = std::max(max_int, v);
+        std::printf("[Srota-Turn %s] %.1f MiB | frames=%d (%.2fs) in %.1f ms | latest(eot=%.3f int=%.3f) peak(eot=%.3f int=%.3f)\n",
+                    st.backend_name().c_str(), st.weight_bytes() / (1024.0 * 1024.0),
+                    r.n_frames, r.n_frames / r.fps, r.total_ms,
+                    r.latest_user_eot(), r.latest_user_int(), max_eot, max_int);
+        return EXIT_SUCCESS;
+    }
+
+    // Engine #15: Generative 48 kHz Studio Speech Restoration (standalone OR coupled DPDFNet -> LavaSR v2)
+    if (!restore_path.empty()) {
+        if (in_wav_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "Error: --restore requires --in <audio> and --out <restored_48k.wav>\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading audio: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::string err;
+        if (!denoise_path.empty()) {
+            llama_voice::DpdfNetModel dn;
+            if (!dn.load(denoise_path, &err)) {
+                std::fprintf(stderr, "Error loading DPDFNet: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            audio = dn.denoise(audio, static_cast<int>(sr), denoise_attn_db, denoise_natural);
+        }
+        llama_voice::SpeechRestorerModel rest;
+        llama_voice::SpeechRestorerLoadOptions ropts;
+        ropts.use_vulkan  = lopts.use_vulkan;
+        ropts.gpu_device  = lopts.gpu_device;
+        ropts.cpu_threads = lopts.cpu_threads;
+        if (!rest.load(restore_path, ropts, &err)) {
+            std::fprintf(stderr, "Error loading Speech Restorer: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::SpeechRestoreOptions sopts_r;
+        sopts_r.lr_cutoff_hz = restore_cutoff_hz;
+        auto r = rest.restore(audio, sr, sopts_r);
+        std::vector<int16_t> pcm(r.audio_48k.size());
+        for (size_t i = 0; i < r.audio_48k.size(); ++i) {
+            pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(r.audio_48k[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        if (!llama_voice::io::write_wav_pcm16(out_path, pcm, r.sample_rate)) {
+            std::fprintf(stderr, "Error writing %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::printf("[Restore %s] %u Hz -> %u Hz | %.2fs in %.1f ms (%.1fx RT, cutoff=%.0f Hz, denoise=%d) -> %s\n",
+                    rest.backend_name().c_str(), sr, r.sample_rate,
+                    static_cast<double>(r.audio_48k.size()) / r.sample_rate,
+                    r.total_ms, r.rtf, restore_cutoff_hz, denoise_path.empty() ? 0 : 1, out_path.c_str());
         return EXIT_SUCCESS;
     }
 

@@ -32,14 +32,74 @@ struct ChatMessage {
 };
 
 struct LlmStreamConfig {
-    std::string base_url;      // e.g. "http://127.0.0.1:8080/v1" or "http://127.0.0.1:8080"
-    std::string model;         // e.g. "default" or model name
-    std::string api_key;       // optional Bearer token
-    std::string system_prompt; // optional system instruction
+    std::string base_url;         // e.g. "http://127.0.0.1:8080/v1" or "http://127.0.0.1:8080"
+    std::string model;            // e.g. "default" or model name
+    std::string api_key;          // optional Bearer token
+    std::string system_prompt;    // optional system instruction
     int         max_tokens  = 256;
     float       temperature = 0.7f;
     int         timeout_s   = 30;
+    // Adaptive reasoning control for llama.cpp v1.2.5-dev (--reasoning-auto / chat_template_kwargs):
+    //   "" / "server": omit override (defer strictly to server --reasoning-auto)
+    //   "auto":        fast zero-thinking for short home/status commands, deep thinking for analytical queries
+    //   "on" / "off":  force enable_thinking true/false
+    std::string reasoning_mode;
+    std::vector<std::pair<std::string, std::string>> extra_headers; // e.g. X-Voice-Speaker, X-Voice-Prosody
 };
+
+// Lightweight zero-VRAM classifier for voice query complexity so simple spoken commands
+// ("turn off the kitchen lights", "what time is it") skip thinking tokens (~175 ms TTFT)
+// while multi-step reasoning, math, coding, or comparisons unlock full thinking.
+inline bool voice_query_needs_reasoning(const std::string & user_text) {
+    std::string low;
+    low.reserve(user_text.size());
+    size_t words = 0;
+    bool in_w = false;
+    for (unsigned char c : user_text) {
+        const char lc = static_cast<char>(std::tolower(c));
+        low.push_back(lc);
+        if (std::isalnum(c)) {
+            if (!in_w) { ++words; in_w = true; }
+        } else {
+            in_w = false;
+        }
+    }
+    if (words >= 16) return true;
+    static const char * const kDeepCues[] = {
+        "why ", "explain ", "compare ", "analyze ", "calculate ", "compute ",
+        "debug ", "optimize ", "benchmark ", "architecture", "difference between",
+        "pros and cons", "tradeoff", "trade-off", "step by step", "how does ",
+        "what causes ", "figure out", "design ", "plan ", "research ", "summarize ",
+    };
+    for (const char * cue : kDeepCues) {
+        if (low.find(cue) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// Sophon-Realtime v2 / AmphionLive dual-stream bridge acknowledgment picker:
+// Emits a crisp, natural spoken acknowledgment (< 600 ms) while deep thinking or
+// an async tool call executes in the background, never inventing facts or numbers.
+inline std::string select_thinking_bridge_phrase(const std::string & user_text, bool is_tool_call, uint64_t turn_seq = 0) {
+    std::string low;
+    for (unsigned char c : user_text) low.push_back(static_cast<char>(std::tolower(c)));
+    if (is_tool_call || low.find("check") != std::string::npos ||
+        low.find("weather") != std::string::npos || low.find("search") != std::string::npos ||
+        low.find("status") != std::string::npos) {
+        static const char * const kToolBridges[] = {
+            "Let me check that for you.",
+            "Checking that right now.",
+            "One moment, pulling that up.",
+        };
+        return kToolBridges[turn_seq % 3u];
+    }
+    static const char * const kThinkBridges[] = {
+        "Let me think through that.",
+        "Good question, one second.",
+        "Give me a moment on that.",
+    };
+    return kThinkBridges[turn_seq % 3u];
+}
 
 namespace detail {
 
@@ -256,11 +316,20 @@ inline bool stream_openai_chat(
     }
 
     // Build JSON request body
+    std::string last_user;
+    for (auto it = messages.rbegin(); it != messages.rend(); ++it) {
+        if (it->role == "user") { last_user = it->content; break; }
+    }
     std::ostringstream jb;
     jb << "{\"model\":\"" << detail::llm_json_escape(cfg.model.empty() ? "default" : cfg.model)
-       << "\",\"stream\":true,\"max_tokens\":" << cfg.max_tokens
-       << ",\"temperature\":" << cfg.temperature
-       << ",\"messages\":[";
+       << "\",\"stream\":true,\"cache_prompt\":true,\"max_tokens\":" << cfg.max_tokens
+       << ",\"temperature\":" << cfg.temperature;
+    if (cfg.reasoning_mode == "on" || cfg.reasoning_mode == "off" || cfg.reasoning_mode == "auto") {
+        const bool en_think = (cfg.reasoning_mode == "on") ||
+                              (cfg.reasoning_mode == "auto" && voice_query_needs_reasoning(last_user));
+        jb << ",\"chat_template_kwargs\":{\"enable_thinking\":" << (en_think ? "true" : "false") << "}";
+    }
+    jb << ",\"messages\":[";
     bool first = true;
     for (const auto & m : messages) {
         if (!first) jb << ",";
@@ -278,6 +347,11 @@ inline bool stream_openai_chat(
         << "Accept: text/event-stream\r\n";
     if (!cfg.api_key.empty()) {
         req << "Authorization: Bearer " << cfg.api_key << "\r\n";
+    }
+    for (const auto & kv : cfg.extra_headers) {
+        if (!kv.first.empty() && !kv.second.empty()) {
+            req << kv.first << ": " << kv.second << "\r\n";
+        }
     }
     req << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
@@ -620,6 +694,40 @@ inline LlmPrewarmResult prewarm_llm_endpoint(const std::string & raw_url, int ti
     }
 
     r.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return r;
+}
+
+// Speculative LLM KV Prefix Pre-Warm: while the user is still finishing their sentence
+// (triggered by StreamingSttStabilizer confirmed partial prefix or Srota-Turn approaching EoT),
+// pre-populates llama.cpp's prompt KV cache with max_tokens=1 + cache_prompt=true so the final
+// turn skips prompt prefill (~300-600 ms saved on end-to-end voice TTFT).
+inline LlmPrewarmResult prewarm_chat_prefix(
+    const LlmStreamConfig &          cfg,
+    const std::vector<ChatMessage> & messages,
+    int                              timeout_ms = 2500) {
+    LlmPrewarmResult r;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string host, port, path;
+    if (!detail::parse_http_url(cfg.base_url, host, port, path)) return r;
+
+    std::ostringstream jb;
+    jb << "{\"model\":\"" << detail::llm_json_escape(cfg.model.empty() ? "default" : cfg.model)
+       << "\",\"stream\":false,\"cache_prompt\":true,\"max_tokens\":1,\"temperature\":0.0,\"messages\":[";
+    bool first = true;
+    for (const auto & m : messages) {
+        if (!first) jb << ",";
+        first = false;
+        jb << "{\"role\":\"" << detail::llm_json_escape(m.role)
+           << "\",\"content\":\"" << detail::llm_json_escape(m.content) << "\"}";
+    }
+    jb << "]}";
+
+    std::string resp;
+    const int st = detail::http_oneshot_request(host, port, "POST", path, jb.str(), timeout_ms, resp);
+    r.http_status = st;
+    r.reachable   = (st > 0);
+    r.woke        = (st >= 200 && st < 300);
+    r.elapsed_ms  = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return r;
 }
 

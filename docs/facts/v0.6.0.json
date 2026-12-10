@@ -1,0 +1,141 @@
+{
+  "schema_version": 2,
+  "product": "llama-voice.cpp",
+  "org": "ArifiLabs",
+  "hf_repo": "ArifiLabs/llama-voice-gguf",
+  "hf_space": "ArifiLabs/llama-voice-showcase",
+  "target_release": "v0.6.0",
+  "published_release": "v0.5.0",
+  "status": "verified_local_ready_for_release",
+  "updated_at": "2026-12-10",
+  "ggml_vulkan_base": "ArifiLabs llama.cpp v1.2.5-dev (9a53e082fc, automatic RMS_NORM_MUL_ROPE + CSPLIT + Q8_0 SUBROW)",
+  "units_standard": {
+    "speed_multiplier": "real-time",
+    "latency": "milliseconds",
+    "memory": "MiB / GiB (TRUE total = Host CPU RSS + GPU VRAM + GPU GTT)",
+    "accuracy_error": "word error rate",
+    "llm_generation": "tok/s"
+  },
+  "reference_rig": {
+    "id": "ser7",
+    "label": "Beelink SER7 (AMD Ryzen 7 7840HS, Radeon 780M RDNA3 iGPU, 42 GiB UMA, Linux Mesa 26.3.2-1 RADV)",
+    "gpu_class": "consumer integrated GPU",
+    "python_in_hot_path": false
+  },
+  "summary": {
+    "headline": "16 native C++20/ggml neural voice engines + 5 zero-VRAM DSP stages in one binary: causal stereo Srota-Turn full-duplex turn-taking, 48 kHz LavaSR v2 generative speech restoration, streaming partial STT + speculative LLM prefill, Sophon thinking bridges, pure C++20 push-to-talk dictation, WebRTC signaling, and opt-in AMD XDNA 2 NPU probing.",
+    "engines_total": 16,
+    "dsp_engines_total": 5,
+    "ctest_passed": 35,
+    "ctest_total": 35,
+    "portable_x86_64_v3_passed": true,
+    "compiler_warnings": 0
+  },
+  "footprint": {
+    "measurement_rule": "Always report TRUE Total Memory (Host CPU RSS + GPU VRAM + GPU GTT) separately from optional external LLMs.",
+    "live_ser7_post_e2e": {
+      "cpu_rss_mib": 173.1,
+      "gpu_vram_mib": 756.9,
+      "gpu_gtt_mib": 241.3,
+      "true_total_mib": 1171.3,
+      "true_total_gib": 1.14,
+      "wyoming_tts_ttfa_ms": 536
+    },
+    "isolated_6engine_cpu_pinned": {
+      "engines": ["kokoro", "cohere_asr_v2", "dpdfnet", "silero_vad", "restorer", "srota_turn"],
+      "cpu_affinity": "8-15",
+      "threads": 4,
+      "idle_cpu_rss_mib": 911.4,
+      "under_load_cpu_rss_mib": 1016.0,
+      "gpu_vram_mib": 0.0,
+      "gpu_gtt_mib": 0.0
+    }
+  },
+  "benchmarks": {
+    "engine_15_lavasr_v2": {
+      "license": "Apache-2.0",
+      "source": "YatharthS/LavaSR (enhancer_v2, 14.07M params)",
+      "f16_gguf_mib": 27.13,
+      "q8_0_gguf_mib": 14.95,
+      "vulkan_f16_3s_48k_ms": 53.5,
+      "vulkan_f16_speed_realtime": 56.1,
+      "vulkan_f16_corr_vocos": 0.99936,
+      "vulkan_f16_corr_fastlrmerge": 0.99983,
+      "vulkan_q8_0_3s_48k_ms": 51.0,
+      "vulkan_q8_0_speed_realtime": 58.8,
+      "vulkan_q8_0_corr_fastlrmerge": 0.999478,
+      "cpu_q8_0_3s_48k_ms": 73.0,
+      "cpu_q8_0_speed_realtime": 41.1,
+      "cpu_q8_0_vram_mib": 0.0,
+      "http_4s_upscale_48k_cpu_4t_ms": 166.4,
+      "http_4s_coupled_dpdfnet_lavasr_cpu_4t_ms": 277.2,
+      "brutal_0db_fan_dpdfnet_std_dnsmos_ovrl": 2.99,
+      "brutal_0db_fan_coupled_lavasr_dnsmos_ovrl": 3.05,
+      "brutal_0db_fan_coupled_lavasr_dnsmos_sig": 3.30,
+      "brutal_0db_fan_bark_lsd_before": 14.09,
+      "brutal_0db_fan_bark_lsd_after": 9.95,
+      "noisy_dialogue_ovrl_before": 2.44,
+      "noisy_dialogue_ovrl_after": 2.90
+    },
+    "engine_16_srota_turn": {
+      "license": "Apache-2.0",
+      "source": "Suraj527/srota-turn",
+      "f16_gguf_mib": 381.7,
+      "q5_0_gguf_mib": 137.5,
+      "q4_k_gguf_mib": 123.3,
+      "vulkan_f16_va_hint_ms": 61.6,
+      "vulkan_f16_va_hint_speed_realtime": 118.0,
+      "vulkan_f16_max_abs_err_eot": 0.0055,
+      "vulkan_f16_max_abs_err_int": 0.0044,
+      "vulkan_q4_k_va_hint_ms": 56.4,
+      "vulkan_q4_k_va_hint_speed_realtime": 129.0,
+      "cpu_q4_k_va_hint_ms": 169.2,
+      "cpu_q4_k_va_hint_speed_realtime": 43.0,
+      "cpu_q4_k_vram_mib": 0.0,
+      "open_stereo_duplex_16_suite": {
+        "eot_auc": 0.875,
+        "int_vs_backchannel_auc": 1.0,
+        "mid_thought_pauses_held": "4/4 (vs 0/4 static 300ms silence timer)",
+        "backchannels_ignored": "3/4 (vs 0/4 energy VAD barge-in)",
+        "barge_ins_caught": "4/4",
+        "median_eval_ms_cpu_4t": 179.22
+      }
+    },
+    "day0_jarvis_expr_override": {
+      "config_file": "jarvis.expr.json (expressive_pos_temp=4.85, joker untouched)",
+      "jarvis_expressive_dnsmos_sig": 3.58,
+      "jarvis_expressive_dnsmos_bak": 4.00,
+      "jarvis_expressive_dnsmos_ovrl": 3.24,
+      "proof_reel_act1_dnsmos_ovrl": 3.14
+    },
+    "dictate_binary": {
+      "clip_4s_cpu_server_ms": 268.3,
+      "clip_7_65s_vulkan_server_ms": 295.0,
+      "clip_7_65s_vulkan_speed_realtime": 25.9
+    },
+    "zero_contention_abba_ser7": {
+      "llm_model": "Qwen4-35B-A3B Q3_K_S on :8080 Vulkan0",
+      "llm_idle_avg_tok_s": 19.19,
+      "llm_concurrent_saturated_cpu_voice_avg_tok_s": 16.62,
+      "saturated_uma_ddr5_delta_pct": -13.39,
+      "voice_gpu_vram_mib": 0.0,
+      "voice_gpu_gtt_mib": 0.0,
+      "concurrent_voice_ops_completed": 18,
+      "note": "Zero GPU VRAM/GTT contention and zero Vulkan queue stalls under 100% saturated back-to-back 4-thread CPU voice load (STT + LavaSR 48kHz + Kokoro TTS); residual 13.39% reflects unified dual-channel DDR5 memory bandwidth sharing on UMA iGPU."
+    },
+    "mine_entropy_study": {
+      "paper": "arXiv:2611.09424 (MINE / dtANS-LLM)",
+      "stock_q5_0_lossless_savings_pct": "1.4 to 1.7",
+      "stock_q4_k_lossless_savings_pct": "4.9 to 5.7",
+      "stock_q8_0_f16_lossless_savings_pct": "6.2 to 8.9",
+      "verdict": "Stock GGML block quantizers already pack weights to 91.1-98.6% of Shannon entropy; do not bolt dtANS onto stock Q4_K/Q5_0. Pursue EntQuant + dtANS once in shared ggml for large memory-bound models."
+    },
+    "npu_sidecar_probe": {
+      "ser7_detected_device": "/dev/accel/accel0",
+      "ser7_platform": "linux-amdxdna",
+      "hardware_present": true,
+      "graceful_fallback": "cpu-avx512",
+      "hard_vendor_sdk_dependency": false
+    }
+  }
+}

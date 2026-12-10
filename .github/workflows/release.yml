@@ -48,7 +48,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           PKG="llama-voice-${TAG}-linux-x64-vulkan"
           mkdir -p "dist/${PKG}"
-          cp build/llama-voice-cli build/llama-voice-server "dist/${PKG}/"
+          cp build/llama-voice-cli build/llama-voice-server build/llama-voice-dictate "dist/${PKG}/"
           find build -maxdepth 4 \( -name "libggml*.so*" \) -exec cp -a {} "dist/${PKG}/" \;
           cp README.md CHANGELOG.md LICENSE "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
@@ -107,7 +107,7 @@ jobs:
           $TAG = $env:GITHUB_REF_NAME
           $PKG = "llama-voice-$TAG-windows-x64-vulkan"
           New-Item -ItemType Directory -Force -Path "dist/$PKG" | Out-Null
-          Copy-Item build/Release/llama-voice-cli.exe, build/Release/llama-voice-server.exe "dist/$PKG/"
+          Copy-Item build/Release/llama-voice-cli.exe, build/Release/llama-voice-server.exe, build/Release/llama-voice-dictate.exe "dist/$PKG/"
           Copy-Item README.md, CHANGELOG.md, LICENSE "dist/$PKG/"
           Compress-Archive -Path "dist/$PKG" -DestinationPath "dist/$PKG.zip" -Force
           Get-Item "dist/$PKG.zip" | Format-List Name, Length
@@ -154,7 +154,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           PKG="llama-voice-${TAG}-macos-arm64-metal"
           mkdir -p "dist/${PKG}"
-          cp build/llama-voice-cli build/llama-voice-server "dist/${PKG}/"
+          cp build/llama-voice-cli build/llama-voice-server build/llama-voice-dictate "dist/${PKG}/"
           cp README.md CHANGELOG.md LICENSE "dist/${PKG}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           ls -lh "dist/${PKG}.tar.gz"
