@@ -189,6 +189,12 @@ const std::string & HiggsDacDecoder::backend_name() const noexcept {
     return impl_->backend_name_str;
 }
 
+void HiggsDacDecoder::set_shared_allocr(void * allocr) noexcept {
+    if (impl_ && !impl_->owns_allocr) {
+        impl_->allocr = static_cast<ggml_gallocr_t>(allocr);
+    }
+}
+
 bool HiggsDacDecoder::load(const std::string & gguf_path, HiggsDacLoadOptions opts, std::string * err) {
     impl_->reset();
 

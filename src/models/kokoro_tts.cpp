@@ -2030,6 +2030,11 @@ void KokoroTtsModel::unload() {
 uint32_t KokoroTtsModel::sample_rate() const noexcept { return impl_ ? impl_->sample_rate_val : 24000; }
 const std::string & KokoroTtsModel::backend_name() const noexcept { return impl_->backend_name_str; }
 void * KokoroTtsModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
+void KokoroTtsModel::set_shared_allocr(void * allocr) noexcept {
+    if (impl_ && !impl_->owns_allocr) {
+        impl_->allocr = static_cast<ggml_gallocr_t>(allocr);
+    }
+}
 const std::vector<KokoroVoiceInfo> & KokoroTtsModel::voices() const noexcept { return impl_->voice_list; }
 
 bool KokoroTtsModel::has_voice(const std::string & name) const noexcept {

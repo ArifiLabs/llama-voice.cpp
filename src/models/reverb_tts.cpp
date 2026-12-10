@@ -616,6 +616,11 @@ const BpeTokenizer & ReverbTtsModel::tokenizer() const noexcept { return impl_->
 const std::string & ReverbTtsModel::backend_name() const noexcept { return impl_->backend_name_str; }
 void * ReverbTtsModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
 void * ReverbTtsModel::raw_allocr() const noexcept { return impl_ ? static_cast<void *>(impl_->allocr) : nullptr; }
+void ReverbTtsModel::set_shared_allocr(void * allocr) noexcept {
+    if (impl_ && !impl_->owns_allocr) {
+        impl_->allocr = static_cast<ggml_gallocr_t>(allocr);
+    }
+}
 
 void * create_shared_gpu_backend(bool use_gpu, int gpu_device, int cpu_threads, std::string * name_out) {
     ggml_backend_t b = nullptr;

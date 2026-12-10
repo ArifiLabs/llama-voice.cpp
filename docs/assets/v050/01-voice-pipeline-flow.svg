@@ -47,7 +47,7 @@
   <text x="60" y="392" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">speaker echo without</text>
   <text x="60" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">metallic underwater sound.</text>
   <rect x="54" y="498" width="202" height="26" rx="13" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45"/>
-  <text x="155.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#38bdf8">0 MB VRAM · 35x real-time</text>
+  <text x="155.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#38bdf8">0 MiB VRAM · 35x real-time</text>
 
   <line x1="268" y1="399.0" x2="282" y2="399.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
   <rect x="286" y="254" width="222" height="290" rx="14" fill="#121826" stroke="#a78bfa" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
@@ -55,11 +55,11 @@
   <circle cx="312" cy="288" r="13" fill="#a78bfa" fill-opacity="0.2" stroke="#a78bfa"/>
   <text x="312" y="293" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#a78bfa">2</text>
   <text x="332" y="293" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.2" font-weight="700" fill="#f8fafc">Smart Room Ear</text>
-  <text x="302" y="324" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700" fill="#a78bfa">Silero VAD + Wake LLR</text>
+  <text x="302" y="324" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700" fill="#a78bfa">Silero VAD + Turn Ctrl</text>
   <line x1="302" y1="338" x2="492" y2="338" stroke="#1e293b" stroke-width="1"/>
-  <text x="302" y="368" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">Ignores TV chatter and</text>
-  <text x="302" y="392" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">hears your wake phrase</text>
-  <text x="302" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">even in -6 dB noise.</text>
+  <text x="302" y="368" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">Ignores TV &amp; brief coughs,</text>
+  <text x="302" y="392" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">catches wake at -6 dB, and</text>
+  <text x="302" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">FIFO-buffers real barge-in.</text>
   <rect x="296" y="498" width="202" height="26" rx="13" fill="#a78bfa" fill-opacity="0.16" stroke="#a78bfa" stroke-opacity="0.45"/>
   <text x="397.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#a78bfa">92.2% recall · 0/81 FA</text>
 
@@ -89,7 +89,7 @@
   <text x="786" y="392" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">blocks its own playback,</text>
   <text x="786" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">and tags speaker turns.</text>
   <rect x="780" y="498" width="202" height="26" rx="13" fill="#f472b6" fill-opacity="0.16" stroke="#f472b6" stroke-opacity="0.45"/>
-  <text x="881.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#f472b6">12.7 MB · 37.3x real-time</text>
+  <text x="881.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#f472b6">12.7 MiB · 37.3x real-time</text>
 
   <line x1="994" y1="399.0" x2="1008" y2="399.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
   <rect x="1012" y="254" width="222" height="290" rx="14" fill="#121826" stroke="#4ade80" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
@@ -97,20 +97,20 @@
   <circle cx="1038" cy="288" r="13" fill="#4ade80" fill-opacity="0.2" stroke="#4ade80"/>
   <text x="1038" y="293" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" font-weight="700" fill="#4ade80">5</text>
   <text x="1058" y="293" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.2" font-weight="700" fill="#f8fafc">Human Voice Reply</text>
-  <text x="1028" y="324" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700" fill="#4ade80">Verbalizer + IPA + FX</text>
+  <text x="1028" y="324" font-family="DejaVu Sans Mono, monospace" font-size="11.5" font-weight="700" fill="#4ade80">Mood + IPA + Studio FX</text>
   <line x1="1028" y1="338" x2="1218" y2="338" stroke="#1e293b" stroke-width="1"/>
   <text x="1028" y="368" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">Speaks years, formulas,</text>
   <text x="1028" y="392" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">and custom names cleanly</text>
-  <text x="1028" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">with studio mastering.</text>
+  <text x="1028" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">with room-air crossfades.</text>
   <rect x="1022" y="498" width="202" height="26" rx="13" fill="#4ade80" fill-opacity="0.16" stroke="#4ade80" stroke-opacity="0.45"/>
-  <text x="1123.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#4ade80">0 LLM tokens · 198 MB RAM</text>
+  <text x="1123.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#4ade80">0 LLM tok · 1.01 GiB total</text>
 
   <line x1="1125" y1="544" x2="1125" y2="574" stroke="#4ade80" stroke-width="2.5" marker-end="url(#arrowGreen)"/>
   <rect x="44" y="582" width="1192" height="66" rx="14" fill="#0f231c" stroke="#22c55e" stroke-opacity="0.55" stroke-width="1.5"/>
   <circle cx="82" cy="615" r="18" fill="#22c55e" fill-opacity="0.2" stroke="#4ade80" stroke-width="2"/>
   <text x="82" y="620" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#4ade80">OUT</text>
   <text x="116" y="610" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#ecfdf5">Natural Local Reply in Under 0.5 Seconds: Crisp voice, zero cloud latency, zero API cost</text>
-  <text x="116" y="632" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#86efac">14 native C++20 engines · 198 MB idle host RAM · 99.1 MB shared GPU scratch · 0 Python dependencies</text>
+  <text x="116" y="632" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#86efac">14 native C++20 engines · ~0.42 GiB CPU-only or 1.01 GiB TRUE total (CPU + GPU) for 8 hot engines · 0 Python</text>
 
   <!-- Footer -->
   <line x1="44" y1="668" x2="1236" y2="668" stroke="#1e293b" stroke-width="1.5"/>

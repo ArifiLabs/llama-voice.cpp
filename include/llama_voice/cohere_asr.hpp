@@ -140,6 +140,7 @@ public:
     const CohereAsrConfig & config() const noexcept;
     const std::string &     backend_name() const noexcept;
     void *                  raw_backend() const noexcept;
+    void                    set_shared_allocr(void * allocr) noexcept;
 
     // Caller-supplied dynamic domain/name hotwords (zero hardcoded words).
     // Weighted variant accepts per-term relative multiplier (default 1.0f; e.g. from vocabulary.json).

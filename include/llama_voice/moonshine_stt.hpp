@@ -89,6 +89,7 @@ public:
     const MoonshineConfig & config() const noexcept;
     const std::string & backend_name() const noexcept;
     void * raw_backend() const noexcept;
+    void   set_shared_allocr(void * allocr) noexcept;
 
     // Configure beam search & dynamic contextual hotword biasing (100% caller-supplied, zero hardcoded words).
     void set_decode_options(const MoonshineDecodeOptions & opts);

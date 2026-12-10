@@ -344,6 +344,11 @@ void SpeakerIdModel::unload() {
 uint32_t SpeakerIdModel::emb_dim() const noexcept { return impl_ ? impl_->emb_dim : 256; }
 const std::string & SpeakerIdModel::backend_name() const noexcept { return impl_->backend_name_str; }
 void * SpeakerIdModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
+void SpeakerIdModel::set_shared_allocr(void * allocr) noexcept {
+    if (impl_ && !impl_->owns_allocr) {
+        impl_->allocr = static_cast<ggml_gallocr_t>(allocr);
+    }
+}
 
 bool SpeakerIdModel::load(const std::string & gguf_path, SpeakerIdLoadOptions opts, std::string * err) {
     impl_->reset();

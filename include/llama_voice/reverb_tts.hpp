@@ -90,6 +90,7 @@ public:
     const std::string & backend_name() const noexcept;
     void * raw_backend() const noexcept; // non-owning ggml_backend_t for sharing with vocoder
     void * raw_allocr() const noexcept;  // non-owning ggml_gallocr_t for sharing scratch VRAM with vocoder
+    void   set_shared_allocr(void * allocr) noexcept;
 
     // Generate [8, n_frames] codec tokens (row-major: out[c * n_frames + f]) from explicit token IDs + reference voice.
     std::vector<int32_t> generate_codes_from_ids(
@@ -150,6 +151,10 @@ public:
 
     const ReverbTtsModel & acoustic_model() const noexcept { return reverb_; }
     const HiggsDacDecoder & vocoder() const noexcept { return dac_; }
+    void set_shared_allocr(void * allocr) noexcept {
+        reverb_.set_shared_allocr(allocr);
+        dac_.set_shared_allocr(allocr);
+    }
 
     SynthesisResult synthesize(const std::string &      text,
                                const VoiceProfile &     voice,

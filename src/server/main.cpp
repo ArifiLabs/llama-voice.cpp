@@ -26,6 +26,7 @@
 #include "llama_voice/hotwords.hpp"
 #include "llama_voice/pronunciation.hpp"
 #include "llama_voice/silero_vad.hpp"
+#include "llama_voice/turn_controller.hpp"
 #include "llama_voice/wyoming_eos.hpp"
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/voice_directives.hpp"
@@ -967,6 +968,26 @@ struct ServerState {
 
     double shared_gpu_scratch_mb() const noexcept {
         return static_cast<double>(llama_voice::shared_gpu_allocr_bytes(gpu_allocr)) / (1024.0 * 1024.0);
+    }
+
+    // Reclaim high-water GPU scratch after long-clip spikes (ggml_gallocr grows upward only).
+    // Caller MUST hold synth_mu so no GPU graph is executing against gpu_allocr.
+    void maybe_shrink_gpu_scratch_locked(double max_mb = 140.0) {
+        if (!gpu_allocr || !gpu_backend) return;
+        const double cur_mb = shared_gpu_scratch_mb();
+        if (cur_mb <= max_mb) return;
+        void * fresh = llama_voice::create_shared_gpu_allocr(gpu_backend);
+        if (!fresh) return;
+        void * old = gpu_allocr;
+        gpu_allocr = fresh;
+        pipeline.set_shared_allocr(fresh);
+        kokoro.set_shared_allocr(fresh);
+        cohere_stt.set_shared_allocr(fresh);
+        stt.set_shared_allocr(fresh);
+        speaker_id.set_shared_allocr(fresh);
+        llama_voice::free_shared_gpu_allocr(old);
+        llama_voice::platform::trim_heap();
+        std::fprintf(stderr, "[Server] Shrank shared GPU scratch %.1f MB -> 0.0 MB (re-allocates lean pool on next turn)\n", cur_mb);
     }
 
     void * shared_gpu_backend() const noexcept {
@@ -2872,6 +2893,7 @@ struct ServerState {
         }
         llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
         res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         return res;
     }
@@ -2910,6 +2932,7 @@ struct ServerState {
                 res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
             llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
         }
+        maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         return res;
     }
@@ -2942,6 +2965,7 @@ struct ServerState {
         }
         refresh_pronunciations_locked(false);
         const bool ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+        maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         return ok;
     }
@@ -3056,6 +3080,7 @@ struct ServerState {
                         }
                     }
                     if (restored_hw) refresh_hotwords_locked(true);
+                    maybe_shrink_gpu_scratch_locked();
                     last_activity_ms.store(now_ms());
                     return wr;
                 }
@@ -3063,6 +3088,7 @@ struct ServerState {
 
             auto cr = cohere_stt.transcribe(audio, sample_rate, dopts);
             if (restored_hw) refresh_hotwords_locked(true);
+            maybe_shrink_gpu_scratch_locked();
             last_activity_ms.store(now_ms());
             if (out_words) *out_words = cr.words;
             llama_voice::WhisperResult wr;
@@ -3138,6 +3164,7 @@ struct ServerState {
             dopts.beam_size     = stt_decode_opts.beam_size;
             dopts.hotword_boost = stt_decode_opts.hotword_boost;
             auto cr = cohere_stt.transcribe(audio, sample_rate, dopts);
+            maybe_shrink_gpu_scratch_locked();
             last_activity_ms.store(now_ms());
             llama_voice::MoonshineResult res;
             res.text        = std::move(cr.text);
@@ -3382,11 +3409,13 @@ struct ServerState {
                 res.avg_prob    = cr.avg_prob;
             }
             cohere_stream_pcm.clear();
+            maybe_shrink_gpu_scratch_locked();
             last_activity_ms.store(now_ms());
             stt_stream_busy.store(false);
             return res;
         }
         auto res = stt.stream_finish();
+        maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         stt_stream_busy.store(false);
         return res;
@@ -3910,6 +3939,7 @@ void handle_realtime_websocket(
     double vad_silence_acc_ms = 0.0;
     double vad_total_audio_ms = 0.0;
     llama_voice::SileroVadModel::State neural_vad_state;
+    llama_voice::TurnController        turn_ctrl;
     std::vector<float>                 vad_pcm16k_buf;
 
     // Multi-turn chat history (for --llm-url Voice-to-Voice bridge)
@@ -3945,7 +3975,10 @@ void handle_realtime_websocket(
                 ? ("{\"type\":\"server_vad\",\"engine\":\"" + std::string(state.has_vad() ? "silero-vad-v5" : "rms") +
                    "\",\"threshold\":" + std::to_string(state.has_vad() ? vad_prob_threshold : vad_threshold) +
                    ",\"silence_duration_ms\":" + std::to_string(static_cast<int>(vad_silence_ms)) +
-                   ",\"smart_eos\":" + std::string(vad_smart_eos ? "true" : "false") + "}")
+                   ",\"smart_eos\":" + std::string(vad_smart_eos ? "true" : "false") +
+                   ",\"turn_style\":\"" + std::string(llama_voice::turn_style_name(turn_ctrl.config().style)) + "\"" +
+                   ",\"barge_in_min_ms\":" + std::to_string(static_cast<int>(std::lround(turn_ctrl.config().min_user_speech_frames * turn_ctrl.config().frame_ms))) +
+                   ",\"barge_in_grace_ms\":" + std::to_string(static_cast<int>(std::lround(turn_ctrl.config().speech_grace_frames * turn_ctrl.config().frame_ms))) + "}")
                 : std::string("null"))
            << ",\"capabilities\":{\"stt\":" << (state.has_stt() ? "true" : "false")
            << ",\"tts\":" << (state.has_tts() ? "true" : "false")
@@ -3995,6 +4028,7 @@ void handle_realtime_websocket(
         active_cancel  = cancel;
         active_resp_id = resp_id;
         resp_active.store(true);
+        turn_ctrl.on_response_started();
 
         const float speed_snap = sess_speed;
         const bool  fx_snap    = sess_fx;
@@ -4435,6 +4469,25 @@ void handle_realtime_websocket(
                     vad_prob_threshold = static_cast<float>(d);
                 }
             }
+            if (json_get_string(payload, "turn_style", s) && !s.empty()) {
+                llama_voice::TurnStyle ts = llama_voice::TurnStyle::Balanced;
+                if (llama_voice::parse_turn_style(s, ts)) {
+                    turn_ctrl.set_style(ts);
+                    vad_silence_ms     = turn_ctrl.config().silence_ms;
+                    vad_eff_silence_ms = vad_silence_ms;
+                    vad_min_speech_ms  = turn_ctrl.config().min_speech_ms;
+                }
+            }
+            if (json_get_number(payload, "barge_in_min_ms", d) && d >= 0.0 && d <= 2000.0) {
+                auto tc_cfg = turn_ctrl.config();
+                tc_cfg.min_user_speech_frames = static_cast<int>(std::lround(d / tc_cfg.frame_ms));
+                turn_ctrl.set_config(tc_cfg);
+            }
+            if (json_get_number(payload, "barge_in_grace_ms", d) && d >= 0.0 && d <= 1000.0) {
+                auto tc_cfg = turn_ctrl.config();
+                tc_cfg.speech_grace_frames = static_cast<int>(std::lround(d / tc_cfg.frame_ms));
+                turn_ctrl.set_config(tc_cfg);
+            }
             if (json_get_number(payload, "silence_duration_ms", d) && d >= 100.0 && d <= 5000.0) {
                 vad_silence_ms     = d;
                 vad_eff_silence_ms = d;
@@ -4521,10 +4574,49 @@ void handle_realtime_websocket(
                     }
                 }
 
-                // Real-time server_vad turn detection + automatic barge-in!
+                // Real-time server_vad turn detection + style-aware barge-in (AmphionLive + LPS-TC)!
                 // Uses native Silero VAD v5 GGUF (32ms neural speech prob) when loaded, else RMS energy fallback.
                 if (server_vad_enabled) {
-                    auto handle_vad_step = [&](bool is_speech, double step_ms) -> bool {
+                    auto handle_vad_step = [&](float speech_prob, bool is_speech, double step_ms,
+                                               std::span<const float> step_pcm) -> bool {
+                        if (resp_active.load()) {
+                            const auto bi = turn_ctrl.advance_barge_in(
+                                speech_prob, /*assistant_speaking=*/true, is_speech);
+                            if (bi.holding) {
+                                turn_ctrl.deferred().push(step_pcm);
+                                return true;
+                            }
+                            if (bi.fired) {
+                                join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
+                                const size_t replayed = turn_ctrl.deferred().size();
+                                input_pcm.clear();
+                                turn_ctrl.deferred().drain_into(input_pcm);
+                                if (!step_pcm.empty()) {
+                                    input_pcm.insert(input_pcm.end(), step_pcm.begin(), step_pcm.end());
+                                }
+                                vad_in_speech      = true;
+                                vad_speech_ms      = std::max(
+                                    step_ms,
+                                    static_cast<double>(turn_ctrl.config().min_user_speech_frames) * step_ms);
+                                vad_silence_acc_ms = 0.0;
+                                vad_smart_checked  = false;
+                                vad_eff_silence_ms = vad_silence_ms;
+                                char td_buf[256];
+                                std::snprintf(
+                                    td_buf, sizeof(td_buf),
+                                    "\"action\":\"BI\",\"style\":\"%s\",\"yield_score\":%.4f,\"replayed_samples\":%zu",
+                                    llama_voice::turn_style_name(turn_ctrl.config().style),
+                                    static_cast<double>(bi.yield_score),
+                                    replayed);
+                                (void) send_event("turn.decision", td_buf);
+                                (void) send_event("input_audio_buffer.speech_started",
+                                                  "\"audio_start_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
+                                return true;
+                            }
+                            turn_ctrl.deferred().discard();
+                            return true;
+                        }
+
                         if (is_speech) {
                             vad_speech_ms      += step_ms;
                             vad_silence_acc_ms  = 0.0;
@@ -4532,16 +4624,13 @@ void handle_realtime_websocket(
                             vad_eff_silence_ms  = vad_silence_ms;
                             if (!vad_in_speech && vad_speech_ms >= 60.0) {
                                 vad_in_speech = true;
-                                if (resp_active.load()) {
-                                    join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
-                                }
                                 (void) send_event("input_audio_buffer.speech_started",
                                                   "\"audio_start_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
                             }
                         } else if (vad_in_speech) {
                             vad_silence_acc_ms += step_ms;
                             // Adaptive Smart-EOS: peek at ~320 ms silence; finalize immediately if semantically complete,
-                            // or extend patience +300 ms if the user paused mid-thought ("set the thermostat to...")!
+                            // or extend patience per turn_style if the user paused mid-thought ("set the thermostat to...")!
                             bool smart_triggered = false;
                             llama_voice::MoonshineResult smart_peek;
                             if (vad_smart_eos && !vad_smart_checked && state.has_stt() && !state.stt_is_whisper &&
@@ -4552,7 +4641,7 @@ void handle_realtime_websocket(
                                 if (llama_voice::StreamChunker::is_utterance_complete(smart_peek.text)) {
                                     smart_triggered = true;
                                 } else if (!smart_peek.text.empty()) {
-                                    vad_eff_silence_ms = std::min(2000.0, vad_silence_ms + 300.0);
+                                    vad_eff_silence_ms = std::min(2200.0, vad_silence_ms + turn_ctrl.config().smart_eos_extend_ms);
                                 }
                             }
                             if (smart_triggered || vad_silence_acc_ms >= vad_eff_silence_ms) {
@@ -4567,6 +4656,10 @@ void handle_realtime_websocket(
                                                   "\"audio_end_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)) +
                                                   ",\"smart_eos\":" + std::string(smart_triggered ? "true" : "false"));
                                 if (enough) {
+                                    (void) send_event("turn.decision",
+                                                      "\"action\":\"NTT\",\"style\":\"" +
+                                                      std::string(llama_voice::turn_style_name(turn_ctrl.config().style)) +
+                                                      "\",\"smart_eos\":" + std::string(smart_triggered ? "true" : "false"));
                                     if (!commit_input_audio(smart_triggered ? &smart_peek : nullptr)) return false;
                                     if (vad_auto_respond && !last_user_text.empty() && state.has_tts()) {
                                         launch_response(state.has_llm() ? std::string{} : last_user_text,
@@ -4607,10 +4700,10 @@ void handle_realtime_websocket(
                         bool ws_ok = true;
                         size_t off = 0;
                         while (off + 512u <= vad_pcm16k_buf.size()) {
-                            const float prob = state.vad.process_chunk(
-                                std::span<const float>(vad_pcm16k_buf.data() + off, 512u), neural_vad_state);
+                            const auto step_span = std::span<const float>(vad_pcm16k_buf.data() + off, 512u);
+                            const float prob = state.vad.process_chunk(step_span, neural_vad_state);
                             off += 512u;
-                            if (!handle_vad_step(prob >= vad_prob_threshold, 32.0)) {
+                            if (!handle_vad_step(prob, prob >= vad_prob_threshold, 32.0, step_span)) {
                                 ws_ok = false;
                                 break;
                             }
@@ -4620,7 +4713,9 @@ void handle_realtime_websocket(
                         }
                         if (!ws_ok) break;
                     } else {
-                        if (!handle_vad_step(rms >= vad_threshold, chunk_ms)) break;
+                        const float rms_prob = std::clamp(static_cast<float>(rms) / std::max(1e-4f, vad_threshold * 2.0f), 0.0f, 1.0f);
+                        const auto chunk_span = std::span<const float>(input_pcm.data() + old_sz, appended);
+                        if (!handle_vad_step(rms_prob, rms >= vad_threshold, chunk_ms, chunk_span)) break;
                     }
                 }
             }
@@ -4628,6 +4723,7 @@ void handle_realtime_websocket(
             input_pcm.clear();
             vad_pcm16k_buf.clear();
             neural_vad_state.reset();
+            turn_ctrl.on_response_finished();
             vad_in_speech = false;
             vad_speech_ms = 0.0;
             vad_silence_acc_ms = 0.0;

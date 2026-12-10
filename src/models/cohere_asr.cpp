@@ -2178,6 +2178,11 @@ bool CohereAsrModel::is_loaded() const noexcept { return impl_ && impl_->loaded;
 const CohereAsrConfig & CohereAsrModel::config() const noexcept { return impl_->cfg; }
 const std::string & CohereAsrModel::backend_name() const noexcept { return impl_->backend_name; }
 void * CohereAsrModel::raw_backend() const noexcept { return impl_ ? impl_->backend : nullptr; }
+void CohereAsrModel::set_shared_allocr(void * allocr) noexcept {
+    if (impl_ && !impl_->owns_allocr) {
+        impl_->allocr = static_cast<ggml_gallocr_t>(allocr);
+    }
+}
 
 void CohereAsrModel::set_hotwords(const std::vector<std::string> & phrases) {
     std::vector<std::pair<std::string, float>> w;

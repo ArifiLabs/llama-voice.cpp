@@ -1897,6 +1897,11 @@ void MoonshineSttModel::unload() {
 const MoonshineConfig & MoonshineSttModel::config() const noexcept { return impl_->cfg; }
 const std::string & MoonshineSttModel::backend_name() const noexcept { return impl_->backend_name_str; }
 void * MoonshineSttModel::raw_backend() const noexcept { return impl_ ? static_cast<void *>(impl_->backend) : nullptr; }
+void MoonshineSttModel::set_shared_allocr(void * allocr) noexcept {
+    if (impl_ && !impl_->owns_allocr) {
+        impl_->allocr = static_cast<ggml_gallocr_t>(allocr);
+    }
+}
 
 void MoonshineSttModel::set_decode_options(const MoonshineDecodeOptions & opts) {
     if (!impl_) return;

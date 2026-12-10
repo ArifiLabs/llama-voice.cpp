@@ -90,6 +90,7 @@ public:
     uint32_t            emb_dim() const noexcept;
     const std::string & backend_name() const noexcept;
     void *              raw_backend() const noexcept;
+    void                set_shared_allocr(void * allocr) noexcept;
 
     // Extract L2-normalized speaker embedding from mono float32 audio (auto-resamples to 16 kHz).
     SpeakerEmbedResult embed(std::span<const float> audio, uint32_t sample_rate = 16000);

@@ -66,6 +66,7 @@ public:
     uint32_t                             sample_rate() const noexcept;
     const std::string &                  backend_name() const noexcept;
     void *                               raw_backend() const noexcept;
+    void                                 set_shared_allocr(void * allocr) noexcept;
     const std::vector<KokoroVoiceInfo> & voices() const noexcept;
     bool                                 has_voice(const std::string & name) const noexcept;
     std::string                          resolve_voice(const std::string & name) const;

@@ -51,6 +51,7 @@ public:
 
     const HiggsDacConfig & config() const noexcept;
     const std::string & backend_name() const noexcept;
+    void set_shared_allocr(void * allocr) noexcept;
 
     // Decode codec tokens [n_codebooks, n_frames] (row-major: codes[c * n_frames + t])
     // into mono float32 samples at config().sample_rate (length = n_frames * hop_length).

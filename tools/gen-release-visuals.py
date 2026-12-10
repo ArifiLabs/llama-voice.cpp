@@ -76,19 +76,19 @@ def build_diagrams(facts, facts_rel):
     stages = [
         ("1", "Fan & Echo Eraser", "AEC + DPDFNet Natural",
          ["Strips loud fan noise and", "speaker echo without", "metallic underwater sound."],
-         "0 MB VRAM · 35x real-time", "#38bdf8"),
-        ("2", "Smart Room Ear", "Silero VAD + Wake LLR",
-         ["Ignores TV chatter and", "hears your wake phrase", "even in -6 dB noise."],
+         "0 MiB VRAM · 35x real-time", "#38bdf8"),
+        ("2", "Smart Room Ear", "Silero VAD + Turn Ctrl",
+         ["Ignores TV & brief coughs,", "catches wake at -6 dB, and", "FIFO-buffers real barge-in."],
          f"{B['wake_hard_recall_pct']}% recall · {B['wake_false_accepts']}/{B['wake_false_accept_total']} FA", "#a78bfa"),
         ("3", "Speech + Hotwords", "Cohere 2.0 + Fusion",
          ["Understands your family", "names and smart devices", "locally with zero cloud."],
          f"{B['cohere_2b_q5_0_voice_use_wer_pct']}% WER · {B['cohere_nano_q4_k_cpu_speed_realtime']}x real-time", "#ff9e44"),
         ("4", "Who Is Speaking?", "WeSpeaker Biometrics",
          ["Knows owner vs guest,", "blocks its own playback,", "and tags speaker turns."],
-         f"12.7 MB · {B['diarization_speed_realtime']}x real-time", "#f472b6"),
-        ("5", "Human Voice Reply", "Verbalizer + IPA + FX",
-         ["Speaks years, formulas,", "and custom names cleanly", "with studio mastering."],
-         f"0 LLM tokens · {FP['idle_host_ram_mb']:.0f} MB RAM", "#4ade80"),
+         f"12.7 MiB · {B['diarization_speed_realtime']}x real-time", "#f472b6"),
+        ("5", "Human Voice Reply", "Mood + IPA + Studio FX",
+         ["Speaks years, formulas,", "and custom names cleanly", "with room-air crossfades."],
+         f"0 LLM tok · {FP['voice_hot_true_total_gib']:.2f} GiB total", "#4ade80"),
     ]
     b1 = [
         '  <rect x="44" y="148" width="1192" height="66" rx="14" fill="#131c2e" stroke="#2a3a58" stroke-width="1.5" filter="url(#cardShadow)"/>',
@@ -120,7 +120,7 @@ def build_diagrams(facts, facts_rel):
         '  <circle cx="82" cy="615" r="18" fill="#22c55e" fill-opacity="0.2" stroke="#4ade80" stroke-width="2"/>',
         f'  <text x="82" y="620" text-anchor="middle" font-family="{FONT}" font-size="13" font-weight="700" fill="#4ade80">OUT</text>',
         f'  <text x="116" y="610" font-family="{FONT}" font-size="16" font-weight="700" fill="#ecfdf5">Natural Local Reply in Under 0.5 Seconds: Crisp voice, zero cloud latency, zero API cost</text>',
-        f'  <text x="116" y="632" font-family="{FONT}" font-size="13.5" fill="#86efac">{facts["summary"]["engines_total"]} native C++20 engines · {FP["idle_host_ram_mb"]:.0f} MB idle host RAM · {FP["shared_gpu_scratch_mb"]:.1f} MB shared GPU scratch · 0 Python dependencies</text>',
+        f'  <text x="116" y="632" font-family="{FONT}" font-size="13.5" fill="#86efac">{facts["summary"]["engines_total"]} native C++20 engines · ~0.42 GiB CPU-only or {FP["voice_hot_true_total_gib"]:.2f} GiB TRUE total (CPU + GPU) for 8 hot engines · 0 Python</text>',
     ])
     svg1 = svg_wrap(
         "How One Spoken Command Flows Through llama-voice.cpp",
@@ -231,21 +231,21 @@ def build_diagrams(facts, facts_rel):
         f'  <text x="722" y="300" font-family="{FONT}" font-size="12.6" fill="#cbd5e1">openWakeWord (AVX-512 BF16) · Sidechat Chatter Gate · Kale-Nano TTS</text>',
         pill(722, 316, 468, "mmap read-only weights · ~3 to 5% of 1 CPU core", "#38bdf8", "#38bdf8", fs=11.0),
         '  <rect x="704" y="372" width="504" height="164" rx="12" fill="#1f1810" stroke="#ff9e44" stroke-opacity="0.55"/>',
-        f'  <text x="722" y="398" font-family="{FONT}" font-size="14.5" font-weight="700" fill="#fdba74">ONE Shared Serialized GPU Scratch Pool ({FP["shared_gpu_scratch_mb"]:.1f} MB flat)</text>',
-        f'  <text x="722" y="422" font-family="{FONT}" font-size="12.8" fill="#e2e8f0">Cohere Transcribe 2.0 (STT) · Reverb-TTS + Higgs Cloner</text>',
-        f'  <text x="722" y="444" font-family="{FONT}" font-size="12.8" fill="#e2e8f0">WeSpeaker ResNet34-LM (Speaker ID) · Whisper · LFM3-Omni</text>',
-        f'  <text x="722" y="468" font-family="{FONT}" font-size="12.8" font-weight="700" fill="#ffb347">Kokoro-82M (54 voices): lazy-loaded on demand in 160 ms,</text>',
-        f'  <text x="722" y="488" font-family="{FONT}" font-size="12.8" fill="#fed7aa">then auto-unloads back to 0 MB after 300 seconds idle.</text>',
-        pill(722, 500, 468, "--idle-sleep-s drops ALL GPU VRAM cleanly to 0 MB", "#ffb347", "#ff7a00", fs=11.0),
+        f'  <text x="722" y="398" font-family="{FONT}" font-size="14.5" font-weight="700" fill="#fdba74">Shared GPU Pool (Auto-Shrinking {FP["shared_gpu_scratch_steady_mib"]:.1f} MiB Scratch)</text>',
+        f'  <text x="722" y="422" font-family="{FONT}" font-size="12.6" fill="#e2e8f0">Hot GPU weights + scratch: ~{FP["voice_hot_gpu_total_mib"]} MiB (Reverb + Cohere + WeSpeaker)</text>',
+        f'  <text x="722" y="444" font-family="{FONT}" font-size="12.6" fill="#e2e8f0">Auto-shrinks scratch after long-clip spikes (-160 to -200 MiB saved)</text>',
+        f'  <text x="722" y="468" font-family="{FONT}" font-size="12.6" font-weight="700" fill="#ffb347">Kokoro-82M (54 voices): lazy-loaded on demand in 160 ms,</text>',
+        f'  <text x="722" y="488" font-family="{FONT}" font-size="12.6" fill="#fed7aa">and --idle-sleep-s drops GPU memory to 0 MiB when asleep.</text>',
+        pill(722, 500, 468, "Honest total: CPU RSS + GPU VRAM + GPU GTT measured via fdinfo", "#ffb347", "#ff7a00", fs=10.3),
         '  <rect x="704" y="558" width="504" height="62" rx="10" fill="#14532d" fill-opacity="0.55" stroke="#4ade80" stroke-opacity="0.6"/>',
-        f'  <text x="956" y="584" text-anchor="middle" font-family="{FONT}" font-size="16" font-weight="700" fill="#ecfdf5">Live SER7: {FP["idle_host_ram_mb"]:.1f} MB Idle RAM · {FP["shared_gpu_scratch_mb"]:.1f} MB GPU Scratch</text>',
-        f'  <text x="956" y="606" text-anchor="middle" font-family="{FONT}" font-size="11.8" fill="#86efac">1 process · 5 live ports (OpenAI HTTP/WS + 4 Wyoming) · leaves VRAM free for LLMs</text>',
+        f'  <text x="956" y="584" text-anchor="middle" font-family="{FONT}" font-size="14.0" font-weight="700" fill="#ecfdf5">TRUE Total: 0.42 GiB CPU-Only · {FP["voice_hot_true_total_gib"]:.2f} GiB 8-Engine Hot</text>',
+        f'  <text x="956" y="606" text-anchor="middle" font-family="{FONT}" font-size="11.6" fill="#86efac">({FP["voice_hot_cpu_rss_mib"]} MiB CPU + {FP["voice_hot_gpu_total_mib"]} MiB GPU) · external LLMs accounted separately</text>',
     ])
     svg3 = svg_wrap(
-        "How 14 Voice AI Engines Fit on One Mini-PC iGPU",
-        "Shared GPU scratch, mmap CPU weights, and lazy auto-eviction eliminate multi-gigabyte Python overhead",
+        "Honest Memory Footprint: Voice Engine vs Python Stack",
+        "TRUE total memory (CPU RSS + GPU VRAM + GPU GTT) measured via Linux fdinfo, never hiding GPU weights",
         "\n".join(b3),
-        "Measured live on SER7 (7840HS / Radeon 780M) running 8 active smart-home engines + 79 voices.",
+        "Voice engine alone is 0.42 to 1.01 GiB total, leaving your 8 GB, 16 GB, or 48 GB machine free for local LLMs.",
         f"Source: {facts_rel} | 0 Python in hot path",
     )
 
@@ -325,7 +325,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--facts", default="docs/facts/v0.5.0.json")
     ap.add_argument("--out-dir", default="docs/assets/v050")
-    ap.add_argument("--png-dir", default="", help="Optional directory to also render 1280x720 PNGs via rsvg-convert")
+    ap.add_argument("--png-dir", default="", help="Optional directory to also render 1600x900 PNGs via rsvg-convert")
+    ap.add_argument("--png-width", type=int, default=1600)
+    ap.add_argument("--png-height", type=int, default=900)
     args = ap.parse_args()
 
     with open(args.facts, "r", encoding="utf-8") as f:
@@ -345,8 +347,8 @@ def main():
         print(f"Wrote {svg_path} ({len(content)} bytes)")
         if args.png_dir and rsvg:
             png_path = os.path.join(args.png_dir, name.replace(".svg", ".png"))
-            subprocess.run([rsvg, "-w", "1280", "-h", "720", svg_path, "-o", png_path], check=True)
-            print(f"Rendered {png_path}")
+            subprocess.run([rsvg, "-w", str(args.png_width), "-h", str(args.png_height), svg_path, "-o", png_path], check=True)
+            print(f"Rendered {png_path} ({args.png_width}x{args.png_height})")
 
 
 if __name__ == "__main__":

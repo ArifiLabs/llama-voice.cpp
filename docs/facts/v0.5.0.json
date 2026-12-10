@@ -1,7 +1,8 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "product": "llama-voice.cpp",
   "org": "ArifiLabs",
+  "hf_repo": "ArifiLabs/llama-voice-gguf",
   "target_release": "v0.5.0",
   "published_release": "v0.4.3",
   "status": "release-candidate-ready",
@@ -9,31 +10,66 @@
   "units_standard": {
     "speed_multiplier": "real-time",
     "latency": "milliseconds",
-    "memory": "megabytes",
+    "memory": "MiB / GiB (TRUE total = Host CPU RSS + GPU VRAM + GPU GTT)",
     "accuracy_error": "word error rate",
-    "llm_generation": "tokens/second"
+    "llm_generation": "tok/s"
   },
   "reference_rig": {
     "id": "ser7",
-    "label": "Beelink SER7 (AMD Ryzen 7 7840HS, Radeon 780M RDNA3 iGPU, Linux Mesa RADV)",
+    "label": "Beelink SER7 (AMD Ryzen 7 7840HS, Radeon 780M RDNA3 iGPU, 42 GiB UMA, Linux Mesa RADV)",
     "gpu_class": "consumer integrated GPU",
     "python_in_hot_path": false
   },
   "summary": {
-    "headline": "14 native C++20 voice AI engines in one binary on a consumer iGPU mini-PC, with studio speech quality, custom pronunciations, noisy-room wake, and 0.3 second speaker diarization.",
+    "headline": "14 native C++20 voice AI engines in one binary on a consumer iGPU mini-PC: studio speech, multi-mood voice personas, custom pronunciations, noisy-room wake, style-aware barge-in, and 0.3 second speaker diarization.",
     "engines_total": 14,
-    "ctest_passed": 30,
-    "ctest_total": 30,
+    "ctest_passed": 31,
+    "ctest_total": 31,
     "portable_x86_64_v3_passed": true,
     "compiler_warnings": 0
   },
   "footprint": {
-    "idle_host_ram_mb": 197.8,
-    "boot_host_ram_mb": 235.1,
-    "active_with_kokoro_ram_mb": 352.1,
-    "shared_gpu_scratch_mb": 99.1,
-    "idle_vram_with_sleep_mb": 0,
-    "human_summary": "Runs an 8-engine always-on home voice hub in about 198 to 240 megabytes of host RAM and 99 megabytes of shared GPU scratch, with lazy engines automatically unloading back to zero VRAM when idle."
+    "measurement_rule": "Always report TRUE Total Memory (Host CPU RSS + GPU VRAM + GPU GTT) separately from optional external LLMs.",
+    "tiers": [
+      {
+        "id": "tier1-cpu-8gb",
+        "label": "Tier 1: Lean CPU (Any 8 GB laptop / mini-PC, 0 GPU VRAM)",
+        "voice_true_total_mib": 420,
+        "voice_cpu_rss_mib": 420,
+        "voice_gpu_mib": 0,
+        "recommended_llm_gib": "3 to 5 GiB (4B-8B model)",
+        "engines": "Cohere Nano Q4_K + Kale-Nano + DPDFNet Natural + Silero VAD + openWakeWord + WeSpeaker"
+      },
+      {
+        "id": "tier2-igpu-16gb",
+        "label": "Tier 2: Studio iGPU (16 GB Ryzen mini-PC / Mac Mini)",
+        "voice_true_total_mib": 780,
+        "voice_cpu_rss_mib": 210,
+        "voice_gpu_mib": 570,
+        "voice_idle_sleep_total_mib": 200,
+        "recommended_llm_gib": "6 to 9 GiB (8B-14B model)",
+        "engines": "Cohere Nano Q4_K + lazy Kokoro-82M (54 voices) or Reverb Q5_0 + DPDFNet + VAD + Wake + WeSpeaker"
+      },
+      {
+        "id": "tier3-house-48gb",
+        "label": "Tier 3: Power Smart-Home Reference Rig (48 GB SER7)",
+        "voice_true_total_mib": 1030,
+        "voice_cpu_rss_mib": 245,
+        "voice_gpu_mib": 785,
+        "voice_gpu_scratch_steady_mib": 99.1,
+        "voice_gpu_scratch_auto_shrink_threshold_mib": 140.0,
+        "external_llms_true_total_gib": 27.0,
+        "recommended_llm_gib": "27.0 GiB (9.6 GiB fast tool LLM + 17.4 GiB 35B deep reasoner)",
+        "engines": "8 always-hot voice engines (Reverb Q8_0 + 16 mood profiles + Kale + lazy Kokoro + Cohere Nano + DPDFNet + AEC + WeSpeaker + Wake + VAD + Sidechat)"
+      }
+    ],
+    "voice_hot_cpu_rss_mib": 245,
+    "voice_hot_gpu_total_mib": 785,
+    "voice_hot_true_total_gib": 1.01,
+    "voice_pre_shrink_true_total_gib": 1.21,
+    "shared_gpu_scratch_steady_mib": 99.1,
+    "voice_sleep_mode_vram_mib": 0,
+    "human_summary": "Voice engine alone takes about 0.42 GiB on pure CPU (0 VRAM) or 1.01 GiB TRUE total (245 MiB CPU + 785 MiB GPU VRAM/GTT) with 8 always-hot engines and auto-shrinking 99 MiB shared GPU scratch, leaving memory free for whatever local LLM fits your machine."
   },
   "benchmarks": {
     "cohere_2b_q5_0_voice_use_wer_pct": 6.5,
@@ -42,7 +78,7 @@
     "cohere_nano_q5_0_voice_use_wer_pct": 7.1,
     "cohere_nano_q5_0_voice_use_name_err_pct": 6.4,
     "cohere_nano_q5_0_avg_latency_ms": 170,
-    "cohere_nano_q4_k_size_mb": 273,
+    "cohere_nano_q4_k_size_mib": 273,
     "cohere_nano_q4_k_cpu_speed_realtime": 39.5,
     "cohere_nano_q4_k_voice_use_wer_pct": 7.0,
     "cohere_kitchen_minus6db_wer_pct": 3.4,
@@ -54,50 +90,53 @@
     "wake_fan_minus6db_recall_pct": 65.0,
     "dpdfnet_natural_sisdr_gain_db": 3.0,
     "dpdfnet_natural_highband_sdr_gain_db": 5.2,
-    "dpdfnet_vram_mb": 0,
+    "dpdfnet_vram_mib": 0,
     "diarization_11s_clip_total_ms": 299.7,
     "diarization_speed_realtime": 37.3,
     "diarization_turn_accuracy": "3/3 exact (unsupervised and enrolled)",
     "pronunciation_llm_context_tokens": 0,
-    "pronunciation_vram_mb": 0,
-    "pronunciation_overhead_ms": 0.1
+    "pronunciation_vram_mib": 0,
+    "pronunciation_overhead_ms": 0.1,
+    "wyoming_ttfa_before_ms": 3065,
+    "wyoming_ttfa_after_ms": 652,
+    "gpu_scratch_before_shrink_mib": 260.5,
+    "gpu_scratch_after_shrink_mib": 99.1
   },
   "highlights": [
     {
       "id": "cohere-stt",
       "title": "Cloud-Grade Local Speech Recognition",
+      "quality_badge": "Quality Improved",
       "human_summary": "Understands natural speech, custom names, and smart-home devices locally in 170 to 370 milliseconds at zero API cost, even over a loud kitchen fan.",
       "proof_pill": "6.5% word error rate | 39.5x real-time on CPU | $0.00"
     },
     {
       "id": "natural-denoise-wake",
       "title": "Noisy-Room Wake Without Metallic Audio",
+      "quality_badge": "Quality Improved",
       "human_summary": "Removes loud fan noise and speaker echo without making voices sound underwater, while catching 92.2% of hard noisy wakes with zero TV false triggers.",
-      "proof_pill": "+5.2 dB high-band clarity | 0/81 false wakes | 0 MB VRAM"
+      "proof_pill": "+5.2 dB high-band clarity | 0/81 false wakes | 0 MiB VRAM"
     },
     {
       "id": "human-tts-pronunciations",
-      "title": "Human Spoken-Prose & Custom Pronunciations",
-      "human_summary": "Reads years, formulas, homographs (read, live, lead), compound tech words (prefill, prewarm, dequantize), and your own custom names naturally without adding tokens to your LLM prompt.",
+      "title": "Human Spoken-Prose, Multi-Mood Personas & Custom Pronunciations",
+      "quality_badge": "Quality Improved",
+      "human_summary": "Reads years, formulas, homographs (read, live, lead), compound tech words (prefill, prewarm, dequantize), and custom names cleanly, plus multi-mood voice routing, nonverbal cue splicing, and zero-vacuum room-air crossfades.",
       "proof_pill": "0 LLM context tokens | live reload | studio mastered"
+    },
+    {
+      "id": "turn-controller-barge-in",
+      "title": "Style-Aware Full-Duplex Barge-In & Zero-Clip Audio Deferral",
+      "quality_badge": "Bit-Exact",
+      "human_summary": "Ignores brief coughs or listener backchannels during playback, supports Patient / Balanced / Assertive turn styles, and replays opening syllables FIFO so real interruptions never get clipped.",
+      "proof_pill": "0 MiB VRAM | Patient/Balanced/Assertive | FIFO replay"
     },
     {
       "id": "speaker-diarization",
       "title": "Instant Multi-Speaker Diarization & Subtitles",
+      "quality_badge": "Exact Recall",
       "human_summary": "Separates who spoke when and exports ready-to-use SRT, WebVTT, or JSON transcripts in under a third of a second locally.",
       "proof_pill": "37.3x real-time | 299.7 milliseconds for 11.2 second clip"
-    },
-    {
-      "id": "turnkey-setup",
-      "title": "One-Command Setup & Single Binary Footprint",
-      "human_summary": "Download an Apache-2.0 voice pack and start a tuned server profile in two commands, running in under 240 megabytes of RAM on a consumer mini-PC.",
-      "proof_pill": "198 MB idle RAM | 99 MB shared GPU scratch | 0 Python"
-    },
-    {
-      "id": "expressive-multimood-tts",
-      "title": "Multi-Mood Voices, Expressiveness & Seamless Cue Splicing",
-      "human_summary": "Switch speaker mood sub-profiles ([mood:...]), dial vocal contrast ([expr:steady|balanced|expressive]), and splice studio-matched nonverbal cues (--cues-dir) with zero-vacuum room-air crossfade joins across HTTP, WebSocket, and Wyoming.",
-      "proof_pill": "0 MB extra VRAM | room-air crossfade | 30/30 ctest"
     }
   ],
   "visual_assets": [
@@ -105,8 +144,5 @@
     "docs/assets/v050/02-spoken-prose-before-after.svg",
     "docs/assets/v050/03-single-binary-footprint.svg",
     "docs/assets/v050/04-meeting-diarization-flow.svg"
-  ],
-  "roadmap_parked": [
-    "Zero-shot single-profile Reverb-TTS instruct-slot style blending without separate mood reference clips (investigate after v0.5.0)"
   ]
 }
