@@ -73,11 +73,11 @@
   <text x="956.0" y="517" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.3" font-weight="700" fill="#ffb347">Honest total: CPU RSS + GPU VRAM + GPU GTT measured via fdinfo</text>
 
   <rect x="704" y="558" width="504" height="62" rx="10" fill="#14532d" fill-opacity="0.55" stroke="#4ade80" stroke-opacity="0.6"/>
-  <text x="956" y="584" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.0" font-weight="700" fill="#ecfdf5">TRUE Total: 0.42 GiB CPU-Only · 1.18 GiB 8-Engine Hot</text>
+  <text x="956" y="584" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.0" font-weight="700" fill="#ecfdf5">TRUE Total: 0.40 GiB CPU-Only · 1.18 GiB 8-Engine Hot</text>
   <text x="956" y="606" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="11.6" fill="#86efac">(200 MiB CPU + 1005 MiB GPU) · external LLMs accounted separately</text>
 
   <!-- Footer -->
   <line x1="44" y1="668" x2="1236" y2="668" stroke="#1e293b" stroke-width="1.5"/>
-  <text x="44" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">Voice engine alone is 0.42 to 1.18 GiB total, leaving your 8 GB, 16 GB, or 48 GB machine free for local LLMs.</text>
+  <text x="44" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="12.5" fill="#94a3b8">Voice engine alone is 0.40 to 1.18 GiB total, leaving your 8 GB, 16 GB, or 48 GB machine free for local LLMs.</text>
   <text x="1236" y="696" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">Source: docs/facts/v0.5.0.json | 0 Python in hot path</text>
 </svg>

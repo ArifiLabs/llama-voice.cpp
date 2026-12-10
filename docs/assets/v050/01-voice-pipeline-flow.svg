@@ -33,7 +33,7 @@
   <rect x="44" y="148" width="1192" height="66" rx="14" fill="#131c2e" stroke="#2a3a58" stroke-width="1.5" filter="url(#cardShadow)"/>
   <circle cx="82" cy="181" r="18" fill="#ff7a00" fill-opacity="0.2" stroke="#ff7a00" stroke-width="2"/>
   <text x="82" y="186" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#ffb347">MIC</text>
-  <text x="116" y="176" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#f8fafc">Noisy Living Room Input: "Hey Jarvis, check ecobee and read the 1865 CO2 prefill log."</text>
+  <text x="116" y="176" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#f8fafc">Noisy Living Room Input: "Hey Assistant, check ecobee and read the 1865 CO2 prefill log."</text>
   <text x="116" y="198" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#94a3b8">Background TV playing + kitchen fan humming at -6 dB SNR -&gt; enters one single local C++20 binary</text>
   <line x1="154" y1="214" x2="154" y2="246" stroke="#ff9e44" stroke-width="2.5" marker-end="url(#arrowAmber)"/>
   <rect x="44" y="254" width="222" height="290" rx="14" fill="#121826" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
@@ -75,7 +75,7 @@
   <text x="544" y="392" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">names and smart devices</text>
   <text x="544" y="416" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.2" fill="#cbd5e1">locally with zero cloud.</text>
   <rect x="538" y="498" width="202" height="26" rx="13" fill="#ff9e44" fill-opacity="0.16" stroke="#ff9e44" stroke-opacity="0.45"/>
-  <text x="639.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#ff9e44">6.5% WER · 38.9x real-time</text>
+  <text x="639.0" y="515" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="10.2" font-weight="700" fill="#ff9e44">56.4x GPU · 38.9x CPU RT</text>
 
   <line x1="752" y1="399.0" x2="766" y2="399.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
   <rect x="770" y="254" width="222" height="290" rx="14" fill="#121826" stroke="#f472b6" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
@@ -110,7 +110,7 @@
   <circle cx="82" cy="615" r="18" fill="#22c55e" fill-opacity="0.2" stroke="#4ade80" stroke-width="2"/>
   <text x="82" y="620" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13" font-weight="700" fill="#4ade80">OUT</text>
   <text x="116" y="610" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16" font-weight="700" fill="#ecfdf5">Natural Local Reply in Under 0.5 Seconds: Crisp voice, zero cloud latency, zero API cost</text>
-  <text x="116" y="632" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#86efac">14 native C++20 engines · ~0.42 GiB CPU-only or 1.18 GiB TRUE total (CPU + GPU) for 8 hot engines · 0 Python</text>
+  <text x="116" y="632" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="13.5" fill="#86efac">14 native C++20 engines · ~0.40 GiB CPU-only or 1.18 GiB TRUE total (CPU + GPU) for 8 hot engines · 0 Python</text>
 
   <!-- Footer -->
   <line x1="44" y1="668" x2="1236" y2="668" stroke="#1e293b" stroke-width="1.5"/>

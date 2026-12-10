@@ -674,7 +674,7 @@ Native C++20 + `ggml` GGUF quantization of **[CohereLabs/cohere-transcribe-2.0](
 
 {{FILE_TABLE}}
 
-> Want a smaller, faster model for laptops or 24/7 smart-home assistants? Check out **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** (`273 MiB Q4_K`, `39.5x` real-time on CPU).
+> Want a smaller, faster model for laptops or 24/7 smart-home assistants? Check out **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** (`273 MiB Q4_K`, `38.9x` real-time on CPU, `56.4x` real-time on Vulkan iGPU).
 
 ## 2-Command Quickstart (Zero Python)
 
@@ -703,7 +703,7 @@ llama-voice-server --stt models/cohere-transcribe-2.0-q5_0.gguf --port 10208
             "repo_id": "ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF",
             "category": "FAST EDGE ASR · GGUF",
             "banner_title": "Cohere Transcribe 2.0 Nano (GGUF)",
-            "banner_sub": "39.5x real-time on CPU, 170 ms on iGPU, 3.4% WER over a -6 dB fan",
+            "banner_sub": "56.4x RT Vulkan (137 ms) · 38.9x RT CPU · 3.4% WER over -6 dB fan",
             "pills": [
                 (f"{B['cohere_nano_q4_k_cpu_speed_realtime']}x RT CPU", "#7dd3fc", "#38bdf8", 162),
                 ("273 MiB Q4_K", "#ffb347", "#ff7a00", 162),
@@ -720,9 +720,9 @@ llama-voice-server --stt models/cohere-transcribe-2.0-q5_0.gguf --port 10208
             ),
             "files": [
                 ("cohere-transcribe-2.0-nano-q4_k.gguf", models_dir / "cohere-transcribe-2.0-nano-q4_k.gguf",
-                 "Best for CPU-only / 8 GB laptops (39.5x real-time AVX-512 CPU, 7.0% WER, 0 VRAM)"),
+                 "Best for CPU-only / 8 GB laptops (38.9x real-time AVX-512 CPU, 7.0% WER, 0 MiB VRAM)"),
                 ("cohere-transcribe-2.0-nano-q5_0.gguf", models_dir / "cohere-transcribe-2.0-nano-q5_0.gguf",
-                 "Default smart-home & Vulkan iGPU model (170 ms avg turn, 7.1% WER, Stage-2 Wake LLR)"),
+                 "Default smart-home & Vulkan iGPU model (137 ms / 56.4x RT Vulkan, 58 ms short turns, 7.1% WER)"),
                 ("cohere-transcribe-2.0-nano-q8_0.gguf", models_dir / "cohere-transcribe-2.0-nano-q8_0.gguf",
                  "Near-lossless compact precision for maximum fidelity under 500 MiB"),
             ],
@@ -735,7 +735,7 @@ llama-voice-server --stt models/cohere-transcribe-2.0-q5_0.gguf --port 10208
 
 Native C++20 + `ggml` GGUF quantizations of **[CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)** for **[ArifiLabs/llama-voice.cpp]({GITHUB_URL})**.
 
-**What this does for you:** Gives you fast, accurate 14-language speech recognition on any ordinary CPU laptop (`39.5x` real-time at `273 MiB`, `0` VRAM) or consumer iGPU (`170 ms` per voice command), while scoring `3.4%` word error rate even over a loud `-6 dB` kitchen exhaust fan when paired with DPDFNet Natural Mode.
+**What this does for you:** Gives you fast, accurate 14-language speech recognition on any ordinary CPU laptop (`38.9x` real-time at `273 MiB`, `0 MiB` VRAM via `--stt-cpu`) or consumer iGPU (`137 ms` / `56.4x` real-time on Vulkan0, `22.7x` faster than Python PyTorch CPU), while scoring `3.4%` word error rate even over a loud `-6 dB` kitchen exhaust fan when paired with DPDFNet Natural Mode v2.
 
 ![Cohere Transcribe 2.0 Nano GGUF Benchmarks](assets/cohere-asr-benchmarks.png)
 
@@ -1121,7 +1121,7 @@ Native C++20 + `ggml` GGUF conversions of **[openai/whisper-tiny](https://huggin
 
 **What this does for you:** Fits 99-language transcription, translation, and timestamped `.SRT`/`.VTT` export into **36.9 MiB** so even tiny 2 to 4 GB RAM single-board computers and CPU-only Docker containers can run private local speech recognition with zero Python.
 
-> Using one of the 14 major languages (English, Spanish, French, German, Arabic, Chinese, Japanese, Korean, Italian, Portuguese, Dutch, Polish, Greek, Vietnamese)? For dramatically higher accuracy, use **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** (`273 MiB Q4_K`, `39.5x` real-time on CPU).
+> Using one of the 14 major languages (English, Spanish, French, German, Arabic, Chinese, Japanese, Korean, Italian, Portuguese, Dutch, Polish, Greek, Vietnamese)? For dramatically higher accuracy, use **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** (`273 MiB Q4_K`, `38.9x` real-time on CPU, `56.4x` RT on Vulkan).
 
 ![Honest Single-Binary Footprint](assets/single-binary-footprint.png)
 
@@ -1149,7 +1149,7 @@ llama-voice-cli --stt models/whisper-tiny-q5_0.gguf --in audio.wav --out caption
             "banner_title": "llama-voice.cpp Official GGUF Pack",
             "banner_sub": "1-command MIT & Apache-2.0 voice bundle: STT, TTS, Denoise, VAD, Wake & Diarization",
             "pills": [
-                ("0.42 to 1.03 GiB TRUE", "#4ade80", "#22c55e", 218),
+                ("0.40 to 1.18 GiB TRUE", "#4ade80", "#22c55e", 218),
                 ("14 Native Engines", "#ffb347", "#ff7a00", 184),
                 ("Zero Python", "#7dd3fc", "#38bdf8", 148),
                 ("MIT & Apache-2.0", "#cbd5e1", "#64748b", 180),
@@ -1179,7 +1179,7 @@ This repository is the **1-command turnkey download bundle** backing `llama-voic
 | Model Family | Dedicated Hugging Face Repo | Task | License | Highlights |
 | :--- | :--- | :--- | :--- | :--- |
 | **Cohere Transcribe 2.0 (2B)** | **[ArifiLabs/Cohere-Transcribe-2.0-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-GGUF)** | Max-Accuracy STT | Apache-2.0 | `6.5%` WER, `3.4%` name error, 14 langs, 10 ms alignment |
-| **Cohere Transcribe 2.0 Nano** | **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** | Fast Edge STT | Apache-2.0 | `39.5x` RT on CPU (`273 MiB Q4_K`), `170 ms` iGPU (`Q5_0`) |
+| **Cohere Transcribe 2.0 Nano** | **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** | Fast Edge STT | Apache-2.0 | `56.4x` RT Vulkan (`137 ms`), `38.9x` RT CPU (`273 MiB Q4_K`) |
 | **Kokoro-82M** | **[ArifiLabs/Kokoro-82M-GGUF](https://huggingface.co/ArifiLabs/Kokoro-82M-GGUF)** | Multilingual TTS | Apache-2.0 | 54 voices, 9 languages, live audio demos, `160 ms` lazy load |
 | **Ceva-IP DPDFNet** | **[ArifiLabs/DPDFNet-GGUF](https://huggingface.co/ArifiLabs/DPDFNet-GGUF)** | Speech Denoiser | Apache-2.0 | First on HF: 16 kHz & 48 kHz, Natural Mode, `0 MiB` VRAM, live demos |
 | **WeSpeaker ResNet34-LM** | **[ArifiLabs/WeSpeaker-ResNet34-LM-GGUF](https://huggingface.co/ArifiLabs/WeSpeaker-ResNet34-LM-GGUF)** | Speaker ID & Diarization | Apache-2.0 | `12.7 MiB`, `37.3x` RT diarization (`0.3 s` for 11 s audio) |
@@ -1194,7 +1194,7 @@ This repository is the **1-command turnkey download bundle** backing `llama-voic
 ## Honest Memory Footprint (Measured via Linux `fdinfo`)
 
 We report **TRUE Total Memory = Host CPU RSS + GPU VRAM + GPU GTT** separately from optional external LLMs, never hiding GPU weights:
-- **Lean CPU-Only (8 GB laptop/mini-PC):** `~0.42 GiB` total (`0 MiB` VRAM)
+- **Lean CPU-Only (8 GB laptop/mini-PC):** `~0.40 GiB` total (`0 MiB` VRAM)
 - **Studio iGPU (16 GB Ryzen / Mac Mini):** `~0.78 GiB` total (drops to `~0.20 GiB` with `--idle-sleep-s`)
 - **8-Engine Always-Hot Reference Rig (SER7 Radeon 780M):** **`{FP['voice_hot_true_total_gib']:.2f} GiB` TRUE total** (`{FP['voice_hot_cpu_rss_mib']} MiB` CPU + `{FP['voice_hot_gpu_total_mib']} MiB` GPU VRAM/GTT) with auto-shrinking shared GPU scratch (reclaiming up to `752 MiB` after long synthesis spikes)
 

@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a10"/>
+      <stop offset="100%" stop-color="#0e1420"/>
+    </linearGradient>
+    <linearGradient id="topBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <filter id="sh" x="-4%" y="-4%" width="108%" height="110%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000" flood-opacity="0.4"/>
+    </filter>
+  </defs>
+
+  <rect width="1600" height="900" fill="url(#bg)"/>
+  <rect x="0" y="0" width="1600" height="5" fill="url(#topBar)"/>
+
+  <!-- Header -->
+  <rect x="44" y="26" width="388" height="32" rx="16" fill="#ff7a00"/>
+  <text x="238" y="47" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="13" font-weight="800" fill="#060606">HOW ARIFI LABS LLAMA-VOICE.CPP V0.5.0 WORKS</text>
+
+  <text x="44" y="102" font-family="DejaVu Sans, system-ui, sans-serif" font-size="34" font-weight="800" fill="#ffffff">Four Visual Upgrades: <tspan fill="#ff8c1a">56.4x STT</tspan>, <tspan fill="#38bdf8">48 kHz Denoise</tspan> &amp; <tspan fill="#4ade80">0.40-1.18 GiB</tspan></text>
+  <text x="44" y="136" font-family="DejaVu Sans, system-ui, sans-serif" font-size="16" fill="#9ca3af">14 native neural voice engines + 5 zero-VRAM DSP stages in one C++20 binary on a mini-PC iGPU (Linux, Windows, macOS).</text>
+
+  <text x="1556" y="45" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#9ca3af">HONEST LINUX FDINFO MEMORY (CPU + GPU)</text>
+  <text x="1556" y="68" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#4ade80">32/32 NATIVE &amp; PORTABLE CTESTS · 0 PYTHON</text>
+
+  <!-- Q1: Top-Left Cohere Transcribe 2.0 -->
+  <rect x="44" y="164" width="744" height="330" rx="18" fill="#101521" stroke="#232c40" stroke-width="1.6" filter="url(#sh)"/>
+  <text x="72" y="206" font-family="DejaVu Sans, system-ui, sans-serif" font-size="20" font-weight="800" fill="#ffffff">1. Cohere Transcribe 2.0 (14 Languages)</text>
+  <rect x="556" y="181" width="206" height="34" rx="17" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.6"/>
+  <text x="659" y="203" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#ffb347">56.4x GPU · 38.9x CPU</text>
+
+  <!-- Pipeline boxes Q1 -->
+  <rect x="72" y="232" width="150" height="62" rx="12" fill="#151d2e" stroke="#2c3a56"/>
+  <text x="147" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#e2e8f0">16 kHz Audio</text>
+  <text x="147" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#94a3b8">14 langs · auto-chunk</text>
+  <text x="234" y="268" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#ff8c1a">-&gt;</text>
+
+  <rect x="246" y="232" width="156" height="62" rx="12" fill="#231910" stroke="#ff7a00" stroke-opacity="0.6"/>
+  <text x="324" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#ffb347">Fused Vulkan</text>
+  <text x="324" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#fdba74">RMSNorm + RoPE</text>
+  <text x="414" y="268" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#ff8c1a">-&gt;</text>
+
+  <rect x="426" y="232" width="152" height="62" rx="12" fill="#12212d" stroke="#38bdf8" stroke-opacity="0.6"/>
+  <text x="502" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#7dd3fc">Tree-KV + Trie</text>
+  <text x="502" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#bae6fd">Custom hotwords</text>
+  <text x="590" y="268" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#4ade80">-&gt;</text>
+
+  <rect x="602" y="232" width="160" height="62" rx="12" fill="#0f251b" stroke="#4ade80" stroke-opacity="0.6"/>
+  <text x="682" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#86efac">137 ms Output</text>
+  <text x="682" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#bbf7d0">6.5% WER (2B)</text>
+
+  <!-- Bars Q1 -->
+  <text x="72" y="338" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" fill="#94a3b8">Python PyTorch CPU</text>
+  <rect x="242" y="320" width="90" height="26" rx="6" fill="#ef4444" fill-opacity="0.75"/>
+  <text x="252" y="338" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#ffffff">2.5x RT</text>
+  <text x="762" y="338" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" fill="#fca5a5">3,100 ms · Python stack</text>
+
+  <text x="72" y="378" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" fill="#e2e8f0">Nano Q4_K (CPU)</text>
+  <rect x="242" y="360" width="236" height="26" rx="6" fill="#38bdf8" fill-opacity="0.85"/>
+  <text x="252" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#060606">38.9x RT (198 ms)</text>
+  <text x="762" y="378" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" fill="#7dd3fc">0 MiB VRAM (--stt-cpu)</text>
+
+  <text x="72" y="418" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#ffffff">Nano Q5_0 (Vulkan)</text>
+  <rect x="242" y="400" width="340" height="26" rx="6" fill="#4ade80"/>
+  <text x="252" y="418" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#060606">56.4x RT (137 ms · 22.7x vs PyTorch)</text>
+  <text x="762" y="418" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#4ade80">315 MiB GGUF</text>
+
+  <text x="72" y="472" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">2B Q5_0: 6.5% WER · 3.4% name err (tied #1)</text>
+  <text x="762" y="472" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">Linked to ArifiLabs llama.cpp v1.2.5-dev</text>
+
+  <!-- Q2: Top-Right 48 kHz DPDFNet Natural Mode v2 -->
+  <rect x="812" y="164" width="744" height="330" rx="18" fill="#101521" stroke="#232c40" stroke-width="1.6" filter="url(#sh)"/>
+  <text x="840" y="206" font-family="DejaVu Sans, system-ui, sans-serif" font-size="20" font-weight="800" fill="#ffffff">2. 48 kHz DPDFNet Natural Mode v2</text>
+  <rect x="1320" y="181" width="210" height="34" rx="17" fill="#38bdf8" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.6"/>
+  <text x="1425" y="203" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#7dd3fc">1.19 -&gt; 3.13 DNSMOS</text>
+
+  <!-- Pipeline boxes Q2 -->
+  <rect x="840" y="232" width="152" height="62" rx="12" fill="#2a1418" stroke="#ef4444" stroke-opacity="0.5"/>
+  <text x="916" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#fca5a5">5 dB Fan Noise</text>
+  <text x="916" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#fecaca">48 kHz · OVRL 1.19</text>
+  <text x="1004" y="268" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#38bdf8">-&gt;</text>
+
+  <rect x="1016" y="232" width="156" height="62" rx="12" fill="#151d2e" stroke="#38bdf8" stroke-opacity="0.6"/>
+  <text x="1094" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#7dd3fc">DPDFNet-8 HR</text>
+  <text x="1094" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#bae6fd">3.1 MiB · 0 VRAM</text>
+  <text x="1184" y="268" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#38bdf8">-&gt;</text>
+
+  <rect x="1196" y="232" width="156" height="62" rx="12" fill="#22192e" stroke="#a78bfa" stroke-opacity="0.6"/>
+  <text x="1274" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#ddd6fe">Clean-Only GM</text>
+  <text x="1274" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#c4b5fd">+ Tilt EQ (0.31 ms)</text>
+  <text x="1364" y="268" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="16" font-weight="700" fill="#4ade80">-&gt;</text>
+
+  <rect x="1376" y="232" width="154" height="62" rx="12" fill="#0f251b" stroke="#4ade80" stroke-opacity="0.6"/>
+  <text x="1453" y="259" text-anchor="middle" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#86efac">Studio Clarity</text>
+  <text x="1453" y="279" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#bbf7d0">OVRL 3.13 · BAK 4.22</text>
+
+  <!-- Bars Q2 -->
+  <text x="840" y="338" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" fill="#94a3b8">Raw Noisy (5 dB fan)</text>
+  <rect x="1032" y="320" width="120" height="26" rx="6" fill="#ef4444" fill-opacity="0.75"/>
+  <text x="1042" y="338" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#ffffff">OVRL 1.19</text>
+  <text x="1530" y="338" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" fill="#fca5a5">BAK 1.19 · loud fan roar</text>
+
+  <text x="840" y="378" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" fill="#e2e8f0">v1 Natural (Boomy)</text>
+  <rect x="1032" y="360" width="230" height="26" rx="6" fill="#f59e0b" fill-opacity="0.8"/>
+  <text x="1042" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#060606">PESQ 3.98 clean (muddy)</text>
+  <text x="1530" y="378" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" fill="#fcd34d">Caught by human ear + QA</text>
+
+  <text x="840" y="418" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="700" fill="#ffffff">v2 Natural Mode</text>
+  <rect x="1032" y="400" width="340" height="26" rx="6" fill="#38bdf8"/>
+  <text x="1042" y="418" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#060606">OVRL 3.13 (+1.94) · PESQ 4.33 clean</text>
+  <text x="1530" y="418" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#7dd3fc">35.8x RT CPU</text>
+
+  <text x="840" y="472" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">18/18 noisy Bark-LSD wins · 0.00% STT WER</text>
+  <text x="1530" y="472" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">Gated by PESQ + eSTOI + DNSMOS P.835</text>
+
+  <!-- Q3: Bottom-Left 4-Stage Spoken-Prose -->
+  <rect x="44" y="518" width="744" height="316" rx="18" fill="#101521" stroke="#232c40" stroke-width="1.6" filter="url(#sh)"/>
+  <text x="72" y="560" font-family="DejaVu Sans, system-ui, sans-serif" font-size="20" font-weight="800" fill="#ffffff">3. 4-Stage Spoken-Prose Engine</text>
+  <rect x="556" y="535" width="206" height="34" rx="17" fill="#4ade80" fill-opacity="0.16" stroke="#4ade80" stroke-opacity="0.6"/>
+  <text x="659" y="557" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#86efac">0 LLM Tokens · &lt;0.1 ms</text>
+
+  <rect x="72" y="588" width="690" height="52" rx="11" fill="#241318" stroke="#ef4444" stroke-opacity="0.45"/>
+  <text x="90" y="611" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#fca5a5">TYPICAL TTS</text>
+  <text x="200" y="611" font-family="DejaVu Sans, system-ui, sans-serif" font-size="13.5" fill="#fecaca">"one thousand eight hundred sixty five, drive smith reed co-two preh-fil..."</text>
+  <text x="90" y="630" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#f87171">Misreads years, Dr., past-tense read, OOV prefixes (prefill), and brand names.</text>
+
+  <rect x="72" y="654" width="690" height="56" rx="11" fill="#0f231a" stroke="#4ade80" stroke-opacity="0.6"/>
+  <text x="90" y="678" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#4ade80">V0.5.0 C++</text>
+  <text x="200" y="678" font-family="DejaVu Sans, system-ui, sans-serif" font-size="13.5" font-weight="700" fill="#ecfdf5">"In eighteen sixty five, Doctor Smith red the C O two pree-fill log..."</text>
+  <text x="90" y="698" font-family="DejaVu Sans Mono, monospace" font-size="11.5" fill="#86efac">1. Verbalizer -&gt; 2. Context Homographs + Prefix Split -&gt; 3. Live IPA Lexicon -&gt; 4. Studio FX</text>
+
+  <!-- Mini pills Q3 -->
+  <rect x="72" y="726" width="164" height="54" rx="10" fill="#151d2e" stroke="#2c3a56"/>
+  <text x="154" y="750" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#7dd3fc">1865 / CO2 / $20</text>
+  <text x="154" y="769" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="11.5" fill="#94a3b8">Natural verbalizer</text>
+
+  <rect x="247" y="726" width="164" height="54" rx="10" fill="#151d2e" stroke="#2c3a56"/>
+  <text x="329" y="750" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#ddd6fe">read / prefill</text>
+  <text x="329" y="769" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="11.5" fill="#94a3b8">Homograph + prefix</text>
+
+  <rect x="422" y="726" width="164" height="54" rx="10" fill="#151d2e" stroke="#2c3a56"/>
+  <text x="504" y="750" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#ffb347">/v1/pronunciations</text>
+  <text x="504" y="769" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="11.5" fill="#94a3b8">Live IPA + respelling</text>
+
+  <rect x="597" y="726" width="165" height="54" rx="10" fill="#151d2e" stroke="#2c3a56"/>
+  <text x="679" y="750" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#86efac">All 3 TTS Engines</text>
+  <text x="679" y="769" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="11.5" fill="#94a3b8">Kokoro · Kale · Reverb</text>
+
+  <text x="72" y="814" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">Zero LLM system-prompt bloat · 0 VRAM</text>
+  <text x="762" y="814" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">Auto-reloads pronunciations.json live</text>
+
+  <!-- Q4: Bottom-Right Honest fdinfo Footprint & 0.3s Diarization -->
+  <rect x="812" y="518" width="744" height="316" rx="18" fill="#101521" stroke="#232c40" stroke-width="1.6" filter="url(#sh)"/>
+  <text x="840" y="560" font-family="DejaVu Sans, system-ui, sans-serif" font-size="20" font-weight="800" fill="#ffffff">4. Honest Memory &amp; 0.3s Diarization</text>
+  <rect x="1316" y="535" width="214" height="34" rx="17" fill="#a78bfa" fill-opacity="0.16" stroke="#a78bfa" stroke-opacity="0.6"/>
+  <text x="1423" y="557" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#ddd6fe">0.40-1.18 GiB fdinfo</text>
+
+  <!-- 3 Memory Tier rows -->
+  <rect x="840" y="586" width="690" height="44" rx="10" fill="#12212e" stroke="#38bdf8" stroke-opacity="0.5"/>
+  <text x="858" y="613" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#7dd3fc">CPU-ONLY (8 GB)</text>
+  <text x="1032" y="613" font-family="DejaVu Sans, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">0.40 GiB TRUE total · 0 MiB VRAM · Cohere Q4_K 38.9x</text>
+  <text x="1512" y="613" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#7dd3fc">0% GPU</text>
+
+  <rect x="840" y="640" width="690" height="44" rx="10" fill="#1e1a12" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="858" y="667" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#ffb347">16 GB iGPU CO-EXEC</text>
+  <text x="1032" y="667" font-family="DejaVu Sans, system-ui, sans-serif" font-size="13.5" fill="#e2e8f0">0.78 GiB TRUE total · --stt-cpu + --idle-sleep-s 300</text>
+  <text x="1512" y="667" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#ffb347">0 MiB sleep</text>
+
+  <rect x="840" y="694" width="690" height="44" rx="10" fill="#0f231a" stroke="#4ade80" stroke-opacity="0.55"/>
+  <text x="858" y="721" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#86efac">8-ENGINE HOT HUB</text>
+  <text x="1032" y="721" font-family="DejaVu Sans, system-ui, sans-serif" font-size="13.5" fill="#ecfdf5">1.17-1.18 GiB TRUE total (CPU+GPU) · vs 4-8 GB Python</text>
+  <text x="1512" y="721" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#4ade80">Auto-shrink</text>
+
+  <rect x="840" y="748" width="690" height="40" rx="10" fill="#1d1629" stroke="#a78bfa" stroke-opacity="0.55"/>
+  <text x="858" y="773" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#ddd6fe">DIARIZATION</text>
+  <text x="1002" y="773" font-family="DejaVu Sans, system-ui, sans-serif" font-size="13.5" fill="#ede9fe">Cohere + WeSpeaker -&gt; 299.7 ms (37.3x RT) · .SRT / .VTT / .JSON</text>
+
+  <text x="840" y="814" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">External LLMs counted separately (never hidden)</text>
+  <text x="1530" y="814" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="12.5" fill="#94a3b8">Portable x86-64-v3 · Win / Lin / macOS</text>
+
+  <!-- Footer -->
+  <text x="44" y="874" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" fill="#9ca3af">ArifiLabs llama-voice.cpp v0.5.0 · Free MIT Open Source · Linux Vulkan/CUDA · Windows Vulkan · macOS Metal</text>
+  <text x="1556" y="874" text-anchor="end" font-family="DejaVu Sans, system-ui, sans-serif" font-size="14" font-weight="800" fill="#ff8c1a">github.com/ArifiLabs/llama-voice.cpp · arifilabs.com/llama-voice-cpp</text>
+</svg>
