@@ -422,11 +422,17 @@ def fmt_size(n: int) -> str:
     return f"{n / (1 << 20):.1f} MiB"
 
 
-def generate_audio_demos(cli_bin: Path, models_dir: Path, samples_dir: Path) -> dict[str, Path]:
-    """Generate real playable Kokoro TTS and DPDFNet Before/After WAV demos via native llama-voice-cli."""
+def generate_audio_demos(cli_bin: Path, models_dir: Path, samples_dir: Path, force_dpdf: bool = False) -> dict[str, Path]:
+    """Generate real playable Kokoro TTS and 48 kHz HR DPDFNet A/B WAV demos via native llama-voice-cli,
+    enforcing our automated Perceptual Audio Quality Gate (DNSMOS P.835 + PESQ + Bark-LSD + Tilt).
+    """
+    import numpy as np
+
     samples_dir.mkdir(parents=True, exist_ok=True)
     kokoro_gguf = models_dir / "kokoro-82m-f16.gguf"
-    dpdf8_gguf = models_dir / "dpdfnet8-q8_0.gguf"
+    dpdf8_48k_gguf = models_dir / "dpdfnet8-48khz-hr-q8_0.gguf"
+    if not dpdf8_48k_gguf.exists():
+        dpdf8_48k_gguf = models_dir / "dpdfnet2-48khz-hr-q8_0.gguf"
     out: dict[str, Path] = {}
 
     kokoro_clips = [
@@ -447,66 +453,101 @@ def generate_audio_demos(cli_bin: Path, models_dir: Path, samples_dir: Path) -> 
             )
         out[key] = wav_path
 
-    # Build a clean 16 kHz speech clip from kokoro_uk_george, mix realistic broadband kitchen fan noise at -6 dB SNR,
-    # then denoise with DPDFNet-8 standard vs DPDFNet-8 --denoise-natural!
-    noisy_wav = samples_dir / "dpdfnet_01_noisy_fan_minus6db.wav"
-    std_wav = samples_dir / "dpdfnet_02_standard_mask.wav"
-    nat_wav = samples_dir / "dpdfnet_03_natural_mode.wav"
-    if not (noisy_wav.exists() and std_wav.exists() and nat_wav.exists()):
+    # Build a clean 48 kHz studio speech clip (exact FFT resampling, ZERO linear-interpolation high-band droop),
+    # mix realistic pink-spectrum broadband kitchen fan / HVAC noise at +5 dB active-speech SNR,
+    # then denoise with DPDFNet-8 48 kHz HR standard vs --denoise-natural (Natural Mode v2)!
+    clean_wav = samples_dir / "dpdfnet_00_clean_48k_ref.wav"
+    noisy_wav = samples_dir / "dpdfnet_01_noisy_fan_48khz_5db.wav"
+    std_wav = samples_dir / "dpdfnet_02_dpdfnet8_48khz_standard.wav"
+    nat_wav = samples_dir / "dpdfnet_03_dpdfnet8_48khz_natural_v2.wav"
+    if force_dpdf or not (clean_wav.exists() and noisy_wav.exists() and std_wav.exists() and nat_wav.exists()):
         with wave.open(str(out["kokoro_uk_george"]), "rb") as w:
             sr = w.getframerate()
             raw = w.readframes(w.getnframes())
-            pcm = [v / 32768.0 for v in struct.unpack(f"<{len(raw)//2}h", raw)]
-        # Linear resample 24 kHz -> 16 kHz cleanly in pure stdlib Python
-        n16 = int(round(len(pcm) * 16000.0 / sr))
-        s16 = []
-        for i in range(n16):
-            pos = i * (sr / 16000.0)
-            idx = int(pos)
-            frac = pos - idx
-            a = pcm[min(idx, len(pcm) - 1)]
-            b = pcm[min(idx + 1, len(pcm) - 1)]
-            s16.append(a + (b - a) * frac)
-        # Add 0.5s lead-in/out so listeners clearly hear the loud kitchen fan before & after speech
-        pad = [0.0] * 8000
-        clean16 = pad + s16 + pad
-        active = [x for x in s16 if abs(x) > 0.025]
-        sig_rms = math.sqrt(sum(x * x for x in active) / max(1, len(active)))
+            pcm = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+        # Exact zero-droop FFT resampling 24 kHz -> 48 kHz
+        target_sr = 48000
+        n_out = int(round(len(pcm) * target_sr / sr))
+        X = np.fft.rfft(pcm)
+        Y = np.zeros(n_out // 2 + 1, dtype=np.complex128)
+        k_copy = min(len(X), len(Y))
+        Y[:k_copy] = X[:k_copy] * (n_out / len(pcm))
+        s48 = np.fft.irfft(Y, n=n_out)
 
-        # Synthesize realistic stationary broadband kitchen fan / HVAC noise (pink-tilted + subtle 120 Hz motor hum)
-        rng = random.Random(2026)
-        noise = []
-        lp = 0.0
-        for i in range(len(clean16)):
-            wn = rng.gauss(0.0, 1.0)
-            lp = 0.80 * lp + 0.20 * wn
-            hum = 0.12 * math.sin(2.0 * math.pi * 120.0 * i / 16000.0)
-            noise.append(lp + hum)
-        n_rms = math.sqrt(sum(x * x for x in noise) / len(noise))
-        # 0 dB active-speech SNR (noise RMS equals active speech RMS: clearly loud fan while preserving real intelligibility!)
-        target_n_rms = sig_rms * 1.0
-        scale = target_n_rms / max(n_rms, 1e-9)
-        mixed = [max(-0.98, min(0.98, clean16[i] + noise[i] * scale)) for i in range(len(clean16))]
-        # Normalize peak gently to -1.5 dBFS so playback volume is comfortable
-        peak = max(abs(x) for x in mixed) or 1.0
-        norm = 0.84 / peak
-        mixed_i16 = [int(max(-32767, min(32767, round(x * norm * 32767.0)))) for x in mixed]
-        with wave.open(str(noisy_wav), "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(16000)
-            w.writeframes(struct.pack(f"<{len(mixed_i16)}h", *mixed_i16))
+        # Add 0.45s lead-in/out so listeners clearly hear the roaring kitchen fan before & after speech
+        pad = np.zeros(int(target_sr * 0.45), dtype=np.float64)
+        clean48 = np.concatenate([pad, s48, pad])
+        active = s48[np.abs(s48) > 0.025]
+        sig_rms = float(np.sqrt(np.mean(active * active))) if len(active) else 0.1
+
+        # Realistic broadband kitchen exhaust / HVAC fan: pink turbulence (1/f^0.65) + subtle 120 Hz motor hum
+        rng = np.random.default_rng(2026)
+        wn = rng.standard_normal(len(clean48))
+        F = np.fft.rfft(wn)
+        freqs = np.fft.rfftfreq(len(clean48), 1.0 / target_sr)
+        shape = 1.0 / np.maximum(freqs, 60.0) ** 0.65
+        shape[0] = 0.0
+        nz = np.fft.irfft(F * shape, n=len(clean48))
+        nz /= (np.std(nz) + 1e-12)
+        t = np.arange(len(clean48), dtype=np.float64) / target_sr
+        nz = nz + 0.15 * np.sin(2.0 * math.pi * 120.0 * t)
+        nz /= (np.std(nz) + 1e-12)
+
+        # +5 dB active-speech SNR: clearly roaring fan noise while showcasing studio-natural human voice recovery
+        target_n_rms = sig_rms * (10.0 ** (-5.0 / 20.0))
+        mixed = np.clip(clean48 + nz * target_n_rms, -0.98, 0.98)
+        # Keep clean reference at identical scale so audit-audio-quality.py measures exact paired fidelity
+        peak = float(np.max(np.abs(mixed))) or 1.0
+        norm = 0.86 / peak if peak > 0.86 else 1.0
+        clean_s = clean48 * norm
+        mixed_s = mixed * norm
+
+        def _write_wav(path: Path, arr: np.ndarray) -> None:
+            i16 = np.clip(np.round(arr * 32767.0), -32767, 32767).astype(np.int16)
+            with wave.open(str(path), "wb") as ww:
+                ww.setnchannels(1)
+                ww.setsampwidth(2)
+                ww.setframerate(target_sr)
+                ww.writeframes(i16.tobytes())
+
+        _write_wav(clean_wav, clean_s)
+        _write_wav(noisy_wav, mixed_s)
 
         subprocess.run(
-            [str(cli_bin), "--denoise", str(dpdf8_gguf), "--in", str(noisy_wav), "--out", str(std_wav)],
+            [str(cli_bin), "--denoise", str(dpdf8_48k_gguf), "--in", str(noisy_wav), "--out", str(std_wav)],
             check=True,
             stdout=subprocess.DEVNULL,
         )
         subprocess.run(
-            [str(cli_bin), "--denoise", str(dpdf8_gguf), "--denoise-natural", "--in", str(noisy_wav), "--out", str(nat_wav)],
+            [str(cli_bin), "--denoise", str(dpdf8_48k_gguf), "--denoise-natural", "--in", str(noisy_wav), "--out", str(nat_wav)],
             check=True,
             stdout=subprocess.DEVNULL,
         )
+
+    # Mandatory Automated Perceptual Audio Quality Gate (prevents shipping boomy/muffled/clipped demos!)
+    audit_script = REPO_ROOT / "tools" / "audit-audio-quality.py"
+    qa_py = Path("/home/ahmed/ArifiLabs/tools/audio-qa-venv/bin/python")
+    py_exe = str(qa_py) if qa_py.exists() else "python3"
+    if audit_script.exists():
+        subprocess.run(
+            [
+                py_exe, str(audit_script), "--mode", "tts",
+                "--min-sig", "3.45", "--min-ovrl", "3.25",
+                str(out["kokoro_us_heart"]), str(out["kokoro_uk_george"]), str(out["kokoro_es_dora"]),
+            ],
+            check=True,
+        )
+        subprocess.run(
+            [
+                py_exe, str(audit_script), "--mode", "denoise",
+                "--clean", str(clean_wav), "--noisy", str(noisy_wav),
+                "--std", str(std_wav), "--nat", str(nat_wav),
+                "--min-sig", "3.15", "--min-ovrl", "3.00", "--max-tilt-err-db", "1.2",
+            ],
+            check=True,
+        )
+
+    out["dpdf_clean"] = clean_wav
     out["dpdf_noisy"] = noisy_wav
     out["dpdf_std"] = std_wav
     out["dpdf_nat"] = nat_wav
@@ -841,25 +882,25 @@ llama-voice-server --kokoro models/kokoro-82m-f16.gguf --lazy-kokoro --port 1020
                 ("dpdfnet-natural-mode.png", extra["dpdfnet"]),
             ],
             "samples": [
-                ("01_noisy_fan_0db.wav", demos["dpdf_noisy"]),
-                ("02_dpdfnet8_standard.wav", demos["dpdf_std"]),
-                ("03_dpdfnet8_natural_mode.wav", demos["dpdf_nat"]),
+                ("01_noisy_fan_48khz_5db.wav", demos["dpdf_noisy"]),
+                ("02_dpdfnet8_48khz_standard.wav", demos["dpdf_std"]),
+                ("03_dpdfnet8_48khz_natural_v2.wav", demos["dpdf_nat"]),
             ],
             "body": f"""# DPDFNet Speech Denoiser (GGUF) by Arifi Labs
 
 First native C++20 + `ggml` GGUF conversion of **[Ceva-IP/DPDFNet](https://huggingface.co/Ceva-IP/DPDFNet)** (all five 16 kHz and 48 kHz HR models, `2.4 to 4.2 MiB` each) for **[ArifiLabs/llama-voice.cpp]({GITHUB_URL})**.
 
-**What this does for you:** Strips loud kitchen fans, AC hum, and room noise from speech at **15x to 184x real-time on pure CPU (`0 MiB` VRAM)** without making voices sound underwater or metallic.
+**What this does for you:** Strips loud kitchen fans, AC hum, and room noise from speech at **15x to 184x real-time on pure CPU (`0 MiB` VRAM)** without making voices sound underwater, boomy, or metallic.
 
-## Listen: Noisy 0 dB Fan vs Standard vs Natural Mode (Click Play)
+## Listen: Loud Kitchen Fan vs Standard vs Natural Mode v2 (48 kHz Studio, Click Play)
 
-Same 16 kHz recording processed by `dpdfnet8-q8_0.gguf` (`3.9 MiB`, pure CPU, `0` VRAM):
+Same 48 kHz studio recording processed by `dpdfnet8-48khz-hr-q8_0.gguf` (`4.2 MiB`, `19x RT` pure CPU, `0 MiB` VRAM, verified with DNSMOS P.835 + PESQ + Bark-LSD):
 
 | Stage | Description | Audio Sample |
 | :--- | :--- | :--- |
-| **1. Raw Noisy Input** | Speech buried in loud `0 dB` broadband kitchen fan / HVAC noise | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_0db.wav" type="audio/wav"></audio> |
-| **2. DPDFNet-8 Standard** | Default aggressive neural ERB mask | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/02_dpdfnet8_standard.wav" type="audio/wav"></audio> |
-| **3. DPDFNet-8 Natural Mode** | `--denoise-natural` (`+3.0 dB` SI-SDR, `+5.2 dB` high-band clarity, `-50 dB` room air) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_natural_mode.wav" type="audio/wav"></audio> |
+| **1. Raw Noisy Input** | 48 kHz speech buried in loud `+5 dB` broadband kitchen fan / HVAC noise (`DNSMOS OVRL 1.19`) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_48khz_5db.wav" type="audio/wav"></audio> |
+| **2. DPDFNet-8 48k Standard** | Default aggressive neural ERB mask (`DNSMOS OVRL 3.13`, `-1.1 dB` high-band rolloff) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/02_dpdfnet8_48khz_standard.wav" type="audio/wav"></audio> |
+| **3. DPDFNet-8 48k Natural Mode v2** | `--denoise-natural`: zero-modulation adaptive presence/de-boom tilt + clean-only Gauss-Markov (`DNSMOS SIG 3.29 / BAK 4.22 / OVRL 3.13`, `Bark-LSD 11.33 vs 12.00`, flat `+/- 0.6 dB` tilt) | <audio controls><source src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_48khz_natural_v2.wav" type="audio/wav"></audio> |
 
 ![DPDFNet Natural Mode Before and After](assets/dpdfnet-natural-mode.png)
 

@@ -39,21 +39,23 @@ struct DpdfNetStats {
     int    n_frames    = 0;
 };
 
-// Physics-based Zero-Metallic Perceptual Naturalness Post-Filter executed directly inside
+// Physics-based Perceptual Naturalness Post-Filter (v2) executed directly inside
 // DPDFNet's native STFT domain on exact 4-hop aligned (spec_in, spec_out) with zero extra
 // FFT, zero extra latency, and zero GPU VRAM:
-//   1. 2D time-frequency musical-noise sparkle suppression (kills narrowband metallic blips)
-//   2. Exact MMSE-shrinkage cancellation (restores the -2 dB 1.4-8.5 kHz formant/consonant
-//      scoop caused by L2/MSE neural shrinkage without lifting background noise)
-//   3. Gauss-Markov optimal neural + physical mic fusion (preserves untouched mic harmonics
-//      and phase when local SNR exceeds the neural model's distortion ceiling)
-//   4. Hum-free pink room-air comfort floor (eliminates abrupt -85 dB vacuum gating)
+//   1. High-SNR Gauss-Markov mic transparency (> +14 dB frame SNR only -> boosts clean
+//      speech transparency by +3 to +13 dB SI-SDR without bleeding noise at 0 to +12 dB)
+//   2. 2D time-frequency musical-noise sparkle suppression (kills narrowband metallic blips)
+//   3. Smooth speech-envelope adaptive presence/de-boom tilt restoration (tracks low-vs-high
+//      neural mask attenuation deficit and applies zero-modulation shelving EQ to restore
+//      1.4-8+ kHz consonant clarity and prevent 80-300 Hz boominess without lifting noise)
+//   4. Pause-gated hum-free pink room-air comfort floor (avoids abrupt -85 dB vacuum cliffs
+//      while keeping active speech completely free of uncorrelated STFT fuzz)
 struct DpdfNetNaturalOptions {
     bool  enabled          = false;
-    float eps_nn           = 0.06f;  // Neural distortion variance ratio for Gauss-Markov fusion
-    float beta_shrink      = 0.35f;  // MMSE shrinkage recovery exponent shift in 1.4-8.5 kHz
-    float sparkle_damp     = 0.75f;  // 2D TF isolated musical-noise chirp damping [0..1]
-    float comfort_floor_db = -50.0f; // Hum-free pink room-air floor below speech (-90 = off)
+    float eps_nn           = 0.06f;  // High-SNR Gauss-Markov transparency slope (0 = off)
+    float beta_shrink      = 0.35f;  // Adaptive presence/de-boom tilt restoration strength [0..0.5]
+    float sparkle_damp     = 0.50f;  // 2D TF isolated musical-noise chirp damping [0..1]
+    float comfort_floor_db = -68.0f; // Pause-gated pink room-air floor below speech (-90 = off)
 };
 
 // Pure C++20 / SIMD (AVX-512 VNNI + AVX-512F + AVX2 + NEON) native implementation of

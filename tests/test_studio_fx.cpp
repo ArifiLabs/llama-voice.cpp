@@ -163,6 +163,31 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + tanh soft-knee + edge fades + silence trim + RMS leveling + room-air join)\n");
+    // 8. Anti-boom passband flatness gate: sub-50Hz rumble attenuated >= 4 dB,
+    //    120 Hz bass never boosted > +0.8 dB, and 1-4 kHz vocal clarity stays flat within +/- 0.8 dB.
+    {
+        auto tone_gain_db = [&](float freq_hz) {
+            std::vector<float> buf(kN);
+            for (size_t i = 0; i < kN; ++i) {
+                buf[i] = 0.25f * std::sin(2.0f * std::numbers::pi_v<float> * freq_hz * static_cast<float>(i) / kFs);
+            }
+            const float before = rms(buf, kN / 2);
+            StudioFxChain fx;
+            fx.process_inplace(buf);
+            const float after = rms(buf, kN / 2);
+            return 20.0f * std::log10((after + 1e-9f) / (before + 1e-9f));
+        };
+        const float g50   = tone_gain_db(50.0f);
+        const float g120  = tone_gain_db(120.0f);
+        const float g240  = tone_gain_db(240.0f);
+        const float g2500 = tone_gain_db(2500.0f);
+        if (g50 > -4.0f || g120 > 0.8f || g240 > 0.2f || std::fabs(g2500) > 0.8f) {
+            std::fprintf(stderr, "FAIL: anti-boom flatness violated (50Hz=%.2f 120Hz=%.2f 240Hz=%.2f 2500Hz=%.2f dB)\n",
+                         g50, g120, g240, g2500);
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + anti-boom flatness + tanh soft-knee + edge fades + silence trim + RMS leveling + room-air join)\n");
     return EXIT_SUCCESS;
 }

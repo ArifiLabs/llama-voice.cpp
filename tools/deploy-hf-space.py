@@ -120,15 +120,15 @@ footer{margin-top:34px;padding-top:16px;border-top:1px solid var(--bdr);color:va
 
   <div class="grid2">
     <div class="card">
-      <h3>DPDFNet-8 Natural Mode Denoiser (0 MiB VRAM, 35.8x RT CPU)</h3>
-      <p class="sub">Switch live between noisy 0 dB kitchen fan audio, standard neural gating, and ArifiLabs Natural Mode (+5.2 dB high-band clarity).</p>
+      <h3>DPDFNet-8 48 kHz HR Natural Mode v2 (0 MiB VRAM, 19x RT CPU)</h3>
+      <p class="sub">Switch live between roaring +5 dB kitchen fan audio, standard neural masking, and Natural Mode v2 (DNSMOS P.835 &amp; Bark-LSD verified, flat spectral tilt, zero boom).</p>
       <div class="ab-row" id="dpdfBtns">
-        <button class="ab-btn on" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_0db.wav" data-note="Raw 16 kHz mic input buried in 0 dB broadband kitchen fan noise.">1. Raw Noisy (0 dB)</button>
-        <button class="ab-btn" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/02_dpdfnet8_standard.wav" data-note="Standard DPDFNet-8 Q8_0 mask (3.9 MiB, 0 VRAM): strips fan aggressively.">2. Standard Mask</button>
-        <button class="ab-btn" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_natural_mode.wav" data-note="DPDFNet-8 Natural Mode (--denoise-natural): Gauss-Markov smoothing + MMSE high-band recovery + -50 dB room air.">3. Natural Mode</button>
+        <button class="ab-btn on" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_48khz_5db.wav" data-note="Raw 48 kHz mic input buried in roaring +5 dB broadband kitchen fan &amp; 120 Hz motor hum (DNSMOS OVRL 1.19).">1. Raw Noisy (+5 dB)</button>
+        <button class="ab-btn" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/02_dpdfnet8_48khz_standard.wav" data-note="Standard DPDFNet-8 48 kHz HR Q8_0 mask (4.2 MiB, 0 VRAM): strips fan cleanly with slight -1.1 dB high-band rolloff.">2. Standard Mask</button>
+        <button class="ab-btn" data-src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/03_dpdfnet8_48khz_natural_v2.wav" data-note="Natural Mode v2 (--denoise-natural): zero-modulation adaptive presence &amp; de-boom tilt restoration (DNSMOS SIG 3.29 / BAK 4.22, Bark-LSD 11.33 vs 12.00, flat +/-0.6 dB tilt).">3. Natural Mode v2</button>
       </div>
-      <div id="dpdfNote" class="sub" style="margin:6px 0 4px">Raw 16 kHz mic input buried in 0 dB broadband kitchen fan noise.</div>
-      <audio id="dpdfPlayer" controls src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_0db.wav"></audio>
+      <div id="dpdfNote" class="sub" style="margin:6px 0 4px">Raw 48 kHz mic input buried in roaring +5 dB broadband kitchen fan &amp; 120 Hz motor hum (DNSMOS OVRL 1.19).</div>
+      <audio id="dpdfPlayer" controls src="https://huggingface.co/ArifiLabs/DPDFNet-GGUF/resolve/main/samples/01_noisy_fan_48khz_5db.wav"></audio>
     </div>
 
     <div class="card">
@@ -236,8 +236,8 @@ const tiers = {
   },
   t3: {
     label: 'Tier 3: 8-Engine Always-Hot Smart-Home Hub (48 GB SER7)',
-    mem: '1.03 GiB TRUE total (0.97 GiB post-shrink)',
-    brk: '178 MiB CPU RSS + 878 MiB GPU VRAM/GTT with auto-shrinking shared GPU scratch (reclaims up to 752 MiB after long clips).',
+    mem: '1.18 GiB TRUE total (post-E2E live)',
+    brk: '200 MiB CPU RSS + 758 MiB GPU VRAM + 248 MiB GPU GTT (320 MiB auto-shrink scratch ceiling: zero mid-reply churn, reclaims >320 MiB spikes). External LLM accounted separately (~20.9 GiB single-engine 35B on :8080).',
     eng: '8 hot engines: Reverb Q8_0 + 16 moods + Kale + Lazy Kokoro + Cohere Nano + DPDFNet8 + AEC + Wake + VAD + Sidechat',
     cmd: 'llama-voice-server --profile smart-home --models-dir models \\\n  --idle-sleep-s 0 --pronunciations-file ./pronunciations.json \\\n  --wake-prewarm-url http://127.0.0.1:8080'
   },

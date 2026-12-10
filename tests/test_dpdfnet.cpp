@@ -406,6 +406,67 @@ int main(int argc, char ** argv) {
             } else {
                 check(sdr_nat_n >= sdr_raw_n - 1.0, "natural post-filter preserves noisy SI-SDR without noise blowup");
             }
+
+            // 5. Sub-band Anti-Boom & Presence Restoration Gate (catches low-end boom / high-band collapse
+            //    that wideband SI-SDR is blind to!): test under realistic ~+3 dB pink-tilted fan noise.
+            {
+                std::vector<float> fan_noisy(static_cast<size_t>(n_nat));
+                uint32_t rng2 = 0x13579bdfu;
+                float lp1 = 0.0f, lp2 = 0.0f;
+                for (int i = 0; i < n_nat; ++i) {
+                    rng2 = rng2 * 1664525u + 1013904223u;
+                    const float wn = static_cast<float>(static_cast<int32_t>(rng2)) / 2147483648.0f;
+                    // Pink-tilted fan turbulence + subtle 120 Hz motor hum
+                    lp1 = 0.90f * lp1 + 0.10f * wn;
+                    lp2 = 0.65f * lp2 + 0.35f * wn;
+                    const float hum = 0.05f * std::sin(2.0f * 3.14159265f * 120.0f * static_cast<float>(i) / static_cast<float>(test_sr));
+                    const float fnz = (0.55f * lp1 + 0.35f * lp2 + hum) * 0.42f;
+                    fan_noisy[static_cast<size_t>(i)] = std::clamp(clean_f[static_cast<size_t>(i)] + fnz, -0.95f, 0.95f);
+                }
+                auto raw_fan = model.denoise(fan_noisy, test_sr, -1.0f);
+                auto nat_fan = model.denoise(fan_noisy, test_sr, -1.0f, nat);
+
+                // Compute normalized sub-band energy ratio (high 1.4-7 kHz vs low 80-300 Hz) via Goertzel/DFT bins
+                auto band_energy = [&](const std::vector<float> & sig, double f_lo, double f_hi) {
+                    const int N = 1024;
+                    const int start = test_sr / 2; // active speech interior
+                    double e = 0.0;
+                    const int k0 = std::max(1, static_cast<int>(std::floor(f_lo * N / test_sr)));
+                    const int k1 = std::min(N / 2 - 1, static_cast<int>(std::ceil(f_hi * N / test_sr)));
+                    for (int off = start; off + N <= n_nat - test_sr / 4; off += N / 2) {
+                        for (int k = k0; k <= k1; ++k) {
+                            const double w = 2.0 * 3.14159265358979323846 * k / N;
+                            const double cw = std::cos(w);
+                            const double sw = std::sin(w);
+                            double re = 0.0, im = 0.0;
+                            for (int m = 0; m < N; ++m) {
+                                const double win = 0.5 - 0.5 * std::cos(2.0 * 3.14159265358979323846 * m / N);
+                                const double v = static_cast<double>(sig[static_cast<size_t>(off + m)]) * win;
+                                const double ang = w * m;
+                                re += v * std::cos(ang);
+                                im -= v * std::sin(ang);
+                            }
+                            (void)cw; (void)sw;
+                            e += re * re + im * im;
+                        }
+                    }
+                    return e + 1e-18;
+                };
+                const double c_lo = band_energy(clean_f, 80.0, 300.0);
+                const double c_hi = band_energy(clean_f, 1400.0, 6500.0);
+                const double r_lo = band_energy(raw_fan, 80.0, 300.0);
+                const double r_hi = band_energy(raw_fan, 1400.0, 6500.0);
+                const double n_lo = band_energy(nat_fan, 80.0, 300.0);
+                const double n_hi = band_energy(nat_fan, 1400.0, 6500.0);
+                // High-to-low tonal tilt relative to clean (0 dB = exact tonal balance; negative = boomy/muffled)
+                const double tilt_raw_db = 10.0 * std::log10((r_hi / r_lo) / (c_hi / c_lo));
+                const double tilt_nat_db = 10.0 * std::log10((n_hi / n_lo) / (c_hi / c_lo));
+                const double lo_shift_db = 10.0 * std::log10(n_lo / r_lo);
+                std::printf("[test_dpdfnet] anti-boom tilt gate (%d Hz fan): hi/lo tilt raw=%+.2f dB -> nat=%+.2f dB | low-band shift=%+.2f dB\n",
+                            test_sr, tilt_raw_db, tilt_nat_db, lo_shift_db);
+                check(lo_shift_db <= 0.5, "natural post-filter does not bloat 80-300 Hz bass under fan noise");
+                check(tilt_nat_db >= tilt_raw_db - 0.1, "natural post-filter does not darken/muffle high-to-low tonal tilt");
+            }
         }
     }
 

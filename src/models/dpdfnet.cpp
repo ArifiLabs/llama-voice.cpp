@@ -4667,6 +4667,7 @@ void apply_natural_stft_postfilter(
     constexpr int   kOffset = 4; // Exact 4-hop DPDFNet causal lookahead alignment
     constexpr float kPi     = 3.14159265358979323846f;
     constexpr float kTwoPi  = 6.28318530717958647692f;
+    constexpr float kLn10Div20 = 0.11512925464970229f;
 
     const float df_hz     = static_cast<float>(model_sr) / static_cast<float>(n_fft);
     const float eps_nn    = std::max(0.0f, opt.eps_nn);
@@ -4676,28 +4677,42 @@ void apply_natural_stft_postfilter(
     const float floor_lin = use_floor ? std::pow(10.0f, opt.comfort_floor_db / 20.0f) : 0.0f;
 
     std::vector<float> freqs(static_cast<size_t>(freq_bins));
-    std::vector<float> fw(static_cast<size_t>(freq_bins), 0.0f);
+    std::vector<float> eq_hi(static_cast<size_t>(freq_bins), 0.0f);
+    std::vector<float> eq_lo(static_cast<size_t>(freq_bins), 0.0f);
     std::vector<float> air_shape(static_cast<size_t>(freq_bins), 0.0f);
 
-    int k_speech_lo = 1;
-    int k_speech_hi = std::max(2, freq_bins - 1);
+    int k_sp_lo = 1, k_sp_hi = std::max(2, freq_bins - 1);
+    int k_lo_lo = 1, k_lo_hi = std::max(2, freq_bins - 1);
+    int k_hi_lo = 1, k_hi_hi = std::max(2, freq_bins - 1);
     double air_e2 = 0.0;
     const float f_nyq_lim = static_cast<float>(model_sr) * 0.44f;
+    const float f_hi_top  = std::min(7500.0f, f_nyq_lim);
 
     for (int k = 0; k < freq_bins; ++k) {
         const float f = static_cast<float>(k) * df_hz;
         freqs[static_cast<size_t>(k)] = f;
-        if (f < 200.0f) k_speech_lo = k + 1;
-        if (f <= 3500.0f) k_speech_hi = k;
+        if (f < 80.0f)   k_sp_lo = k + 1;
+        if (f <= 3800.0f) k_sp_hi = k;
+        if (f < 90.0f)   k_lo_lo = k + 1;
+        if (f <= 420.0f) k_lo_hi = k;
+        if (f < 1400.0f) k_hi_lo = k + 1;
+        if (f <= f_hi_top) k_hi_hi = k;
 
-        if (f >= 150.0f && f < 1400.0f) {
-            fw[static_cast<size_t>(k)] = 0.25f + 0.75f * 0.5f * (1.0f - std::cos(kPi * (f - 150.0f) / 1250.0f));
-        } else if (f >= 1400.0f && f <= 8500.0f) {
-            fw[static_cast<size_t>(k)] = 1.0f;
-        } else if (f > 8500.0f && f <= 11500.0f) {
-            fw[static_cast<size_t>(k)] = 0.5f * (1.0f + std::cos(kPi * (f - 8500.0f) / 3000.0f));
+        // Smooth raised-cosine presence + air shelf (900 -> 3200 Hz ramp, gentle rolloff >9.5 kHz)
+        if (f >= 900.0f && f <= 3200.0f) {
+            eq_hi[static_cast<size_t>(k)] = 0.5f * (1.0f - std::cos(kPi * (f - 900.0f) / 2300.0f));
+        } else if (f > 3200.0f) {
+            eq_hi[static_cast<size_t>(k)] = std::exp(-std::max(0.0f, f - 9500.0f) / 5000.0f);
         }
 
+        // Smooth raised-cosine de-boom low-shelf (80 -> 320 Hz rolloff)
+        if (f <= 80.0f) {
+            eq_lo[static_cast<size_t>(k)] = 1.0f;
+        } else if (f < 320.0f) {
+            eq_lo[static_cast<size_t>(k)] = 0.5f * (1.0f + std::cos(kPi * (f - 80.0f) / 240.0f));
+        }
+
+        // Hum-free pink room-air comfort envelope (180..9000 Hz)
         if (use_floor && f >= 180.0f && f <= std::min(9000.0f, f_nyq_lim)) {
             const float hp = std::min(1.0f, (f - 180.0f) / 160.0f);
             const float lp = std::exp(-std::max(0.0f, f - 4500.0f) / 3000.0f);
@@ -4710,18 +4725,30 @@ void apply_natural_stft_postfilter(
         const float inv_rms = 1.0f / static_cast<float>(std::sqrt(air_e2 / static_cast<double>(freq_bins)));
         for (float & a : air_shape) a *= inv_rms;
     }
-    k_speech_lo = std::clamp(k_speech_lo, 0, freq_bins - 1);
-    k_speech_hi = std::clamp(k_speech_hi, k_speech_lo, freq_bins - 1);
+    k_sp_lo = std::clamp(k_sp_lo, 0, freq_bins - 1);
+    k_sp_hi = std::clamp(k_sp_hi, k_sp_lo, freq_bins - 1);
+    k_lo_lo = std::clamp(k_lo_lo, 0, freq_bins - 1);
+    k_lo_hi = std::clamp(k_lo_hi, k_lo_lo, freq_bins - 1);
+    k_hi_lo = std::clamp(k_hi_lo, 0, freq_bins - 1);
+    k_hi_hi = std::clamp(k_hi_hi, k_hi_lo, freq_bins - 1);
 
-    std::vector<float> noise_psd(static_cast<size_t>(freq_bins), 1e-8f);
-    std::vector<float> prev_out_pow(static_cast<size_t>(freq_bins), 0.0f);
+    const float inv_sp_n = 1.0f / static_cast<float>(k_sp_hi - k_sp_lo + 1);
+    const float inv_lo_n = 1.0f / static_cast<float>(k_lo_hi - k_lo_lo + 1);
+    const float inv_hi_n = 1.0f / static_cast<float>(k_hi_hi - k_hi_lo + 1);
+
     std::vector<float> prev_gain(static_cast<size_t>(freq_bins), 0.0f);
     std::vector<float> g_raw(static_cast<size_t>(freq_bins), 0.0f);
-    std::vector<float> xi_dd(static_cast<size_t>(freq_bins), 0.0f);
+    std::vector<float> mag_x(static_cast<size_t>(freq_bins), 0.0f);
+    std::vector<float> mag_y(static_cast<size_t>(freq_bins), 0.0f);
 
+    float frm_snr_ema    = 0.0f;
+    bool  has_snr_init   = false;
+    float sp_env         = 0.0f;
+    float def_ema        = 0.0f;
+    bool  has_def_init   = false;
     float speech_pow_ema = 0.0f;
-    bool  has_noise_init = false;
-    uint32_t rng_state   = 0x20261208u;
+
+    uint32_t rng_state = 0x20261208u;
     auto next_angle = [&]() noexcept -> float {
         uint32_t x = rng_state;
         x ^= x << 13;
@@ -4736,84 +4763,100 @@ void apply_natural_stft_postfilter(
         const float * X = spec_in  + static_cast<size_t>(f - kOffset) * F2;
         float *       Y = spec_out + static_cast<size_t>(f) * F2;
 
-        double frm_xi_sum = 0.0;
+        double sig_e_sum = 0.0;
+        double noi_e_sum = 0.0;
+        double g_lo_sum  = 0.0;
+        double g_hi_sum  = 0.0;
+
         for (int k = 0; k < freq_bins; ++k) {
+            const size_t ks = static_cast<size_t>(k);
             const float xr = X[2 * k], xi = X[2 * k + 1];
             const float yr = Y[2 * k], yi = Y[2 * k + 1];
-            const float x_pow = xr * xr + xi * xi;
+            const float mx = std::sqrt(xr * xr + xi * xi) + 1e-12f;
             const float y_pow = yr * yr + yi * yi;
-            const float magX  = std::sqrt(x_pow) + 1e-12f;
-            const float magY  = std::sqrt(y_pow);
-            const float gr    = std::clamp(magY / magX, 0.0f, 1.5f);
-            g_raw[static_cast<size_t>(k)] = gr;
+            const float my = std::sqrt(y_pow);
+            const float gr = std::clamp(my / mx, 0.0f, 1.5f);
+            mag_x[ks] = mx;
+            mag_y[ks] = my;
+            g_raw[ks] = gr;
 
-            const float dr = xr - yr, di = xi - yi;
-            const float n_pow = dr * dr + di * di;
-            if (!has_noise_init) {
-                noise_psd[static_cast<size_t>(k)] = std::max(n_pow, 1e-10f);
-            } else {
-                const float alpha_n = (gr < 0.5f) ? 0.88f : 0.97f;
-                noise_psd[static_cast<size_t>(k)] =
-                    alpha_n * noise_psd[static_cast<size_t>(k)] + (1.0f - alpha_n) * n_pow;
+            if (k >= k_sp_lo && k <= k_sp_hi) {
+                const float dr = xr - yr, di = xi - yi;
+                sig_e_sum += static_cast<double>(y_pow);
+                noi_e_sum += static_cast<double>(dr * dr + di * di);
             }
-            const float inv_n   = 1.0f / (noise_psd[static_cast<size_t>(k)] + 1e-12f);
-            const float xi_inst = y_pow * inv_n;
-            const float xd      = 0.65f * (prev_out_pow[static_cast<size_t>(k)] * inv_n) + 0.35f * xi_inst;
-            xi_dd[static_cast<size_t>(k)] = xd;
-            if (k >= k_speech_lo && k <= k_speech_hi) frm_xi_sum += static_cast<double>(xd);
+            if (k >= k_lo_lo && k <= k_lo_hi) g_lo_sum += static_cast<double>(gr);
+            if (k >= k_hi_lo && k <= k_hi_hi) g_hi_sum += static_cast<double>(gr);
         }
-        has_noise_init = true;
 
-        const float frm_xi     = static_cast<float>(frm_xi_sum / static_cast<double>(k_speech_hi - k_speech_lo + 1));
-        const float frm_speech = frm_xi / (frm_xi + 0.35f);
+        const float sig_e    = static_cast<float>(sig_e_sum) * inv_sp_n;
+        const float noi_e    = static_cast<float>(noi_e_sum) * inv_sp_n + 1e-12f;
+        const float snr_inst = sig_e / noi_e;
+        frm_snr_ema = has_snr_init ? (0.75f * frm_snr_ema + 0.25f * snr_inst) : snr_inst;
+        has_snr_init = true;
+
+        const float g_lo        = static_cast<float>(g_lo_sum) * inv_lo_n;
+        const float g_hi        = static_cast<float>(g_hi_sum) * inv_hi_n;
+        const float frm_sp_inst = std::clamp((g_lo - 0.18f) / 0.40f, 0.0f, 1.0f);
+        sp_env = (frm_sp_inst > sp_env) ? std::max(frm_sp_inst, 0.88f * sp_env)
+                                        : (0.90f * sp_env + 0.10f * frm_sp_inst);
+        if (frm_sp_inst > 0.35f) {
+            // Only count high-band attenuation deficit when high-band was genuinely attenuated (not clean speech!)
+            const float atten_guard = std::clamp((0.92f - g_hi) / 0.14f, 0.0f, 1.0f);
+            const float d_inst = std::clamp(g_lo - g_hi, 0.0f, 0.55f) * atten_guard;
+            def_ema = has_def_init ? (0.94f * def_ema + 0.06f * d_inst) : d_inst;
+            has_def_init = true;
+        }
+
+        // Precompute frame-level stage controls (zero jagged per-bin modulation)
+        const bool  do_gm   = (eps_nn > 0.0f && frm_snr_ema > 25.0f);
+        const float w_gm_f  = do_gm ? std::clamp((frm_snr_ema - 25.0f) * (eps_nn / 8.4f), 0.0f, 0.85f) : 0.0f;
+        const bool  do_spk  = (spk_damp > 0.0f && frm_snr_ema < 32.0f);
+        const float n_gate  = std::clamp((40.0f - frm_snr_ema) / 25.0f, 0.0f, 1.0f);
+        const float eff_def = std::max(0.0f, def_ema - 0.03f) * n_gate * sp_env;
+        const float hi_db   = (beta_max > 0.0f) ? std::min(3.2f, eff_def * (beta_max * 12.0f)) : 0.0f;
+        const float lo_db   = (beta_max > 0.0f) ? std::min(1.9f, eff_def * (beta_max * 5.8f))  : 0.0f;
+        const bool  do_tilt = (hi_db > 1e-4f || lo_db > 1e-4f);
 
         double out_pow_sum = 0.0;
         for (int k = 0; k < freq_bins; ++k) {
             const size_t ks = static_cast<size_t>(k);
             const float xr  = X[2 * k], xi = X[2 * k + 1];
-            const float yr  = Y[2 * k], yi = Y[2 * k + 1];
+            float yr_out    = Y[2 * k];
+            float yi_out    = Y[2 * k + 1];
             const float gr  = g_raw[ks];
-            const float xd  = xi_dd[ks];
 
-            // 1. 2D time-frequency musical-noise sparkle suppressor
-            float gc = gr;
-            if (spk_damp > 0.0f && k >= 2 && k < freq_bins - 2 && freqs[ks] > 900.0f && xd < 1.5f) {
+            // 1. Clean/high-SNR Gauss-Markov mic transparency (> +14 dB frame SNR only)
+            if (do_gm && gr > 0.55f && mag_y[ks] > 1e-12f) {
+                const float cos_dp = (xr * yr_out + xi * yi_out) / (mag_x[ks] * mag_y[ks]);
+                if (cos_dp > 0.55f) {
+                    const float sp_g  = std::clamp((gr - 0.55f) / 0.35f, 0.0f, 1.0f);
+                    const float ph_g  = std::clamp((cos_dp - 0.55f) / 0.35f, 0.0f, 1.0f);
+                    const float w_raw = std::clamp(w_gm_f * sp_g * ph_g, 0.0f, 0.85f);
+                    yr_out = (1.0f - w_raw) * yr_out + w_raw * xr;
+                    yi_out = (1.0f - w_raw) * yi_out + w_raw * xi;
+                }
+            }
+
+            // 2. 2D isolated musical-noise sparkle suppression (weak blips > 900 Hz)
+            if (do_spk && k >= 2 && k < freq_bins - 2 && freqs[ks] > 900.0f && gr < 0.45f) {
                 const float nb  = 0.25f * (g_raw[ks - 2] + g_raw[ks - 1] + g_raw[ks + 1] + g_raw[ks + 2]);
                 const float ref = std::max(nb, 0.85f * prev_gain[ks]);
                 if (gr > ref + 0.10f && gr > 1.85f * (ref + 0.015f)) {
-                    gc = (1.0f - spk_damp) * gr + spk_damp * ref;
+                    const float gc    = (1.0f - spk_damp) * gr + spk_damp * ref;
+                    const float scale = std::clamp(gc / (gr + 1e-9f), 0.35f, 1.0f);
+                    yr_out *= scale;
+                    yi_out *= scale;
                 }
             }
 
-            // 2. Exact MMSE-shrinkage cancellation on speech-active formants & consonants
-            float yr_adj = yr;
-            float yi_adj = yi;
-            if (beta_max > 0.0f || gc != gr) {
-                const float p_s      = xd / (xd + 1.2f);
-                const float eff_beta = beta_max * fw[ks] * p_s * frm_speech;
-                float g_lifted = gc;
-                if (gc < 1.0f && eff_beta > 1e-4f) {
-                    g_lifted = std::pow(std::max(gc, 1e-5f), 1.0f - eff_beta);
-                }
-                const float ratio = std::clamp(g_lifted / (gr + 1e-9f), 0.35f, 1.42f);
-                yr_adj = yr * ratio;
-                yi_adj = yi * ratio;
-            }
-
-            // 3. Exact Gauss-Markov neural + physical mic fusion on high-SNR harmonics
-            float yr_out = yr_adj;
-            float yi_out = yi_adj;
-            if (eps_nn > 0.0f && gr > 0.35f) {
-                const float magX   = std::sqrt(xr * xr + xi * xi) + 1e-12f;
-                const float magAdj = std::sqrt(yr_adj * yr_adj + yi_adj * yi_adj) + 1e-12f;
-                const float cos_dp = (xr * yr_adj + xi * yi_adj) / (magX * magAdj);
-                if (cos_dp > 0.20f) {
-                    const float sp_gate = std::clamp((gr - 0.35f) / 0.35f, 0.0f, 1.0f);
-                    const float ph_gate = std::clamp((cos_dp - 0.20f) / 0.50f, 0.0f, 1.0f);
-                    const float w_gm    = (eps_nn * xd) / (1.0f + eps_nn * xd);
-                    const float w_raw   = std::clamp(w_gm * sp_gate * ph_gate, 0.0f, 0.85f);
-                    yr_out = (1.0f - w_raw) * yr_adj + w_raw * xr;
-                    yi_out = (1.0f - w_raw) * yi_adj + w_raw * xi;
+            // 3. Smooth speech-envelope adaptive presence/air + de-boom tilt restoration
+            if (do_tilt) {
+                const float db = hi_db * eq_hi[ks] - lo_db * eq_lo[ks];
+                if (std::fabs(db) > 1e-4f) {
+                    const float gain = std::exp(db * kLn10Div20);
+                    yr_out *= gain;
+                    yi_out *= gain;
                 }
             }
 
@@ -4823,18 +4866,21 @@ void apply_natural_stft_postfilter(
                            static_cast<double>(yi_out) * static_cast<double>(yi_out);
         }
 
-        // 4. Scale-invariant hum-free pink room-air comfort floor
+        // 4. Pause-gated hum-free pink room-air comfort floor (zero fuzz during active speech)
         const float mean_pow = static_cast<float>(out_pow_sum / static_cast<double>(freq_bins));
-        if (frm_speech > 0.5f && mean_pow > speech_pow_ema * 0.12f) {
+        if (sp_env > 0.45f && mean_pow > speech_pow_ema * 0.12f) {
             speech_pow_ema = (speech_pow_ema <= 0.0f) ? mean_pow : (0.95f * speech_pow_ema + 0.05f * mean_pow);
         }
+        const float pause_w        = std::clamp(1.0f - 1.5f * sp_env, 0.0f, 1.0f);
         const float speech_mag_ref = std::sqrt(std::max(speech_pow_ema, 0.0f));
+        const bool  do_air         = (use_floor && pause_w > 0.05f && speech_mag_ref > 0.0f);
+
         for (int k = 0; k < freq_bins; ++k) {
             const size_t ks = static_cast<size_t>(k);
             float yr_out = Y[2 * k];
             float yi_out = Y[2 * k + 1];
-            if (use_floor && speech_mag_ref > 0.0f && air_shape[ks] > 0.0f) {
-                const float target_air = speech_mag_ref * floor_lin * air_shape[ks];
+            if (do_air && air_shape[ks] > 0.0f) {
+                const float target_air = speech_mag_ref * floor_lin * pause_w * air_shape[ks];
                 const float cur_mag    = std::sqrt(yr_out * yr_out + yi_out * yi_out);
                 const float deficit    = target_air - cur_mag;
                 if (deficit > 0.0f) {
@@ -4845,11 +4891,8 @@ void apply_natural_stft_postfilter(
                     Y[2 * k + 1] = yi_out;
                 }
             }
-            const float xr = X[2 * k], xi = X[2 * k + 1];
-            const float magX = std::sqrt(xr * xr + xi * xi) + 1e-12f;
             const float opow = yr_out * yr_out + yi_out * yi_out;
-            prev_out_pow[ks] = opow;
-            prev_gain[ks]    = std::clamp(std::sqrt(opow) / magX, 0.0f, 1.5f);
+            prev_gain[ks]    = std::clamp(std::sqrt(opow) / mag_x[ks], 0.0f, 1.5f);
         }
     }
 }
