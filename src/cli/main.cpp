@@ -218,7 +218,7 @@ int main(int argc, char ** argv) {
         else if (a == "--attn-limit-db" && i + 1 < argc) denoise_attn_db = std::strtof(argv[++i], nullptr);
         else if (a == "--denoise-natural") denoise_natural.enabled = true;
         else if (a == "--restore" && i + 1 < argc) restore_path = argv[++i];
-        else if (a == "--restore-cutoff" && i + 1 < argc) restore_cutoff_hz = std::strtof(argv[++i], nullptr);
+        else if ((a == "--restore-cutoff" || a == "--restore-cutoff-hz") && i + 1 < argc) restore_cutoff_hz = std::strtof(argv[++i], nullptr);
         else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
         else if (a == "--agent-in" && i + 1 < argc) agent_wav_path = argv[++i];
         else if (a == "--denoise-floor-db" && i + 1 < argc) {
