@@ -30,6 +30,11 @@ if [[ -n "${GGML_LIB_DIR}" ]]; then
   CMAKE_ARGS+=(-DLLAMA_VOICE_GGML_LIB_DIR="${GGML_LIB_DIR}")
 else
   CMAKE_ARGS+=(-DLLAMA_VOICE_GGML_BUILD_FROM_SOURCE=ON)
+  if [[ -n "${VULKAN_INCLUDE_DIR:-}" && -f "${VULKAN_INCLUDE_DIR}/vulkan/vulkan.h" ]]; then
+    CMAKE_ARGS+=(-DVulkan_INCLUDE_DIR="${VULKAN_INCLUDE_DIR}")
+  elif [[ ! -f /usr/include/vulkan/vulkan.h && -f "${ROOT}/../../tools/llama.cpp/deps/Vulkan-Headers-1.4.354/include/vulkan/vulkan.h" ]]; then
+    CMAKE_ARGS+=(-DVulkan_INCLUDE_DIR="${ROOT}/../../tools/llama.cpp/deps/Vulkan-Headers-1.4.354/include")
+  fi
 fi
 
 cmake "${CMAKE_ARGS[@]}"
