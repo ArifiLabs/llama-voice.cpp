@@ -282,6 +282,8 @@ struct DecLayerWeights {
 
     ggml_tensor * ffn_norm_w = nullptr;
     ggml_tensor * ffn_gu_w   = nullptr; // load-time fused [DD, 2*DFF], 0 extra VRAM!
+    ggml_tensor * ffn_gate_w = nullptr; // separate [DD, DFF] when Vulkan fused MUL_MAT_GATE_UP_SWIGLU is active
+    ggml_tensor * ffn_up_w   = nullptr;
     ggml_tensor * ffn_down_w = nullptr;
 };
 
@@ -1116,11 +1118,19 @@ struct CohereAsrModel::Impl {
                 x  = ggml_add(ctx, x, ggml_mul_mat(ctx, dl.ca_o_w, ca));
             }
 
-            // 3. Load-time fused Gate+Up SwiGLU FFN (1 GEMV instead of 2, 0 extra VRAM!)
+            // 3. Fused Gate+Up SwiGLU FFN: on Vulkan MMVQ-supported quants, separate gate/up + swiglu_split
+            // triggers ggml-vulkan's fused MUL_MAT_GATE_UP_SWIGLU (single pass, zero intermediate gate/up writeback).
             {
-                ggml_tensor * h  = rms_norm_scale(ctx, x, dl.ffn_norm_w, cfg.dec_rms_eps);
-                ggml_tensor * gu = ggml_mul_mat(ctx, dl.ffn_gu_w, h);
-                ggml_tensor * ff = ggml_swiglu(ctx, gu);
+                ggml_tensor * h = rms_norm_scale(ctx, x, dl.ffn_norm_w, cfg.dec_rms_eps);
+                ggml_tensor * ff = nullptr;
+                if (dl.ffn_gu_w) {
+                    ggml_tensor * gu = ggml_mul_mat(ctx, dl.ffn_gu_w, h);
+                    ff = ggml_swiglu(ctx, gu);
+                } else {
+                    ggml_tensor * gate = ggml_mul_mat(ctx, dl.ffn_gate_w, h);
+                    ggml_tensor * up   = ggml_mul_mat(ctx, dl.ffn_up_w, h);
+                    ff = ggml_swiglu_split(ctx, gate, up);
+                }
                 x = ggml_add(ctx, x, ggml_mul_mat(ctx, dl.ffn_down_w, ff));
             }
         }
@@ -1968,14 +1978,57 @@ bool CohereAsrModel::load(const std::string & gguf_path, CohereAsrLoadOptions op
         fused_groups.push_back({p + "ff2_gu.w", {p + "ff2_gate.w", p + "ff2_up.w"}, false, nullptr});
         fused_groups.push_back({p + "ff2_gu.b", {p + "ff2_gate.b", p + "ff2_up.b"}, true, nullptr});
     }
+    // Check if Vulkan fused MUL_MAT_GATE_UP_SWIGLU MMVQ shader exists for decoder FFN quant type
+    // (kill-switch: GGML_ARIFI_COHERE_FUSED_GU=0 forces load-time concat, =1 forces separate for Vulkan fusion).
+    auto type_has_vk_mmvq_gu = [](ggml_type t) -> bool {
+        switch (t) {
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q2_K:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_Q6_K:
+            case GGML_TYPE_IQ2_XXS:
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_IQ3_XXS:
+            case GGML_TYPE_IQ3_S:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_MXFP4:
+                return true;
+            default:
+                return false;
+        }
+    };
+    const bool is_vk_backend = impl_->backend_name.rfind("Vulkan", 0) == 0;
+    const char * env_gu = std::getenv("GGML_ARIFI_COHERE_FUSED_GU");
+    const char * env_vk_gu = std::getenv("GGML_ARIFI_GATE_UP_SWIGLU");
+    const int vk_gu_mode = (env_vk_gu && env_vk_gu[0]) ? std::atoi(env_vk_gu) : 1;
+    bool dec_use_vk_fused_gu = false;
+    if (is_vk_backend && c.dec_n_layers > 0 && !(env_gu && std::strcmp(env_gu, "0") == 0)) {
+        ggml_tensor * g0 = ggml_get_tensor(ctx_meta, "dec.0.ffn_gate.w");
+        ggml_tensor * u0 = ggml_get_tensor(ctx_meta, "dec.0.ffn_up.w");
+        if (g0 && u0 && g0->type == u0->type) {
+            if (env_gu && std::strcmp(env_gu, "1") == 0) {
+                dec_use_vk_fused_gu = ggml_is_quantized(g0->type);
+            } else if ((vk_gu_mode & 2) != 0) {
+                // Only split gate/up when ggml-vulkan dense MMVQ gate+up fusion (bit 1) is enabled
+                dec_use_vk_fused_gu = type_has_vk_mmvq_gu(g0->type);
+            }
+        }
+    }
     for (uint32_t i = 0; i < c.dec_n_layers; ++i) {
         const std::string p = "dec." + std::to_string(i) + ".";
         skipped[p + "sa_q.w"] = skipped[p + "sa_k.w"] = skipped[p + "sa_v.w"] = true;
         fused_groups.push_back({p + "sa_qkv.w", {p + "sa_q.w", p + "sa_k.w", p + "sa_v.w"}, false, nullptr});
         skipped[p + "ca_k.w"] = skipped[p + "ca_v.w"] = true;
         fused_groups.push_back({p + "ca_kv.w", {p + "ca_k.w", p + "ca_v.w"}, false, nullptr});
-        skipped[p + "ffn_gate.w"] = skipped[p + "ffn_up.w"] = true;
-        fused_groups.push_back({p + "ffn_gu.w", {p + "ffn_gate.w", p + "ffn_up.w"}, false, nullptr});
+        if (!dec_use_vk_fused_gu) {
+            skipped[p + "ffn_gate.w"] = skipped[p + "ffn_up.w"] = true;
+            fused_groups.push_back({p + "ffn_gu.w", {p + "ffn_gate.w", p + "ffn_up.w"}, false, nullptr});
+        }
     }
     if (!opts.load_align) {
         c.has_align = false;
@@ -2143,8 +2196,15 @@ bool CohereAsrModel::load(const std::string & gguf_path, CohereAsrLoadOptions op
         l.ca_o_w      = req(p + "ca_o.w");
         l.ca_q_norm_w = req(p + "ca_q_norm.w"); l.ca_k_norm_w = req(p + "ca_k_norm.w");
         l.ffn_norm_w  = req(p + "ffn_norm.w");
-        l.ffn_gu_w    = req(p + "ffn_gu.w"); l.ffn_down_w = req(p + "ffn_down.w");
-        if (!l.sa_qkv_w || !l.ca_kv_w || !l.ffn_gu_w || !l.ffn_down_w) { impl_->clear(); return false; }
+        l.ffn_down_w  = req(p + "ffn_down.w");
+        if (dec_use_vk_fused_gu) {
+            l.ffn_gate_w = req(p + "ffn_gate.w");
+            l.ffn_up_w   = req(p + "ffn_up.w");
+            if (!l.sa_qkv_w || !l.ca_kv_w || !l.ffn_gate_w || !l.ffn_up_w || !l.ffn_down_w) { impl_->clear(); return false; }
+        } else {
+            l.ffn_gu_w = req(p + "ffn_gu.w");
+            if (!l.sa_qkv_w || !l.ca_kv_w || !l.ffn_gu_w || !l.ffn_down_w) { impl_->clear(); return false; }
+        }
     }
     impl_->dec_out_norm_w = req("dec.out_norm.w");
     if (!impl_->enc_proj_w || !impl_->dec_emb_w || !impl_->dec_out_norm_w) { impl_->clear(); return false; }

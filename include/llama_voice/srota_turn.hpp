@@ -93,6 +93,16 @@ public:
         std::span<const float> user_pcm_16k,
         std::span<const float> agent_va_50hz);
 
+    // Opaque per-stream incremental Mel + completed-chunk K/V cache (owned by SrotaTurnStream).
+    struct StreamCache;
+    std::shared_ptr<StreamCache> create_stream_cache() const;
+    SrotaTurnResult infer_streaming_step(
+        StreamCache &          cache,
+        std::span<const float> user_pcm_16k,
+        std::span<const float> agent_pcm_16k,
+        std::span<const float> agent_va_50hz,
+        bool                   use_va_hint);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -108,6 +118,7 @@ public:
         user_ring_.clear();
         agent_ring_.clear();
         agent_va_50hz_.clear();
+        stream_cache_.reset();
         last_eot_ = 0.0f;
         last_int_ = 0.0f;
         total_evals_ = 0;
@@ -141,17 +152,25 @@ public:
             if (agent_va_50hz_.size() >= drop_va) {
                 agent_va_50hz_.erase(agent_va_50hz_.begin(), agent_va_50hz_.begin() + static_cast<ptrdiff_t>(drop_va));
             }
+            // Ring shifted left: invalidate incremental cache so next evaluate re-seeds cleanly
+            stream_cache_.reset();
         }
     }
 
     bool ready() const noexcept { return user_ring_.size() >= 1280u; }
 
     // Evaluate latest 80 ms frame (uses fast VA-hint mode if prefer_va_hint=true and no real agent PCM).
+    // Uses exact incremental Mel + completed-chunk K/V cache when available (kill-switch: GGML_ARIFI_SROTA_STREAM_CACHE=0).
     SrotaTurnResult evaluate(SrotaTurnModel & model, bool prefer_va_hint = true) {
         if (!model.is_loaded() || !ready()) return {};
-        SrotaTurnResult res = prefer_va_hint
-            ? model.infer_with_agent_va(user_ring_, agent_va_50hz_)
-            : model.infer_stereo(user_ring_, agent_ring_);
+        if (!stream_cache_) {
+            stream_cache_ = model.create_stream_cache();
+        }
+        SrotaTurnResult res = stream_cache_
+            ? model.infer_streaming_step(*stream_cache_, user_ring_, agent_ring_, agent_va_50hz_, prefer_va_hint)
+            : (prefer_va_hint
+                   ? model.infer_with_agent_va(user_ring_, agent_va_50hz_)
+                   : model.infer_stereo(user_ring_, agent_ring_));
         if (res.n_frames > 0) {
             last_eot_ = res.latest_user_eot();
             last_int_ = res.latest_user_int();
@@ -169,6 +188,7 @@ private:
     std::vector<float> user_ring_;
     std::vector<float> agent_ring_;
     std::vector<float> agent_va_50hz_;
+    std::shared_ptr<SrotaTurnModel::StreamCache> stream_cache_;
     float              last_eot_ = 0.0f;
     float              last_int_ = 0.0f;
     uint64_t           total_evals_ = 0;

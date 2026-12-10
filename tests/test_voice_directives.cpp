@@ -1,4 +1,6 @@
 #include "llama_voice/voice_directives.hpp"
+#include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/text_normalizer.hpp"
 #include "llama_voice/voice_profile.hpp"
 #include "llama_voice/wav_io.hpp"
 
@@ -225,6 +227,65 @@ int main() {
         fs::remove_all(tmp, ec);
     }
 
-    std::printf("PASS: test_voice_directives (all mood, cue, expr, per-voice sidecar, pronunciation-safety, and round-robin checks passed)\n");
+    // 9. Multilingual [lang:XX] directives, 7-language auto-detection, and Romance number normalization
+    {
+        CHECK(VoiceDirectives::normalize_reverb_language("fr-FR") == "fr", "fr-FR should normalize to fr");
+        CHECK(VoiceDirectives::normalize_reverb_language("Spanish") == "es", "Spanish should normalize to es");
+        CHECK(VoiceDirectives::normalize_reverb_language("pt_BR") == "pt", "pt_BR should normalize to pt");
+        CHECK(VoiceDirectives::normalize_reverb_language("auto").empty(), "auto should normalize to empty");
+
+        const auto rl = VoiceDirectives::parse_segments(
+            "[lang:fr] Bonjour! [pause:200] [lang:es] Hola amigo. [lang:auto] Back to auto.");
+        CHECK(rl.had_directives, "lang directives should set had_directives");
+        CHECK(rl.segments.size() == 4, "expected 4 segments with lang switches");
+        CHECK(rl.segments[0].language == "fr" && rl.segments[0].text == "Bonjour!", "seg 0 must be fr");
+        CHECK(rl.segments[2].language == "es" && rl.segments[2].text == "Hola amigo.", "seg 2 must be es");
+        CHECK(rl.segments[3].language.empty() && rl.segments[3].text == "Back to auto.", "lang:auto must clear language");
+        CHECK(rl.final_language.empty(), "final_language should be empty after lang:auto");
+
+        const auto rp1 = VoiceDirectives::parse_segments("[lang:it] Buongiorno a tutti.");
+        const auto rp2 = VoiceDirectives::parse_segments("Come stai oggi?", rp1.final_mood, rp1.final_expressiveness, rp1.final_language);
+        CHECK(rp2.final_language == "it" && rp2.segments[0].language == "it", "lang must persist across streaming chunks");
+        CHECK(VoiceDirectives::strip_directives("[lang:fr] Les dinosaures.") == "Les dinosaures.",
+              "strip_directives must remove [lang:fr]");
+
+        // 7-language auto-detector checks
+        CHECK(VoiceDirectives::detect_reverb_language("Les dinosaures ont domin\xc3\xa9 la Terre pendant 165 millions d'ann\xc3\xa9""es.") == "fr",
+              "French dinosaur sentence must detect as fr");
+        CHECK(VoiceDirectives::detect_reverb_language("Los dinosaurios dominaron la Tierra durante 165 millones de a\xc3\xb1os.") == "es",
+              "Spanish dinosaur sentence must detect as es");
+        CHECK(VoiceDirectives::detect_reverb_language("I dinosauri hanno dominato la Terra per 165 milioni di anni.") == "it",
+              "Italian dinosaur sentence must detect as it");
+        CHECK(VoiceDirectives::detect_reverb_language("Die Dinosaurier beherrschten die Erde f\xc3\xbcr 165 Millionen Jahre.") == "de",
+              "German dinosaur sentence must detect as de");
+        CHECK(VoiceDirectives::detect_reverb_language("Dinozaury rz\xc4\x85""dzi\xc5\x82y Ziemi\xc4\x85 przez 165 milion\xc3\xb3w lat.") == "pl",
+              "Polish dinosaur sentence must detect as pl");
+        CHECK(VoiceDirectives::detect_reverb_language("Os dinossauros dominaram a Terra durante 165 milh\xc3\xb5""es de anos.") == "pt",
+              "Portuguese dinosaur sentence must detect as pt");
+
+        // Zero false triggers on English smart-home turns and English with loanwords
+        CHECK(VoiceDirectives::detect_reverb_language("Turn on the caf\xc3\xa9 lights.") == "en",
+              "English with cafe loanword must stay en");
+        CHECK(VoiceDirectives::detect_reverb_language("Set a 5 minute timer for the kitchen.") == "en",
+              "English smart-home command must stay en");
+        CHECK(VoiceDirectives::detect_reverb_language("The r\xc3\xa9sum\xc3\xa9 for Jos\xc3\xa9 is ready.") == "en",
+              "English with accented names must stay en");
+        CHECK(VoiceDirectives::detect_reverb_language("Done.") == "en", "Short English ack must stay en");
+        CHECK(VoiceDirectives::detect_reverb_language("Ready.") == "en", "Short English Ready must stay en");
+
+        // Romance number normalization + prompt formatting keeps English ref transcript untouched
+        const std::string fr_norm = llama_voice::TextNormalizer::normalize("165 millions", "fr");
+        const std::string es_norm = llama_voice::TextNormalizer::normalize("165 millones", "es");
+        const std::string it_norm = llama_voice::TextNormalizer::normalize("165 milioni", "it");
+        CHECK(fr_norm.find("cent soixante-cinq") != std::string::npos, "French 165 must normalize to cent soixante-cinq");
+        CHECK(es_norm.find("ciento sesenta y cinco") != std::string::npos, "Spanish 165 must normalize to ciento sesenta y cinco");
+        CHECK(it_norm.find("centosessantacinque") != std::string::npos, "Italian 165 must normalize to centosessantacinque");
+
+        const std::string prompt = llama_voice::BpeTokenizer::format_reverb_prompt(fr_norm, "Good evening, sir.", "fr");
+        CHECK(prompt.find("<|lang_start|>fr<|lang_end|>") != std::string::npos, "prompt must emit <|lang_start|>fr<|lang_end|>");
+        CHECK(prompt.find("Good evening, sir. " + fr_norm) != std::string::npos, "prompt must keep reference transcript intact");
+    }
+
+    std::printf("PASS: test_voice_directives (all mood, cue, expr, lang, per-voice sidecar, pronunciation-safety, and round-robin checks passed)\n");
     return EXIT_SUCCESS;
 }

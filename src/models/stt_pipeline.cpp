@@ -636,10 +636,10 @@ std::pair<std::string, std::string> ChatterGate::check(
     }
 
     const float eff_drop = ctx.in_followup_window
-        ? std::max(cfg_.drop_below, 0.30f)
+        ? std::max(cfg_.drop_below, 0.42f)
         : (weak_unverified ? std::max(cfg_.drop_below, cfg_.weak_wake_drop_below) : cfg_.drop_below);
     const float eff_open = ctx.in_followup_window
-        ? std::max(cfg_.open_below, 0.30f)
+        ? std::max(cfg_.open_below, 0.42f)
         : (weak_unverified ? std::max(cfg_.open_below, cfg_.weak_wake_drop_below) : cfg_.open_below);
 
     if (native_model_ && native_model_->is_loaded()) {

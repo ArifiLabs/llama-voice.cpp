@@ -138,8 +138,11 @@ struct HiggsDacDecoder::Impl {
     std::vector<DecoderBlockWeights> blocks;
 
     SnakeWeights  snake_out;
-    ggml_tensor * conv2_w = nullptr; // [7, 32, 1]
-    ggml_tensor * conv2_b = nullptr; // [1]
+    ggml_tensor * conv2_w     = nullptr; // [7, 32, 1]
+    ggml_tensor * conv2_w_f16 = nullptr; // optional load-time F16 copy of conv2_w for half-bandwidth IM2COL + MV
+    ggml_tensor * conv2_b     = nullptr; // [1]
+    ggml_context *        ctx_extra = nullptr;
+    ggml_backend_buffer_t buf_extra = nullptr;
 
     ~Impl() { reset(); }
 
@@ -149,6 +152,15 @@ struct HiggsDacDecoder::Impl {
             allocr      = nullptr;
             owns_allocr = true;
         }
+        if (buf_extra) {
+            ggml_backend_buffer_free(buf_extra);
+            buf_extra = nullptr;
+        }
+        if (ctx_extra) {
+            ggml_free(ctx_extra);
+            ctx_extra = nullptr;
+        }
+        conv2_w_f16 = nullptr;
         if (buf_weights) {
             ggml_backend_buffer_free(buf_weights);
             buf_weights = nullptr;
@@ -351,6 +363,28 @@ bool HiggsDacDecoder::load(const std::string & gguf_path, HiggsDacLoadOptions op
     impl_->conv2_b = require_tensor(ctx_meta, "conv2.bias", err);
     if (!impl_->conv2_w || !impl_->conv2_b) { impl_->reset(); return false; }
 
+    // Create a tiny F16 mirror of conv2.weight (224 elements = 448 bytes) on F16 models so the
+    // full-rate 24 kHz final Conv1d(32->1, K=7) uses half-bandwidth F16 IM2COL + F16 MUL_MAT_VEC.
+    if (impl_->conv1_w->type == GGML_TYPE_F16 && impl_->conv2_w->type == GGML_TYPE_F32) {
+        const size_t n_el = static_cast<size_t>(ggml_nelements(impl_->conv2_w));
+        std::vector<float> f32_w(n_el);
+        ggml_backend_tensor_get(impl_->conv2_w, f32_w.data(), 0, n_el * sizeof(float));
+        std::vector<ggml_fp16_t> f16_w(n_el);
+        ggml_fp32_to_fp16_row(f32_w.data(), f16_w.data(), static_cast<int64_t>(n_el));
+        const size_t xsz = ggml_tensor_overhead() * 4u;
+        impl_->ctx_extra = ggml_init({xsz, nullptr, true});
+        if (impl_->ctx_extra) {
+            impl_->conv2_w_f16 = ggml_new_tensor(impl_->ctx_extra, GGML_TYPE_F16,
+                                                 ggml_n_dims(impl_->conv2_w), impl_->conv2_w->ne);
+            impl_->buf_extra = ggml_backend_alloc_ctx_tensors(impl_->ctx_extra, impl_->backend);
+            if (impl_->buf_extra && impl_->conv2_w_f16) {
+                ggml_backend_tensor_set(impl_->conv2_w_f16, f16_w.data(), 0, n_el * sizeof(ggml_fp16_t));
+            } else {
+                impl_->conv2_w_f16 = nullptr;
+            }
+        }
+    }
+
     if (opts.shared_allocr) {
         impl_->allocr      = static_cast<ggml_gallocr_t>(opts.shared_allocr);
         impl_->owns_allocr = false;
@@ -415,6 +449,13 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
         lc_max_oc = std::atoi(env_oc);
     }
 
+    const char * env_f16_col2im = std::getenv("GGML_ARIFI_DAC_F16_COL2IM");
+    const bool use_f16_col2im = (env_f16_col2im && std::strcmp(env_f16_col2im, "1") == 0);
+    const char * env_f16_out = std::getenv("GGML_ARIFI_DAC_F16_OUT");
+    const bool use_f16_out = (env_f16_out && std::strcmp(env_f16_out, "1") == 0);
+    const char * env_f16_xt = std::getenv("GGML_ARIFI_DAC_F16_XT");
+    const bool use_f16_xt = (env_f16_xt && std::strcmp(env_f16_xt, "1") == 0);
+
     // 2. Input Conv1d(256 -> 1024, K=7, p=3) -> [F, 1024]
     x = conv1d_lc_to_cl(ctx, x, impl_->conv1_w, impl_->conv1_b, 3, 1); // [1024, F]
     x = ggml_cont(ctx, ggml_transpose(ctx, x));                         // [F, 1024]
@@ -431,9 +472,22 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
 
         // Snake1d + ConvTranspose1d via GEMM + COL2IM_1D
         x = apply_snake_lc(ctx, x, blk.snake1);
-        ggml_tensor * xt  = ggml_cont(ctx, ggml_transpose(ctx, x));          // [IC, cur_L]
-        ggml_tensor * col = ggml_mul_mat(ctx, blk.conv_t1_w_gemm, xt);       // [OC*K, cur_L]
-        ggml_tensor * up  = ggml_col2im_1d(ctx, col, stride, static_cast<int>(OC), pad - op); // [cur_L*stride + op, OC]
+        ggml_tensor * xt = nullptr;
+        if (use_f16_xt && blk.conv_t1_w_gemm->type == GGML_TYPE_F16) {
+            ggml_tensor * xt_dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, x->ne[1], cur_L);
+            xt = ggml_cpy(ctx, ggml_transpose(ctx, x), xt_dst);        // [IC, cur_L] F16
+        } else {
+            xt = ggml_cont(ctx, ggml_transpose(ctx, x));               // [IC, cur_L] F32
+        }
+        ggml_tensor * col = ggml_mul_mat(ctx, blk.conv_t1_w_gemm, xt); // [OC*K, cur_L]
+        ggml_tensor * up  = nullptr;
+        if (use_f16_col2im && blk.conv_t1_w_gemm->type == GGML_TYPE_F16) {
+            ggml_tensor * col16 = ggml_cast(ctx, col, GGML_TYPE_F16);
+            ggml_tensor * up16  = ggml_col2im_1d(ctx, col16, stride, static_cast<int>(OC), pad - op);
+            up = ggml_cast(ctx, up16, GGML_TYPE_F32);
+        } else {
+            up = ggml_col2im_1d(ctx, col, stride, static_cast<int>(OC), pad - op); // [cur_L*stride + op, OC]
+        }
         cur_L *= stride;
         if (op == 1) {
             // PyTorch crops `pad` left and `pad - 1` right; col2im cropped `pad - 1` on both sides -> drop 1 left sample
@@ -476,12 +530,13 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
         }
     }
 
-    // 4. Final Snake1d + Conv1d(32 -> 1, K=7, p=3) in FP32, no tanh
-    // Using conv1d_lc_to_lc turns m=1,n=L GEMM into m=L,n=1 mat-vec fast path (~6x faster!)
+    // 4. Final Snake1d + Conv1d(32 -> 1, K=7, p=3), no tanh.
+    // On F16 models, using conv2_w_f16 halves both IM2COL (49K..104K x 224) and final MUL_MAT_VEC DRAM traffic!
     x = apply_snake_lc(ctx, x, impl_->snake_out);                                 // [cur_L, 32]
-    ggml_tensor * wav = (use_lc_gemm && impl_->conv2_w->type == GGML_TYPE_F32)
-        ? conv1d_lc_to_lc(ctx, x, impl_->conv2_w, impl_->conv2_b, 3, 1)           // [cur_L, 1]
-        : conv1d_lc_to_cl(ctx, x, impl_->conv2_w, impl_->conv2_b, 3, 1);          // [1, cur_L]
+    ggml_tensor * w_out = (use_f16_out && impl_->conv2_w_f16) ? impl_->conv2_w_f16 : impl_->conv2_w;
+    ggml_tensor * wav = (use_lc_gemm && (w_out->type == GGML_TYPE_F32 || w_out->type == GGML_TYPE_F16))
+        ? conv1d_lc_to_lc(ctx, x, w_out, impl_->conv2_b, 3, 1)                    // [cur_L, 1]
+        : conv1d_lc_to_cl(ctx, x, w_out, impl_->conv2_b, 3, 1);                   // [1, cur_L]
     ggml_set_output(wav);
 
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);

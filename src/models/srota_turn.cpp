@@ -24,6 +24,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace llama_voice {
@@ -86,6 +87,45 @@ struct FusLayerWeights {
 
 } // namespace
 
+struct SrotaTurnModel::StreamCache {
+    const void * model_id   = nullptr;
+    bool         use_va_hint = true;
+    int          B_enc      = 0;
+
+    // Incremental causal log-mel cache per channel (0 = user, 1 = agent)
+    int                  mel_frames_done = 0;
+    float                mel_run_max[2]  = {-std::numeric_limits<float>::infinity(),
+                                            -std::numeric_limits<float>::infinity()};
+    std::vector<float>   mel_chunks[2]; // chunk-padded [n_chunks_cap * n_mels * chunk_mel]
+
+    // Immutable completed-chunk K/V caches (0 .. cached_chunks - 1 -> F_done = cached_chunks * 13 frames)
+    int cached_chunks = 0;
+    std::vector<std::vector<ggml_fp16_t>> enc_k; // [enc_layers], layout [enc_dh, F_done, enc_h, B_enc]
+    std::vector<std::vector<ggml_fp16_t>> enc_v;
+    std::vector<std::vector<ggml_fp16_t>> fus_k; // [fus_layers], layout [fus_dh, 2*F_done, fus_h]
+    std::vector<std::vector<ggml_fp16_t>> fus_v;
+
+    // Finalized frame outputs [0 .. F_done - 1]
+    std::vector<float> user_eot, user_int, agent_eot, agent_int;
+
+    void clear() {
+        mel_frames_done = 0;
+        mel_run_max[0]  = -std::numeric_limits<float>::infinity();
+        mel_run_max[1]  = -std::numeric_limits<float>::infinity();
+        mel_chunks[0].clear();
+        mel_chunks[1].clear();
+        cached_chunks = 0;
+        enc_k.clear();
+        enc_v.clear();
+        fus_k.clear();
+        fus_v.clear();
+        user_eot.clear();
+        user_int.clear();
+        agent_eot.clear();
+        agent_int.clear();
+    }
+};
+
 struct SrotaTurnModel::Impl {
     SrotaTurnConfig     cfg;
     ggml_backend_t      backend       = nullptr;
@@ -96,9 +136,12 @@ struct SrotaTurnModel::Impl {
     ggml_gallocr_t      own_allocr    = nullptr;
     ggml_gallocr_t      shared_allocr = nullptr;
     size_t              wbytes        = 0;
+    int                 cpu_threads   = 4;
 
     // Host mel front-end (exact 400 = 16 x 5 x 5 mixed-radix FFT + embedded Slaney filterbank)
     std::vector<float>  mel_filters; // [n_mels * 201]
+    std::vector<int>    mel_lo;      // [n_mels] sparse non-zero start bin
+    std::vector<int>    mel_hi;      // [n_mels] sparse non-zero end bin
     float               hann400[400]       = {};
     float               tw16_re[8]         = {};
     float               tw16_im[8]         = {};
@@ -151,6 +194,8 @@ struct SrotaTurnModel::Impl {
         enc_layers.clear();
         fus_layers.clear();
         mel_filters.clear();
+        mel_lo.clear();
+        mel_hi.clear();
         backend      = nullptr;
         owns_backend = false;
         bname        = "none";
@@ -262,49 +307,565 @@ struct SrotaTurnModel::Impl {
     }
 
     // Strictly causal left-aligned Whisper 128-bin log-mel matching srota_turn.encoder.LogMel(causal=True).
-    // Returns chunk-padded layout directly ready for ggml_conv_2d: [n_chunks, n_mels, chunk_mel=104]
-    // (row-major: chunk c, mel f, time t within chunk -> GGML ne=[104, 128, 1, n_chunks]).
-    void compute_causal_mel_chunks(std::span<const float> wav, int n_mel, int n_chunks, float * dst) const {
-        const int n_mels = static_cast<int>(cfg.num_mel_bins);
+    // Supports BOTH full-buffer computation (from_mel=0) AND O(delta) incremental appends (from_mel>0)!
+    // Uses sparse mel bounds [mel_lo, mel_hi) + multi-threaded frame FFTs (kill-switch: GGML_ARIFI_SROTA_FAST_MEL=0).
+    void compute_causal_mel_range(
+        std::span<const float> wav,
+        int                    from_mel,
+        int                    to_mel,
+        float &                run_max,
+        float *                dst) const {
+        if (to_mel <= from_mel) return;
+        const int n_mels    = static_cast<int>(cfg.num_mel_bins);
         const int chunk_mel = static_cast<int>(cfg.enc_frames_per_chunk * 8u); // 104
-        const int n_samp = static_cast<int>(wav.size());
-        std::memset(dst, 0, static_cast<size_t>(n_chunks) * static_cast<size_t>(n_mels) * static_cast<size_t>(chunk_mel) * sizeof(float));
+        const int n_samp    = static_cast<int>(wav.size());
+        const int count     = to_mel - from_mel;
 
-        float frame[400];
-        float mag2[201];
-        float run_max = -std::numeric_limits<float>::infinity();
+        const char * env_fm = std::getenv("GGML_ARIFI_SROTA_FAST_MEL");
+        const bool fast_mel = !(env_fm && std::strcmp(env_fm, "0") == 0) &&
+                              (mel_lo.size() == static_cast<size_t>(n_mels));
 
-        for (int m = 0; m < n_mel; ++m) {
-            // Left-aligned STFT: pad 240 zeros left, hop 160 -> window reads [160*m - 240, 160*m + 160)
-            const int start = m * 160 - 240;
-            for (int k = 0; k < 400; ++k) {
-                const int idx = start + k;
-                const float s = (idx >= 0 && idx < n_samp) ? wav[static_cast<size_t>(idx)] : 0.0f;
-                frame[k] = s * hann400[k];
+        // Phase 1: compute raw log10 mel spectra + per-frame max (embarrassingly parallel across frames!)
+        std::vector<float> raw_logs(static_cast<size_t>(count) * static_cast<size_t>(n_mels));
+        std::vector<float> fmax_arr(static_cast<size_t>(count), -std::numeric_limits<float>::infinity());
+
+        auto worker = [&](int idx_b, int idx_e) {
+            float frame[400];
+            float mag2[201];
+            for (int li = idx_b; li < idx_e; ++li) {
+                const int m     = from_mel + li;
+                const int start = m * 160 - 240;
+                for (int k = 0; k < 400; ++k) {
+                    const int idx = start + k;
+                    const float s = (idx >= 0 && idx < n_samp) ? wav[static_cast<size_t>(idx)] : 0.0f;
+                    frame[k] = s * hann400[k];
+                }
+                fft400_mag2(frame, mag2);
+
+                float fmax = -std::numeric_limits<float>::infinity();
+                float * out_row = raw_logs.data() + static_cast<size_t>(li) * static_cast<size_t>(n_mels);
+                for (int f = 0; f < n_mels; ++f) {
+                    const float * fb = mel_filters.data() + static_cast<size_t>(f) * 201u;
+                    const int blo = fast_mel ? mel_lo[static_cast<size_t>(f)] : 0;
+                    const int bhi = fast_mel ? mel_hi[static_cast<size_t>(f)] : 201;
+                    float acc = 0.0f;
+                    for (int b = blo; b < bhi; ++b) acc += fb[b] * mag2[b];
+                    const float lv = std::log10(acc > 1e-10f ? acc : 1e-10f);
+                    out_row[f] = lv;
+                    if (lv > fmax) fmax = lv;
+                }
+                fmax_arr[static_cast<size_t>(li)] = fmax;
             }
-            fft400_mag2(frame, mag2);
+        };
 
-            float fmax = -std::numeric_limits<float>::infinity();
-            float logs[128];
-            for (int f = 0; f < n_mels; ++f) {
-                const float * fb = mel_filters.data() + static_cast<size_t>(f) * 201u;
-                float acc = 0.0f;
-                for (int b = 0; b < 201; ++b) acc += fb[b] * mag2[b];
-                const float lv = std::log10(acc > 1e-10f ? acc : 1e-10f);
-                logs[f] = lv;
-                if (lv > fmax) fmax = lv;
+        const int n_thr = (fast_mel && count >= 48) ? std::clamp(cpu_threads, 1, 6) : 1;
+        if (n_thr > 1) {
+            std::vector<std::thread> workers;
+            workers.reserve(static_cast<size_t>(n_thr - 1));
+            for (int t = 1; t < n_thr; ++t) {
+                workers.emplace_back(worker, (t * count) / n_thr, ((t + 1) * count) / n_thr);
             }
-            if (fmax > run_max) run_max = fmax;
+            worker(0, count / n_thr);
+            for (auto & th : workers) th.join();
+        } else {
+            worker(0, count);
+        }
+
+        // Phase 2: strictly causal running max + write into chunk-padded layout [chunk, mel, t]
+        for (int li = 0; li < count; ++li) {
+            const int m = from_mel + li;
+            if (fmax_arr[static_cast<size_t>(li)] > run_max) {
+                run_max = fmax_arr[static_cast<size_t>(li)];
+            }
             const float floor_v = run_max - 8.0f;
             const int c = m / chunk_mel;
             const int t = m % chunk_mel;
             float * chunk_base = dst + static_cast<size_t>(c) * static_cast<size_t>(n_mels * chunk_mel);
+            const float * in_row = raw_logs.data() + static_cast<size_t>(li) * static_cast<size_t>(n_mels);
             for (int f = 0; f < n_mels; ++f) {
-                const float v = logs[f] > floor_v ? logs[f] : floor_v;
+                const float v = in_row[f] > floor_v ? in_row[f] : floor_v;
                 chunk_base[static_cast<size_t>(f) * static_cast<size_t>(chunk_mel) + static_cast<size_t>(t)] =
                     (v + 4.0f) * 0.25f;
             }
         }
+    }
+
+    void compute_causal_mel_chunks(std::span<const float> wav, int n_mel, int n_chunks, float * dst) const {
+        const int n_mels = static_cast<int>(cfg.num_mel_bins);
+        const int chunk_mel = static_cast<int>(cfg.enc_frames_per_chunk * 8u); // 104
+        std::memset(dst, 0, static_cast<size_t>(n_chunks) * static_cast<size_t>(n_mels * chunk_mel) * sizeof(float));
+        float run_max = -std::numeric_limits<float>::infinity();
+        compute_causal_mel_range(wav, 0, n_mel, run_max, dst);
+    }
+
+    // Helper: append [dh, n_add, nh, nb] fp16 slices onto [dh, n_old, nh, nb] host KV buffer (preserving dim-1 contiguity)
+    static void append_kv_f16(
+        std::vector<ggml_fp16_t> & dst,
+        int                        n_old,
+        const ggml_fp16_t *        src,
+        int                        n_src_stride_t,
+        int                        n_add,
+        int                        dh,
+        int                        nh,
+        int                        nb) {
+        const int n_new = n_old + n_add;
+        std::vector<ggml_fp16_t> merged(static_cast<size_t>(dh) * static_cast<size_t>(n_new) *
+                                        static_cast<size_t>(nh) * static_cast<size_t>(nb));
+        const size_t row_bytes = static_cast<size_t>(dh) * sizeof(ggml_fp16_t);
+        for (int b = 0; b < nb; ++b) {
+            for (int h = 0; h < nh; ++h) {
+                const size_t hb = static_cast<size_t>(b * nh + h);
+                ggml_fp16_t * out_p = merged.data() + hb * static_cast<size_t>(n_new) * static_cast<size_t>(dh);
+                if (n_old > 0) {
+                    const ggml_fp16_t * old_p = dst.data() + hb * static_cast<size_t>(n_old) * static_cast<size_t>(dh);
+                    std::memcpy(out_p, old_p, static_cast<size_t>(n_old) * row_bytes);
+                }
+                const ggml_fp16_t * add_p = src + hb * static_cast<size_t>(n_src_stride_t) * static_cast<size_t>(dh);
+                std::memcpy(out_p + static_cast<size_t>(n_old) * static_cast<size_t>(dh),
+                            add_p, static_cast<size_t>(n_add) * row_bytes);
+            }
+        }
+        dst.swap(merged);
+    }
+
+    // Exact incremental Mel + completed-chunk K/V cached streaming forward pass!
+    // Computes ONLY the active tail chunk(s) through Conv2d + 18-layer Encoder + 4-layer Fusion
+    // while attending to immutable completed-chunk F16 K/V caches (zero approximation!).
+    SrotaTurnResult run_streaming_step(
+        StreamCache &          cache,
+        std::span<const float> ch0_pcm,
+        std::span<const float> ch1_pcm,
+        std::span<const float> agent_va_50hz,
+        bool                   use_va_hint) {
+
+        const char * env_sc = std::getenv("GGML_ARIFI_SROTA_STREAM_CACHE");
+        if (env_sc && std::strcmp(env_sc, "0") == 0) {
+            return run_forward(ch0_pcm, ch1_pcm, agent_va_50hz, use_va_hint);
+        }
+
+        SrotaTurnResult res;
+        res.fps          = cfg.fps;
+        res.used_va_hint = use_va_hint;
+
+        const size_t n_samp = use_va_hint ? ch0_pcm.size() : std::max(ch0_pcm.size(), ch1_pcm.size());
+        const int n_mel = static_cast<int>(n_samp / 160u);
+        const int n_out = n_mel / 8;
+        if (n_out <= 0) return res;
+
+        const auto t_start = std::chrono::steady_clock::now();
+
+        const int chunk_mel = static_cast<int>(cfg.enc_frames_per_chunk * 8u); // 104
+        const int fpc       = static_cast<int>(cfg.enc_frames_per_chunk);       // 13
+        const int n_chunks  = (n_mel + chunk_mel - 1) / chunk_mel;
+        const int B_enc     = use_va_hint ? 1 : 2;
+        const int n_mels    = static_cast<int>(cfg.num_mel_bins);
+        const size_t one_chunk_floats = static_cast<size_t>(n_mels * chunk_mel);
+
+        // Reset cache if model/mode changed or audio length shrank
+        if (cache.model_id != static_cast<const void *>(this) ||
+            cache.use_va_hint != use_va_hint ||
+            cache.B_enc != B_enc ||
+            n_mel < cache.mel_frames_done) {
+            cache.clear();
+            cache.model_id    = static_cast<const void *>(this);
+            cache.use_va_hint = use_va_hint;
+            cache.B_enc       = B_enc;
+            cache.enc_k.resize(cfg.enc_layers);
+            cache.enc_v.resize(cfg.enc_layers);
+            cache.fus_k.resize(cfg.fus_layers);
+            cache.fus_v.resize(cfg.fus_layers);
+        }
+
+        // 1. O(delta) incremental causal Mel update (only computes newly arrived mel frames!)
+        const size_t need_mel_floats = static_cast<size_t>(n_chunks) * one_chunk_floats;
+        if (cache.mel_chunks[0].size() < need_mel_floats) {
+            cache.mel_chunks[0].resize(need_mel_floats, 0.0f);
+        }
+        if (n_mel > cache.mel_frames_done) {
+            compute_causal_mel_range(ch0_pcm, cache.mel_frames_done, n_mel,
+                                     cache.mel_run_max[0], cache.mel_chunks[0].data());
+            if (!use_va_hint) {
+                if (cache.mel_chunks[1].size() < need_mel_floats) {
+                    cache.mel_chunks[1].resize(need_mel_floats, 0.0f);
+                }
+                if (!ch1_pcm.empty()) {
+                    compute_causal_mel_range(ch1_pcm, cache.mel_frames_done, n_mel,
+                                             cache.mel_run_max[1], cache.mel_chunks[1].data());
+                } else {
+                    std::vector<float> sil(n_samp, 0.0f);
+                    compute_causal_mel_range(sil, cache.mel_frames_done, n_mel,
+                                             cache.mel_run_max[1], cache.mel_chunks[1].data());
+                }
+            }
+            cache.mel_frames_done = n_mel;
+        }
+
+        const int F_done        = cache.cached_chunks * fpc;
+        const int n_tail        = n_out - F_done;
+        const int n_tail_chunks = n_chunks - cache.cached_chunks;
+        if (n_tail <= 0 || n_tail_chunks <= 0) {
+            // Exact same frame count as already cached!
+            res.n_frames  = F_done;
+            res.user_eot  = cache.user_eot;
+            res.user_int  = cache.user_int;
+            res.agent_eot = cache.agent_eot;
+            res.agent_int = cache.agent_int;
+            res.total_ms  = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
+            return res;
+        }
+
+        // How many complete chunks can be permanently committed to K/V cache after this forward pass?
+        // A chunk c is permanently complete once ALL 104 of its mel frames (m < (c+1)*104) are present!
+        const int total_complete_chunks = n_mel / chunk_mel;
+        const int commit_chunks = std::max(0, total_complete_chunks - cache.cached_chunks);
+        const int commit_frames = commit_chunks * fpc;
+
+        // Pack ONLY the tail chunk(s) mel tensor: [chunk_mel, n_mels, 1, B_enc * n_tail_chunks]
+        const int N_bc = B_enc * n_tail_chunks;
+        std::vector<float> tail_mel(static_cast<size_t>(N_bc) * one_chunk_floats, 0.0f);
+        const size_t chunk_off = static_cast<size_t>(cache.cached_chunks) * one_chunk_floats;
+        const size_t copy_floats = static_cast<size_t>(n_tail_chunks) * one_chunk_floats;
+        std::memcpy(tail_mel.data(), cache.mel_chunks[0].data() + chunk_off, copy_floats * sizeof(float));
+        if (!use_va_hint) {
+            std::memcpy(tail_mel.data() + copy_floats, cache.mel_chunks[1].data() + chunk_off, copy_floats * sizeof(float));
+        }
+
+        // Compute agent VA fraction for tail frames [F_done .. n_out - 1]
+        std::vector<float> va_tail;
+        if (use_va_hint) {
+            va_tail.assign(static_cast<size_t>(n_tail), 0.0f);
+            const int n50 = static_cast<int>(agent_va_50hz.size());
+            std::vector<double> cs(static_cast<size_t>(n50) + 1u, 0.0);
+            for (int i = 0; i < n50; ++i) cs[static_cast<size_t>(i + 1)] = cs[static_cast<size_t>(i)] + static_cast<double>(agent_va_50hz[static_cast<size_t>(i)]);
+            for (int r = 0; r < n_tail; ++r) {
+                const int t = F_done + r;
+                int e0 = static_cast<int>(std::llround(static_cast<double>(t) / static_cast<double>(cfg.fps) * 50.0));
+                int e1 = static_cast<int>(std::llround(static_cast<double>(t + 1) / static_cast<double>(cfg.fps) * 50.0));
+                e0 = std::clamp(e0, 0, n50);
+                e1 = std::clamp(e1, 0, n50);
+                const int w = std::max(1, e1 - e0);
+                va_tail[static_cast<size_t>(r)] = static_cast<float>((cs[static_cast<size_t>(e1)] - cs[static_cast<size_t>(e0)]) / static_cast<double>(w));
+            }
+        }
+
+        const auto t_mel_done = std::chrono::steady_clock::now();
+        res.mel_ms = std::chrono::duration<double, std::milli>(t_mel_done - t_start).count();
+
+        // 2. Build incremental GGML compute graph over tail frames attending to cached K/V
+        const int enc_d   = static_cast<int>(cfg.enc_d_model);
+        const int enc_h   = static_cast<int>(cfg.enc_heads);
+        const int enc_dh  = enc_d / enc_h;
+        const int ds_h    = static_cast<int>(cfg.enc_downsample_dim);
+        const int fus_d   = static_cast<int>(cfg.fus_d_model);
+        const int fus_h   = static_cast<int>(cfg.fus_heads);
+        const int fus_dh  = fus_d / fus_h;
+        const int N2_tot  = 2 * n_out;
+        const int N2_done = 2 * F_done;
+        const int N2_tail = 2 * n_tail;
+        const int enc_pad_q = static_cast<int>(GGML_PAD(n_tail, 64));
+        const int fus_pad_q = static_cast<int>(GGML_PAD(N2_tail, 64));
+
+        const size_t n_nodes_est = 192u + cfg.enc_layers * 44u + cfg.fus_layers * 44u;
+        const size_t ctx_mem = ggml_tensor_overhead() * n_nodes_est + ggml_graph_overhead_custom(n_nodes_est, false) + 256u * 1024u;
+        std::vector<uint8_t> gmem(ctx_mem);
+        ggml_context * gctx = ggml_init({ctx_mem, gmem.data(), /*no_alloc=*/true});
+        if (!gctx) throw std::runtime_error("SrotaTurnModel: ggml_init failed");
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, n_nodes_est, false);
+
+        ggml_tensor * t_mel = ggml_new_tensor_4d(gctx, GGML_TYPE_F32, chunk_mel, n_mels, 1, N_bc);
+        ggml_set_input(t_mel);
+        ggml_tensor * t_enc_mask = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, n_out, enc_pad_q);
+        ggml_set_input(t_enc_mask);
+        ggml_tensor * t_fus_mask = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, N2_tot, fus_pad_q);
+        ggml_set_input(t_fus_mask);
+        ggml_tensor * t_fus_pos = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, N2_tail);
+        ggml_set_input(t_fus_pos);
+
+        ggml_tensor * t_va_frac = nullptr;
+        if (use_va_hint) {
+            t_va_frac = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 1, n_tail);
+            ggml_set_input(t_va_frac);
+        }
+
+        std::vector<ggml_tensor *> t_enc_k_in(cfg.enc_layers, nullptr), t_enc_v_in(cfg.enc_layers, nullptr);
+        std::vector<ggml_tensor *> t_enc_k_out(cfg.enc_layers, nullptr), t_enc_v_out(cfg.enc_layers, nullptr);
+        std::vector<ggml_tensor *> t_fus_k_in(cfg.fus_layers, nullptr), t_fus_v_in(cfg.fus_layers, nullptr);
+        std::vector<ggml_tensor *> t_fus_k_out(cfg.fus_layers, nullptr), t_fus_v_out(cfg.fus_layers, nullptr);
+
+        // 2a. Causal 3x Conv2d stem ONLY on tail chunk(s) (1 chunk instead of 8!)
+        ggml_tensor * x = ggml_conv_2d(gctx, conv2d1_w, t_mel, 2, 2, 1, 1, 1, 1);
+        x = ggml_gelu_erf(gctx, ggml_add(gctx, x, ggml_reshape_4d(gctx, conv2d1_b, 1, 1, ds_h, 1)));
+        x = ggml_conv_2d(gctx, conv2d2_w, x, 2, 2, 1, 1, 1, 1);
+        x = ggml_gelu_erf(gctx, ggml_add(gctx, x, ggml_reshape_4d(gctx, conv2d2_b, 1, 1, ds_h, 1)));
+        x = ggml_conv_2d(gctx, conv2d3_w, x, 2, 2, 1, 1, 1, 1);
+        x = ggml_gelu_erf(gctx, ggml_add(gctx, x, ggml_reshape_4d(gctx, conv2d3_b, 1, 1, ds_h, 1)));
+
+        const int h_out = static_cast<int>(x->ne[1]);
+        x = ggml_cont(gctx, ggml_permute(gctx, x, 2, 0, 1, 3));
+        x = ggml_reshape_3d(gctx, x, static_cast<int64_t>(h_out * ds_h), fpc, N_bc);
+        x = ggml_mul_mat(gctx, enc_conv_out, x);
+        x = ggml_add(gctx, x, enc_pos_emb);
+        x = ggml_reshape_3d(gctx, x, enc_d, static_cast<int64_t>(n_tail_chunks * fpc), B_enc);
+        if (n_tail < n_tail_chunks * fpc) {
+            x = ggml_cont(gctx, ggml_view_3d(gctx, x, enc_d, n_tail, B_enc, x->nb[1], x->nb[2], 0));
+        }
+
+        // 2b. 18 causal encoder layers over n_tail queries attending to [F_done + n_tail] K/V
+        const float enc_scale = 1.0f / std::sqrt(static_cast<float>(enc_dh));
+        for (uint32_t l = 0; l < cfg.enc_layers; ++l) {
+            const auto & lw = enc_layers[l];
+            ggml_tensor * h   = layer_norm(gctx, x, lw.ln1_w, lw.ln1_b, 1e-5f);
+            ggml_tensor * qkv = linear_bias(gctx, h, lw.qkv_w, lw.qkv_b);
+
+            const size_t qkv_nb1 = qkv->nb[1];
+            const size_t qkv_nb2 = qkv->nb[2];
+            const size_t off_d   = static_cast<size_t>(enc_d) * sizeof(float);
+
+            ggml_tensor * q = ggml_cont(gctx, ggml_view_3d(gctx, qkv, enc_d, n_tail, B_enc, qkv_nb1, qkv_nb2, 0));
+            ggml_tensor * k = ggml_cont(gctx, ggml_view_3d(gctx, qkv, enc_d, n_tail, B_enc, qkv_nb1, qkv_nb2, off_d));
+            ggml_tensor * v = ggml_cont(gctx, ggml_view_3d(gctx, qkv, enc_d, n_tail, B_enc, qkv_nb1, qkv_nb2, 2u * off_d));
+
+            q = ggml_permute(gctx, ggml_reshape_4d(gctx, q, enc_dh, enc_h, n_tail, B_enc), 0, 2, 1, 3);
+            ggml_tensor * k_new = ggml_cast(gctx,
+                                            ggml_cont(gctx, ggml_permute(gctx, ggml_reshape_4d(gctx, k, enc_dh, enc_h, n_tail, B_enc), 0, 2, 1, 3)),
+                                            GGML_TYPE_F16);
+            ggml_tensor * v_new = ggml_cast(gctx,
+                                            ggml_cont(gctx, ggml_permute(gctx, ggml_reshape_4d(gctx, v, enc_dh, enc_h, n_tail, B_enc), 0, 2, 1, 3)),
+                                            GGML_TYPE_F16);
+
+            if (commit_frames > 0) {
+                t_enc_k_out[l] = k_new;
+                t_enc_v_out[l] = v_new;
+                ggml_set_output(k_new);
+                ggml_set_output(v_new);
+            }
+
+            ggml_tensor * k_full = k_new;
+            ggml_tensor * v_full = v_new;
+            if (F_done > 0) {
+                t_enc_k_in[l] = ggml_new_tensor_4d(gctx, GGML_TYPE_F16, enc_dh, F_done, enc_h, B_enc);
+                t_enc_v_in[l] = ggml_new_tensor_4d(gctx, GGML_TYPE_F16, enc_dh, F_done, enc_h, B_enc);
+                ggml_set_input(t_enc_k_in[l]);
+                ggml_set_input(t_enc_v_in[l]);
+                k_full = ggml_concat(gctx, t_enc_k_in[l], k_new, 1);
+                v_full = ggml_concat(gctx, t_enc_v_in[l], v_new, 1);
+            }
+
+            ggml_tensor * ao = ggml_flash_attn_ext(gctx, q, k_full, v_full, t_enc_mask, enc_scale, 0.0f, 0.0f);
+            ao = ggml_reshape_3d(gctx, ao, enc_d, n_tail, B_enc);
+            x  = ggml_add(gctx, x, linear_bias(gctx, ao, lw.out_w, lw.out_b));
+
+            ggml_tensor * h2 = layer_norm(gctx, x, lw.ln2_w, lw.ln2_b, 1e-5f);
+            ggml_tensor * ff = linear_bias(gctx, ggml_gelu_erf(gctx, linear_bias(gctx, h2, lw.fc1_w, lw.fc1_b)), lw.fc2_w, lw.fc2_b);
+            x = ggml_add(gctx, x, ff);
+        }
+
+        // Encoder post projection
+        x = layer_norm(gctx, x, enc_ln_post_w, enc_ln_post_b, 1e-5f);
+        x = linear_bias(gctx, ggml_gelu_erf(gctx, linear_bias(gctx, x, enc_proj1_w, enc_proj1_b)), enc_proj2_w, enc_proj2_b);
+
+        // 2c. Fusion front-end over n_tail frames
+        ggml_tensor * fx = layer_norm(gctx, linear_bias(gctx, x, fus_in_proj_w, fus_in_proj_b), fus_in_norm_w, fus_in_norm_b, 1e-5f);
+        ggml_tensor * tok = nullptr;
+        if (!use_va_hint) {
+            fx  = ggml_add(gctx, fx, ggml_reshape_3d(gctx, fus_channel_emb, fus_d, 1, 2));
+            tok = ggml_cont(gctx, ggml_permute(gctx, fx, 0, 2, 1, 3));
+            tok = ggml_reshape_2d(gctx, tok, fus_d, N2_tail);
+        } else {
+            ggml_tensor * ch0_emb = ggml_view_1d(gctx, fus_channel_emb, fus_d, 0);
+            ggml_tensor * ch1_emb = ggml_view_1d(gctx, fus_channel_emb, fus_d, static_cast<size_t>(fus_d) * sizeof(float));
+            ggml_tensor * ch0 = ggml_add(gctx, ggml_reshape_2d(gctx, fx, fus_d, n_tail), ch0_emb);
+            ggml_tensor * ch1 = linear_bias(gctx, t_va_frac, fus_hint_proj_w, fus_hint_proj_b);
+            ch1 = ggml_add(gctx, ch1, fus_hint_token);
+            ch1 = ggml_add(gctx, ch1, ch1_emb);
+            ggml_tensor * ch0_3d = ggml_reshape_3d(gctx, ch0, fus_d, 1, n_tail);
+            ggml_tensor * ch1_3d = ggml_reshape_3d(gctx, ch1, fus_d, 1, n_tail);
+            tok = ggml_reshape_2d(gctx, ggml_concat(gctx, ch0_3d, ch1_3d, 1), fus_d, N2_tail);
+        }
+
+        // 2d. 4-layer causal interleaved RoPE fusion transformer over N2_tail queries attending to [N2_done + N2_tail] K/V
+        const float fus_scale = 1.0f / std::sqrt(static_cast<float>(fus_dh));
+        for (uint32_t l = 0; l < cfg.fus_layers; ++l) {
+            const auto & lw = fus_layers[l];
+            ggml_tensor * h   = layer_norm(gctx, tok, lw.ln1_w, lw.ln1_b, 1e-5f);
+            ggml_tensor * qkv = linear_bias(gctx, h, lw.qkv_w, lw.qkv_b);
+
+            const size_t qkv_nb1 = qkv->nb[1];
+            const size_t off_d   = static_cast<size_t>(fus_d) * sizeof(float);
+
+            ggml_tensor * q = ggml_reshape_3d(gctx, ggml_cont(gctx, ggml_view_2d(gctx, qkv, fus_d, N2_tail, qkv_nb1, 0)), fus_dh, fus_h, N2_tail);
+            ggml_tensor * k = ggml_reshape_3d(gctx, ggml_cont(gctx, ggml_view_2d(gctx, qkv, fus_d, N2_tail, qkv_nb1, off_d)), fus_dh, fus_h, N2_tail);
+            ggml_tensor * v = ggml_reshape_3d(gctx, ggml_cont(gctx, ggml_view_2d(gctx, qkv, fus_d, N2_tail, qkv_nb1, 2u * off_d)), fus_dh, fus_h, N2_tail);
+
+            q = ggml_rope_ext(gctx, q, t_fus_pos, nullptr, fus_dh, 0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(gctx, k, t_fus_pos, nullptr, fus_dh, 0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor * qp = ggml_permute(gctx, q, 0, 2, 1, 3);
+            ggml_tensor * k_new = ggml_cast(gctx, ggml_cont(gctx, ggml_permute(gctx, k, 0, 2, 1, 3)), GGML_TYPE_F16);
+            ggml_tensor * v_new = ggml_cast(gctx, ggml_cont(gctx, ggml_permute(gctx, v, 0, 2, 1, 3)), GGML_TYPE_F16);
+
+            if (commit_frames > 0) {
+                t_fus_k_out[l] = k_new;
+                t_fus_v_out[l] = v_new;
+                ggml_set_output(k_new);
+                ggml_set_output(v_new);
+            }
+
+            ggml_tensor * k_full = k_new;
+            ggml_tensor * v_full = v_new;
+            if (N2_done > 0) {
+                t_fus_k_in[l] = ggml_new_tensor_3d(gctx, GGML_TYPE_F16, fus_dh, N2_done, fus_h);
+                t_fus_v_in[l] = ggml_new_tensor_3d(gctx, GGML_TYPE_F16, fus_dh, N2_done, fus_h);
+                ggml_set_input(t_fus_k_in[l]);
+                ggml_set_input(t_fus_v_in[l]);
+                k_full = ggml_concat(gctx, t_fus_k_in[l], k_new, 1);
+                v_full = ggml_concat(gctx, t_fus_v_in[l], v_new, 1);
+            }
+
+            ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, k_full, v_full, t_fus_mask, fus_scale, 0.0f, 0.0f);
+            ao  = ggml_reshape_2d(gctx, ao, fus_d, N2_tail);
+            tok = ggml_add(gctx, tok, linear_bias(gctx, ao, lw.proj_w, lw.proj_b));
+
+            ggml_tensor * h2 = layer_norm(gctx, tok, lw.ln2_w, lw.ln2_b, 1e-5f);
+            ggml_tensor * ff = linear_bias(gctx, ggml_gelu_erf(gctx, linear_bias(gctx, h2, lw.fc1_w, lw.fc1_b)), lw.fc2_w, lw.fc2_b);
+            tok = ggml_add(gctx, tok, ff);
+        }
+
+        tok = layer_norm(gctx, tok, fus_norm_w, fus_norm_b, 1e-5f);
+        ggml_tensor * logits = linear_bias(gctx, tok, fus_spk_w, fus_spk_b);
+        ggml_set_output(logits);
+        ggml_build_forward_expand(gf, logits);
+        if (commit_frames > 0) {
+            for (uint32_t l = 0; l < cfg.enc_layers; ++l) {
+                ggml_build_forward_expand(gf, t_enc_k_out[l]);
+                ggml_build_forward_expand(gf, t_enc_v_out[l]);
+            }
+            for (uint32_t l = 0; l < cfg.fus_layers; ++l) {
+                ggml_build_forward_expand(gf, t_fus_k_out[l]);
+                ggml_build_forward_expand(gf, t_fus_v_out[l]);
+            }
+        }
+
+        ggml_gallocr_t ga = active_allocr();
+        if (!ggml_gallocr_alloc_graph(ga, gf)) {
+            ggml_free(gctx);
+            throw std::runtime_error("SrotaTurnModel: ggml_gallocr_alloc_graph failed (streaming)");
+        }
+
+        // Upload inputs + cached KV
+        ggml_backend_tensor_set(t_mel, tail_mel.data(), 0, tail_mel.size() * sizeof(float));
+
+        const ggml_fp16_t f16_zero = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t f16_ninf = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+        const int enc_lctx = static_cast<int>(cfg.enc_left_context_frames);
+        std::vector<ggml_fp16_t> enc_mask_host(static_cast<size_t>(n_out) * static_cast<size_t>(enc_pad_q), f16_zero);
+        for (int r = 0; r < n_tail; ++r) {
+            const int i = F_done + r;
+            ggml_fp16_t * row = enc_mask_host.data() + static_cast<size_t>(r) * static_cast<size_t>(n_out);
+            for (int j = 0; j < n_out; ++j) {
+                const bool allow = (j <= i) && ((i - j) <= enc_lctx);
+                row[j] = allow ? f16_zero : f16_ninf;
+            }
+        }
+        ggml_backend_tensor_set(t_enc_mask, enc_mask_host.data(), 0, enc_mask_host.size() * sizeof(ggml_fp16_t));
+
+        const int fus_lctx = std::max(1, static_cast<int>(std::lround(static_cast<double>(cfg.fus_left_context_s) * static_cast<double>(cfg.fps))));
+        std::vector<ggml_fp16_t> fus_mask_host(static_cast<size_t>(N2_tot) * static_cast<size_t>(fus_pad_q), f16_zero);
+        for (int r = 0; r < N2_tail; ++r) {
+            const int i  = N2_done + r;
+            const int ti = i >> 1;
+            ggml_fp16_t * row = fus_mask_host.data() + static_cast<size_t>(r) * static_cast<size_t>(N2_tot);
+            for (int j = 0; j < N2_tot; ++j) {
+                const int tj   = j >> 1;
+                const int diff = ti - tj;
+                const bool allow = (diff >= 0) && (diff < fus_lctx);
+                row[j] = allow ? f16_zero : f16_ninf;
+            }
+        }
+        ggml_backend_tensor_set(t_fus_mask, fus_mask_host.data(), 0, fus_mask_host.size() * sizeof(ggml_fp16_t));
+
+        std::vector<int32_t> pos_host(static_cast<size_t>(N2_tail));
+        for (int r = 0; r < N2_tail; ++r) pos_host[static_cast<size_t>(r)] = (N2_done + r) >> 1;
+        ggml_backend_tensor_set(t_fus_pos, pos_host.data(), 0, pos_host.size() * sizeof(int32_t));
+
+        if (use_va_hint) {
+            ggml_backend_tensor_set(t_va_frac, va_tail.data(), 0, va_tail.size() * sizeof(float));
+        }
+        if (F_done > 0) {
+            for (uint32_t l = 0; l < cfg.enc_layers; ++l) {
+                ggml_backend_tensor_set(t_enc_k_in[l], cache.enc_k[l].data(), 0, cache.enc_k[l].size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(t_enc_v_in[l], cache.enc_v[l].data(), 0, cache.enc_v[l].size() * sizeof(ggml_fp16_t));
+            }
+            for (uint32_t l = 0; l < cfg.fus_layers; ++l) {
+                ggml_backend_tensor_set(t_fus_k_in[l], cache.fus_k[l].data(), 0, cache.fus_k[l].size() * sizeof(ggml_fp16_t));
+                ggml_backend_tensor_set(t_fus_v_in[l], cache.fus_v[l].data(), 0, cache.fus_v[l].size() * sizeof(ggml_fp16_t));
+            }
+        }
+
+        const auto t_comp0 = std::chrono::steady_clock::now();
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_free(gctx);
+            throw std::runtime_error("SrotaTurnModel: ggml_backend_graph_compute failed (streaming)");
+        }
+        const auto t_comp1 = std::chrono::steady_clock::now();
+
+        std::vector<float> logits_host(static_cast<size_t>(2 * N2_tail));
+        ggml_backend_tensor_get(logits, logits_host.data(), 0, logits_host.size() * sizeof(float));
+
+        // Commit newly completed chunk(s) into K/V caches & finalized output history
+        if (commit_frames > 0) {
+            std::vector<ggml_fp16_t> tmp_ek(static_cast<size_t>(enc_dh) * static_cast<size_t>(n_tail) *
+                                            static_cast<size_t>(enc_h) * static_cast<size_t>(B_enc));
+            for (uint32_t l = 0; l < cfg.enc_layers; ++l) {
+                ggml_backend_tensor_get(t_enc_k_out[l], tmp_ek.data(), 0, tmp_ek.size() * sizeof(ggml_fp16_t));
+                append_kv_f16(cache.enc_k[l], F_done, tmp_ek.data(), n_tail, commit_frames, enc_dh, enc_h, B_enc);
+                ggml_backend_tensor_get(t_enc_v_out[l], tmp_ek.data(), 0, tmp_ek.size() * sizeof(ggml_fp16_t));
+                append_kv_f16(cache.enc_v[l], F_done, tmp_ek.data(), n_tail, commit_frames, enc_dh, enc_h, B_enc);
+            }
+            std::vector<ggml_fp16_t> tmp_fk(static_cast<size_t>(fus_dh) * static_cast<size_t>(N2_tail) *
+                                            static_cast<size_t>(fus_h));
+            for (uint32_t l = 0; l < cfg.fus_layers; ++l) {
+                ggml_backend_tensor_get(t_fus_k_out[l], tmp_fk.data(), 0, tmp_fk.size() * sizeof(ggml_fp16_t));
+                append_kv_f16(cache.fus_k[l], N2_done, tmp_fk.data(), N2_tail, 2 * commit_frames, fus_dh, fus_h, 1);
+                ggml_backend_tensor_get(t_fus_v_out[l], tmp_fk.data(), 0, tmp_fk.size() * sizeof(ggml_fp16_t));
+                append_kv_f16(cache.fus_v[l], N2_done, tmp_fk.data(), N2_tail, 2 * commit_frames, fus_dh, fus_h, 1);
+            }
+            for (int r = 0; r < commit_frames; ++r) {
+                const size_t i0 = static_cast<size_t>(2 * r) * 2u;
+                const size_t i1 = static_cast<size_t>(2 * r + 1) * 2u;
+                cache.user_eot.push_back(sigmoid_f(logits_host[i0]));
+                cache.user_int.push_back(sigmoid_f(logits_host[i0 + 1u]));
+                cache.agent_eot.push_back(sigmoid_f(logits_host[i1]));
+                cache.agent_int.push_back(sigmoid_f(logits_host[i1 + 1u]));
+            }
+            cache.cached_chunks += commit_chunks;
+        }
+        ggml_free(gctx);
+
+        // Assemble full [0 .. n_out - 1] output vectors (cached prefix + fresh tail)
+        res.n_frames = n_out;
+        res.user_eot.resize(static_cast<size_t>(n_out));
+        res.user_int.resize(static_cast<size_t>(n_out));
+        res.agent_eot.resize(static_cast<size_t>(n_out));
+        res.agent_int.resize(static_cast<size_t>(n_out));
+        if (F_done > 0) {
+            std::memcpy(res.user_eot.data(),  cache.user_eot.data(),  static_cast<size_t>(F_done) * sizeof(float));
+            std::memcpy(res.user_int.data(),  cache.user_int.data(),  static_cast<size_t>(F_done) * sizeof(float));
+            std::memcpy(res.agent_eot.data(), cache.agent_eot.data(), static_cast<size_t>(F_done) * sizeof(float));
+            std::memcpy(res.agent_int.data(), cache.agent_int.data(), static_cast<size_t>(F_done) * sizeof(float));
+        }
+        for (int r = 0; r < n_tail; ++r) {
+            const size_t i0 = static_cast<size_t>(2 * r) * 2u;
+            const size_t i1 = static_cast<size_t>(2 * r + 1) * 2u;
+            res.user_eot[static_cast<size_t>(F_done + r)]  = sigmoid_f(logits_host[i0]);
+            res.user_int[static_cast<size_t>(F_done + r)]  = sigmoid_f(logits_host[i0 + 1u]);
+            res.agent_eot[static_cast<size_t>(F_done + r)] = sigmoid_f(logits_host[i1]);
+            res.agent_int[static_cast<size_t>(F_done + r)] = sigmoid_f(logits_host[i1 + 1u]);
+        }
+
+        res.encode_ms = std::chrono::duration<double, std::milli>(t_comp1 - t_comp0).count();
+        res.total_ms  = std::chrono::duration<double, std::milli>(t_comp1 - t_start).count();
+        return res;
     }
 
     SrotaTurnResult run_forward(
@@ -809,7 +1370,33 @@ bool SrotaTurnModel::load(const std::string & gguf_path, SrotaTurnLoadOptions op
     }
 
     impl_->init_fft400();
+    impl_->cpu_threads = std::clamp(opts.cpu_threads, 1, 6);
+    impl_->mel_lo.assign(c.num_mel_bins, 0);
+    impl_->mel_hi.assign(c.num_mel_bins, 201);
+    for (uint32_t f = 0; f < c.num_mel_bins; ++f) {
+        const float * row = impl_->mel_filters.data() + static_cast<size_t>(f) * 201u;
+        int lo = 0;
+        while (lo < 201 && row[lo] == 0.0f) ++lo;
+        int hi = 201;
+        while (hi > lo && row[hi - 1] == 0.0f) --hi;
+        impl_->mel_lo[f] = lo;
+        impl_->mel_hi[f] = hi;
+    }
     return true;
+}
+
+std::shared_ptr<SrotaTurnModel::StreamCache> SrotaTurnModel::create_stream_cache() const {
+    return std::make_shared<StreamCache>();
+}
+
+SrotaTurnResult SrotaTurnModel::infer_streaming_step(
+    StreamCache &          cache,
+    std::span<const float> user_pcm_16k,
+    std::span<const float> agent_pcm_16k,
+    std::span<const float> agent_va_50hz,
+    bool                   use_va_hint) {
+    if (!is_loaded()) throw std::runtime_error("SrotaTurnModel not loaded");
+    return impl_->run_streaming_step(cache, user_pcm_16k, agent_pcm_16k, agent_va_50hz, use_va_hint);
 }
 
 SrotaTurnResult SrotaTurnModel::infer_stereo(

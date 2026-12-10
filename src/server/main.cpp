@@ -545,6 +545,8 @@ struct WakeVerifyResult {
     double      llr_ms          = 0.0;
     double      ms              = 0.0;
     bool        verified_owner  = false;
+    float       wake_speaker_cos = 0.0f;
+    std::vector<float> speaker_emb;
 };
 
 // Pure-physics broadband SNR estimate (0.05 ms, 0 VRAM): ratio of 90th-percentile to 15th-percentile
@@ -808,6 +810,10 @@ struct ServerState {
     std::atomic<uint64_t>              followup_chatter_drops{0};
     int64_t                            last_tts_end_ms          = 0;
     int64_t                            followup_consumed_tts_ms = 0;
+    int                                wake_followup_max_turns  = 3;
+    int                                consecutive_followups    = 0;
+    bool                               last_wake_allows_followup = false;
+    std::vector<float>                 last_wake_speaker_emb;
     std::deque<std::pair<int64_t, llama_voice::SidechatTurn>> recent_turns; // guarded by last_wake_mu
     std::vector<std::string>           wake_block_speakers;
     std::string                        wake_playback_flag_file;
@@ -860,6 +866,28 @@ struct ServerState {
     std::atomic<bool>                  wake_prewarm_inflight{false};
     std::atomic<uint64_t>              wake_prewarm_checks{0};
     std::atomic<uint64_t>              wake_prewarm_wakes{0};
+    bool                               gpu_keepalive_enabled = false;
+    std::atomic<int64_t>               active_turn_until_ms{0};
+    std::atomic<uint64_t>              gpu_keepalive_pulses{0};
+
+    void touch_active_turn(int64_t hold_ms = 8000) noexcept {
+        if (!gpu_keepalive_enabled) return;
+        const int64_t target = now_ms() + hold_ms;
+        int64_t cur = active_turn_until_ms.load(std::memory_order_relaxed);
+        while (target > cur && !active_turn_until_ms.compare_exchange_weak(cur, target, std::memory_order_relaxed)) {}
+    }
+
+    void maybe_pulse_gpu_keepalive() {
+        if (!gpu_keepalive_enabled || !gpu_backend) return;
+        const int64_t now = now_ms();
+        if (now >= active_turn_until_ms.load(std::memory_order_relaxed)) return;
+        if (now - last_activity_ms.load(std::memory_order_relaxed) < 40) return;
+        std::unique_lock<std::mutex> lk(synth_mu, std::try_to_lock);
+        if (!lk.owns_lock() || !any_gpu_loaded()) return;
+        if (llama_voice::pulse_shared_gpu_keepalive(gpu_backend)) {
+            gpu_keepalive_pulses.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 
     bool use_gpu_for_stt() const noexcept        { return load_opts.use_vulkan && !stt_force_cpu; }
     bool use_gpu_for_speaker_id() const noexcept { return load_opts.use_vulkan && !speaker_id_force_cpu; }
@@ -1210,16 +1238,32 @@ struct ServerState {
         const std::string & spk,
         float               spk_cos,
         const std::string & model  = "",
-        const std::string & source = "raw") {
+        const std::string & source = "raw",
+        std::vector<float>  spk_emb = {}) {
         std::lock_guard<std::mutex> lk(last_wake_mu);
         last_wake_ms             = now_ms();
         last_wake_peak           = peak;
-        last_wake_verified_owner = verified_owner;
         last_wake_speaker        = spk;
         last_wake_speaker_cos    = spk_cos;
         if (!model.empty()) last_wake_model = model;
         last_wake_source         = source;
+        if (source == "followup") {
+            ++consecutive_followups;
+            // Preserve the original waking speaker identity/embedding across follow-up turns
+            // so random background speakers cannot drift or hijack the session.
+            last_wake_verified_owner = last_wake_verified_owner || verified_owner;
+            if (last_wake_speaker_emb.empty() && !spk_emb.empty()) {
+                last_wake_speaker_emb = std::move(spk_emb);
+            }
+            last_wake_allows_followup = (consecutive_followups < wake_followup_max_turns);
+        } else {
+            consecutive_followups     = 0;
+            last_wake_verified_owner  = verified_owner;
+            last_wake_speaker_emb     = std::move(spk_emb);
+            last_wake_allows_followup = true;
+        }
         flush_voice_context_file_locked();
+        touch_active_turn(10000);
     }
 
     void record_stt_context(const std::string & text, const std::string & spk, float spk_cos) {
@@ -1229,6 +1273,7 @@ struct ServerState {
         last_stt_speaker     = spk;
         last_stt_speaker_cos = spk_cos;
         flush_voice_context_file_locked();
+        touch_active_turn(10000);
     }
 
     void begin_wake_handoff_capture(std::span<const int16_t> initial_post_peak = {}) {
@@ -1311,6 +1356,9 @@ struct ServerState {
         if (wake_followup_s <= 0.0f || playback_on) return false;
         std::lock_guard<std::mutex> lk(last_wake_mu);
         if (last_tts_end_ms <= 0 || last_tts_end_ms == followup_consumed_tts_ms) return false;
+        if (!last_wake_allows_followup || consecutive_followups >= wake_followup_max_turns) return false;
+        // Require a recent explicit user wake (within 120 s) so unsolicited TTS announcements never open follow-up.
+        if (last_wake_ms <= 0 || (now - last_wake_ms) > 120000 || last_tts_end_ms < last_wake_ms) return false;
         const int64_t win_ms = static_cast<int64_t>(wake_followup_s * 1000.0f);
         return (now >= last_tts_end_ms + 350) && (now <= last_tts_end_ms + win_ms);
     }
@@ -1451,6 +1499,7 @@ struct ServerState {
                 if (ensure_speaker_id_loaded_locked(&err)) {
                     auto er = speaker_id.embed(clip, 16000);
                     emb = std::move(er.embedding);
+                    if (!emb.empty()) out.speaker_emb = emb;
                     last_activity_ms.store(now_ms());
                 }
                 for (const auto & p : speaker_id.profiles()) {
@@ -1589,6 +1638,7 @@ struct ServerState {
                     if (ensure_speaker_id_loaded_locked(&err)) {
                         auto er = speaker_id.embed(cclip, 16000);
                         cemb = std::move(er.embedding);
+                        if (!cemb.empty()) out.speaker_emb = cemb;
                         last_activity_ms.store(now_ms());
                     }
                     for (const auto & p : speaker_id.profiles()) {
@@ -1673,6 +1723,10 @@ struct ServerState {
             return !(ev && ev[0] == '0');
         }();
 
+        // When --wake-verify-strong is enabled and the voice is not an enrolled owner, never allow
+        // Pass-2 / floor-recovery openWakeWord peaks to bypass STT + LLR verification (blocks Zoom/meeting hits).
+        const bool block_oww_bypass = wake_verify_strong && !owner_ok && has_stt() && !stt_is_whisper;
+
         // Stage-2 pure-physics noisy over-suppression recovery (0% idle CPU, 0 VRAM):
         // Only invoked AFTER Pass-1 100%-wet DPDFNet8 failed AND estimate_clip_snr_db(raw) < 10 dB.
         // Re-denoises with a 15 dB STFT attenuation floor + SpeechGatedAgc so harsh -3/-6 dB fan
@@ -1695,7 +1749,7 @@ struct ServerState {
 
             auto eval_floor_clip = [&](const std::vector<float> & c_audio, const char * fl_tag, bool run_oww) -> bool {
                 if (c_audio.size() < 4800) return false;
-                if (run_oww && wake.is_loaded()) {
+                if (run_oww && !block_oww_bypass && wake.is_loaded()) {
                     std::vector<int16_t> pcm(c_audio.size() + 8000, 0);
                     for (size_t i = 0; i < c_audio.size(); ++i) {
                         pcm[i] = static_cast<int16_t>(std::lround(std::clamp(c_audio[i], -1.0f, 1.0f) * 32767.0f));
@@ -1863,7 +1917,7 @@ struct ServerState {
                                 c2_pcm[i] = static_cast<int16_t>(std::lround(std::clamp(clean2[i], -1.0f, 1.0f) * 32767.0f));
                             }
                             const float pk2 = wake.scan_clip_peak(det.model, c2_pcm, /*with_room_noise_filter=*/false);
-                            if (pk2 >= std::max(wake_strong_thresh, 0.68f)) {
+                            if (!block_oww_bypass && pk2 >= std::max(wake_strong_thresh, 0.68f)) {
                                 return finish(true, "nearmiss_cascade2_strong", owner_ok);
                             }
                             if (pk2 >= 0.25f) {
@@ -1990,7 +2044,7 @@ struct ServerState {
                             }
                             const float pk2 = wake.scan_clip_peak(det.model, c2_pcm, /*with_room_noise_filter=*/false);
                             const float strong2 = std::max(wake_strong_thresh, 0.65f);
-                            if (pk2 >= strong2) {
+                            if (!block_oww_bypass && pk2 >= strong2) {
                                 return finish(true, "cascade2_strong", false);
                             }
                             if (pk2 >= 0.30f) {
@@ -2073,10 +2127,12 @@ struct ServerState {
 
         bool owner_ok = false;
         std::string spk_label = "Speaker 1";
-        if (has_enrolled_speakers()) {
+        std::vector<float> utt_emb;
+        const bool have_spkid = has_enrolled_speakers() || speaker_id.is_loaded() || !speaker_id_path.empty();
+        if (have_spkid) {
             bool spk_blocked = false;
             llama_voice::SpeakerMatch sm;
-            if (identify_utterance_speaker_locked(audio_f32, 16000, sm, &spk_blocked)) {
+            if (identify_utterance_speaker_locked(audio_f32, 16000, sm, &spk_blocked, &utt_emb)) {
                 owner_ok        = true;
                 out.speaker     = sm.name;
                 out.speaker_cos = sm.score;
@@ -2084,6 +2140,43 @@ struct ServerState {
             } else if (spk_blocked) {
                 out.self_cos = sm.score;
                 return finish(false, "followup_self_voice:" + sm.name, false);
+            } else {
+                out.speaker_cos = sm.score;
+            }
+            out.speaker_emb = utt_emb;
+        }
+
+        // Speaker-agnostic follow-up lock: only the person who woke Jarvis (enrolled owner OR
+        // same guest speaker via WeSpeaker cosine >= 0.30) can trigger zero-wake follow-up.
+        // Stops Zoom/meeting/TV voices from hijacking the post-TTS follow-up window!
+        static const bool allow_followup_spk_lock = []() {
+            const char * ev = std::getenv("GGML_ARIFI_FOLLOWUP_SPK_LOCK");
+            return !(ev && ev[0] == '0');
+        }();
+        if (allow_followup_spk_lock && have_spkid) {
+            bool wake_was_owner = false;
+            std::vector<float> wake_emb;
+            {
+                std::lock_guard<std::mutex> lk(last_wake_mu);
+                wake_was_owner = last_wake_verified_owner;
+                wake_emb       = last_wake_speaker_emb;
+            }
+            float wake_cos = -1.0f;
+            if (!utt_emb.empty() && !wake_emb.empty()) {
+                wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(utt_emb, wake_emb);
+                out.wake_speaker_cos = std::max(0.0f, wake_cos);
+            }
+            constexpr float kFollowupMinWakeCos = 0.30f;
+            if (wake_was_owner) {
+                if (!owner_ok && wake_cos < kFollowupMinWakeCos) {
+                    return finish(false, "followup_non_owner", false);
+                }
+            } else if (!wake_emb.empty()) {
+                if (!owner_ok && wake_cos < kFollowupMinWakeCos) {
+                    return finish(false, "followup_speaker_mismatch", false);
+                }
+            } else if (has_enrolled_speakers() && !owner_ok) {
+                return finish(false, "followup_non_owner", false);
             }
         }
 
@@ -2160,10 +2253,10 @@ struct ServerState {
 
         // Enforce *_self echo hard-block BEFORE accepting (zero self-wake!)
         bool owner_ok = false;
-        if (has_enrolled_speakers()) {
+        if (has_enrolled_speakers() || speaker_id.is_loaded() || !speaker_id_path.empty()) {
             bool spk_blocked = false;
             llama_voice::SpeakerMatch sm;
-            if (identify_utterance_speaker_locked(audio_f32, 16000, sm, &spk_blocked)) {
+            if (identify_utterance_speaker_locked(audio_f32, 16000, sm, &spk_blocked, &out.speaker_emb)) {
                 owner_ok        = true;
                 out.speaker     = sm.name;
                 out.speaker_cos = sm.score;
@@ -2306,9 +2399,10 @@ struct ServerState {
                         ? &dpdfnet
                         : (wake_dpdfnet.is_loaded() ? &wake_dpdfnet : nullptr);
                     if (allow_floor_recover && dp_m && dp_m->config().sample_rate == 16000) {
+                        const bool vs_block_oww = wake_verify_strong && !owner_ok && has_stt() && !stt_is_whisper;
                         auto eval_vs_floor = [&](const std::vector<float> & c_audio, const char * fl_tag, bool run_oww, std::string & hit_reason) -> bool {
                             if (c_audio.size() < 4800) return false;
-                            if (run_oww && wake.is_loaded()) {
+                            if (run_oww && !vs_block_oww && wake.is_loaded()) {
                                 std::vector<int16_t> pcm(c_audio.size() + 8000, 0);
                                 for (size_t i = 0; i < c_audio.size(); ++i) {
                                     pcm[i] = static_cast<int16_t>(std::lround(std::clamp(c_audio[i], -1.0f, 1.0f) * 32767.0f));
@@ -2946,6 +3040,9 @@ struct ServerState {
                 }
                 llama_voice::SynthesisOptions opts = override_opts ? *override_opts : seg_entry.defaults;
                 opts.sampler.seed  = resolve_sampler_seed(opts.sampler.seed);
+                if (!seg.language.empty()) {
+                    opts.language = seg.language;
+                }
                 // Expressiveness modulates mood contrast & diffusion prosody temperature cleanly:
                 // - steady: stays on base voice with calm uniform unmasking (pos_temp 3.5)
                 // - balanced: dedicated mood subprofile at natural 1.0x pace (default)
@@ -3027,13 +3124,19 @@ struct ServerState {
         const std::string *                 active_mood_in  = nullptr,
         std::string *                       active_mood_out = nullptr,
         const std::string *                 active_expr_in  = nullptr,
-        std::string *                       active_expr_out = nullptr) {
+        std::string *                       active_expr_out = nullptr,
+        const std::string *                 active_lang_in  = nullptr,
+        std::string *                       active_lang_out = nullptr) {
         const std::string init_mood = active_mood_in ? *active_mood_in : std::string{};
         const std::string init_expr = active_expr_in ? *active_expr_in : std::string{};
-        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, init_mood, init_expr);
+        const std::string init_lang = (active_lang_in && !active_lang_in->empty())
+            ? *active_lang_in
+            : (override_opts ? override_opts->language : std::string{});
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, init_mood, init_expr, init_lang);
         if (active_mood_out) *active_mood_out = parsed.final_mood;
         if (active_expr_out) *active_expr_out = parsed.final_expressiveness;
-        if (parsed.had_directives || !init_mood.empty() || !init_expr.empty()) {
+        if (active_lang_out) *active_lang_out = parsed.final_language;
+        if (parsed.had_directives || !init_mood.empty() || !init_expr.empty() || !init_lang.empty()) {
             return synthesize_segments_locked(parsed.segments, voice_name, override_opts);
         }
         std::lock_guard<std::mutex> lk(synth_mu);
@@ -3056,6 +3159,7 @@ struct ServerState {
         }
         maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
+        touch_active_turn(8000);
         return res;
     }
 
@@ -3065,7 +3169,8 @@ struct ServerState {
         const llama_voice::SynthesisOptions *                         override_opts,
         const std::function<bool(std::span<const int16_t>, uint32_t)> & on_pcm_chunk,
         llama_voice::SynthesisResult *                                out_stats = nullptr) {
-        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text);
+        const std::string init_lang = override_opts ? override_opts->language : std::string{};
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", init_lang);
         if (parsed.had_directives) {
             auto res = synthesize_segments_locked(parsed.segments, voice_name, override_opts);
             const bool ok = (!res.audio_pcm16.empty() && on_pcm_chunk)
@@ -3720,10 +3825,13 @@ struct ServerState {
         std::span<const float>      audio,
         uint32_t                    sample_rate,
         llama_voice::SpeakerMatch & out_match,
-        bool *                      out_blocked = nullptr) {
+        bool *                      out_blocked = nullptr,
+        std::vector<float> *        out_emb     = nullptr) {
         out_match = {"unknown", 0.0f, 0.0f, {}, -1.0f};
         if (out_blocked) *out_blocked = false;
-        if (!has_enrolled_speakers() || audio.empty()) return false;
+        if (out_emb) out_emb->clear();
+        const bool can_embed = has_enrolled_speakers() || (out_emb != nullptr && (speaker_id.is_loaded() || !speaker_id_path.empty()));
+        if (!can_embed || audio.empty()) return false;
         auto q = llama_voice::SpeakerIdModel::prepare_speech_clip(
             audio, sample_rate, has_vad() ? &vad : nullptr, vad_threshold, 0.45);
         std::span<const float> clip = !q.active_16k.empty() ? std::span<const float>(q.active_16k) : audio;
@@ -3733,6 +3841,8 @@ struct ServerState {
         if (!ensure_speaker_id_loaded_locked(&err)) return false;
         auto er = speaker_id.embed(clip, clip_sr);
         last_activity_ms.store(now_ms());
+        if (out_emb) *out_emb = er.embedding;
+        if (speaker_id.profiles().empty()) return false;
 
         std::string best_owner, runner_owner, best_self;
         float best_owner_s = -1.0f, runner_owner_s = -1.0f, best_self_s = -1.0f;
@@ -4031,6 +4141,7 @@ void handle_realtime_websocket(
 
     std::string sess_voice = state.get_default_voice();
     std::string sess_model;
+    std::string sess_lang;
     if (const size_t mp = query.find("model="); mp != std::string::npos) {
         size_t end = query.find('&', mp + 6);
         sess_model = query.substr(mp + 6, end == std::string::npos ? std::string::npos : (end - (mp + 6)));
@@ -4159,7 +4270,7 @@ void handle_realtime_websocket(
         resp_active.store(false);
     };
 
-    auto launch_response = [&](std::string explicit_text, std::string r_voice, std::string r_model, bool use_llm_bridge, std::string client_id = "") {
+    auto launch_response = [&](std::string explicit_text, std::string r_voice, std::string r_model, bool use_llm_bridge, std::string client_id = "", std::string r_lang = "") {
         join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/false);
         const std::string resp_id = "resp_" + std::to_string(sid_num) + "_" + std::to_string(resp_seq.fetch_add(1));
         const std::string item_id = "item_" + std::to_string(sid_num) + "_" + std::to_string(item_seq.fetch_add(1));
@@ -4174,9 +4285,10 @@ void handle_realtime_websocket(
         const bool  fx_snap    = sess_fx;
         const std::string instr_snap = sess_instructions;
         const std::string user_snap  = last_user_text;
+        const std::string lang_snap  = llama_voice::VoiceDirectives::normalize_reverb_language(r_lang.empty() ? sess_lang : r_lang);
 
         resp_thread = std::thread([&, resp_id, item_id, cid_json, cancel, explicit_text, r_voice, r_model,
-                                   use_llm_bridge, speed_snap, fx_snap, instr_snap, user_snap]() {
+                                   use_llm_bridge, speed_snap, fx_snap, instr_snap, user_snap, lang_snap]() {
             auto finish_guard = [&]() { resp_active.store(false); };
             if (!send_event("response.created",
                             "\"response\":{\"id\":\"" + resp_id + "\",\"object\":\"realtime.response\",\"status\":\"in_progress\"" + cid_json + "}" + cid_json)) {
@@ -4212,6 +4324,7 @@ void handle_realtime_websocket(
 
             std::string rt_active_mood;
             std::string rt_active_expr;
+            std::string rt_active_lang = (!lang_snap.empty() && lang_snap != "en") ? lang_snap : std::string{};
             auto synth_one_clause = [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
                 PipelinedClauseAudio item;
                 item.index = ci;
@@ -4241,10 +4354,12 @@ void handle_realtime_websocket(
                     llama_voice::SynthesisOptions opts = entry.defaults;
                     if (speed_snap > 0.0f) opts.sampler.speed = speed_snap;
                     opts.studio_fx = fx_snap;
+                    opts.language  = rt_active_lang;
                     auto rres = state.synthesize_locked(
                         clause, r_voice, &opts,
                         &rt_active_mood, &rt_active_mood,
-                        &rt_active_expr, &rt_active_expr);
+                        &rt_active_expr, &rt_active_expr,
+                        &rt_active_lang, &rt_active_lang);
                     item.pcm      = std::move(rres.audio_pcm16);
                     item.synth_ms = rres.total_ms;
                     item.audio_s  = static_cast<double>(rres.audio_f32.size()) / rres.sample_rate;
@@ -4650,6 +4765,9 @@ void handle_realtime_websocket(
             bool b = false;
             if (json_get_string(payload, "voice", s) && !s.empty()) sess_voice = s;
             if (json_get_string(payload, "model", s) && !s.empty()) sess_model = s;
+            if (json_get_string(payload, "language", s)) {
+                sess_lang = llama_voice::VoiceDirectives::normalize_reverb_language(s);
+            }
             if (json_get_string(payload, "instructions", s)) sess_instructions = s;
             if (json_get_number(payload, "input_sample_rate", d) && (d == 16000.0 || d == 24000.0 || d == 8000.0 || d == 48000.0)) {
                 input_sr = static_cast<int>(d);
@@ -5046,9 +5164,11 @@ void handle_realtime_websocket(
             std::string explicit_text;
             std::string r_voice = sess_voice;
             std::string r_model = sess_model;
+            std::string r_lang  = sess_lang;
             std::string client_id;
             (void) json_get_string(payload, "voice", r_voice);
             (void) json_get_string(payload, "model", r_model);
+            (void) json_get_string(payload, "language", r_lang);
             (void) json_get_string(payload, "client_id", client_id);
             const bool has_explicit_text = json_get_string(payload, "text", explicit_text) && !explicit_text.empty();
             bool use_llm = !has_explicit_text && state.has_llm() && !last_user_text.empty();
@@ -5061,7 +5181,7 @@ void handle_realtime_websocket(
                 (void) send_event("error", "\"error\":{\"type\":\"invalid_request_error\",\"message\":\"no text to synthesize (pass text/instructions or create/commit an item first)\"}");
                 continue;
             }
-            launch_response(std::move(explicit_text), std::move(r_voice), std::move(r_model), use_llm, std::move(client_id));
+            launch_response(std::move(explicit_text), std::move(r_voice), std::move(r_model), use_llm, std::move(client_id), std::move(r_lang));
         } else if (ev_type == "response.cancel") {
             const bool was_active = resp_active.load() || !active_resp_id.empty();
             join_or_cancel_response(/*do_cancel=*/true, /*emit_cancelled_ev=*/true);
@@ -5205,6 +5325,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"wake_prewarm_enabled\":" << (state.wake_prewarm_url.empty() ? "false" : "true")
            << ",\"wake_prewarm_checks\":" << state.wake_prewarm_checks.load()
            << ",\"wake_prewarm_wakes\":" << state.wake_prewarm_wakes.load()
+           << ",\"gpu_keepalive_enabled\":" << (state.gpu_keepalive_enabled ? "true" : "false")
+           << ",\"gpu_keepalive_pulses\":" << state.gpu_keepalive_pulses.load()
            << ",\"stt_beam_size\":" << state.stt_decode_opts.beam_size
            << ",\"stt_hotwords\":" << state.stt_hotword_count()
            << ",\"vad_threshold\":" << state.vad_threshold
@@ -7112,6 +7234,12 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         if (json_get_bool(body, "studio_fx", bval)) {
             opts.studio_fx = bval;
         }
+        {
+            std::string req_lang;
+            if (json_get_string(body, "language", req_lang) && !req_lang.empty()) {
+                opts.language = llama_voice::VoiceDirectives::normalize_reverb_language(req_lang);
+            }
+        }
 
         if (want_stream && resp_fmt == "pcm") {
             const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
@@ -7323,7 +7451,8 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
                 first = false;
                 js << "{\"name\":\"" << json_escape(k) << "\",\"description\":\"" << json_escape(v.description)
                    << "\",\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
-                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(v.profile.language) << "\",\"en-us\",\"en-gb\"]}";
+                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(v.profile.language)
+                   << "\",\"en-us\",\"en-gb\",\"fr\",\"es\",\"it\",\"de\",\"pl\",\"pt\"]}";
             }
         }
         if (show_kale && state.kale.is_loaded()) {
@@ -7397,6 +7526,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::string                  voice_name    = port_def_voice;
     std::string                  wyo_active_mood;
     std::string                  wyo_active_expr;
+    std::string                  wyo_active_lang;
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
@@ -7935,17 +8065,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         auto res = state.synthesize_locked(
             text, voice_name, nullptr,
             &wyo_active_mood, &wyo_active_mood,
-            &wyo_active_expr, &wyo_active_expr);
+            &wyo_active_expr, &wyo_active_expr,
+            &wyo_active_lang, &wyo_active_lang);
         item.pcm      = std::move(res.audio_pcm16);
         item.synth_ms = res.total_ms;
         item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         const double rtf = (res.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
-        std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s%s%s%s%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
+        std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s%s%s%s%s%s%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
                       voice_name.c_str(),
                       wyo_active_mood.empty() ? "" : " mood=",
                       wyo_active_mood.c_str(),
                       wyo_active_expr.empty() ? "" : " expr=",
                       wyo_active_expr.c_str(),
+                      wyo_active_lang.empty() ? "" : " lang=",
+                      wyo_active_lang.c_str(),
                       text.size(), item.audio_s, res.total_ms, rtf);
         item.log_line = lbuf;
         return item;
@@ -8112,7 +8245,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             wake_sess->mark_triggered(h.model);
                         }
                         state.log_wake_detection(h, recent_pcm, &ver);
-                        state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos, h.model, wake_src);
+                        state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos, h.model, wake_src, ver.speaker_emb);
                     } else {
                         state.log_wake_detection(h, recent_pcm, nullptr);
                         state.record_wake_state(h.probability, false, "unknown", 0.0f, h.model, wake_src);
@@ -8220,10 +8353,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             state.seed_wake_handoff_pcm16(fu_speech_pcm);
                             wake_handoff_capture = true;
                             wake_detected        = true;
-                            state.record_wake_state(1.0f, fver.verified_owner, fver.speaker, fver.speaker_cos, fu_model, "followup");
+                            state.record_wake_state(0.45f, fver.verified_owner, fver.speaker, fver.speaker_cos, fu_model, "followup", fver.speaker_emb);
                             llama_voice::WakeWordDetection fdet;
                             fdet.model        = fu_model;
-                            fdet.probability  = 1.0f;
+                            fdet.probability  = 0.45f;
                             fdet.from_dpdfnet = wake_sess->has_dpdfnet_branch();
                             fdet.from_filtered = fdet.from_dpdfnet;
                             state.log_wake_detection(fdet, fu_speech_pcm, &fver);
@@ -8231,17 +8364,18 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             std::snprintf(fjson, sizeof(fjson), "{\"name\":\"%s\",\"timestamp\":%lld}",
                                           json_escape(fu_model).c_str(), static_cast<long long>(fu_now));
                             std::fprintf(stderr,
-                                         "[Wyoming Wake] FOLLOW-UP TRIGGER %s (spk=%s:%.2f, stt=%s, %.1f ms)\n",
+                                         "[Wyoming Wake] FOLLOW-UP TRIGGER %s (spk=%s:%.2f, wcos=%.2f, stt=%s, %.1f ms)\n",
                                          fu_model.c_str(), fver.speaker.c_str(), fver.speaker_cos,
-                                         fver.stt_text.c_str(), fver.ms);
+                                         fver.wake_speaker_cos, fver.stt_text.c_str(), fver.ms);
                             reset_followup_vad();
                             state.trigger_wake_prewarm();
                             if (!wyoming_write_event(fd, "detection", fjson)) break;
                         } else {
                             state.followup_chatter_drops.fetch_add(1);
                             std::fprintf(stderr,
-                                         "[Wyoming Wake] FOLLOW-UP DROP (reason=%s, stt=%s, %.1f ms)\n",
-                                         fver.reason.c_str(),
+                                         "[Wyoming Wake] FOLLOW-UP DROP (reason=%s, spk=%s:%.2f, wcos=%.2f, stt=%s, %.1f ms)\n",
+                                         fver.reason.c_str(), fver.speaker.c_str(), fver.speaker_cos,
+                                         fver.wake_speaker_cos,
                                          fver.stt_text.empty() ? "-" : fver.stt_text.c_str(), fver.ms);
                             reset_followup_vad();
                             fu_cooldown_until_ms = fu_now + 1200;
@@ -8353,7 +8487,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                 state.begin_wake_handoff_capture(vs_post);
                                 wake_handoff_capture = true;
                             }
-                            state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter");
+                            state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
                             llama_voice::WakeWordDetection vdet;
                             vdet.model         = vs_model;
                             vdet.probability   = 0.50f;
@@ -8537,12 +8671,17 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         } else if (ev.type == "audio-stop" && asr_active) {
             if (!finalize_wyoming_asr("client-stop", false)) break;
         } else if (ev.type == "synthesize" && wyo_tts.should_handle_oneshot_synthesize()) {
-            std::string text, req_voice;
+            std::string text, req_voice, req_lang;
             (void) json_get_string(ev.data_json, "text", text);
             (void) json_get_string(ev.data_json, "name", req_voice);
+            (void) json_get_string(ev.data_json, "language", req_lang);
+            const std::string norm_lang = llama_voice::VoiceDirectives::normalize_reverb_language(req_lang);
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             wyo_active_expr.clear();
+            // Only lock Wyoming request language when explicitly non-English, since Home Assistant sends
+            // "en" by default even when the assistant answers a multilingual question in French/Spanish/Italian.
+            wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
             audio_started   = false;
             const auto probe_dir = llama_voice::VoiceDirectives::parse_segments(text);
             const size_t spoken_n = llama_voice::StreamChunker::spoken_char_count(text);
@@ -8561,11 +8700,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             // SynthesizeChunk and SynthesizeStop; streaming servers MUST ignore it so
             // the utterance is not synthesized twice.
         } else if (ev.type == "synthesize-start") {
-            std::string req_voice;
+            std::string req_voice, req_lang;
             (void) json_get_string(ev.data_json, "name", req_voice);
+            (void) json_get_string(ev.data_json, "language", req_lang);
+            const std::string norm_lang = llama_voice::VoiceDirectives::normalize_reverb_language(req_lang);
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             wyo_active_expr.clear();
+            wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
             audio_started   = false;
             wyo_tts.on_start();
         } else if (ev.type == "synthesize-chunk" && wyo_tts.is_streaming()) {
@@ -8832,6 +8974,7 @@ int main(int argc, char ** argv) {
     }
     llama_voice::SynthesisOptions  def_sopts;
     int                            idle_sleep_s = 0;
+    int                            gpu_keepalive_cli = -1; // -1 = auto, 0 = off, 1 = on
     std::string                    audio_filter_model;
     std::string                    audio_filter_cmd;
     float                          audio_filter_blend = 0.35f;
@@ -9122,6 +9265,8 @@ int main(int argc, char ** argv) {
         else if (a == "--cpu-affinity" && i + 1 < argc) cpu_affinity_spec = argv[++i];
         else if (a == "--wake-prewarm-url" && i + 1 < argc) wake_prewarm_url = argv[++i];
         else if (a == "--wake-prewarm-cooldown-s" && i + 1 < argc) wake_prewarm_cooldown_s = std::clamp(std::atoi(argv[++i]), 1, 3600);
+        else if (a == "--gpu-keepalive") gpu_keepalive_cli = 1;
+        else if (a == "--no-gpu-keepalive") gpu_keepalive_cli = 0;
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) lopts.cpu_threads = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return EXIT_SUCCESS; }
@@ -9257,6 +9402,9 @@ int main(int argc, char ** argv) {
     state.wake_block_min_cos        = wake_block_min_cos;
     state.wake_nearmiss_min_logprob = wake_nearmiss_min_logprob;
     state.wake_followup_s           = wake_followup_s;
+    if (const char * fm = std::getenv("GGML_ARIFI_FOLLOWUP_MAX_TURNS"); fm && fm[0]) {
+        state.wake_followup_max_turns = std::clamp(std::atoi(fm), 1, 20);
+    }
     state.wake_vad_spotter          = wake_vad_spotter;
     if (const char * ev_llr = std::getenv("GGML_ARIFI_WAKE_LLR"); ev_llr && ev_llr[0] == '0') {
         wake_llr = false;
@@ -9277,6 +9425,22 @@ int main(int argc, char ** argv) {
     state.wake_prewarm_cooldown_s = wake_prewarm_cooldown_s;
     state.llm_cfg              = llm_cfg;
     state.idle_sleep_s         = idle_sleep_s;
+    {
+        // Active-turn GPU keep-alive: opt-in on Linux/Windows (default OFF since high DPM locks clocks),
+        // auto-enabled on Apple Metal unless GGML_ARIFI_GPU_KEEPALIVE=0 or --no-gpu-keepalive.
+        const char * env_ka = std::getenv("GGML_ARIFI_GPU_KEEPALIVE");
+        if (gpu_keepalive_cli >= 0) {
+            state.gpu_keepalive_enabled = (gpu_keepalive_cli != 0);
+        } else if (env_ka && env_ka[0]) {
+            state.gpu_keepalive_enabled = (std::strcmp(env_ka, "0") != 0);
+        } else {
+#ifdef __APPLE__
+            state.gpu_keepalive_enabled = lopts.use_vulkan;
+#else
+            state.gpu_keepalive_enabled = false;
+#endif
+        }
+    }
     std::string err;
     if (!cpu_affinity_spec.empty()) {
         std::string aff_err;
@@ -9761,6 +9925,16 @@ int main(int argc, char ** argv) {
         });
     }
 
+    if (state.gpu_keepalive_enabled && state.gpu_backend != nullptr) {
+        std::fprintf(stderr, "[Server] Active-turn GPU keep-alive enabled (80 ms pulse during active turns, 0%% idle)\n");
+        listeners.emplace_back([&]() {
+            while (!g_stop.load()) {
+                const bool active = ServerState::now_ms() < state.active_turn_until_ms.load(std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(active ? 80 : 250));
+                if (active) state.maybe_pulse_gpu_keepalive();
+            }
+        });
+    }
     if (idle_sleep_s > 0 || (state.kokoro_lazy && state.lazy_idle_s > 0)) {
         listeners.emplace_back([&]() {
             while (!g_stop.load()) {

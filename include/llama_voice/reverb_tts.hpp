@@ -58,6 +58,9 @@ void   free_shared_gpu_backend(void * backend);
 void * create_shared_gpu_allocr(void * backend);
 void   free_shared_gpu_allocr(void * allocr);
 size_t shared_gpu_allocr_bytes(void * allocr);
+// Microscopic active-turn GPU keep-alive pulse (<0.1 ms, 256-float add) to prevent aggressive
+// auto-DPM / Apple Metal frequency drop during 100-800 ms wake->STT->LLM->TTS inter-stage gaps.
+bool   pulse_shared_gpu_keepalive(void * backend);
 
 struct ReverbGenStats {
     double tokenize_ms   = 0.0;
@@ -101,12 +104,15 @@ public:
         ReverbGenStats *         stats = nullptr);
 
     // Full text -> [8, n_frames] codec tokens (single chunk).
+    // language_override optionally overrides voice.language for target text normalization and
+    // <|lang_start|>XX<|lang_end|> conditioning while keeping voice.transcript untouched.
     std::vector<int32_t> generate_codes(
         const std::string &      text,
         const VoiceProfile &     voice,
         const ReverbSamplerConfig & cfg,
-        int *                    out_frames = nullptr,
-        ReverbGenStats *         stats      = nullptr);
+        int *                    out_frames        = nullptr,
+        ReverbGenStats *         stats             = nullptr,
+        const std::string &      language_override = "");
 
     // Parity hook: run prefix prefill + one single pass on given [8, F] tokens, returning
     // FP32 log-probabilities [2, F, 1024] (cb01) for direct comparison against PyTorch FP32 reference.
@@ -138,6 +144,7 @@ struct SynthesisOptions {
     bool                studio_fx    = true;
     dsp::StudioFxConfig fx_config{};
     float               end_cut_s    = 0.2f;
+    std::string         language;    // optional ISO-2 target language override ("" = auto-detect -> voice.language)
 };
 
 class ReverbPipeline {

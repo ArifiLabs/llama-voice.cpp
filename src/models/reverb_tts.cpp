@@ -1,6 +1,7 @@
 #include "llama_voice/reverb_tts.hpp"
 #include "llama_voice/pronunciation.hpp"
 #include "llama_voice/text_normalizer.hpp"
+#include "llama_voice/voice_directives.hpp"
 #include "llama_voice/wav_io.hpp"
 
 #include "ggml.h"
@@ -189,8 +190,17 @@ struct ReverbTtsModel::Impl {
         return !(env && std::strcmp(env, "0") == 0);
     }
 
+    // Unlock ggml-vulkan's fused INT8-CM1 MUL_MAT_GATE_UP_SWIGLU (matmul_gu_*_q8_1) by keeping
+    // quantized ffn_gate and ffn_up separate on Vulkan so ggml_swiglu_split fuses both GEMMs + SwiGLU
+    // into one kernel with zero intermediate gate/up DRAM writeback (kill-switch: GGML_ARIFI_REVERB_FUSED_GU=0).
+    static bool use_vk_fused_gu() {
+        const char * env = std::getenv("GGML_ARIFI_REVERB_FUSED_GU");
+        return !(env && std::strcmp(env, "0") == 0);
+    }
+
     bool heads_compacted = false;
-    bool proj_fused      = false;
+    bool qkv_fused       = false;
+    bool ffn_fused       = false;
 
     ~Impl() { reset(); }
 
@@ -686,6 +696,32 @@ size_t shared_gpu_allocr_bytes(void * allocr) {
     return ggml_gallocr_get_buffer_size(static_cast<ggml_gallocr_t>(allocr), 0);
 }
 
+bool pulse_shared_gpu_keepalive(void * backend) {
+    if (!backend) return false;
+    ggml_backend_t b = static_cast<ggml_backend_t>(backend);
+    constexpr int64_t kN = 256;
+    const size_t csz = ggml_tensor_overhead() * 8u + ggml_graph_overhead_custom(8u, false) + 4096u;
+    std::vector<uint8_t> mem(csz);
+    ggml_context * ctx = ggml_init({csz, mem.data(), true});
+    if (!ctx) return false;
+    ggml_tensor * a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kN);
+    ggml_tensor * y = ggml_add(ctx, a, a);
+    ggml_set_input(a);
+    ggml_set_output(y);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 8u, false);
+    ggml_build_forward_expand(gf, y);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, b);
+    if (!buf) {
+        ggml_free(ctx);
+        return false;
+    }
+    const ggml_status st = ggml_backend_graph_compute(b, gf);
+    ggml_backend_synchronize(b);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return st == GGML_STATUS_SUCCESS;
+}
+
 bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts, std::string * err) {
     impl_->reset();
 
@@ -771,10 +807,13 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         size_t        nbytes = 0;
     };
     std::unordered_map<std::string, FusedSlice> fused_map;
-    impl_->proj_fused = false;
+    impl_->qkv_fused = false;
+    impl_->ffn_fused = false;
 
     if (Impl::use_fused_proj()) {
-        bool can_fuse = true;
+        bool can_fuse_qkv = true;
+        bool can_fuse_ffn = true;
+        bool ffn_is_quant = true;
         for (uint32_t l = 0; l < impl_->cfg.n_layers; ++l) {
             const std::string p = "blk." + std::to_string(l);
             ggml_tensor * q  = ggml_get_tensor(ctx_meta, (p + ".attn_q.weight").c_str());
@@ -782,40 +821,52 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
             ggml_tensor * v  = ggml_get_tensor(ctx_meta, (p + ".attn_v.weight").c_str());
             ggml_tensor * g  = ggml_get_tensor(ctx_meta, (p + ".ffn_gate.weight").c_str());
             ggml_tensor * u  = ggml_get_tensor(ctx_meta, (p + ".ffn_up.weight").c_str());
-            if (!q || !k || !v || !g || !u ||
+            if (!q || !k || !v ||
                 q->type != k->type || q->type != v->type ||
                 q->ne[0] != k->ne[0] || q->ne[0] != v->ne[0] ||
-                g->type != u->type || g->ne[0] != u->ne[0] ||
-                ggml_n_dims(q) != 2 || ggml_n_dims(g) != 2) {
-                can_fuse = false;
-                break;
+                ggml_n_dims(q) != 2) {
+                can_fuse_qkv = false;
+            }
+            if (!g || !u || g->type != u->type || g->ne[0] != u->ne[0] || ggml_n_dims(g) != 2) {
+                can_fuse_ffn = false;
+                ffn_is_quant = false;
+            } else if (!ggml_is_quantized(g->type)) {
+                ffn_is_quant = false;
             }
         }
-        if (can_fuse) {
+        const bool is_vk = impl_->backend_name_str.rfind("Vulkan", 0) == 0;
+        const bool keep_sep_gu_for_vk = is_vk && ffn_is_quant && Impl::use_vk_fused_gu();
+        const bool do_fuse_ffn = can_fuse_ffn && !keep_sep_gu_for_vk;
+
+        if (can_fuse_qkv || do_fuse_ffn) {
             const int64_t n_t_total = gguf_get_n_tensors(gctx);
             const size_t fused_ctx_bytes = ggml_tensor_overhead() * static_cast<size_t>(n_t_total + impl_->cfg.n_layers * 2 + 16);
             ggml_context * ctx_fused = ggml_init({fused_ctx_bytes, nullptr, true});
             if (ctx_fused) {
                 for (uint32_t l = 0; l < impl_->cfg.n_layers; ++l) {
                     const std::string p = "blk." + std::to_string(l);
-                    ggml_tensor * q = ggml_get_tensor(ctx_meta, (p + ".attn_q.weight").c_str());
-                    ggml_tensor * k = ggml_get_tensor(ctx_meta, (p + ".attn_k.weight").c_str());
-                    ggml_tensor * v = ggml_get_tensor(ctx_meta, (p + ".attn_v.weight").c_str());
-                    ggml_tensor * g = ggml_get_tensor(ctx_meta, (p + ".ffn_gate.weight").c_str());
-                    ggml_tensor * u = ggml_get_tensor(ctx_meta, (p + ".ffn_up.weight").c_str());
+                    if (can_fuse_qkv) {
+                        ggml_tensor * q = ggml_get_tensor(ctx_meta, (p + ".attn_q.weight").c_str());
+                        ggml_tensor * k = ggml_get_tensor(ctx_meta, (p + ".attn_k.weight").c_str());
+                        ggml_tensor * v = ggml_get_tensor(ctx_meta, (p + ".attn_v.weight").c_str());
 
-                    ggml_tensor * qkv = ggml_new_tensor_2d(ctx_fused, q->type, q->ne[0], q->ne[1] + k->ne[1] + v->ne[1]);
-                    ggml_set_name(qkv, (p + ".attn_qkv.weight").c_str());
-                    const size_t qb = ggml_nbytes(q), kb = ggml_nbytes(k), vb = ggml_nbytes(v);
-                    fused_map[p + ".attn_q.weight"] = {qkv, 0,       qb};
-                    fused_map[p + ".attn_k.weight"] = {qkv, qb,      kb};
-                    fused_map[p + ".attn_v.weight"] = {qkv, qb + kb, vb};
+                        ggml_tensor * qkv = ggml_new_tensor_2d(ctx_fused, q->type, q->ne[0], q->ne[1] + k->ne[1] + v->ne[1]);
+                        ggml_set_name(qkv, (p + ".attn_qkv.weight").c_str());
+                        const size_t qb = ggml_nbytes(q), kb = ggml_nbytes(k), vb = ggml_nbytes(v);
+                        fused_map[p + ".attn_q.weight"] = {qkv, 0,       qb};
+                        fused_map[p + ".attn_k.weight"] = {qkv, qb,      kb};
+                        fused_map[p + ".attn_v.weight"] = {qkv, qb + kb, vb};
+                    }
+                    if (do_fuse_ffn) {
+                        ggml_tensor * g = ggml_get_tensor(ctx_meta, (p + ".ffn_gate.weight").c_str());
+                        ggml_tensor * u = ggml_get_tensor(ctx_meta, (p + ".ffn_up.weight").c_str());
 
-                    ggml_tensor * gu = ggml_new_tensor_2d(ctx_fused, g->type, g->ne[0], g->ne[1] + u->ne[1]);
-                    ggml_set_name(gu, (p + ".ffn_gate_up.weight").c_str());
-                    const size_t gb = ggml_nbytes(g), ub = ggml_nbytes(u);
-                    fused_map[p + ".ffn_gate.weight"] = {gu, 0,  gb};
-                    fused_map[p + ".ffn_up.weight"]   = {gu, gb, ub};
+                        ggml_tensor * gu = ggml_new_tensor_2d(ctx_fused, g->type, g->ne[0], g->ne[1] + u->ne[1]);
+                        ggml_set_name(gu, (p + ".ffn_gate_up.weight").c_str());
+                        const size_t gb = ggml_nbytes(g), ub = ggml_nbytes(u);
+                        fused_map[p + ".ffn_gate.weight"] = {gu, 0,  gb};
+                        fused_map[p + ".ffn_up.weight"]   = {gu, gb, ub};
+                    }
                 }
                 for (int64_t i = 0; i < n_t_total; ++i) {
                     const char * name = gguf_get_tensor_name(gctx, i);
@@ -828,7 +879,8 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
                 ggml_free(ctx_meta);
                 ctx_meta = ctx_fused;
                 impl_->ctx_weights = ctx_fused;
-                impl_->proj_fused  = true;
+                impl_->qkv_fused   = can_fuse_qkv;
+                impl_->ffn_fused   = do_fuse_ffn;
             }
         }
     }
@@ -934,25 +986,26 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         lw.attn_k_norm = req_tensor(ctx_meta, p + ".attn_k_norm.weight", err);
         lw.ffn_norm    = req_tensor(ctx_meta, p + ".ffn_norm.weight", err);
         lw.ffn_down    = req_tensor(ctx_meta, p + ".ffn_down.weight", err);
-        if (impl_->proj_fused) {
-            lw.attn_qkv    = req_tensor(ctx_meta, p + ".attn_qkv.weight", err);
-            lw.ffn_gate_up = req_tensor(ctx_meta, p + ".ffn_gate_up.weight", err);
-            if (!lw.attn_norm || !lw.attn_qkv || !lw.attn_output ||
-                !lw.attn_q_norm || !lw.attn_k_norm || !lw.ffn_norm || !lw.ffn_gate_up || !lw.ffn_down) {
-                impl_->reset();
-                return false;
-            }
+        if (impl_->qkv_fused) {
+            lw.attn_qkv = req_tensor(ctx_meta, p + ".attn_qkv.weight", err);
+            if (!lw.attn_qkv) { impl_->reset(); return false; }
         } else {
-            lw.attn_q   = req_tensor(ctx_meta, p + ".attn_q.weight", err);
-            lw.attn_k   = req_tensor(ctx_meta, p + ".attn_k.weight", err);
-            lw.attn_v   = req_tensor(ctx_meta, p + ".attn_v.weight", err);
+            lw.attn_q = req_tensor(ctx_meta, p + ".attn_q.weight", err);
+            lw.attn_k = req_tensor(ctx_meta, p + ".attn_k.weight", err);
+            lw.attn_v = req_tensor(ctx_meta, p + ".attn_v.weight", err);
+            if (!lw.attn_q || !lw.attn_k || !lw.attn_v) { impl_->reset(); return false; }
+        }
+        if (impl_->ffn_fused) {
+            lw.ffn_gate_up = req_tensor(ctx_meta, p + ".ffn_gate_up.weight", err);
+            if (!lw.ffn_gate_up) { impl_->reset(); return false; }
+        } else {
             lw.ffn_gate = req_tensor(ctx_meta, p + ".ffn_gate.weight", err);
             lw.ffn_up   = req_tensor(ctx_meta, p + ".ffn_up.weight", err);
-            if (!lw.attn_norm || !lw.attn_q || !lw.attn_k || !lw.attn_v || !lw.attn_output ||
-                !lw.attn_q_norm || !lw.attn_k_norm || !lw.ffn_norm || !lw.ffn_gate || !lw.ffn_up || !lw.ffn_down) {
-                impl_->reset();
-                return false;
-            }
+            if (!lw.ffn_gate || !lw.ffn_up) { impl_->reset(); return false; }
+        }
+        if (!lw.attn_norm || !lw.attn_output || !lw.attn_q_norm || !lw.attn_k_norm || !lw.ffn_norm || !lw.ffn_down) {
+            impl_->reset();
+            return false;
         }
     }
 
@@ -1232,16 +1285,34 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
     return tokens;
 }
 
+namespace {
+
+std::string resolve_reverb_target_language(
+    const std::string & text,
+    const std::string & voice_language,
+    const std::string & override_language) {
+    const std::string ov = VoiceDirectives::normalize_reverb_language(override_language);
+    if (!ov.empty()) {
+        return ov;
+    }
+    const std::string fb = VoiceDirectives::normalize_reverb_language(voice_language);
+    return VoiceDirectives::detect_reverb_language(text, fb.empty() ? std::string("en") : fb);
+}
+
+} // namespace
+
 std::vector<int32_t> ReverbTtsModel::generate_codes(
     const std::string &         text,
     const VoiceProfile &        voice,
     const ReverbSamplerConfig & scfg,
     int *                       out_frames,
-    ReverbGenStats *            stats) {
+    ReverbGenStats *            stats,
+    const std::string &         language_override) {
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string cleaned = TextNormalizer::normalize(text, voice.language);
+    const std::string target_lang = resolve_reverb_target_language(text, voice.language, language_override);
+    const std::string cleaned = TextNormalizer::normalize(text, target_lang);
     const int F = BpeTokenizer::estimate_frames(cleaned, voice.transcript, voice.pace_frames(), scfg.speed);
-    const std::string prompt = BpeTokenizer::format_reverb_prompt(cleaned, voice.transcript, voice.language);
+    const std::string prompt = BpeTokenizer::format_reverb_prompt(cleaned, voice.transcript, target_lang);
     const auto ids = impl_->tokenizer.encode(prompt);
     const auto t1 = std::chrono::steady_clock::now();
     const double tok_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1298,7 +1369,8 @@ SynthesisResult ReverbPipeline::synthesize(
 
     const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
     const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
-    const std::string cleaned = TextNormalizer::normalize(respelled, voice.language);
+    const std::string target_lang = resolve_reverb_target_language(respelled, voice.language, opts.language);
+    const std::string cleaned = TextNormalizer::normalize(respelled, target_lang);
     const auto pieces = BpeTokenizer::split_text(cleaned, voice.transcript, voice.pace_frames());
 
     for (size_t p_idx = 0; p_idx < pieces.size(); ++p_idx) {
@@ -1307,7 +1379,7 @@ SynthesisResult ReverbPipeline::synthesize(
 
         int F = 0;
         ReverbGenStats gstats{};
-        auto codes = reverb_.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats);
+        auto codes = reverb_.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats, target_lang);
 
         HiggsDacDecodeStats dstats{};
         auto raw_wav = dac_.decode(codes, static_cast<size_t>(F), &dstats);
@@ -1381,7 +1453,8 @@ bool ReverbPipeline::synthesize_streaming(
 
     const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
     const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
-    const std::string cleaned = TextNormalizer::normalize(respelled, voice.language);
+    const std::string target_lang = resolve_reverb_target_language(respelled, voice.language, opts.language);
+    const std::string cleaned = TextNormalizer::normalize(respelled, target_lang);
     const auto pieces = BpeTokenizer::split_text(cleaned, voice.transcript, voice.pace_frames());
 
     std::unique_ptr<dsp::StudioFxChain> fx;
@@ -1399,7 +1472,7 @@ bool ReverbPipeline::synthesize_streaming(
 
         int F = 0;
         ReverbGenStats gstats{};
-        auto codes = reverb_.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats);
+        auto codes = reverb_.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats, target_lang);
 
         res.llm_stats.tokenize_ms   += gstats.tokenize_ms;
         res.llm_stats.prefill_ms    += gstats.prefill_ms;
