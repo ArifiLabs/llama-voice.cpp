@@ -32,6 +32,7 @@ struct MockLlmServer {
     std::atomic<int>  chat_prewarm_one_hits{0};
     std::atomic<bool> reject_zero_tokens{false};
     std::atomic<bool> sse_engaged{true};
+    std::atomic<bool> sse_flat_schema{false};
     std::thread       worker;
 
     bool start() {
@@ -74,11 +75,17 @@ struct MockLlmServer {
                     } else if (req.rfind("POST /v1/chat/completions ", 0) == 0) {
                         if (req.find("\"stream\":true") != std::string::npos) {
                             const bool eng = sse_engaged.load();
-                            std::string sse =
-                                std::string("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{}}],\"reasoning_auto\":{\"engaged\":") +
-                                (eng ? "true" : "false") +
-                                ",\"mode\":\"tools\",\"trig\":\"" + (eng ? "entropy" : "none") +
-                                "\",\"tok_idx\":1,\"lp\":-1.25,\"entropy\":2.34}}\n\n" +
+                            std::string chunk0;
+                            if (sse_flat_schema.load()) {
+                                chunk0 = std::string("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null}}],\"reasoning_auto\":\"") +
+                                         (eng ? "escalated" : "fast") + "\",\"reasoning_auto_escalated\":" + (eng ? "true" : "false") + "}\n\n";
+                            } else {
+                                chunk0 = std::string("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{}}],\"reasoning_auto\":{\"engaged\":") +
+                                         (eng ? "true" : "false") +
+                                         ",\"mode\":\"tools\",\"trig\":\"" + (eng ? "entropy" : "none") +
+                                         "\",\"tok_idx\":1,\"lp\":-1.25,\"entropy\":2.34}}\n\n";
+                            }
+                            std::string sse = chunk0 +
                                 (eng ? "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"checking sensors\"}}]}\n\n" : "") +
                                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Kitchen lights are off.\"}}]}\n\n"
                                 "data: [DONE]\n\n";
@@ -213,34 +220,42 @@ int main() {
         CHECK(srv.chat_prewarm_zero_hits.load() == 2);
         CHECK(srv.chat_prewarm_one_hits.load() == 1);
 
-        // 4. X1 89e4b6354d SSE chunk-0 reasoning_auto telemetry (engaged=true and engaged=false)
-        for (bool want_eng : {true, false}) {
-            srv.sse_engaged.store(want_eng);
-            std::atomic<bool> cancel{false};
-            std::string full_out, err, thoughts;
-            llama_voice::LlmReasoningAutoTelemetry got_ra;
-            int ra_calls = 0;
-            const bool ok = llama_voice::stream_openai_chat(
-                cfg, msgs,
-                [&](const std::string &) { return true; },
-                cancel, &full_out, &err,
-                [&](const std::string & th) { thoughts += th; return true; },
-                [&](const llama_voice::LlmReasoningAutoTelemetry & ra) {
-                    got_ra = ra;
-                    ++ra_calls;
-                    return true;
-                });
-            CHECK(ok);
-            CHECK(ra_calls == 1);
-            CHECK(got_ra.present);
-            CHECK(got_ra.engaged == want_eng);
-            CHECK(got_ra.mode == "tools");
-            CHECK(got_ra.trig == (want_eng ? "entropy" : "none"));
-            CHECK(got_ra.tok_idx == 1);
-            CHECK(got_ra.lp < -1.0 && got_ra.lp > -1.5);
-            CHECK(got_ra.entropy > 2.3 && got_ra.entropy < 2.4);
-            CHECK(full_out == "Kitchen lights are off.");
-            CHECK(thoughts.empty() != want_eng);
+        // 4. X1 89e4b6354d SSE chunk-0 reasoning_auto telemetry (BOTH flat 89e4b6354d & nested object schemas)
+        for (bool use_flat : {true, false}) {
+            srv.sse_flat_schema.store(use_flat);
+            for (bool want_eng : {true, false}) {
+                srv.sse_engaged.store(want_eng);
+                std::atomic<bool> cancel{false};
+                std::string full_out, err, thoughts;
+                llama_voice::LlmReasoningAutoTelemetry got_ra;
+                int ra_calls = 0;
+                const bool ok = llama_voice::stream_openai_chat(
+                    cfg, msgs,
+                    [&](const std::string &) { return true; },
+                    cancel, &full_out, &err,
+                    [&](const std::string & th) { thoughts += th; return true; },
+                    [&](const llama_voice::LlmReasoningAutoTelemetry & ra) {
+                        got_ra = ra;
+                        ++ra_calls;
+                        return true;
+                    });
+                CHECK(ok);
+                CHECK(ra_calls == 1);
+                CHECK(got_ra.present);
+                CHECK(got_ra.engaged == want_eng);
+                if (use_flat) {
+                    CHECK(got_ra.mode == (want_eng ? "escalated" : "fast"));
+                    CHECK(got_ra.trig == (want_eng ? "escalated" : "fast"));
+                } else {
+                    CHECK(got_ra.mode == "tools");
+                    CHECK(got_ra.trig == (want_eng ? "entropy" : "none"));
+                    CHECK(got_ra.tok_idx == 1);
+                    CHECK(got_ra.lp < -1.0 && got_ra.lp > -1.5);
+                    CHECK(got_ra.entropy > 2.3 && got_ra.entropy < 2.4);
+                }
+                CHECK(full_out == "Kitchen lights are off.");
+                CHECK(thoughts.empty() != want_eng);
+            }
         }
     }
 

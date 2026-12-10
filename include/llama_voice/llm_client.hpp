@@ -243,35 +243,62 @@ inline bool llm_extract_obj_number(const std::string & obj, const char * key, do
     return true;
 }
 
-// Extract SSE chunk-0 `reasoning_auto` object emitted by ArifiLabs/llama.cpp >= 89e4b6354d.
+// Extract SSE chunk-0 `reasoning_auto` telemetry emitted by ArifiLabs/llama.cpp >= 89e4b6354d.
+// Supports BOTH wire schemas:
+//   1. Real flat 89e4b6354d schema:  "reasoning_auto":"fast"|"escalated", "reasoning_auto_escalated":true|false
+//   2. Extended nested object schema: "reasoning_auto":{"engaged":true,"mode":"tools","trig":"entropy","tok_idx":1,"lp":-1.2,"entropy":2.1}
 inline bool llm_extract_reasoning_auto(const std::string & json, LlmReasoningAutoTelemetry & out) {
     out = LlmReasoningAutoTelemetry{};
-    const size_t kpos = json.find("\"reasoning_auto\"");
-    if (kpos == std::string::npos) return false;
-    const size_t ob = json.find('{', kpos + 16);
-    if (ob == std::string::npos) return false;
-    int depth = 0;
-    bool in_str = false;
-    size_t oe = std::string::npos;
-    for (size_t i = ob; i < json.size(); ++i) {
-        const char c = json[i];
-        if (c == '"' && (i == 0 || json[i - 1] != '\\')) in_str = !in_str;
-        else if (!in_str) {
-            if (c == '{') ++depth;
-            else if (c == '}' && --depth == 0) { oe = i; break; }
+    const size_t val_pos = llm_find_obj_key_value_pos(json, "\"reasoning_auto\"");
+    if (val_pos != std::string::npos && val_pos < json.size()) {
+        if (json[val_pos] == '"') {
+            std::string state_str;
+            if (llm_extract_obj_string(json, "\"reasoning_auto\"", state_str)) {
+                out.present = true;
+                out.mode    = state_str;
+                out.engaged = (state_str == "escalated" || state_str == "thinking" || state_str == "on");
+                bool esc_flag = false;
+                if (llm_extract_obj_bool(json, "\"reasoning_auto_escalated\"", esc_flag)) {
+                    out.engaged = esc_flag;
+                }
+                out.trig = out.engaged ? "escalated" : "fast";
+                return true;
+            }
+        } else if (json[val_pos] == '{') {
+            int depth = 0;
+            bool in_str = false;
+            size_t oe = std::string::npos;
+            for (size_t i = val_pos; i < json.size(); ++i) {
+                const char c = json[i];
+                if (c == '"' && (i == 0 || json[i - 1] != '\\')) in_str = !in_str;
+                else if (!in_str) {
+                    if (c == '{') ++depth;
+                    else if (c == '}' && --depth == 0) { oe = i; break; }
+                }
+            }
+            if (oe != std::string::npos) {
+                const std::string slice = json.substr(val_pos, oe - val_pos + 1);
+                out.present = true;
+                (void) llm_extract_obj_bool(slice, "\"engaged\"", out.engaged);
+                (void) llm_extract_obj_string(slice, "\"mode\"", out.mode);
+                (void) llm_extract_obj_string(slice, "\"trig\"", out.trig);
+                double v = 0.0;
+                if (llm_extract_obj_number(slice, "\"tok_idx\"", v)) out.tok_idx = static_cast<int>(v);
+                if (llm_extract_obj_number(slice, "\"lp\"", v))      out.lp      = v;
+                if (llm_extract_obj_number(slice, "\"entropy\"", v)) out.entropy = v;
+                return true;
+            }
         }
     }
-    if (oe == std::string::npos) return false;
-    const std::string slice = json.substr(ob, oe - ob + 1);
-    out.present = true;
-    (void) llm_extract_obj_bool(slice, "\"engaged\"", out.engaged);
-    (void) llm_extract_obj_string(slice, "\"mode\"", out.mode);
-    (void) llm_extract_obj_string(slice, "\"trig\"", out.trig);
-    double v = 0.0;
-    if (llm_extract_obj_number(slice, "\"tok_idx\"", v)) out.tok_idx = static_cast<int>(v);
-    if (llm_extract_obj_number(slice, "\"lp\"", v))      out.lp      = v;
-    if (llm_extract_obj_number(slice, "\"entropy\"", v)) out.entropy = v;
-    return true;
+    bool esc_only = false;
+    if (llm_extract_obj_bool(json, "\"reasoning_auto_escalated\"", esc_only)) {
+        out.present = true;
+        out.engaged = esc_only;
+        out.mode    = esc_only ? "escalated" : "fast";
+        out.trig    = out.mode;
+        return true;
+    }
+    return false;
 }
 
 // Streaming splitter for inline <think>...</think> reasoning tags so thinking tokens
