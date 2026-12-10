@@ -50,8 +50,9 @@ cp -L "${BUILD_DIR}/llama-voice-cli"    "${STAGE}/llama-voice-cli"
 strip --strip-unneeded "${STAGE}/llama-voice-server" "${STAGE}/llama-voice-cli"
 
 # Copy shared ggml runtime libraries (preserving SONAME symlinks)
-LIB_SRC="${GGML_LIB_DIR:-${BUILD_DIR}/ggml/src}"
-find "${LIB_SRC}" -maxdepth 3 \( -name 'libggml*.so*' \) -exec cp -P {} "${STAGE}/" \;
+LIB_SRC="${GGML_LIB_DIR:-${BUILD_DIR}}"
+find "${LIB_SRC}" -maxdepth 3 -not -path "${STAGE}/*" \( -name 'libggml*.so*' \) -exec cp -P {} "${STAGE}/" \;
+test -e "${STAGE}/libggml.so" || { echo "ERROR: libggml.so missing from ${STAGE}"; exit 1; }
 if command -v patchelf >/dev/null 2>&1; then
   patchelf --set-rpath '$ORIGIN' "${STAGE}/llama-voice-server" "${STAGE}/llama-voice-cli"
 fi
