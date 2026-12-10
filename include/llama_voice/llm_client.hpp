@@ -4,6 +4,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <sstream>
@@ -29,6 +30,18 @@ namespace llama_voice {
 struct ChatMessage {
     std::string role;
     std::string content;
+};
+
+// Sub-100 ms SSE chunk-0 reasoning telemetry emitted by ArifiLabs/llama.cpp >= 89e4b6354d (--reasoning-auto):
+//   {"reasoning_auto":{"engaged":true,"mode":"tools","trig":"entropy","tok_idx":1,"lp":-1.24,"entropy":2.18}}
+struct LlmReasoningAutoTelemetry {
+    bool        present = false;
+    bool        engaged = false;
+    std::string mode;
+    std::string trig;
+    int         tok_idx = 0;
+    double      lp      = 0.0;
+    double      entropy = 0.0;
 };
 
 struct LlmStreamConfig {
@@ -177,6 +190,90 @@ inline bool llm_extract_delta_reasoning(const std::string & json, std::string & 
            llm_extract_json_string_field(json, "\"reasoning\"", out);
 }
 
+inline size_t llm_find_obj_key_value_pos(const std::string & obj, const char * key) {
+    const size_t klen = std::strlen(key);
+    size_t search_from = 0;
+    while (search_from < obj.size()) {
+        const size_t kpos = obj.find(key, search_from);
+        if (kpos == std::string::npos) return std::string::npos;
+        size_t pos = kpos + klen;
+        while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
+        if (pos < obj.size() && obj[pos] == ':') {
+            ++pos;
+            while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
+            return pos;
+        }
+        search_from = kpos + klen;
+    }
+    return std::string::npos;
+}
+
+inline bool llm_extract_obj_string(const std::string & obj, const char * key, std::string & out) {
+    size_t pos = llm_find_obj_key_value_pos(obj, key);
+    if (pos == std::string::npos || pos >= obj.size() || obj[pos] != '"') return false;
+    ++pos;
+    out.clear();
+    while (pos < obj.size()) {
+        const char c = obj[pos++];
+        if (c == '"') return true;
+        if (c == '\\' && pos < obj.size()) {
+            out.push_back(obj[pos++]);
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+inline bool llm_extract_obj_bool(const std::string & obj, const char * key, bool & out) {
+    const size_t pos = llm_find_obj_key_value_pos(obj, key);
+    if (pos == std::string::npos) return false;
+    if (obj.compare(pos, 4, "true") == 0) { out = true; return true; }
+    if (obj.compare(pos, 5, "false") == 0) { out = false; return true; }
+    return false;
+}
+
+inline bool llm_extract_obj_number(const std::string & obj, const char * key, double & out) {
+    const size_t pos = llm_find_obj_key_value_pos(obj, key);
+    if (pos == std::string::npos || pos >= obj.size()) return false;
+    char * endp = nullptr;
+    const double val = std::strtod(obj.c_str() + pos, &endp);
+    if (endp == obj.c_str() + pos) return false;
+    out = val;
+    return true;
+}
+
+// Extract SSE chunk-0 `reasoning_auto` object emitted by ArifiLabs/llama.cpp >= 89e4b6354d.
+inline bool llm_extract_reasoning_auto(const std::string & json, LlmReasoningAutoTelemetry & out) {
+    out = LlmReasoningAutoTelemetry{};
+    const size_t kpos = json.find("\"reasoning_auto\"");
+    if (kpos == std::string::npos) return false;
+    const size_t ob = json.find('{', kpos + 16);
+    if (ob == std::string::npos) return false;
+    int depth = 0;
+    bool in_str = false;
+    size_t oe = std::string::npos;
+    for (size_t i = ob; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '"' && (i == 0 || json[i - 1] != '\\')) in_str = !in_str;
+        else if (!in_str) {
+            if (c == '{') ++depth;
+            else if (c == '}' && --depth == 0) { oe = i; break; }
+        }
+    }
+    if (oe == std::string::npos) return false;
+    const std::string slice = json.substr(ob, oe - ob + 1);
+    out.present = true;
+    (void) llm_extract_obj_bool(slice, "\"engaged\"", out.engaged);
+    (void) llm_extract_obj_string(slice, "\"mode\"", out.mode);
+    (void) llm_extract_obj_string(slice, "\"trig\"", out.trig);
+    double v = 0.0;
+    if (llm_extract_obj_number(slice, "\"tok_idx\"", v)) out.tok_idx = static_cast<int>(v);
+    if (llm_extract_obj_number(slice, "\"lp\"", v))      out.lp      = v;
+    if (llm_extract_obj_number(slice, "\"entropy\"", v)) out.entropy = v;
+    return true;
+}
+
 // Streaming splitter for inline <think>...</think> reasoning tags so thinking tokens
 // route to `thought_out` (for response.thought.delta) and are NEVER spoken out loud by TTS!
 struct ThinkTagFilter {
@@ -253,13 +350,14 @@ inline bool parse_http_url(const std::string & url, std::string & host, std::str
 // Calls `on_delta(text)` for each streamed spoken assistant token and optional `on_thought(text)` for
 // reasoning_content / <think>...</think> tokens; stops immediately if `cancel` becomes true.
 inline bool stream_openai_chat(
-    const LlmStreamConfig &                         cfg,
-    const std::vector<ChatMessage> &                messages,
-    const std::function<bool(const std::string &)> & on_delta,
-    const std::atomic<bool> &                       cancel,
-    std::string *                                   full_out   = nullptr,
-    std::string *                                   err        = nullptr,
-    const std::function<bool(const std::string &)> & on_thought = {}) {
+    const LlmStreamConfig &                                    cfg,
+    const std::vector<ChatMessage> &                           messages,
+    const std::function<bool(const std::string &)> &           on_delta,
+    const std::atomic<bool> &                                  cancel,
+    std::string *                                              full_out          = nullptr,
+    std::string *                                              err               = nullptr,
+    const std::function<bool(const std::string &)> &           on_thought        = {},
+    const std::function<bool(const LlmReasoningAutoTelemetry &)> & on_reasoning_auto = {}) {
     std::string host, port, path;
     if (!detail::parse_http_url(cfg.base_url, host, port, path)) {
         if (err) *err = "Invalid --llm-url (expected http://host:port[/v1]): " + cfg.base_url;
@@ -382,6 +480,7 @@ inline bool stream_openai_chat(
     size_t chunk_rem = 0;
     bool chunk_expect_crlf = false;
     bool done_stream = false;
+    bool reasoning_auto_seen = false;
     std::string accum;
     detail::ThinkTagFilter think_filter;
 
@@ -422,6 +521,16 @@ inline bool stream_openai_chat(
                 (void) emit_spoken_and_thought(sp_rem, th_rem);
                 done_stream = true;
                 return false;
+            }
+            if (!reasoning_auto_seen && on_reasoning_auto) {
+                LlmReasoningAutoTelemetry ra;
+                if (detail::llm_extract_reasoning_auto(payload, ra) && ra.present) {
+                    reasoning_auto_seen = true;
+                    if (cancel.load() || !on_reasoning_auto(ra)) {
+                        done_stream = true;
+                        return false;
+                    }
+                }
             }
             std::string r_delta;
             if (detail::llm_extract_delta_reasoning(payload, r_delta) && !r_delta.empty()) {
@@ -532,6 +641,7 @@ struct LlmPrewarmResult {
     bool   reachable    = false;
     bool   was_sleeping = false;
     bool   woke         = false;
+    bool   zero_lm_head = false; // true when server accepted n_predict=0 / max_tokens=0 (skips LM-head/logits)
     int    http_status  = 0;
     double elapsed_ms   = 0.0;
 };
@@ -699,8 +809,9 @@ inline LlmPrewarmResult prewarm_llm_endpoint(const std::string & raw_url, int ti
 
 // Speculative LLM KV Prefix Pre-Warm: while the user is still finishing their sentence
 // (triggered by StreamingSttStabilizer confirmed partial prefix or Srota-Turn approaching EoT),
-// pre-populates llama.cpp's prompt KV cache with max_tokens=1 + cache_prompt=true so the final
-// turn skips prompt prefill (~300-600 ms saved on end-to-end voice TTFT).
+// pre-populates llama.cpp's prompt KV cache with n_predict=0 + max_tokens=0 + cache_prompt=true
+// (ArifiLabs/llama.cpp >= 89e4b6354d skips LM-head/logits completely for zero-overhead prefill;
+// automatically falls back to max_tokens=1 if an older or third-party server returns HTTP 400/422).
 inline LlmPrewarmResult prewarm_chat_prefix(
     const LlmStreamConfig &          cfg,
     const std::vector<ChatMessage> & messages,
@@ -710,20 +821,30 @@ inline LlmPrewarmResult prewarm_chat_prefix(
     std::string host, port, path;
     if (!detail::parse_http_url(cfg.base_url, host, port, path)) return r;
 
-    std::ostringstream jb;
-    jb << "{\"model\":\"" << detail::llm_json_escape(cfg.model.empty() ? "default" : cfg.model)
-       << "\",\"stream\":false,\"cache_prompt\":true,\"max_tokens\":1,\"temperature\":0.0,\"messages\":[";
-    bool first = true;
-    for (const auto & m : messages) {
-        if (!first) jb << ",";
-        first = false;
-        jb << "{\"role\":\"" << detail::llm_json_escape(m.role)
-           << "\",\"content\":\"" << detail::llm_json_escape(m.content) << "\"}";
-    }
-    jb << "]}";
+    auto build_body = [&](int max_tok) -> std::string {
+        std::ostringstream jb;
+        jb << "{\"model\":\"" << detail::llm_json_escape(cfg.model.empty() ? "default" : cfg.model)
+           << "\",\"stream\":false,\"cache_prompt\":true,\"n_predict\":" << max_tok
+           << ",\"max_tokens\":" << max_tok << ",\"temperature\":0.0,\"messages\":[";
+        bool first = true;
+        for (const auto & m : messages) {
+            if (!first) jb << ",";
+            first = false;
+            jb << "{\"role\":\"" << detail::llm_json_escape(m.role)
+               << "\",\"content\":\"" << detail::llm_json_escape(m.content) << "\"}";
+        }
+        jb << "]}";
+        return jb.str();
+    };
 
     std::string resp;
-    const int st = detail::http_oneshot_request(host, port, "POST", path, jb.str(), timeout_ms, resp);
+    int st = detail::http_oneshot_request(host, port, "POST", path, build_body(0), timeout_ms, resp);
+    if (st >= 200 && st < 300) {
+        r.zero_lm_head = true;
+    } else if (st == 400 || st == 422) {
+        // Backwards-compatible fallback for older llama-server or third-party OpenAI endpoints
+        st = detail::http_oneshot_request(host, port, "POST", path, build_body(1), timeout_ms, resp);
+    }
     r.http_status = st;
     r.reachable   = (st > 0);
     r.woke        = (st >= 200 && st < 300);

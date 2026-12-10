@@ -4326,6 +4326,7 @@ void handle_realtime_websocket(
                 bool first_clause = true;
                 bool thought_bridge_fired = false;
                 bool any_spoken_emitted   = false;
+                bool server_confirmed_fast_turn = false;
                 const auto llm_t0 = std::chrono::steady_clock::now();
                 std::string llm_err;
                 // Attach live zero-VRAM acoustic metadata (speaker + prosody + turn style) to upstream LLM request
@@ -4337,6 +4338,22 @@ void handle_realtime_websocket(
                     req_llm_cfg.extra_headers.push_back({"X-Voice-Prosody", rt_last_prosody.header_value()});
                 }
                 req_llm_cfg.extra_headers.push_back({"X-Voice-Turn-Style", llama_voice::turn_style_name(turn_ctrl.config().style)});
+
+                auto trigger_thinking_bridge = [&](bool is_tool_mode, const char * source_tag) {
+                    if (!state.llm_bridge_ack || thought_bridge_fired || any_spoken_emitted) return;
+                    thought_bridge_fired = true;
+                    const std::string bridge = llama_voice::select_thinking_bridge_phrase(
+                        user_snap, is_tool_mode, rt_bridge_seq++);
+                    state.thinking_bridges_spoken.fetch_add(1, std::memory_order_relaxed);
+                    (void) send_event("response.bridge.spoken",
+                                      "\"response_id\":\"" + resp_id + "\",\"text\":\"" + json_escape(bridge) +
+                                      "\",\"source\":\"" + source_tag + "\"");
+                    {
+                        std::lock_guard<std::mutex> lk(cq_mu);
+                        clause_q.push_back(bridge);
+                    }
+                    cq_cv.notify_one();
+                };
 
                 const bool llm_ok = llama_voice::stream_openai_chat(
                     req_llm_cfg,
@@ -4366,29 +4383,37 @@ void handle_realtime_websocket(
                     &llm_err,
                     [&](const std::string & thought_delta) -> bool {
                         if (cancel->load() || g_stop.load()) return false;
-                        // Sophon-Realtime v2 / AmphionLive dual-stream bridge:
-                        // If deep thinking starts before any spoken tokens arrive (>250 ms), immediately speak
-                        // a crisp natural acknowledgment while thinking runs in background (never invents facts).
-                        if (state.llm_bridge_ack && !thought_bridge_fired && !any_spoken_emitted) {
+                        // Fallback timer trigger when upstream LLM does not emit SSE chunk-0 reasoning_auto
+                        if (state.llm_bridge_ack && !thought_bridge_fired && !any_spoken_emitted && !server_confirmed_fast_turn) {
                             const double wait_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - llm_t0).count();
                             if (wait_ms >= 220.0) {
-                                thought_bridge_fired = true;
-                                const std::string bridge = llama_voice::select_thinking_bridge_phrase(
-                                    user_snap, false, rt_bridge_seq++);
-                                state.thinking_bridges_spoken.fetch_add(1, std::memory_order_relaxed);
-                                (void) send_event("response.bridge.spoken",
-                                                  "\"response_id\":\"" + resp_id + "\",\"text\":\"" + json_escape(bridge) + "\"");
-                                {
-                                    std::lock_guard<std::mutex> lk(cq_mu);
-                                    clause_q.push_back(bridge);
-                                }
-                                cq_cv.notify_one();
+                                trigger_thinking_bridge(false, "thought_timer");
                             }
                         }
                         (void) send_event("response.thought.delta",
                                           "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
                                           "\",\"delta\":\"" + json_escape(thought_delta) + "\"");
+                        return true;
+                    },
+                    [&](const llama_voice::LlmReasoningAutoTelemetry & ra) -> bool {
+                        if (cancel->load() || g_stop.load()) return false;
+                        std::ostringstream raf;
+                        raf << "\"response_id\":\"" << resp_id
+                            << "\",\"engaged\":" << (ra.engaged ? "true" : "false")
+                            << ",\"mode\":\"" << json_escape(ra.mode)
+                            << "\",\"trig\":\"" << json_escape(ra.trig)
+                            << "\",\"tok_idx\":" << ra.tok_idx
+                            << ",\"lp\":" << ra.lp
+                            << ",\"entropy\":" << ra.entropy;
+                        (void) send_event("response.reasoning_auto", raf.str());
+                        if (ra.engaged) {
+                            // Sub-100 ms exact signal from ArifiLabs/llama.cpp >= 89e4b6354d: speak bridge immediately!
+                            trigger_thinking_bridge(ra.mode == "tools", "reasoning_auto");
+                        } else {
+                            // Server confirmed fast non-thinking turn: stay silent until real tokens arrive
+                            server_confirmed_fast_turn = true;
+                        }
                         return true;
                     });
 

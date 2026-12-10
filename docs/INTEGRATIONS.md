@@ -175,7 +175,7 @@ llama-voice-server \
     -d '{"text":"The garage door has been open for twenty minutes.","urgency":"normal","cooldown_s":60}'
   ```
   Queued alerts wait until the room is quiet on an active `/v1/realtime` session, emit `proactive.spoken`, and enforce cooldown rate-limiting (`429`) for non-urgent repeats (`"urgency":"high"` bypasses cooldown).
-- **Live Voice Context Headers to Upstream LLMs:** When bridged via `--llm-url`, `llama-voice-server` automatically forwards `X-Voice-Speaker`, `X-Voice-Prosody` (live speaking rate, energy, pitch trend), and `X-Voice-Turn-Style`, runs speculative KV pre-warm from stabilized partial transcripts, speaks a sub-600 ms thinking bridge on complex queries (`--no-llm-bridge-ack` to disable), and couples `--llm-reasoning-mode auto|on|off|server` with `ArifiLabs/llama.cpp`.
+- **Live Voice Context Headers & Sub-100 ms `ArifiLabs/llama.cpp` Hooks:** When bridged via `--llm-url`, `llama-voice-server` automatically forwards `X-Voice-Speaker`, `X-Voice-Prosody` (live speaking rate, energy, pitch trend), and `X-Voice-Turn-Style`, runs zero-LM-head speculative KV pre-warm (`n_predict: 0` + `cache_prompt: true`, auto-falling back to `max_tokens: 1` on older servers), reads SSE chunk-0 `reasoning_auto` (`engaged`, `mode`, `trig`, `tok_idx`, `lp`, `entropy`) to trigger or suppress the spoken thinking bridge in `< 100 ms` (`--no-llm-bridge-ack` to disable), and couples `--llm-reasoning-mode auto|on|off|server` with `ArifiLabs/llama.cpp`.
 
 ---
 

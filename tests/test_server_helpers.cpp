@@ -28,6 +28,10 @@ struct MockLlmServer {
     std::atomic<int>  props_hits{0};
     std::atomic<int>  completion_hits{0};
     std::atomic<int>  wake_hits{0};
+    std::atomic<int>  chat_prewarm_zero_hits{0};
+    std::atomic<int>  chat_prewarm_one_hits{0};
+    std::atomic<bool> reject_zero_tokens{false};
+    std::atomic<bool> sse_engaged{true};
     std::thread       worker;
 
     bool start() {
@@ -67,6 +71,42 @@ struct MockLlmServer {
                     } else if (req.rfind("POST /wake ", 0) == 0) {
                         wake_hits.fetch_add(1);
                         body = "{\"ok\":true}";
+                    } else if (req.rfind("POST /v1/chat/completions ", 0) == 0) {
+                        if (req.find("\"stream\":true") != std::string::npos) {
+                            const bool eng = sse_engaged.load();
+                            std::string sse =
+                                std::string("data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{}}],\"reasoning_auto\":{\"engaged\":") +
+                                (eng ? "true" : "false") +
+                                ",\"mode\":\"tools\",\"trig\":\"" + (eng ? "entropy" : "none") +
+                                "\",\"tok_idx\":1,\"lp\":-1.25,\"entropy\":2.34}}\n\n" +
+                                (eng ? "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"checking sensors\"}}]}\n\n" : "") +
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Kitchen lights are off.\"}}]}\n\n"
+                                "data: [DONE]\n\n";
+                            std::string resp =
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                                std::to_string(sse.size()) + "\r\nConnection: close\r\n\r\n" + sse;
+                            (void) ::send(cfd, resp.data(), static_cast<int>(resp.size()), llama_voice::platform::kSendFlags);
+                            llama_voice::platform::close_socket(cfd);
+                            continue;
+                        }
+                        const bool is_zero = (req.find("\"n_predict\":0") != std::string::npos) &&
+                                             (req.find("\"cache_prompt\":true") != std::string::npos);
+                        if (is_zero) {
+                            chat_prewarm_zero_hits.fetch_add(1);
+                            if (reject_zero_tokens.load()) {
+                                const std::string err_b = "{\"error\":\"max_tokens must be >= 1\"}";
+                                std::string resp =
+                                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: " +
+                                    std::to_string(err_b.size()) + "\r\nConnection: close\r\n\r\n" + err_b;
+                                (void) ::send(cfd, resp.data(), static_cast<int>(resp.size()), llama_voice::platform::kSendFlags);
+                                llama_voice::platform::close_socket(cfd);
+                                continue;
+                            }
+                            body = "{\"choices\":[{\"message\":{\"content\":\"\"}}]}";
+                        } else {
+                            chat_prewarm_one_hits.fetch_add(1);
+                            body = "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}";
+                        }
                     } else {
                         body = "{}";
                     }
@@ -148,6 +188,60 @@ int main() {
         CHECK(r_custom.reachable);
         CHECK(r_custom.woke);
         CHECK(srv.wake_hits.load() == 1);
+
+        // 3. X1 89e4b6354d zero-LM-head speculative prefix pre-warm (n_predict=0 + cache_prompt=true)
+        llama_voice::LlmStreamConfig cfg;
+        cfg.base_url = base + "/v1";
+        cfg.model    = "default";
+        std::vector<llama_voice::ChatMessage> msgs = {{"user", "Check the kitchen thermostat and living room lights"}};
+
+        // 3a. Modern ArifiLabs/llama.cpp server accepts n_predict=0 directly (zero LM-head overhead)
+        srv.reject_zero_tokens.store(false);
+        auto r_z = llama_voice::prewarm_chat_prefix(cfg, msgs, 2000);
+        CHECK(r_z.reachable);
+        CHECK(r_z.woke);
+        CHECK(r_z.zero_lm_head);
+        CHECK(srv.chat_prewarm_zero_hits.load() == 1);
+        CHECK(srv.chat_prewarm_one_hits.load() == 0);
+
+        // 3b. Older/third-party server rejecting max_tokens=0 with HTTP 400 auto-falls back to max_tokens=1
+        srv.reject_zero_tokens.store(true);
+        auto r_fb = llama_voice::prewarm_chat_prefix(cfg, msgs, 2000);
+        CHECK(r_fb.reachable);
+        CHECK(r_fb.woke);
+        CHECK(!r_fb.zero_lm_head);
+        CHECK(srv.chat_prewarm_zero_hits.load() == 2);
+        CHECK(srv.chat_prewarm_one_hits.load() == 1);
+
+        // 4. X1 89e4b6354d SSE chunk-0 reasoning_auto telemetry (engaged=true and engaged=false)
+        for (bool want_eng : {true, false}) {
+            srv.sse_engaged.store(want_eng);
+            std::atomic<bool> cancel{false};
+            std::string full_out, err, thoughts;
+            llama_voice::LlmReasoningAutoTelemetry got_ra;
+            int ra_calls = 0;
+            const bool ok = llama_voice::stream_openai_chat(
+                cfg, msgs,
+                [&](const std::string &) { return true; },
+                cancel, &full_out, &err,
+                [&](const std::string & th) { thoughts += th; return true; },
+                [&](const llama_voice::LlmReasoningAutoTelemetry & ra) {
+                    got_ra = ra;
+                    ++ra_calls;
+                    return true;
+                });
+            CHECK(ok);
+            CHECK(ra_calls == 1);
+            CHECK(got_ra.present);
+            CHECK(got_ra.engaged == want_eng);
+            CHECK(got_ra.mode == "tools");
+            CHECK(got_ra.trig == (want_eng ? "entropy" : "none"));
+            CHECK(got_ra.tok_idx == 1);
+            CHECK(got_ra.lp < -1.0 && got_ra.lp > -1.5);
+            CHECK(got_ra.entropy > 2.3 && got_ra.entropy < 2.4);
+            CHECK(full_out == "Kitchen lights are off.");
+            CHECK(thoughts.empty() != want_eng);
+        }
     }
 
     std::printf("test_server_helpers: ALL PASS\n");
