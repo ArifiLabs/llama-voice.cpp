@@ -8524,6 +8524,7 @@ int main(int argc, char ** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
+        bool handled = true;
         if (a == "--profile" && i + 1 < argc) { ++i; continue; }
         else if (a == "--models-dir" && i + 1 < argc) { ++i; continue; }
         else if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
@@ -8598,7 +8599,11 @@ int main(int argc, char ** argv) {
         else if (a == "--wake-keep-room-filter") wake_cfg.keep_room_filter_with_dpdfnet = true;
         else if (a == "--wake-preroll-ms" && i + 1 < argc) wake_preroll_ms = std::clamp(std::atoi(argv[++i]), 0, 2000);
         else if (a == "--voice-context-file" && i + 1 < argc) voice_context_file = argv[++i];
-        else if (a == "--aec") aec_enabled = true;
+        else handled = false;
+        if (handled) continue;
+
+        handled = true;
+        if (a == "--aec") aec_enabled = true;
         else if (a == "--aec-tail-ms" && i + 1 < argc) { aec_cfg.tail_ms = std::clamp(std::atoi(argv[++i]), 32, 480); aec_enabled = true; }
         else if (a == "--aec-delay-ms" && i + 1 < argc) { aec_cfg.delay_ms = std::clamp(std::atoi(argv[++i]), 0, 1000); aec_cfg.auto_delay = (aec_cfg.delay_ms == 0); aec_enabled = true; }
         else if (a == "--aec-res") { aec_cfg.post_filter = true; aec_enabled = true; }
@@ -8642,7 +8647,10 @@ int main(int argc, char ** argv) {
             audio_filter_natural.comfort_floor_db = std::strtof(argv[++i], nullptr);
         }
         else if (a == "--audio-filter-adaptive") audio_filter_adaptive = true;
-        else if (a == "--stt-beam-size" && i + 1 < argc) stt_decode_opts.beam_size = std::atoi(argv[++i]);
+        else handled = false;
+        if (handled) continue;
+
+        if (a == "--stt-beam-size" && i + 1 < argc) stt_decode_opts.beam_size = std::atoi(argv[++i]);
         else if (a == "--stt-hotword-boost" && i + 1 < argc) stt_decode_opts.hotword_boost = std::strtof(argv[++i], nullptr);
         else if (a == "--stt-hotwords" && i + 1 < argc) ServerState::parse_hotwords_text(argv[++i], stt_hotwords);
         else if (a == "--stt-hotwords-file" && i + 1 < argc) stt_hotwords_file = argv[++i];
