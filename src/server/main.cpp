@@ -819,6 +819,41 @@ struct ServerState {
     std::atomic<bool>                  iso_stream_busy{false};
     llama_voice::LlmStreamConfig       llm_cfg;
     int                                idle_sleep_s = 0;
+    bool                               stt_force_cpu        = false;
+    bool                               speaker_id_force_cpu = false;
+    bool                               tts_force_cpu        = false;
+    std::string                        cpu_affinity_spec;
+    std::string                        wake_prewarm_url;
+    int                                wake_prewarm_cooldown_s = 15;
+    std::atomic<int64_t>               wake_prewarm_last_ms{0};
+    std::atomic<bool>                  wake_prewarm_inflight{false};
+    std::atomic<uint64_t>              wake_prewarm_checks{0};
+    std::atomic<uint64_t>              wake_prewarm_wakes{0};
+
+    bool use_gpu_for_stt() const noexcept        { return load_opts.use_vulkan && !stt_force_cpu; }
+    bool use_gpu_for_speaker_id() const noexcept { return load_opts.use_vulkan && !speaker_id_force_cpu; }
+    bool use_gpu_for_tts() const noexcept        { return load_opts.use_vulkan && !tts_force_cpu; }
+
+    void trigger_wake_prewarm() {
+        if (wake_prewarm_url.empty()) return;
+        const int64_t now = now_ms();
+        const int64_t prev = wake_prewarm_last_ms.load(std::memory_order_relaxed);
+        if (prev > 0 && (now - prev) < static_cast<int64_t>(wake_prewarm_cooldown_s) * 1000LL) return;
+        bool expected = false;
+        if (!wake_prewarm_inflight.compare_exchange_strong(expected, true)) return;
+        wake_prewarm_last_ms.store(now, std::memory_order_relaxed);
+        wake_prewarm_checks.fetch_add(1, std::memory_order_relaxed);
+        const std::string url = wake_prewarm_url;
+        std::thread([this, url]() {
+            const auto res = llama_voice::prewarm_llm_endpoint(url, 5000);
+            if (res.woke) {
+                wake_prewarm_wakes.fetch_add(1, std::memory_order_relaxed);
+                std::fprintf(stderr, "[WakePrewarm] Woke sleeping LLM at %s in %.1f ms (HTTP %d)\n",
+                             url.c_str(), res.elapsed_ms, res.http_status);
+            }
+            wake_prewarm_inflight.store(false, std::memory_order_release);
+        }).detach();
+    }
 
     ~ServerState() {
         // Release all GPU model borrowers BEFORE freeing the shared GPU backend
@@ -874,9 +909,10 @@ struct ServerState {
     bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
 
     bool any_gpu_loaded() const noexcept {
-        return pipeline.is_loaded() || kokoro.is_loaded() || stt.is_loaded() ||
-               whisper_stt.is_loaded() || cohere_stt.is_loaded() || voice_isolator.is_loaded() ||
-               omni.is_loaded() || speaker_id.is_loaded();
+        return (use_gpu_for_tts() && (pipeline.is_loaded() || kokoro.is_loaded())) ||
+               (use_gpu_for_stt() && (stt.is_loaded() || whisper_stt.is_loaded() || cohere_stt.is_loaded())) ||
+               voice_isolator.is_loaded() || omni.is_loaded() ||
+               (use_gpu_for_speaker_id() && speaker_id.is_loaded());
     }
 
     void register_voice_profile_unlocked(const std::string & base_name, llama_voice::VoiceProfile vp) {
@@ -970,9 +1006,11 @@ struct ServerState {
         return static_cast<double>(llama_voice::shared_gpu_allocr_bytes(gpu_allocr)) / (1024.0 * 1024.0);
     }
 
-    // Reclaim high-water GPU scratch after long-clip spikes (ggml_gallocr grows upward only).
+    // Reclaim high-water GPU scratch after anomalous long-clip spikes (ggml_gallocr grows upward only).
+    // Threshold 320 MB keeps normal 150-char streaming Reverb chunks (~220-270 MB) zero-churn warm
+    // while immediately reclaiming >320-791 MB spikes after multi-paragraph syntheses.
     // Caller MUST hold synth_mu so no GPU graph is executing against gpu_allocr.
-    void maybe_shrink_gpu_scratch_locked(double max_mb = 140.0) {
+    void maybe_shrink_gpu_scratch_locked(double max_mb = 320.0) {
         if (!gpu_allocr || !gpu_backend) return;
         const double cur_mb = shared_gpu_scratch_mb();
         if (cur_mb <= max_mb) return;
@@ -2489,11 +2527,13 @@ struct ServerState {
         if (!has_reverb() || pipeline.is_loaded()) return true;
         const auto t0 = std::chrono::steady_clock::now();
         auto ropts = load_opts;
-        ropts.shared_backend = ensure_gpu_backend_locked();
-        ropts.shared_allocr  = shared_gpu_allocr();
+        ropts.use_vulkan     = use_gpu_for_tts();
+        ropts.shared_backend = ropts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
+        ropts.shared_allocr  = ropts.use_vulkan ? shared_gpu_allocr() : nullptr;
         if (!pipeline.load(reverb_path, dac_path, ropts, err)) return false;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[Server] Lazy-woke Reverb+HiggsDAC in %.0f ms\n", ms);
+        std::fprintf(stderr, "[Server] Lazy-woke Reverb+HiggsDAC (%s) in %.0f ms\n",
+                     ropts.use_vulkan ? "GPU" : "CPU", ms);
         return true;
     }
 
@@ -2501,17 +2541,18 @@ struct ServerState {
         if (!has_kokoro() || kokoro.is_loaded()) return true;
         const auto t0 = std::chrono::steady_clock::now();
         llama_voice::KokoroLoadOptions kopts;
-        kopts.use_vulkan     = load_opts.use_vulkan;
+        kopts.use_vulkan     = use_gpu_for_tts();
         kopts.gpu_device     = load_opts.gpu_device;
         kopts.cpu_threads    = load_opts.cpu_threads;
-        kopts.shared_backend = ensure_gpu_backend_locked();
-        kopts.shared_allocr  = shared_gpu_allocr();
+        kopts.shared_backend = kopts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
+        kopts.shared_allocr  = kopts.use_vulkan ? shared_gpu_allocr() : nullptr;
         if (!kokoro.load(kokoro_path, kopts, err)) return false;
         if (kokoro_voices_cache.empty()) kokoro_voices_cache = kokoro.voices();
         kokoro_last_used_ms.store(now_ms());
         llama_voice::platform::trim_heap();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[Server] Lazy-woke Kokoro-82M in %.0f ms\n", ms);
+        std::fprintf(stderr, "[Server] Lazy-woke Kokoro-82M (%s) in %.0f ms\n",
+                     kopts.use_vulkan ? "GPU" : "CPU", ms);
         return true;
     }
 
@@ -2596,31 +2637,32 @@ struct ServerState {
             return true;
         }
         const auto t0 = std::chrono::steady_clock::now();
+        const bool stt_gpu = use_gpu_for_stt();
         if (stt_is_cohere) {
             llama_voice::CohereAsrLoadOptions copts;
-            copts.use_vulkan     = load_opts.use_vulkan;
+            copts.use_vulkan     = stt_gpu;
             copts.gpu_device     = load_opts.gpu_device;
             copts.cpu_threads    = load_opts.cpu_threads;
-            copts.shared_backend = ensure_gpu_backend_locked();
-            copts.shared_allocr  = shared_gpu_allocr();
+            copts.shared_backend = stt_gpu ? ensure_gpu_backend_locked() : nullptr;
+            copts.shared_allocr  = stt_gpu ? shared_gpu_allocr() : nullptr;
             copts.load_align     = stt_load_align;
             if (!cohere_stt.load(stt_path, copts, err)) return false;
             refresh_hotwords_locked(true);
         } else if (stt_is_whisper) {
             llama_voice::WhisperLoadOptions wopts;
-            wopts.use_vulkan     = load_opts.use_vulkan;
+            wopts.use_vulkan     = stt_gpu;
             wopts.gpu_device     = load_opts.gpu_device;
             wopts.cpu_threads    = load_opts.cpu_threads;
-            wopts.shared_backend = ensure_gpu_backend_locked();
+            wopts.shared_backend = stt_gpu ? ensure_gpu_backend_locked() : nullptr;
             if (!whisper_stt.load(stt_path, wopts, err)) return false;
             refresh_hotwords_locked(true);
         } else {
             llama_voice::MoonshineLoadOptions mopts;
-            mopts.use_vulkan     = load_opts.use_vulkan;
+            mopts.use_vulkan     = stt_gpu;
             mopts.gpu_device     = load_opts.gpu_device;
             mopts.cpu_threads    = load_opts.cpu_threads;
-            mopts.shared_backend = ensure_gpu_backend_locked();
-            mopts.shared_allocr  = shared_gpu_allocr();
+            mopts.shared_backend = stt_gpu ? ensure_gpu_backend_locked() : nullptr;
+            mopts.shared_allocr  = stt_gpu ? shared_gpu_allocr() : nullptr;
             if (!stt.load(stt_path, mopts, err)) return false;
             refresh_hotwords_locked(true);
         }
@@ -2669,15 +2711,17 @@ struct ServerState {
     bool ensure_speaker_id_loaded_locked(std::string * err = nullptr) {
         if (!has_speaker_id() || speaker_id.is_loaded()) return true;
         const auto t0 = std::chrono::steady_clock::now();
+        const bool spk_gpu = use_gpu_for_speaker_id();
         llama_voice::SpeakerIdLoadOptions sopts_id;
-        sopts_id.use_vulkan     = load_opts.use_vulkan;
+        sopts_id.use_vulkan     = spk_gpu;
         sopts_id.gpu_device     = load_opts.gpu_device;
         sopts_id.cpu_threads    = load_opts.cpu_threads;
-        sopts_id.shared_backend = ensure_gpu_backend_locked();
-        sopts_id.shared_allocr  = shared_gpu_allocr();
+        sopts_id.shared_backend = spk_gpu ? ensure_gpu_backend_locked() : nullptr;
+        sopts_id.shared_allocr  = spk_gpu ? shared_gpu_allocr() : nullptr;
         if (!speaker_id.load(speaker_id_path, sopts_id, err)) return false;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[Server] Lazy-woke SpeakerID (%zu enrolled) in %.0f ms\n", speaker_id.gallery_size(), ms);
+        std::fprintf(stderr, "[Server] Lazy-woke SpeakerID (%s, %zu enrolled) in %.0f ms\n",
+                     spk_gpu ? "GPU" : "CPU", speaker_id.gallery_size(), ms);
         return true;
     }
 
@@ -3710,14 +3754,19 @@ struct ServerState {
         if (any_gpu_loaded() &&
             (now_ms() - last_activity_ms.load()) >= static_cast<int64_t>(idle_sleep_s) * 1000LL) {
             // Unload all GPU model borrowers BEFORE freeing the shared GPU backend
-            speaker_id.unload();
+            // (CPU-pinned engines remain hot at 0 MiB VRAM!)
+            if (use_gpu_for_speaker_id()) speaker_id.unload();
             voice_isolator.unload();
             omni.unload();
-            stt.unload();
-            whisper_stt.unload();
-            cohere_stt.unload();
-            kokoro.unload();
-            pipeline.unload();
+            if (use_gpu_for_stt()) {
+                stt.unload();
+                whisper_stt.unload();
+                cohere_stt.unload();
+            }
+            if (use_gpu_for_tts()) {
+                kokoro.unload();
+                pipeline.unload();
+            }
             if (gpu_allocr) {
                 llama_voice::free_shared_gpu_allocr(gpu_allocr);
                 gpu_allocr = nullptr;
@@ -4905,6 +4954,13 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"audio_filter_adaptive\":" << (state.audio_filter_adaptive ? "true" : "false")
            << ",\"audio_filter_natural\":" << (state.audio_filter_natural.enabled ? "true" : "false")
            << ",\"stt_engine\":\"" << (state.has_stt() ? (state.stt_is_cohere ? "cohere_asr_v2" : (state.stt_is_whisper ? "whisper" : "moonshine")) : "none") << "\""
+           << ",\"stt_backend\":\"" << (state.has_stt() ? (state.use_gpu_for_stt() ? "gpu" : "cpu") : "none") << "\""
+           << ",\"speaker_id_backend\":\"" << (state.has_speaker_id() ? (state.use_gpu_for_speaker_id() ? "gpu" : "cpu") : "none") << "\""
+           << ",\"tts_backend\":\"" << (state.has_tts() ? (state.use_gpu_for_tts() ? "gpu" : "cpu") : "none") << "\""
+           << ",\"cpu_affinity\":\"" << json_escape(state.cpu_affinity_spec) << "\""
+           << ",\"wake_prewarm_enabled\":" << (state.wake_prewarm_url.empty() ? "false" : "true")
+           << ",\"wake_prewarm_checks\":" << state.wake_prewarm_checks.load()
+           << ",\"wake_prewarm_wakes\":" << state.wake_prewarm_wakes.load()
            << ",\"stt_beam_size\":" << state.stt_decode_opts.beam_size
            << ",\"stt_hotwords\":" << state.stt_hotword_count()
            << ",\"vad_threshold\":" << state.vad_threshold
@@ -7683,6 +7739,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                      floor_v, static_cast<long long>(h.settle_delay_ms),
                                      static_cast<long long>(h.timestamp_ms));
                     }
+                    state.trigger_wake_prewarm();
                     if (!wyoming_write_event(fd, "detection", djson)) {
                         write_ok = false;
                         break;
@@ -7766,6 +7823,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                          fu_model.c_str(), fver.speaker.c_str(), fver.speaker_cos,
                                          fver.stt_text.c_str(), fver.ms);
                             reset_followup_vad();
+                            state.trigger_wake_prewarm();
                             if (!wyoming_write_event(fd, "detection", fjson)) break;
                         } else {
                             state.followup_chatter_drops.fetch_add(1);
@@ -7900,6 +7958,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                          vver.stt_logprob, vver.stt_text.c_str(), vver.ms);
                             reset_vad_spotter(false);
                             vs_cooldown_until_ms = fu_now + static_cast<int64_t>(state.wake_cfg.refractory_seconds * 1000.0f);
+                            state.trigger_wake_prewarm();
                             if (!wyoming_write_event(fd, "detection", vjson)) break;
                         } else {
                             reset_vad_spotter(false);
@@ -8238,7 +8297,13 @@ void print_usage(const char * prog) {
         "  --idle-sleep-s <sec>       Unload GPU weights after N idle seconds (default: 0 = off)\n"
         "  --cpu                      Force CPU backend\n"
         "  --device <int>             Vulkan GPU device index (default: 0)\n"
-        "  --threads <int>            CPU threads (default: auto-detected from CPU cores, capped at 8)\n",
+        "  --threads <int>            CPU threads (default: auto-detected from CPU cores, capped at 8)\n"
+        "  --stt-cpu                  Pin STT model strictly to CPU (0 MiB VRAM, zero GPU contention)\n"
+        "  --speaker-id-cpu           Pin WeSpeaker Speaker ID strictly to CPU (0 MiB VRAM)\n"
+        "  --tts-cpu                  Pin Kokoro / Reverb TTS strictly to CPU (0 MiB VRAM)\n"
+        "  --cpu-affinity <spec>      Pin process/worker threads to CPU cores on Linux (e.g. 4-7 or 8-15)\n"
+        "  --wake-prewarm-url <url>   Non-blocking llama.cpp URL to pre-warm on wake detection (e.g. http://127.0.0.1:8080)\n"
+        "  --wake-prewarm-cooldown-s <int> Minimum seconds between wake pre-warm checks (default: 15)\n",
         prog);
 }
 
@@ -8366,6 +8431,12 @@ int main(int argc, char ** argv) {
     float                          chatter_drop_below = 0.15f;
     float                          chatter_open_below = 0.15f;
     std::string                    wake_events_path;
+    std::string                    wake_prewarm_url;
+    int                            wake_prewarm_cooldown_s = 15;
+    bool                           stt_force_cpu        = false;
+    bool                           speaker_id_force_cpu = false;
+    bool                           tts_force_cpu        = false;
+    std::string                    cpu_affinity_spec;
     llama_voice::LlmStreamConfig   llm_cfg;
 
     // Pass 0: scan for --profile / --models-dir so turnkey presets populate defaults BEFORE
@@ -8605,6 +8676,12 @@ int main(int argc, char ** argv) {
         else if (a == "--llm-system" && i + 1 < argc) llm_cfg.system_prompt = argv[++i];
         else if (a == "--idle-sleep-s" && i + 1 < argc) idle_sleep_s = std::atoi(argv[++i]);
         else if (a == "--cpu") lopts.use_vulkan = false;
+        else if (a == "--stt-cpu") stt_force_cpu = true;
+        else if (a == "--speaker-id-cpu") speaker_id_force_cpu = true;
+        else if (a == "--tts-cpu") tts_force_cpu = true;
+        else if (a == "--cpu-affinity" && i + 1 < argc) cpu_affinity_spec = argv[++i];
+        else if (a == "--wake-prewarm-url" && i + 1 < argc) wake_prewarm_url = argv[++i];
+        else if (a == "--wake-prewarm-cooldown-s" && i + 1 < argc) wake_prewarm_cooldown_s = std::clamp(std::atoi(argv[++i]), 1, 3600);
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) lopts.cpu_threads = std::atoi(argv[++i]);
         else if (a == "-h" || a == "--help") { print_usage(argv[0]); return EXIT_SUCCESS; }
@@ -8718,20 +8795,43 @@ int main(int argc, char ** argv) {
     state.wake_block_speakers     = wake_block_speakers;
     state.wake_playback_flag_file = wake_playback_flag_file;
     state.wake_playback_floor     = wake_playback_floor;
-    state.load_opts      = lopts;
-    state.llm_cfg        = llm_cfg;
-    state.idle_sleep_s   = idle_sleep_s;
+    state.load_opts            = lopts;
+    state.stt_force_cpu        = stt_force_cpu;
+    state.speaker_id_force_cpu = speaker_id_force_cpu;
+    state.tts_force_cpu        = tts_force_cpu;
+    state.cpu_affinity_spec    = cpu_affinity_spec;
+    state.wake_prewarm_url     = wake_prewarm_url;
+    state.wake_prewarm_cooldown_s = wake_prewarm_cooldown_s;
+    state.llm_cfg              = llm_cfg;
+    state.idle_sleep_s         = idle_sleep_s;
     std::string err;
+    if (!cpu_affinity_spec.empty()) {
+        std::string aff_err;
+        if (llama_voice::platform::set_process_cpu_affinity(cpu_affinity_spec, &aff_err)) {
+            std::fprintf(stderr, "[Server] Pinned process CPU affinity to cores: %s\n", cpu_affinity_spec.c_str());
+        } else {
+            std::fprintf(stderr, "Warning: --cpu-affinity %s skipped (%s)\n", cpu_affinity_spec.c_str(), aff_err.c_str());
+        }
+    }
+    if (!wake_prewarm_url.empty()) {
+        std::fprintf(stderr, "[Server] Wake-word LLM pre-warm enabled -> %s (cooldown=%ds)\n",
+                     wake_prewarm_url.c_str(), wake_prewarm_cooldown_s);
+    }
     const auto t_load0 = std::chrono::steady_clock::now();
-    const bool want_any_gpu = want_reverb || want_kokoro || want_stt || want_omni || want_spkid ||
-                              (!audio_filter_model.empty() && audio_filter_blend > 0.0f && !state.isolator_is_dpdfnet);
+    const bool want_any_gpu = (want_reverb && state.use_gpu_for_tts()) ||
+                              (want_kokoro && state.use_gpu_for_tts()) ||
+                              (want_stt && state.use_gpu_for_stt()) ||
+                              (want_omni && lopts.use_vulkan) ||
+                              (want_spkid && state.use_gpu_for_speaker_id()) ||
+                              (!audio_filter_model.empty() && audio_filter_blend > 0.0f && !state.isolator_is_dpdfnet && lopts.use_vulkan);
     if (want_any_gpu) {
         (void) state.ensure_gpu_backend_locked();
     }
     if (want_reverb) {
         auto ropts = lopts;
-        ropts.shared_backend = state.shared_gpu_backend();
-        ropts.shared_allocr  = state.shared_gpu_allocr();
+        ropts.use_vulkan     = state.use_gpu_for_tts();
+        ropts.shared_backend = ropts.use_vulkan ? state.shared_gpu_backend() : nullptr;
+        ropts.shared_allocr  = ropts.use_vulkan ? state.shared_gpu_allocr() : nullptr;
         if (!state.pipeline.load(reverb_path, dac_path, ropts, &err)) {
             std::fprintf(stderr, "Failed to load Reverb TTS pipeline: %s\n", err.c_str());
             return EXIT_FAILURE;
@@ -8761,11 +8861,11 @@ int main(int argc, char ** argv) {
                          state.kokoro_voices_cache.size(), state.lazy_idle_s);
         } else {
             llama_voice::KokoroLoadOptions kopts;
-            kopts.use_vulkan     = lopts.use_vulkan;
+            kopts.use_vulkan     = state.use_gpu_for_tts();
             kopts.gpu_device     = lopts.gpu_device;
             kopts.cpu_threads    = lopts.cpu_threads;
-            kopts.shared_backend = state.shared_gpu_backend();
-            kopts.shared_allocr  = state.shared_gpu_allocr();
+            kopts.shared_backend = kopts.use_vulkan ? state.shared_gpu_backend() : nullptr;
+            kopts.shared_allocr  = kopts.use_vulkan ? state.shared_gpu_allocr() : nullptr;
             if (!state.kokoro.load(kokoro_path, kopts, &err)) {
                 std::fprintf(stderr, "Failed to load Kokoro-82M: %s\n", err.c_str());
                 return EXIT_FAILURE;
@@ -8776,13 +8876,14 @@ int main(int argc, char ** argv) {
         }
     }
     if (want_stt) {
+        const bool stt_gpu = state.use_gpu_for_stt();
         if (state.stt_is_cohere) {
             llama_voice::CohereAsrLoadOptions copts;
-            copts.use_vulkan     = lopts.use_vulkan;
+            copts.use_vulkan     = stt_gpu;
             copts.gpu_device     = lopts.gpu_device;
             copts.cpu_threads    = lopts.cpu_threads;
-            copts.shared_backend = state.shared_gpu_backend();
-            copts.shared_allocr  = state.shared_gpu_allocr();
+            copts.shared_backend = stt_gpu ? state.shared_gpu_backend() : nullptr;
+            copts.shared_allocr  = stt_gpu ? state.shared_gpu_allocr() : nullptr;
             copts.load_align     = state.stt_load_align;
             if (!state.cohere_stt.load(stt_path, copts, &err)) {
                 std::fprintf(stderr, "Failed to load Cohere Transcribe 2.0 STT model: %s\n", err.c_str());
@@ -8791,10 +8892,10 @@ int main(int argc, char ** argv) {
             state.refresh_hotwords_locked(true);
         } else if (state.stt_is_whisper) {
             llama_voice::WhisperLoadOptions wopts;
-            wopts.use_vulkan     = lopts.use_vulkan;
+            wopts.use_vulkan     = stt_gpu;
             wopts.gpu_device     = lopts.gpu_device;
             wopts.cpu_threads    = lopts.cpu_threads;
-            wopts.shared_backend = state.shared_gpu_backend();
+            wopts.shared_backend = stt_gpu ? state.shared_gpu_backend() : nullptr;
             if (!state.whisper_stt.load(stt_path, wopts, &err)) {
                 std::fprintf(stderr, "Failed to load Whisper STT model: %s\n", err.c_str());
                 return EXIT_FAILURE;
@@ -8802,11 +8903,11 @@ int main(int argc, char ** argv) {
             state.refresh_hotwords_locked(true);
         } else {
             llama_voice::MoonshineLoadOptions mopts;
-            mopts.use_vulkan     = lopts.use_vulkan;
+            mopts.use_vulkan     = stt_gpu;
             mopts.gpu_device     = lopts.gpu_device;
             mopts.cpu_threads    = lopts.cpu_threads;
-            mopts.shared_backend = state.shared_gpu_backend();
-            mopts.shared_allocr  = state.shared_gpu_allocr();
+            mopts.shared_backend = stt_gpu ? state.shared_gpu_backend() : nullptr;
+            mopts.shared_allocr  = stt_gpu ? state.shared_gpu_allocr() : nullptr;
             if (!state.stt.load(stt_path, mopts, &err)) {
                 std::fprintf(stderr, "Failed to load STT model: %s\n", err.c_str());
                 return EXIT_FAILURE;
@@ -8873,12 +8974,13 @@ int main(int argc, char ** argv) {
         }
     }
     if (want_spkid) {
+        const bool spk_gpu = state.use_gpu_for_speaker_id();
         llama_voice::SpeakerIdLoadOptions sopts_id;
-        sopts_id.use_vulkan     = lopts.use_vulkan;
+        sopts_id.use_vulkan     = spk_gpu;
         sopts_id.gpu_device     = lopts.gpu_device;
         sopts_id.cpu_threads    = lopts.cpu_threads;
-        sopts_id.shared_backend = state.shared_gpu_backend();
-        sopts_id.shared_allocr  = state.shared_gpu_allocr();
+        sopts_id.shared_backend = spk_gpu ? state.shared_gpu_backend() : nullptr;
+        sopts_id.shared_allocr  = spk_gpu ? state.shared_gpu_allocr() : nullptr;
         if (!state.speaker_id.load(speaker_id_path, sopts_id, &err)) {
             std::fprintf(stderr, "Failed to load Speaker ID model: %s\n", err.c_str());
             return EXIT_FAILURE;

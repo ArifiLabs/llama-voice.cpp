@@ -3,147 +3,103 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release v0.4.3" /></a>
-  <img src="https://img.shields.io/badge/Binary-3.3%20MB%20Server%20%C2%B7%202.4%20MB%20CLI-10b981" alt="3.3 MB Server / 2.4 MB CLI stripped" />
-  <img src="https://img.shields.io/badge/Engines-13%20Neural%20%2B%205%20DSP-f97316" alt="13 Neural + 5 DSP Engines" />
+  <a href="https://github.com/ArifiLabs/llama-voice.cpp/releases"><img src="https://img.shields.io/github/v/release/ArifiLabs/llama-voice.cpp?color=ff7a00&label=Release" alt="Release" /></a>
+  <a href="https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723"><img src="https://img.shields.io/badge/Hugging%20Face-9%20GGUF%20Repos%20%2B%20Audio%20Demos-ffb347" alt="ArifiLabs Hugging Face GGUF Collection" /></a>
+  <a href="https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase"><img src="https://img.shields.io/badge/Live%20Space-Audio%20Studio%20%2B%20Calculator-ff7a00" alt="ArifiLabs llama-voice-showcase Live Space" /></a>
+  <img src="https://img.shields.io/badge/Engines-14%20Neural%20%2B%205%20DSP-f97316" alt="14 Neural + 5 DSP Engines" />
   <img src="https://img.shields.io/badge/Backends-Vulkan%20%2B%20CUDA%20%2B%20Metal%20%2B%20AVX--512-0ea5e9" alt="Vulkan + CUDA + Metal + AVX-512" />
   <a href="https://github.com/ArifiLabs/llama-voice.cpp/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ArifiLabs/llama-voice.cpp/ci.yml?label=CI" alt="CI Linux + Windows Vulkan + macOS Metal" /></a>
-  <img src="https://img.shields.io/badge/Tests-28%2F28%20ctest%20%C2%B7%200.00%25%20WER-22c55e" alt="28/28 ctest · 0.00% WER" />
+  <img src="https://img.shields.io/badge/Tests-32%2F32%20ctest%20%C2%B7%200%20Warnings-22c55e" alt="32/32 ctest · 0 Warnings" />
 </p>
 
 ---
 
 ## The 10-Second Version
 
-Running a private local voice assistant (Home Assistant, a Jarvis-style home setup, or an offline voice app) usually means babysitting **4 to 6 separate Python, PyTorch, ONNX Runtime, Node.js, and `ffmpeg` daemons** eating **`3.3 to 3.6 GiB` of RAM** forever, or paying per-minute cloud voice APIs.
+Running a private local voice assistant (Home Assistant, Open-WebUI, or a local voice chat app) usually means babysitting **4 to 6 separate Python, PyTorch, ONNX Runtime, Node.js, and `ffmpeg` daemons** eating **`4 to 8+ GiB` of RAM and VRAM**, or paying per-minute cloud voice APIs.
 
-**`llama-voice.cpp` replaces the entire voice stack with ONE `3.3 MB` pure C++20 server binary (`2.4 MB` CLI, stripped)**: **zero Python, zero PyTorch, zero ONNX Runtime, zero Node.js, zero `ffmpeg`, and zero subprocesses** in the hot path, built on the same portable **`ggml-vulkan` / `ggml-cuda` / `ggml-metal`** and **AVX-512/AVX2/NEON** foundation as sister project [`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp).
+**`llama-voice.cpp` replaces the entire local voice stack with ONE native C++20 binary (`~3.5 MB` server / `~2.5 MB` CLI, stripped)**: **zero Python, zero PyTorch, zero ONNX Runtime, zero Node.js, and zero `ffmpeg`** in the hot path, powered by the same `ggml-vulkan` / `ggml-cuda` / `ggml-metal` and AVX-512/AVX2/NEON foundation as sister project [`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp).
 
-- **13 Native Neural AI Engines + 5 Zero-VRAM Acoustic DSP Engines** in one single-PID daemon: TTS (`Kokoro-82M` 54 voices, `Reverb-TTS` voice cloning, `Kale-TTS Nano` 118.5x RT), STT (`Moonshine` Tree-KV Beam + Dynamic Hotwords, 99-language `Whisper`), Speech Enhancement (`Ceva-IP DPDFNet` 8/16/48 kHz HR, `Inworld Voice Isolator`), `Silero VAD v5/v6.3` (`1,819x RT`), `Wespeaker` Guided Voice ID & Diarization, `openWakeWord` (`553x RT` silence), multi-turn `Sidechat`, `LFM3-Omni`, plus native **AEC-RES (40 dB)**, **Multi-Mic GSC Beamformer (24.8 dB)**, **Online WPE Dereverb (8.8 dB)**, **MMSE-LSA (654x RT)**, **Speech-Gated AGC**, and a **Zero-Python GGUF Quantizer (`--quantize`)**.
-- **Built-In 5-Tab Web Voice Console (`GET /`) + OpenAI HTTP/WS + Multi-Port Home Assistant Wyoming**: Pull pre-converted MIT/Apache-2.0 GGUFs directly from [Hugging Face](https://huggingface.co/ArifiLabs/llama-voice-gguf) via `--download starter-pack` (pure C++20 SHA-256), enroll family Voice IDs, clone voices in 1 click, chat live with barge-in, and inspect real-time wake/AEC/denoise telemetry in your browser.
-- **Radically Transparent Footprint**: Full 8-engine always-hot smart-home hub runs at **`163 to 191 MiB` steady Host RAM (`VmRSS`)** with only **`29 to 52 MiB` private anonymous RAM (`PssAnon`/`RssAnon`)**, **`91 to 99 MiB` shared GPU scratch** across all 5 GPU engines, and **`~3 to 5%` of 1 CPU core** for 24/7 wake + denoising. With `--idle-sleep-s`, GPU VRAM drops cleanly to **`0 MB`** while CPU engines stay hot 24/7 (`~130 to 160 MiB` Host `VmRSS`, `~25 MiB` anon).
+<p align="center">
+  <img src="./docs/assets/v050/01-voice-pipeline-flow.svg" alt="llama-voice.cpp End-to-End Local Voice Pipeline" width="100%" />
+</p>
+
+- **14 Native Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Engines** in one single-PID daemon: **Cohere Transcribe 2.0 & 2.0 Nano** (`56.4x` RT Vulkan / `38.9x` RT CPU, `14` langs, `10 ms` timestamps), **Kokoro-82M** (`54` voices, `9` langs, `160 ms` lazy load), **Reverb-TTS** (multi-mood `[mood:...]` personas + `[expr:...]` + nonverbal cue splicing + 1-click zero-Python voice cloning), **Kale-TTS Nano** (`118.5x` RT CPU), **Ceva-IP DPDFNet Natural Mode** (`+5.2 dB` high-band clarity, `0 MiB` VRAM), **Silero VAD v5/v6.3** (`1,819x` RT), **Style-Aware Full-Duplex `TurnController`** (`patient` / `balanced` / `assertive` barge-in + FIFO zero-clip replay), **openWakeWord 3-Stage Wake Shield** (`92.2%` hard recall, `0/81` TV false wakes), **WeSpeaker ResNet34-LM** (`37.3x` RT diarization to `.SRT`/`.VTT`/`.JSON`), **Moonshine**, **Whisper**, **Sidechat**, **LFM3-Omni**, and 5 zero-VRAM DSP stages (AEC-RES, GSC Beamformer, WPE Dereverb, MMSE-LSA, AGC).
+- **Human Spoken-Prose & Zero-VRAM Custom Pronunciations:** Reads years (`1865`, `1990s`), homographs (`read`/`live`/`lead`), formulas (`CO2`), and modern tech compounds (`prefill`, `dequantize`) cleanly, plus live-reloading `--pronunciations-file` + `/v1/pronunciations` overrides at `0` LLM context tokens and `0 MiB` VRAM.
+- **Zero-Contention Pairing with Local LLMs:** Supports per-engine CPU pinning (`--stt-cpu`, `--speaker-id-cpu`, `--tts-cpu`), Linux `--cpu-affinity 4-7`, non-blocking `--wake-prewarm-url http://127.0.0.1:8080` (wakes sleeping `llama.cpp` experts behind your voice with zero KV touch when awake), and auto-shrinking shared GPU scratch (reclaiming up to `752 MiB` after long synthesis spikes).
+- **Drop-In Integrations & 5-Tab Web Voice Console (`GET /`):** Ready out of the box for **Home Assistant Wyoming**, **Open-WebUI**, and **OpenAI HTTP + `/v1/realtime` WebSocket**. See **[`docs/INTEGRATIONS.md`](./docs/INTEGRATIONS.md)** and **[`docs/RECIPES.md`](./docs/RECIPES.md)**.
 
 ---
 
-## What's New in `v0.4.3` (Major Release)
+## Visual Walkthrough: How It Works
 
-1. **Root RAM & GPU Scratch Reduction (`-88.6%` Private Anon RAM):** Added `mallopt(128 KB)` heap discipline, cross-platform RAII `mmap` for read-only CPU weights (`Sidechat`, `Kale-Nano`, `openWakeWord`), `--lazy-kokoro` metadata-only indexing (`0` idle RAM/VRAM for 54 voices), and ONE shared serialized GPU `ggml_gallocr_t` (`90.7 to 99.1 MiB` flat across all 5 GPU engines). Steady Host RAM (`VmRSS`) dropped from `447.5 MiB` (`v0.4.2`) to **`163.0 MiB` boot / `187 to 191 MiB` live streaming** (`29.3 MiB` boot / `52 MiB` live private anon RAM; startup peak `VmHWM` cut from `654 to 922 MiB` down to `521 to 522 MiB`).
-2. **Zero-KV-Copy Moonshine Tree-KV Beam Search & Dynamic Hotword Shallow Fusion (`-28.6%` Noisy Domain WER, `0` Hardcoded Words):** Prefix-shared Tree-KV beam search (`--stt-beam-size 1..6`, `0` extra VRAM) paired with exact refund-on-abort Prefix-Trie shallow fusion (`--stt-hotwords`, `--stt-hotwords-file` with live `mtime` auto-reload, HTTP `hotwords`/`prompt`). Cuts `-3/-6 dB` kitchen-fan domain WER from `26.34%` greedy -> `24.73%` pure beam -> **`18.82%` with dynamic hotwords (`-7.52%` abs / `-28.6%` relative)** with **`0/9` negative hallucinations**.
-3. **5 New Zero-VRAM Native Acoustic DSP Engines:** Software **AEC + 257-bin Spectral RES** (`40.0 dB` nonlinear Bluetooth ERLE, online `0 to 1000 ms` GCC-PHAT auto-delay & live drift re-lock), **Multi-Mic GSC Beamformer + DOA** (`24.8 dB` 4-mic / `22.4 dB` 2-mic off-axis TV suppression at `511 to 989x RT`), **Online RLS-WPE Dereverberation** (`274x RT`, `8.8 dB` tail drop), **Martin + Ephraim-Malah `MMSE-LSA`** (`654x RT`, `11.6 dB` fan drop), and **Speech-Gated AGC** (`32,479x RT`).
-4. **`97/116` (`83.6%`) Speaker-Agnostic Hard Wakes with `0/81` (`0.00%`) False Accepts:** Dual-path `DPDFNet8` + `AGC`, Stage-1B VAD phonetic spotter (arbitrary untrained custom wake phrases), keyword-protected cached GPU Neyman-Pearson LLR, `15/12 dB` STFT floor recovery, Silero-VAD fallback crop (`40%` recall even at `-6 dB` kitchen fan!), `--wake-verify-strong` (`0/30` TV, `0/24` noisy TV, `0/13` std homophones, `0/14` noisy homophones, `2/2` self-voice hard-block), peak-settle one-breath handoff fix, and Smart Zero-Wake Follow-Up Mode (`--wake-followup-s`).
-5. **Major SIMD & GPU Kernel Speedups Across Every Engine:**
-   - **`Silero VAD v5 & v6.3`:** **`8.18x` faster** (`207x -> 1,819x RT`, `0.018 ms/chunk`, exact 5-decimal parity) + `.safetensors` `v6.3` converter.
-   - **`openWakeWord`:** Hardware `AVX-512 BF16` + O(1) circular audio ring + exact silence-embedding cache (**`553x RT` silence**, **`137x RT` active**, `-44.3%` dual-branch CPU).
-   - **`DPDFNet8 OPT4` + Portable SIMD:** **`35.3x RT`** (`+26%` over `v0.4.2`, `r=0.999998`, `54.8 dB`) + `AVX2-P16` / `NEON-SDOT` / runtime `AVX-512` dispatch + `--audio-filter-adaptive` (`-10.5%` WER @ `-6 dB` fan).
-   - **Wyoming Native Server-Side VAD + Semantic Smart-EOS:** Advertises `requires_external_vad: false` (eliminating premature client cutoffs) and uses non-destructive `Moonshine::stream_peek()` to cut complete turn latency by **`-342 to -351 ms`** (`~915 -> 551 to 584 ms`) while patiently waiting on mid-sentence pauses.
-   - **TTS, Cloning & Quantizer:** `Reverb-TTS` load-time fused `QKV` + `Gate+Up` (`399.8 ms` short, `#0` cold stall `610 -> 301 ms`), exact FIR-halo streaming `HiggsDAC` (`67.87 dB` F32 / `45.35 dB` F16, **`-394 to -439 ms` HTTP streaming TTFA**), `Kokoro-82M` algebraic bias folding (**`14.6x RT`, `257 ms` TTFA**), `Kale-TTS Nano` **`118.5x RT` (`31.9 ms`)**, `Whisper` fused QKV (**`70x RT` short / `290x RT` long**), `Wespeaker` F16 LC-GEMM (**`98.2x RT`**), `Higgs Encoder` **`16.7x` SIMD RVQ** + 1-click Browser Voice Cloning (`0` idle VRAM), and native zero-Python `--quantize`.
-
+### 1. Human Spoken-Prose & Custom Pronunciations (`0` LLM Tokens, `0` VRAM)
 <p align="center">
-  <img src="./docs/assets/arifi-llamavoice-x-card.png" alt="ArifiLabs llama-voice.cpp v0.4.3 Verified Evolution and Scorecard" width="100%" />
+  <img src="./docs/assets/v050/02-spoken-prose-before-after.svg" alt="Spoken-Prose Normalization and Custom Pronunciations Before and After" width="100%" />
+</p>
+
+### 2. Multi-Speaker Meeting Diarization & Subtitles in `0.3 s` (`37.3x` Real-Time)
+<p align="center">
+  <img src="./docs/assets/v050/04-meeting-diarization-flow.svg" alt="Cohere Transcribe 2.0 plus WeSpeaker Multi-Speaker Diarization Flow" width="100%" />
 </p>
 
 ---
 
-## Release Evolution: From Beginning to `v0.4.3` (Quiet SER7 Receipts)
+## Dedicated Hugging Face GGUF Models (MIT & Apache-2.0)
 
-Every number below is measured on the exact same machine (**Beelink SER7**: AMD Ryzen 7 7840HS 8C/16T AVX-512 + AMD Radeon 780M RDNA3 iGPU, Mesa RADV `wave64`, Linux x64):
+Browse the full **[ArifiLabs: Local Voice AI (GGUF) Collection](https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723)** (every standalone repo includes visual benchmark cards, SHA-256 checksums, and playable audio demos where applicable):
 
-| Metric | Beginning (Legacy Stack: 4-5 Python/PyTorch/ORT/Node/`ffmpeg` Daemons) | First Release (`v0.1.0`) | Previous Release (`v0.4.2`) | Current Release (`v0.4.3`) | Net Improvement |
-|---|---|---|---|---|---|
-| **Processes & Runtime** | 4-5 daemons + Python + Node + `ffmpeg` | 1 PID (`711 KB`, 4 engines) | 1 PID (`2.4 MB`, 13 engines) | **1 PID (`3.3 MB` srv / `2.4 MB` CLI, 13 neural + 5 DSP)** | Zero Python, zero subprocesses |
-| **Always-Hot Host RAM (`VmRSS`)** | `3,267 MiB` ready (`3,591 MiB` peak) | `471 MiB` (`706 MiB` peak) | `447.5 MiB` (`654-922 MiB` peak) | **`163 MiB` boot / `187-191 MiB` live (`521 MiB` peak)** | **`17 to 20x` less Host RAM vs legacy (`-58%` vs `v0.4.2`)** |
-| **Private Anon Host RAM (`PssAnon`)** | `~3,000+ MiB` | `~350 MiB` | `~256 MiB` | **`29.3 MiB` boot / `52 MiB` live** | **`-88.6%` private anon RAM vs `rc13`** |
-| **GPU VRAM & Shared Scratch** | `3.07 GiB` pinned forever | `0 MB` idle (`--idle-sleep-s`) | `~300-400 MiB` separate scratch (`0 MB` idle) | **`90.7-99.1 MiB` shared scratch (`0 MB` idle)** | **`3 to 4x` less scratch VRAM, `0 MB` idle VRAM** |
-| **24/7 Always-On Wake CPU (1 Core)** | `~15-20%` (TFLite + Python) | N/A | `~9.0-9.7%` (with neural wake) | **`~3 to 5%`** (`DPDFNet8 OPT4` + `OWW` silence cache) | **`~2x` lower 24/7 CPU vs `v0.4.2`** |
-| **Silero VAD Speed (`0` GPU VRAM)** | Python ORT | N/A | `207-211x RT` (`v5`, `0.151 ms`) | **`1,810-1,819x RT` (`v5` & `v6.3`, `0.018 ms`)** | **`8.18x` faster vs `v0.4.2`** |
-| **openWakeWord Speed (`0` GPU VRAM)** | `14.7x RT` (Python TFLite) | N/A | `50x RT` (`1.6 ms/chunk`) | **`137x RT` active (`BF16`) / `553x RT` silence** | **`2.7x` active / `11x` silence vs `v0.4.2`** |
-| **DPDFNet8 16 kHz (`0` GPU VRAM)** | `4.2x RT` (ORT 1.32.0 1T) | N/A | `27.8x RT` (`6.74x` vs ORT) | **`35.0-35.4x RT`** (`OPT4`, `r=0.999998`) | **`8.4x` vs ORT (`+26%` vs `v0.4.2`)** |
-| **Hard Speaker-Agnostic Wakes (116)** | Stage-1 only (heavy fan drop) | N/A | `~42%` (`37/88` pre-AGC) | **`97/116 (83.6%)`, `40%` @ `-6 dB` fan, `0/81` FA** | **`+26%` rel vs `rc12`, strict `0.00%` FA** |
-| **Noisy STT WER (`-3/-6 dB` Fan)** | `26.3%` raw / `26.34%` greedy | N/A | `4.6%` mild / `26.3%` `-6 dB` raw | **`15.8%` adaptive (`-6 dB`) / `18.82%` hotword beam** | **`-10.5%` abs adaptive / `-28.6%` rel hotword beam** |
-| **Moonshine EOS & Wyoming Turn** | `128-596 ms` batch + `800 ms` VAD | `113-409 ms` | `63.7-67.8 ms` EOS (`~915 ms` turn) | **`49.1 ms` EOS + `551-584 ms` Smart-EOS turn** | **`-342 to -351 ms` faster turn-taking** |
-| **Reverb-TTS + HiggsDAC Cloning** | `1,525 ms` (`2.7x RT`), `1,840 ms` TTFA | `612 ms` (`6.8x RT`) | `612 ms` (`323 ms` prog / `943 ms` long) | **`399.8 ms` short**, **`503-548 ms` FIR-halo TTFA** | **`3.8x` faster vs PyTorch (`-439 ms` stream TTFA)** |
-| **Kokoro-82M TTS (54 Voices)** | `603 ms` ORT CPU (EN-only) | N/A | `286 ms` (`10.1x RT`, `373 ms` TTFA) | **`14.1-14.6x RT`, `257-270 ms` TTFA**, `--lazy-kokoro` | **`+40%` faster, `-103 ms` TTFA vs `v0.4.2`** |
-| **Kale-TTS Nano (`0` GPU VRAM)** | `238.6 ms` (ORT + Node.js) | `44.3 ms` (`89x RT`) | `40.0-44.3 ms` (`89-99x RT`) | **`31.9-34.7 ms` (`113-118.5x RT`)** | **`7.5x` faster vs ORT+Node (`1.28x` vs `v0.4.2`)** |
-| **Whisper STT (`Q5_0` / `Q8_0` Long)** | Python PyTorch | N/A | `57.4 ms` (`59x RT`) / `145.7 ms` (`239x`) | **`48.5-49.6 ms` (`70x RT`) / `120.1 ms` (`290x`)** | **`1.16-1.24x` faster vs `v0.4.2`, `0.00%` WER** |
-| **Wespeaker Speaker ID** | Python ORT | N/A | `48.5-51.0 ms` (`69x RT`) | **`31.9-38.9 ms` (`98.2x RT`)** | **`1.44-1.60x` faster vs `v0.4.2`** |
-| **Native Verification Suite** | None | `8/8` ctest | `21/21` ctest | **`28/28` ctest** (Linux + Windows + macOS) | 100% green across 3 OSes |
+| Model | Standalone Hugging Face Repo | Task | License | Highlights |
+| :--- | :--- | :--- | :--- | :--- |
+| **Cohere Transcribe 2.0 Nano** | **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** | Fast Edge STT | Apache-2.0 | `273 MiB Q4_K` (`38.9x` RT CPU), `315 MiB Q5_0` (`56.4x` RT Vulkan), `3.4%` WER over `-6 dB` fan |
+| **Cohere Transcribe 2.0 (2B)** | **[ArifiLabs/Cohere-Transcribe-2.0-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-GGUF)** | Max-Accuracy STT | Apache-2.0 | `1.43 GiB Q5_0`, `6.5%` WER, `3.4%` custom name error, `14` langs, `10 ms` alignment |
+| **Kokoro-82M** | **[ArifiLabs/Kokoro-82M-GGUF](https://huggingface.co/ArifiLabs/Kokoro-82M-GGUF)** | Multilingual TTS | Apache-2.0 | `F16` + `162 MiB Q8_0`, `54` voices (`9` langs), `13.5x` RT, **live audio demos** |
+| **Ceva-IP DPDFNet** | **[ArifiLabs/DPDFNet-GGUF](https://huggingface.co/ArifiLabs/DPDFNet-GGUF)** | Speech Denoiser | Apache-2.0 | First on HF: 5 `Q8_0` 16/48 kHz models, Natural Mode (`+5.2 dB`), `0` VRAM, **before/after demos** |
+| **WeSpeaker ResNet34-LM** | **[ArifiLabs/WeSpeaker-ResNet34-LM-GGUF](https://huggingface.co/ArifiLabs/WeSpeaker-ResNet34-LM-GGUF)** | Speaker ID & Diarize | Apache-2.0 | `12.7 MiB F16`, voice enrollment & `37.3x` RT diarization |
+| **openWakeWord** | **[ArifiLabs/openWakeWord-GGUF](https://huggingface.co/ArifiLabs/openWakeWord-GGUF)** | 24/7 Wake Word | Apache-2.0 | First on HF: `4.71 MiB` 5-wake bundle (`0` VRAM, `92.2%` hard recall, `0/81` false wakes) |
+| **Silero VAD v5** | **[ArifiLabs/Silero-VAD-v5-GGUF](https://huggingface.co/ArifiLabs/Silero-VAD-v5-GGUF)** | Voice Activity | MIT | `1.18 MiB`, `0` VRAM, `1,819x` RT, Smart-EOS & style-aware barge-in |
+| **Whisper Tiny** | **[ArifiLabs/Whisper-Tiny-GGUF](https://huggingface.co/ArifiLabs/Whisper-Tiny-GGUF)** | 99-Lang Fallback | MIT | `36.9 MiB Q5_0` for tiny 2 to 4 GB RAM machines |
+| **Unified Bundle Pack** | **[ArifiLabs/llama-voice-gguf](https://huggingface.co/ArifiLabs/llama-voice-gguf)** | 1-Command Pack | MIT / Apache-2.0 | Powers `llama-voice-cli --download smart-home-pack` |
 
 ---
 
-## Transparent Memory, VRAM, CPU & Binary Footprint
+## Honest Memory Footprint (Measured via Linux `fdinfo`)
 
-We never conflate **GPU VRAM** with **Host CPU RAM (`VmRSS`)** or **Private Anonymous RAM (`PssAnon`/`RssAnon`)**. Here are exact Linux `/proc/<pid>/status` and Vulkan measurements on SER7 (`v0.4.3`, stripped binaries: **`3.3 MB` server**, **`2.4 MB` CLI**):
-
-| Deployment Mode / Component | GPU VRAM | Steady Host RAM (`VmRSS`) | Private Anon RAM (`PssAnon`/`RssAnon`) | Startup Peak (`VmHWM`) | 24/7 Idle Wake CPU | Notes |
-|---|---:|---:|---:|---:|---:|---|
-| **CPU-Only / Always-On Engines** (`DPDFNet8`, `Silero VAD v5/v6.3`, `openWakeWord`, `AEC`, `Beamformer`, `Dereverb`, `MMSE-LSA`, `AGC`, `Kale-TTS`) | **`0 MB`** | **`~35-75 MiB`** (includes `mmap` GGUFs) | **`~15-30 MiB`** | `~85-120 MiB` | **`~3-5%` of 1 core** | Never allocates GPU VRAM; leaves 100% of GPU memory for your local LLM. |
-| **Unified Server (`--idle-sleep-s 300`, Idle)** | **`0 MB`** | **`~130-160 MiB`** | **`~25-30 MiB`** | `~522 MiB` (brief boot) | **`~3-5%` of 1 core** | GPU weights evict to `0 MB` VRAM after idle timeout; read-only `mmap` GGUFs and driver libs remain in clean `VmRSS`; per-engine lazy GPU wake takes `196 ms`. |
-| **Full 8-Engine Smart-Home Hub (`--idle-sleep-s 0 --lazy-kokoro`, Always-Hot)** | **`~0.9-1.0 GB`** (`91-99 MiB` shared scratch) | **`163 MiB` boot / `187-191 MiB` live** | **`29.3 MiB` boot / `52 MiB` live** | **`521-522 MiB`** | **`~3-5%` of 1 core** | Keeps `Reverb Q8_0`, `HiggsDAC F16`, `Moonshine Q5_0`, and `WeSpeaker F16` hot on GPU sharing ONE `gallocr` scratch buffer; all 54 Kokoro voices stay indexed at `0 MB` idle RAM/VRAM until requested. |
-
----
-
-## Complete Feature & Capabilities Matrix (`v0.4.3`)
-
-### 13 Native Neural Audio Engines (Zero Python, Zero ORT, Zero `ffmpeg`)
-
-| Role | Engine / Architecture | Compute Target | Verified SER7 Speed & Quality | Key Capabilities |
-|---|---|---|---|---|
-| **Multilingual Studio TTS** | **`Kokoro-82M`** (`216 MiB` F16 / `154 MiB` Q5_0) | Vulkan / CUDA / Metal / CPU | **`14.1-14.6x RT`**, **`257-270 ms` TTFA**, `0.00%` EN/FR/ES WER | 54 voices (9 langs), pure C++20 EN/FR/ES/IT/PT-BR G2P, clause streaming, `--lazy-kokoro` (`0` idle RAM/VRAM). |
-| **Studio Voice Cloning TTS** | **`Reverb-TTS`** (24L Qwen3, `Q8_0`/`Q5_0`/`F16`) | Vulkan / CUDA / Metal / CPU | **`399.8 ms` short** (fused QKV), `#0` cold `301 ms`, `0.00%` WER | Zero-shot multi-speaker voice cloning, 3-bucket warmup, in-place KV cache, GPU sampler, exact early-stop. |
-| **24 kHz Neural Vocoder** | **`Higgs Audio V2 DAC`** (`F32`/`F16`) | Vulkan / CUDA / Metal / CPU | **`33.3x RT`** (`F16`), **`-439 ms` streaming TTFA** | Zero-transpose LC-GEMM + exact FIR-halo chunked streaming (`67.87 dB` F32 / `45.35 dB` F16, zero clicks). |
-| **Native Voice Cloner** | **`Higgs Audio V2 Encoder`** (`316 MiB` F16) | Vulkan / CUDA / Metal / CPU | **`904.6 ms`** (9.44 s ref), **`16.7x` SIMD RVQ** | Zero-Python WAV -> `.voice` enrollment, auto-STT, live HTTP & 1-click browser cloning (`0` idle VRAM). |
-| **Instant Smart-Home TTS** | **`Kale-TTS Nano`** (`22.6 MiB` single GGUF) | CPU AVX-512/AVX2/NEON (`0` VRAM) | **`31.9-34.7 ms` (`113-118.5x RT`)**, `0.00%` WER | 10 US/UK voices + CMUdict + neural KG2P in 1 file; `18.5 ms` WS TTFA; never touches GPU VRAM. |
-| **Streaming Domain STT** | **`Moonshine Streaming`** (`Q5_0` `200 MiB` / `Q8_0`) | Vulkan / CUDA / Metal / CPU | **`49.1 ms` short EOS**, **`-28.6%` noisy domain WER** | Fused streaming encoder, cached decoder, **Tree-KV Beam Search**, **Refund-on-Abort Hotwords** (live `mtime` reload), cached GPU LLR. |
-| **99-Language & Long STT** | **`OpenAI Whisper`** (`F16`/`Q8_0`/`Q5_0`) | Vulkan / CUDA / Metal / CPU | **`48.5 ms` Q5 (`70x RT`)**, **`120.1 ms` long (`290x RT`)** | Fused QKV, mixed-radix `400=16x5x5` FFT, `>30 s` VAD chunking, SRT/VTT/verbose_json, `0.00%` WER. |
-| **48 kHz / 16 kHz Denoiser** | **`Ceva-IP DPDFNet`** (`2.4-4.2 MiB` Apache-2.0) | CPU Pack16 VNNI512/AVX2/NEON (`0` VRAM) | **`184x` / `76x` / `35.3x RT`** (`7.44x` vs ORT) | 8/16/48 kHz HR studio audio, `131-134 dB` F32 parity, `--audio-filter-adaptive` (`-10.5%` WER @ `-6 dB`), `POST /v1/audio/denoise`. |
-| **O(1) Streaming Denoiser** | **`Inworld Voice Isolator v1`** (`realtime.gguf`) | Vulkan / CUDA / Metal / CPU | **`93.1 ms` O(1) EOS**, `r=1.000000`, `169.3 dB` SNR | Incremental CoopMat1 streaming noise suppressor, `36.1x` lower latency than legacy worker. |
-| **Neural Voice Activity** | **`Silero VAD v5 & v6.3`** (`1.18 MiB`) | CPU SIMD (`0` VRAM) | **`1,819x RT` (`0.018 ms/chunk`)**, exact 5-dec parity | Zero noise false barge-in, powers Wyoming server-side VAD (`requires_external_vad: false`) & Smart-EOS. |
-| **Speaker ID & Diarization** | **`Wespeaker ResNet34-LM`** (`12.7 MiB` F16) | Vulkan / CUDA / Metal / CPU | **`31.9-38.9 ms` (`98.2x RT`)**, `cos=0.999994` | 5-step Guided Voice Enrollment, impostor margin gate, diarization (`?diarize=true`), TTS self-voice hard-block. |
-| **Always-On Wake Word** | **`openWakeWord`** (`4.71 MiB` GGUF) | CPU AVX-512 BF16/AVX2/NEON (`0` VRAM) | **`137x RT` active / `553x RT` silence** | O(1) circular ring, exact silence cache, dual-path `DPDFNet8` + `AGC`, custom untrained phrases, **`97/116` hard wakes & `0/81` FA**. |
-| **Chatter-Gate & Omni** | **`Sidechat`** (`37.3 MiB`) + **`LFM3-Omni`** (`117 MiB`) | CPU (`0` VRAM) + GPU | **`12.9 ms`** multi-turn gate · **`15.0 ms` (`280x RT`)** omni | Multi-turn conversational follow-up filtering (`resp=0.9999` vs `0.0002` side chatter) + selective audio-only `mmproj` loader. |
-
-### 5 Native Zero-VRAM Acoustic DSP Engines + Native Tooling & Protocols
-
-| Capability | Details & Verified SER7 Numbers |
-|---|---|
-| **Software AEC + Spectral RES** | Partitioned-block frequency-domain NLMS (`PBFDAF`) with dual shadow/main filters, online `0-1000 ms` `GCC-PHAT` bulk-delay auto-lock & live BT drift re-lock, 257-bin Coherence/Wiener `AEC-RES` (**`40.0 dB` nonlinear ERLE**, barge-in `corr=0.944`), unified HTTP/WS/Wyoming playback tap (`POST /v1/audio/aec`, `GET /v1/aec/status`). |
-| **Multi-Mic GSC Beamformer** | Pure C++20 Steered Delay-and-Sum + Griffiths-Jim Blocking Matrix + Complex NLMS GSC (`2-8` ch linear/circular) + 4x GCC-PHAT DOA (`0.0-3.7 deg`): **`24.8 dB`** 4-mic / **`22.4 dB`** 2-mic off-axis TV suppression at **`511-989x RT`** (`POST /v1/audio/beamform`, live multi-ch Wyoming). |
-| **Online RLS-WPE Dereverb** | Causal 257-bin STFT Online RLS-WPE + Lebart Wiener tail suppressor (**`274.4x RT`**, `0` GPU VRAM, **`6.64-8.82 dB`** `RT60=0.70 s` late-tail drop, `0.00e+00` streaming parity, `POST /v1/audio/dereverb`). |
-| **Pure-Physics `MMSE-LSA`** | Martin Minimum Statistics + Ephraim-Malah log-spectral amplitude suppressor (**`654.4x RT`**, `0` GPU VRAM, **`11.63 dB`** stationary fan drop, `-42 dBFS` whisper `corr=0.99991`, `POST /v1/audio/mmse`). |
-| **Speech-Gated AGC** | Causal dB-domain post-`DPDFNet` AGC (**`32,479x RT`**, `0` GPU VRAM, `+15 dB` far-field speech lift with strict `0.00 dB` silence floor). |
-| **Native Zero-Python `--quantize`** | Quantizes GGUFs locally (`q8_0`, `q6_k`, `q5_0`, `q5_k`, `q4_k`, `q4_0`, `f16`) with automatic K-quant fallback and lossless voice-table compaction (`Reverb -60%`, `Moonshine -29%`, `Kokoro -29%`). |
-| **Zero-Dep Audio Codecs** | Pure C++20 RFC 9639 lossless FLAC encoder (`2.36x`, `max_err=0`), FLAC/MP3/Ogg-Opus/WAV decode & encode (`0.00%` Whisper round-trip WER, zero `ffmpeg`). |
-| **Embedded 5-Tab Web Console (`GET /`)** | Single-file zero-dependency UI: (1) 5-Step Guided Voice ID Training, (2) Live Full-Duplex Voice Chat with `Smart-EOS` & `--llm-url` SSE bridge, (3) 69+ Voice TTS Studio & 1-Click Live Voice Cloning, (4) Transcribe & Diarize, (5) Denoise / AEC / Live Wake Diagnostics Lab. |
-| **Protocols & Zero-Wake Follow-Up** | OpenAI HTTP (`/v1/audio/*`), RFC 6455 `/v1/realtime` WebSocket (`210.3 ms` V2V TTFA), repeatable Multi-Port Home Assistant Wyoming (`--wyoming-bind`), Native Server-Side VAD + Semantic Smart-EOS (`-351 ms`), Smart Zero-Wake Follow-Up (`--wake-followup-s`), atomic `GET /v1/voice/context`. |
-
----
-
-## Meet the Llama Siblings (Brain + Voice on One Mini-PC)
+We always report **TRUE Total Memory = Host CPU RSS + GPU VRAM + GPU GTT** separately from optional external LLMs, never hiding GPU model weights behind CPU-only `VmRSS`:
 
 <p align="center">
-  <img src="./docs/assets/llama-siblings-duo.png" alt="ArifiLabs Brother Llama (llama.cpp) and Sister Llama (llama-voice.cpp)" width="420" />
+  <img src="./docs/assets/v050/03-single-binary-footprint.svg" alt="Honest Single-Binary Memory Footprint vs Python Stack" width="100%" />
 </p>
 
-- **Brother Llama ([`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp))** is the **thinking brain**, running 4B to 763B LLMs up to 1M context on portable Vulkan.
-- **Sister Llama (`ArifiLabs/llama-voice.cpp`)** is the **ears and voice**, hosting 13 neural engines + 5 zero-VRAM acoustic DSP engines + a 5-tab Web Voice Console in one `3.3 MB` binary.
-- Together, they turn a single consumer AMD mini-PC (like a Radeon 780M / 890M box) into a completely private, zero-cloud Jarvis or Home Assistant hub sharing tuned `ggml-vulkan` kernels and polite GPU memory management.
+| Hardware Tier / Deployment Mode | TRUE Total Memory (Voice Engine Only) | Breakdown (`CPU RSS` + `GPU VRAM/GTT`) | 24/7 Wake CPU | What Fits Next to It |
+| :--- | :---: | :--- | :---: | :--- |
+| **Tier 1: Lean CPU-Only** (any 8 GB laptop / mini-PC) | **`~0.40 to 0.42 GiB`** | `396 to 420 MiB` CPU + **`0 MiB` GPU** | `~3 to 5%` of 1 core | `3 to 5 GiB` local 4B to 8B LLM |
+| **Tier 2: Studio iGPU** (16 GB Ryzen mini-PC / Mac Mini) | **`~0.78 GiB`** (`~0.20 GiB` asleep) | `~210 MiB` CPU + `~570 MiB` GPU (`0 MiB` w/ `--idle-sleep-s 300`) | `~3 to 5%` of 1 core | `6 to 9 GiB` local 8B to 14B LLM |
+| **Tier 3: 8-Engine Always-Hot Hub** (48 GB SER7 Radeon 780M) | **`1.18 GiB`** (post-E2E live) | `200 MiB` CPU + `1,005 MiB` GPU (`758 MiB` VRAM + `248 MiB` GTT; `320 MiB` auto-shrink scratch ceiling reclaims `>320 MiB` spikes) | `~3 to 5%` of 1 core | External LLM accounted separately (`~20.9 GiB` single-engine 35B on `:8080`) |
 
 ---
 
-## Us vs. Legacy & Cloud Voice Stacks
+## Verified SER7 Speedups (`ArifiLabs llama.cpp v1.2.5-dev` Backend)
 
-| Alternative | Typical Cost / Pain Point | `ArifiLabs/llama-voice.cpp v0.4.3` |
-|---|---|---|
-| **Python + PyTorch TTS + `ffmpeg`** | `~3.0 GiB` RAM, `1.5-3.8 s` latency, spawns `ffmpeg` per call, `3 s` startup | **`163-191 MiB` unified hub `VmRSS`**, **`399.8 ms` Reverb / `257 ms` Kokoro TTFA (54 voices)**, **`0.7 ms`** in-process DSP |
-| **ONNX Runtime + Node.js Fast TTS** | `~477 MiB` RAM + `200 ms` Node.js subprocess overhead per sentence | **`~35-75 MiB` CPU-only (`0 MB` GPU VRAM)**, **`31.9-34.7 ms`** E2E (**`7.5x` faster**), **`18.5 ms` WS TTFA**, `22.6 MiB` GGUF |
-| **Multi-Container Home Assistant Stacks** | 4-5 containers (`Piper`/`Kokoro` + `Whisper` + `openWakeWord` + `Sidechat` + denoiser) = `3.3-3.6 GiB` RAM | **1 PID (`3.3 MB` binary)** + 5-Tab Web Console + **AEC/Beamformer/Dereverb + `97/116` wake (`0/81` FA)** at **`163-191 MiB` `VmRSS`** (`29-52 MiB` anon, `0 MB` idle GPU VRAM) |
-| **Cloud Voice APIs** *(ElevenLabs, OpenAI, Deepgram)* | Per-character/minute billing, `300-900 ms` network round-trip, household audio leaves home | **`$0` forever**, `32 ms` CPU / `210 ms` V2V TTFA, **99-lang Whisper + Moonshine Tree-KV Beam + Voice ID**, **100% offline & private** |
+Every number below is measured on the exact same consumer iGPU mini-PC (**Beelink SER7**: AMD Ryzen 7 7840HS 8C/16T AVX-512 + AMD Radeon 780M RDNA3 iGPU, Mesa RADV `wave64`, Linux x64, `0` AMDGPU resets):
+
+| Engine / Workload | Hardware Target | Measured SER7 Speed / Latency | Quality / Parity |
+| :--- | :--- | :--- | :--- |
+| **Cohere Transcribe 2.0 Nano (`Q5_0`, `beam=3`)** | Vulkan0 (`v1.2.5-dev`) | **`137.3 ms`** for `7.75 s` audio (**`56.4x` RT**), **`58.3 ms`** for `2.32 s` command | `7.1%` WER, `3.4%` over `-6 dB` fan |
+| **Cohere Transcribe 2.0 Nano (`Q4_K`, `beam=3`)** | Pure CPU AVX-512 (`0` VRAM) | **`199.4 ms`** for `7.75 s` audio (**`38.9x` RT**) | `7.0%` WER (`14` langs, `10 ms` align) |
+| **Kokoro-82M (`F16`, 54 voices)** | Vulkan0 (`v1.2.5-dev`) | **`259.3 ms`** total (**`13.5x` RT**), `160 ms` lazy load | `0.00%` EN/FR/ES WER |
+| **Reverb-TTS (`Q8_0`, 12 steps, studio cloning)** | Vulkan0 (`v1.2.5-dev`) | **`390.8 to 456.4 ms`** (**`5.6 to 5.9x` RT**), **`625 ms`** live Wyoming TTFA (`48/48` `RMS_NORM_MUL_ROPE` fused) | Studio mastered, multi-mood & cues |
+| **Cohere + WeSpeaker Meeting Diarization** | Vulkan0 | **`299.7 ms`** for `11.16 s` 2-speaker clip (**`37.3x` RT**) | `3/3` exact turns (`.SRT`/`.VTT`/`.JSON`) |
+| **DPDFNet-8 Natural Mode (`16 kHz` / `48 kHz`)** | Pure CPU AVX-512 (`0` VRAM) | **`35.8x` RT** (`16 kHz`) / **`15 to 35x` RT** (`48 kHz`) | `+3.0 dB` SI-SDR, `+5.2 dB` high-band |
+| **Silero VAD v5 & openWakeWord 3-Stage Shield** | Pure CPU SIMD (`0` VRAM) | **`1,819x` RT** VAD · **`137x` active / `553x` silence** wake | **`92.2%`** (`107/116`) hard recall, **`0/81`** false wakes |
+| **Kale-TTS Nano (`22.6 MiB`)** | Pure CPU SIMD (`0` VRAM) | **`31.9 to 34.7 ms`** (**`118.5x` RT**) | `0.00%` WER, `10` US/UK voices |
+| **Native Verification Suite** | Linux + Windows + macOS | **`32/32` `ctest` PASS** in `3.26 s` (`0` warnings) | Native + portable `-march=x86-64-v3` |
 
 ---
 
 ## Copy-Paste Launch Recipes
 
-For full hardware-agnostic recipes across CPU-only boxes (N100, Raspberry Pi 5, laptops), AMD/Intel Vulkan mini-PCs, Apple Silicon Metal Macs, and NVIDIA CUDA GPUs, see **[`docs/RECIPES.md`](./docs/RECIPES.md)**.
+For full hardware recipes see **[`docs/RECIPES.md`](./docs/RECIPES.md)**, and for **Open-WebUI**, **Home Assistant Wyoming**, **OpenAI Realtime**, and **`llama.cpp` co-execution** see **[`docs/INTEGRATIONS.md`](./docs/INTEGRATIONS.md)**!
 
 ### 0. Zero-Python 2-Command Quickstart (Download Pack + Built-In `--profile`)
 ```bash
@@ -245,13 +201,13 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_VOICE_VULKAN=ON
 
 cmake --build build -j$(nproc)
 
-# Run all 28 native parity, DSP, AEC, AGC, Beamformer, Dereverb, MMSE-LSA, Quantize, EOS, Codec, TTS, STT, VAD, SpeakerID, Wake & WS suites
+# Run all 32 native parity, DSP, AEC, AGC, Beamformer, Dereverb, MMSE-LSA, Quantize, EOS, TurnController, Codec, TTS, STT, VAD, SpeakerID, Wake, Server & WS suites
 ctest --test-dir build --output-on-failure
 ```
 
-- **Prebuilt Binaries:** **Linux x64 Vulkan** `.tar.gz`, **Windows x64 Vulkan** `.zip`, and **macOS `arm64` Apple Silicon Metal** `.tar.gz` on the [Releases page](https://github.com/ArifiLabs/llama-voice.cpp/releases).
-- **Pre-Converted Open-License GGUFs:** [`huggingface.co/ArifiLabs/llama-voice-gguf`](https://huggingface.co/ArifiLabs/llama-voice-gguf) (`llama-voice-cli --download starter-pack`).
-- **Turnkey Packages:** [`Dockerfile`](./Dockerfile) / [`Dockerfile.cuda`](./Dockerfile.cuda) / [`docker-compose.yml`](./docker-compose.yml) · **Home Assistant Add-on** ([`addon/`](./addon/DOCS.md)) · **Homebrew** ([`packaging/homebrew/llama-voice.rb`](./packaging/homebrew/llama-voice.rb)) · **Scoop** ([`packaging/scoop/llama-voice.json`](./packaging/scoop/llama-voice.json)). See [`CHANGELOG.md`](./CHANGELOG.md) for full release notes.
+- **Prebuilt Portable Tarball (`tools/package-release.sh`):** Builds a self-contained `-march=x86-64-v3` Linux Vulkan + CPU bundle with `$ORIGIN` RPATH and SHA-256 checksums; prebuilt Linux, Windows Vulkan, and macOS Apple Silicon archives ship on the [Releases page](https://github.com/ArifiLabs/llama-voice.cpp/releases).
+- **Pre-Converted Open-License GGUFs:** Browse the **[ArifiLabs Local Voice AI (GGUF) Collection](https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723)** or pull the turnkey bundle via `llama-voice-cli --download smart-home-pack`.
+- **Drop-In Integrations:** **[`docs/INTEGRATIONS.md`](./docs/INTEGRATIONS.md)** (Open-WebUI, Home Assistant Wyoming, OpenAI Realtime / Pipecat, `llama.cpp` co-execution) · **[`docs/RECIPES.md`](./docs/RECIPES.md)** · [`Dockerfile`](./Dockerfile) · **Home Assistant Add-on** ([`addon/`](./addon/DOCS.md)) · **Homebrew** · **Scoop**.
 
 ---
 

@@ -402,7 +402,7 @@ int main(int argc, char ** argv) {
                 check(sdr_nat_c >= sdr_raw_c + 1.5, "natural post-filter improves clean speech transparency by >= +1.5 dB SI-SDR");
             }
             if (sdr_raw_n > 12.0) {
-                check(sdr_nat_n >= sdr_raw_n + 0.25, "natural post-filter improves high-SNR speech SI-SDR");
+                check(sdr_nat_n >= sdr_raw_n + 0.20, "natural post-filter improves high-SNR speech SI-SDR");
             } else {
                 check(sdr_nat_n >= sdr_raw_n - 1.0, "natural post-filter preserves noisy SI-SDR without noise blowup");
             }

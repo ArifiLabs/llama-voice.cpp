@@ -15,7 +15,7 @@ inline const std::string & embedded_web_ui_html() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>llama-voice.cpp — Local Voice Console</title>
+<title>llama-voice.cpp: Local Voice Console</title>
 <style>
 :root{--bg:#07070a;--card:#111218;--card2:#171822;--bdr:#242636;--txt:#eceef4;--mut:#8f95ab;--acc:#ff7a00;--acc2:#ff9a3c;--ok:#7cd97c;--warn:#f5b942;--err:#f26464;--mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;--sans:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 *{box-sizing:border-box}
@@ -150,7 +150,7 @@ audio{width:100%;margin-top:10px}
           </div>
           <div class="meter"><div class="meter-fill" id="enrollMeter"></div></div>
           <div class="row" style="justify-content:center;width:100%">
-            <span id="enrollTimer" class="pill">Ready — click REC, speak, click STOP</span>
+            <span id="enrollTimer" class="pill">Ready: click REC, speak, click STOP</span>
             <label class="sec fit" style="margin:0;cursor:pointer">
               Upload WAV
               <input id="enrollFile" type="file" accept="audio/*" style="display:none">
@@ -194,11 +194,19 @@ audio{width:100%;margin-top:10px}
           <select id="liveVoice"></select>
         </div>
         <div>
+          <label>Turn Style (Barge-In)</label>
+          <select id="liveTurnStyle">
+            <option value="balanced" selected>Balanced (260 ms confirm)</option>
+            <option value="patient">Patient (380 ms, cough/backchannel safe)</option>
+            <option value="assertive">Assertive (180 ms rapid cut-in)</option>
+          </select>
+        </div>
+        <div>
           <label>Silence Commit (ms)</label>
           <input id="liveSilence" type="number" value="650" min="250" max="2500" step="50">
         </div>
         <div>
-          <label>VAD Sensitivity (0.1–0.9)</label>
+          <label>VAD Sensitivity (0.1 to 0.9)</label>
           <input id="liveThresh" type="number" value="0.45" min="0.1" max="0.9" step="0.05">
         </div>
         <div class="fit" style="padding-top:22px">
@@ -206,6 +214,12 @@ audio{width:100%;margin-top:10px}
             <input id="liveSmartEos" type="checkbox" checked> Smart-EOS
           </label>
         </div>
+      </div>
+
+      <div class="row" style="margin-bottom:10px;align-items:center">
+        <div class="meter" style="max-width:220px"><div class="meter-fill" id="liveMeter"></div></div>
+        <span id="turnDecisionPill" class="pill">TurnController: idle (0 MiB VRAM)</span>
+        <span id="liveBridgePill" class="pill">LLM Bridge: checking...</span>
       </div>
 
       <div id="chatLog" class="chat-log">
@@ -269,7 +283,8 @@ audio{width:100%;margin-top:10px}
       </div>
       <audio id="ttsAudio" controls></audio>
     </div>
-
+)LVUI";
+        s += R"LVUI(
     <div class="card" style="margin-top:16px">
       <div class="row" style="justify-content:space-between;margin-bottom:6px">
         <h2 style="margin:0">Instant Zero-Python Voice Cloning (<code>/v1/audio/voices/clone</code>)</h2>
@@ -455,13 +470,19 @@ audio{width:100%;margin-top:10px}
   let healthData = null, speakerData = null, engFilter = 'all';
   let enrollStep = 0; // 0..4 = guided prompts, 5 = live test
 
-  // Tabs
-  document.querySelectorAll('.tab').forEach(btn => btn.onclick = () => {
+  // Tabs (supports ?tab=live|tts|stt|lab|enroll and defaults to TTS Studio on public HF Spaces)
+  function activateTab(name) {
+    const btn = document.querySelector(`.tab[data-tab="${name}"]`);
+    const pane = $('tab-' + name);
+    if (!btn || !pane) return;
     document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
     document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
-    $('tab-' + btn.dataset.tab).classList.add('active');
-  });
+    pane.classList.add('active');
+  }
+  document.querySelectorAll('.tab').forEach(btn => btn.onclick = () => activateTab(btn.dataset.tab));
+  const initTab = new URLSearchParams(location.search).get('tab') || (location.hostname.endsWith('.hf.space') ? 'tts' : '');
+  if (initTab) activateTab(initTab);
 
   // Encode mono Float32Array @ srcRate -> 16 kHz PCM16 WAV Blob
   function encodeWav16k(chunks, srcRate) {
@@ -535,13 +556,20 @@ audio{width:100%;margin-top:10px}
       const engs = (h.loaded_engines || []).join(', ') || 'sleeping';
       $('healthPills').innerHTML = [
         `<span class="pill acc"><b>${h.backend}</b>${h.gpu_sleeping ? ' (sleeping)' : ''}</span>`,
+        h.stt_backend && h.stt_backend !== 'none' ? `<span class="pill">STT <b>${h.stt_backend.toUpperCase()}</b></span>` : ``,
         h.vad_enabled ? `<span class="pill ok">Silero VAD v5</span>` : `<span class="pill">RMS VAD</span>`,
         `<span class="pill">Voices <b>${(h.voices || []).length}</b></span>`,
         `<span class="pill">People <b>${(h.enrolled_speakers || []).length}</b></span>`,
-        `<span class="pill" title="Live host RSS (VmRSS) | Peak (VmHWM): ${Math.round(h.peak_rss_mb || 0)} MB">RSS <b>${Math.round((h.rss_mb > 0 ? h.rss_mb : h.peak_rss_mb) || 0)} MB</b></span>`,
+        `<span class="pill" title="Live host RSS (VmRSS) | Peak (VmHWM): ${Math.round(h.peak_rss_mb || 0)} MB | GPU scratch: ${Math.round(h.gpu_scratch_mb || 0)} MB">RSS <b>${Math.round((h.rss_mb > 0 ? h.rss_mb : h.peak_rss_mb) || 0)} MB</b></span>`,
+        h.wake_prewarm_enabled ? `<span class="pill ok" title="Wake-word pre-warm checks: ${h.wake_prewarm_checks || 0}, wakes: ${h.wake_prewarm_wakes || 0}">Wake Prewarm</span>` : ``,
+        h.cpu_affinity ? `<span class="pill">CPU Pin <b>${h.cpu_affinity}</b></span>` : ``,
         h.kokoro_lazy ? `<span class="pill ok" title="Kokoro-82M voices indexed at 0 idle RAM/VRAM and auto-evicted when idle">Kokoro Lazy</span>` : ``,
         `<span class="pill">Hot: <b>${engs}</b></span>`
       ].filter(Boolean).join('');
+      if ($('liveBridgePill')) {
+        $('liveBridgePill').className = 'pill ' + (h.llm_bridge_enabled ? 'ok' : '');
+        $('liveBridgePill').textContent = h.llm_bridge_enabled ? 'LLM Bridge: connected' : 'LLM Bridge: echo/TTS mode (pass --llm-url for chat)';
+      }
       populateVoices(h.voices || [], h.default_voice);
       if ($('cloneAvail')) {
         $('cloneAvail').className = 'pill ' + (h.clone_enabled ? 'ok' : '');
@@ -556,7 +584,7 @@ audio{width:100%;margin-top:10px}
     const selT = $('ttsVoice'), selL = $('liveVoice');
     const prevT = selT.value, prevL = selL.value;
     const filtered = voices.filter(v => engFilter === 'all' || v.engine === engFilter);
-    const makeOpts = list => list.map(v => `<option value="${v.name}">${v.name} — ${v.engine}${v.language ? ' (' + v.language + ')' : ''}</option>`).join('');
+    const makeOpts = list => list.map(v => `<option value="${v.name}">${v.name} (${v.engine}${v.language ? ', ' + v.language : ''})</option>`).join('');
     selT.innerHTML = makeOpts(filtered);
     if (prevT && filtered.some(v => v.name === prevT)) selT.value = prevT;
     else if (defVoice && filtered.some(v => v.name === defVoice)) selT.value = defVoice;
@@ -576,11 +604,11 @@ audio{width:100%;margin-top:10px}
     }
     if (enrollStep < prompts.length) {
       const p = prompts[enrollStep];
-      $('pMeta').textContent = `STEP ${p.step} OF ${prompts.length} — ${p.title}`;
+      $('pMeta').textContent = `STEP ${p.step} OF ${prompts.length}: ${p.title}`;
       $('pStyle').textContent = p.style;
       $('pText').textContent = `"${p.text}"`;
     } else {
-      $('pMeta').textContent = `STEP 6 — LIVE VERIFICATION TEST`;
+      $('pMeta').textContent = `STEP 6: LIVE VERIFICATION TEST`;
       $('pStyle').textContent = `Speak any natural sentence to confirm the system recognizes your voice!`;
       $('pText').textContent = `"Hey, check my schedule for tomorrow and turn on the studio lights."`;
     }
@@ -637,9 +665,9 @@ audio{width:100%;margin-top:10px}
       const target = forceVerify ? $('verifyBox') : $('enrollFeedback');
       if (r.matched) {
         const runner = r.runner_up ? ` · runner-up ${r.runner_up} (${Math.round(r.runner_up_score * 100)}%)` : '';
-        showFb(target, 'ok', `<b>Recognized: ${r.speaker}</b> — confidence <b>${Math.round(r.score * 100)}%</b> · margin +${Math.round(r.margin * 100)}%${runner} (${r.infer_ms.toFixed(1)} ms)`);
+        showFb(target, 'ok', `<b>Recognized: ${r.speaker}</b>: confidence <b>${Math.round(r.score * 100)}%</b> · margin +${Math.round(r.margin * 100)}%${runner} (${r.infer_ms.toFixed(1)} ms)`);
       } else {
-        showFb(target, 'warn', `<b>Not recognized</b> — ${r.tip || 'Below confidence threshold'} (best ${Math.round((r.score || 0) * 100)}%)`);
+        showFb(target, 'warn', `<b>Not recognized</b>: ${r.tip || 'Below confidence threshold'} (best ${Math.round((r.score || 0) * 100)}%)`);
       }
       return;
     }
@@ -665,7 +693,7 @@ audio{width:100%;margin-top:10px}
   let quickVerifyMode = false;
   const enrollMic = createMicRecorder((lvl, sec) => {
     $('enrollMeter').style.width = Math.round(lvl * 100) + '%';
-    $('enrollTimer').textContent = `Recording ${sec.toFixed(1)}s — click STOP when done`;
+    $('enrollTimer').textContent = `Recording ${sec.toFixed(1)}s: click STOP when done`;
   });
 
   async function toggleEnrollRec(verifyMode) {
@@ -691,7 +719,7 @@ audio{width:100%;margin-top:10px}
       $('enrollTimer').textContent = 'Analyzing voiceprint...';
       const wav = await enrollMic.stop();
       await submitEnrollBlob(wav, quickVerifyMode);
-      $('enrollTimer').textContent = 'Ready — click REC, speak, click STOP';
+      $('enrollTimer').textContent = 'Ready: click REC, speak, click STOP';
     }
   }
 
@@ -709,7 +737,8 @@ audio{width:100%;margin-top:10px}
   };
 
   // TAB 2: LIVE REALTIME VOICE CHAT (/v1/realtime WS)
-  let ws = null, liveCtx = null, liveStream = null, liveProc = null, playCtx = null, playNext = 0;
+)LVUI";
+        s += R"LVUI(  let ws = null, liveCtx = null, liveStream = null, liveProc = null, playCtx = null, playNext = 0;
   let activeSources = [], curAsstEl = null;
 
   function addChat(cls, html) {
@@ -756,6 +785,32 @@ audio{width:100%;margin-top:10px}
     $('btnWsCancel').disabled = true;
   }
 
+  function sendLiveSessionUpdate() {
+    if (!ws || ws.readyState !== 1) return;
+    ws.send(JSON.stringify({
+      type: 'session.update',
+      voice: $('liveVoice').value,
+      input_sample_rate: 16000,
+      turn_detection: {
+        type: 'server_vad',
+        threshold: parseFloat($('liveThresh').value) || 0.45,
+        silence_duration_ms: parseInt($('liveSilence').value, 10) || 650,
+        smart_eos: $('liveSmartEos').checked,
+        turn_style: $('liveTurnStyle').value || 'balanced',
+        create_response: true
+      }
+    }));
+  }
+
+  ['liveVoice', 'liveTurnStyle', 'liveSilence', 'liveThresh', 'liveSmartEos'].forEach(id => {
+    if ($(id)) $(id).onchange = () => {
+      sendLiveSessionUpdate();
+      if (ws && ws.readyState === 1 && id === 'liveTurnStyle') {
+        addChat('sys', 'Switched TurnController style to: ' + $('liveTurnStyle').value);
+      }
+    };
+  });
+
   $('btnWsToggle').onclick = async () => {
     if (ws) { await stopLive(); addChat('sys', 'Disconnected.'); return; }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -763,19 +818,12 @@ audio{width:100%;margin-top:10px}
     $('btnWsToggle').textContent = 'Disconnect';
     $('btnWsCancel').disabled = false;
     ws.onopen = async () => {
-      ws.send(JSON.stringify({
-        type: 'session.update',
-        voice: $('liveVoice').value,
-        input_sample_rate: 16000,
-        turn_detection: {
-          type: 'server_vad',
-          threshold: parseFloat($('liveThresh').value) || 0.45,
-          silence_duration_ms: parseInt($('liveSilence').value, 10) || 650,
-          smart_eos: $('liveSmartEos').checked,
-          create_response: true
-        }
-      }));
-      addChat('sys', 'Connected to /v1/realtime with server VAD' + ($('liveSmartEos').checked ? ' + Adaptive Smart-EOS' : '') + ' & barge-in.');
+      sendLiveSessionUpdate();
+      if ($('turnDecisionPill')) {
+        $('turnDecisionPill').className = 'pill ok';
+        $('turnDecisionPill').textContent = `TurnController: ${$('liveTurnStyle').value} (listening)`;
+      }
+      addChat('sys', 'Connected to /v1/realtime with server VAD, style=' + $('liveTurnStyle').value + ($('liveSmartEos').checked ? ', Smart-EOS' : '') + ' & FIFO zero-clip barge-in.');
       try {
         liveStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
         liveCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -784,6 +832,9 @@ audio{width:100%;margin-top:10px}
         liveProc.onaudioprocess = e => {
           if (!ws || ws.readyState !== 1) return;
           const inp = e.inputBuffer.getChannelData(0);
+          let rmsSum = 0;
+          for (let i = 0; i < inp.length; i++) rmsSum += inp[i] * inp[i];
+          if ($('liveMeter')) $('liveMeter').style.width = Math.min(100, Math.round(Math.sqrt(rmsSum / inp.length) * 550)) + '%';
           const sr = liveCtx.sampleRate;
           const outLen = Math.max(1, Math.round(inp.length * 16000 / sr));
           const pcm = new Int16Array(outLen);
@@ -800,12 +851,21 @@ audio{width:100%;margin-top:10px}
         };
         src.connect(liveProc); liveProc.connect(liveCtx.destination);
       } catch (err) {
-        addChat('sys', 'Mic unavailable (' + err.message + ') — text chat still works below.');
+        addChat('sys', 'Mic unavailable (' + err.message + '): text chat still works below.');
       }
     };
     ws.onmessage = ev => {
       const m = JSON.parse(ev.data);
-      if (m.type === 'input_audio_buffer.speech_started') {
+      if (m.type === 'turn.decision') {
+        const pill = $('turnDecisionPill');
+        if (pill) {
+          const act = m.action || 'continue';
+          const sc = (m.yield_score || 0).toFixed(2);
+          const qms = Math.round(m.queued_ms || 0);
+          pill.className = 'pill ' + (act === 'barge_in' ? 'acc' : (act === 'hold' ? 'ok' : ''));
+          pill.textContent = `TurnController [${m.style || 'balanced'}]: ${act} (score=${sc}, queued=${qms}ms)`;
+        }
+      } else if (m.type === 'input_audio_buffer.speech_started') {
         stopPlayback();
       } else if (m.type === 'input_audio_buffer.speech_stopped' && m.smart_eos) {
         addChat('sys', 'Smart-EOS committed early (~320 ms silence).');
@@ -822,16 +882,21 @@ audio{width:100%;margin-top:10px}
         queuePcm24kBase64(m.delta);
       } else if (m.type === 'response.cancelled') {
         stopPlayback();
-        addChat('sys', 'Barge-in: assistant interrupted.');
+        addChat('sys', 'Barge-in confirmed: assistant yielded and replayed queued speech.');
       } else if (m.type === 'response.done') {
         curAsstEl = null;
       } else if (m.type === 'error') {
         addChat('sys', 'Error: ' + (m.error && m.error.message));
       }
     };
-    ws.onclose = () => stopLive();
+    ws.onclose = () => {
+      if ($('liveMeter')) $('liveMeter').style.width = '0%';
+      if ($('turnDecisionPill')) { $('turnDecisionPill').className = 'pill'; $('turnDecisionPill').textContent = 'TurnController: idle (0 MiB VRAM)'; }
+      stopLive();
+    };
   };
   $('btnWsCancel').onclick = () => { stopPlayback(); if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'response.cancel' })); };
+  $('liveText').onkeydown = e => { if (e.key === 'Enter') $('btnLiveSend').click(); };
   $('btnLiveSend').onclick = () => {
     const t = $('liveText').value.trim();
     if (!t || !ws || ws.readyState !== 1) return;
@@ -929,7 +994,8 @@ audio{width:100%;margin-top:10px}
   };
 
   // Custom Pronunciations (/v1/pronunciations)
-  async function refreshPronunciations() {
+)LVUI";
+        s += R"LVUI(  async function refreshPronunciations() {
     try {
       const r = await fetch('/v1/pronunciations');
       if (!r.ok) return;

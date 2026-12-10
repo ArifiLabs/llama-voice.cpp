@@ -1,9 +1,13 @@
 #pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -30,6 +34,9 @@
 #endif
 #ifdef __GLIBC__
 #include <malloc.h>
+#endif
+#ifdef __linux__
+#include <sched.h>
 #endif
 #endif
 
@@ -280,5 +287,75 @@ inline void local_time(std::time_t t, std::tm & out) noexcept {
     localtime_r(&t, &out);
 }
 #endif
+
+// Parse Linux CPU core list spec such as "4-7" or "4,5,6,7" or "4-7,12-15".
+inline bool parse_cpu_affinity_spec(const std::string & spec, std::vector<int> & out_cores, std::string * err = nullptr) {
+    out_cores.clear();
+    size_t pos = 0;
+    while (pos < spec.size()) {
+        while (pos < spec.size() && (spec[pos] == ',' || std::isspace(static_cast<unsigned char>(spec[pos])))) ++pos;
+        if (pos >= spec.size()) break;
+        size_t end = spec.find(',', pos);
+        if (end == std::string::npos) end = spec.size();
+        std::string tok = spec.substr(pos, end - pos);
+        while (!tok.empty() && std::isspace(static_cast<unsigned char>(tok.back()))) tok.pop_back();
+        pos = end;
+        if (tok.empty()) continue;
+
+        const size_t dash = tok.find('-');
+        auto parse_int = [](const std::string & s, int & v) -> bool {
+            if (s.empty()) return false;
+            for (char c : s) {
+                if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+            }
+            v = std::atoi(s.c_str());
+            return v >= 0 && v < 1024;
+        };
+        if (dash == std::string::npos) {
+            int c = -1;
+            if (!parse_int(tok, c)) {
+                if (err) *err = "Invalid CPU core index in --cpu-affinity: " + tok;
+                return false;
+            }
+            out_cores.push_back(c);
+        } else {
+            int lo = -1, hi = -1;
+            if (!parse_int(tok.substr(0, dash), lo) || !parse_int(tok.substr(dash + 1), hi) || lo > hi) {
+                if (err) *err = "Invalid CPU core range in --cpu-affinity: " + tok;
+                return false;
+            }
+            for (int c = lo; c <= hi; ++c) out_cores.push_back(c);
+        }
+    }
+    if (out_cores.empty()) {
+        if (err) *err = "Empty CPU affinity spec";
+        return false;
+    }
+    std::sort(out_cores.begin(), out_cores.end());
+    out_cores.erase(std::unique(out_cores.begin(), out_cores.end()), out_cores.end());
+    return true;
+}
+
+// Pin the current process (and subsequent threads) to the given CPU cores so auxiliary voice
+// workers never preempt an external LLM server's GPU submission threads on core 0..3.
+inline bool set_process_cpu_affinity(const std::string & spec, std::string * err = nullptr) {
+    std::vector<int> cores;
+    if (!parse_cpu_affinity_spec(spec, cores, err)) return false;
+#ifdef __linux__
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : cores) {
+        if (c >= 0 && c < CPU_SETSIZE) CPU_SET(c, &set);
+    }
+    if (::sched_setaffinity(0, sizeof(set), &set) != 0) {
+        if (err) *err = "sched_setaffinity failed for spec: " + spec;
+        return false;
+    }
+    return true;
+#else
+    if (err) *err = "CPU affinity pinning is only supported on Linux";
+    return false;
+#endif
+}
 
 } // namespace llama_voice::platform

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -451,6 +452,175 @@ inline bool stream_openai_chat(
     }
     if (full_out) *full_out = accum;
     return got_hdr && http_status >= 200 && http_status < 300;
+}
+
+struct LlmPrewarmResult {
+    bool   reachable    = false;
+    bool   was_sleeping = false;
+    bool   woke         = false;
+    int    http_status  = 0;
+    double elapsed_ms   = 0.0;
+};
+
+namespace detail {
+
+inline bool parse_raw_http_url(const std::string & url, std::string & host, std::string & port, std::string & path) {
+    std::string s = url;
+    if (s.rfind("http://", 0) == 0) s.erase(0, 7);
+    else if (s.rfind("https://", 0) == 0) return false;
+    const size_t slash = s.find('/');
+    const std::string hostport = (slash == std::string::npos) ? s : s.substr(0, slash);
+    path = (slash == std::string::npos) ? "" : s.substr(slash);
+    const size_t colon = hostport.rfind(':');
+    if (colon != std::string::npos) {
+        host = hostport.substr(0, colon);
+        port = hostport.substr(colon + 1);
+    } else {
+        host = hostport;
+        port = "80";
+    }
+    return !host.empty() && !port.empty();
+}
+
+inline int http_oneshot_request(
+    const std::string & host,
+    const std::string & port,
+    const std::string & method,
+    const std::string & path,
+    const std::string & body,
+    int                 timeout_ms,
+    std::string &       out_body) {
+    out_body.clear();
+    struct addrinfo hints{};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo * res = nullptr;
+    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return 0;
+
+#if defined(_WIN32)
+    SOCKET sock = INVALID_SOCKET;
+    auto close_s = [](SOCKET s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+#else
+    int sock = -1;
+    auto close_s = [](int s) { if (s >= 0) ::close(s); };
+#endif
+
+    for (auto * p = res; p != nullptr; p = p->ai_next) {
+        sock = ::socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+#if defined(_WIN32)
+        if (sock == INVALID_SOCKET) continue;
+        DWORD tv = static_cast<DWORD>(timeout_ms);
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+        ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+#else
+        if (sock < 0) continue;
+        struct timeval tv{};
+        tv.tv_sec  = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        if (::connect(sock, p->ai_addr, static_cast<int>(p->ai_addrlen)) == 0) break;
+        close_s(sock);
+#if defined(_WIN32)
+        sock = INVALID_SOCKET;
+#else
+        sock = -1;
+#endif
+    }
+    ::freeaddrinfo(res);
+#if defined(_WIN32)
+    if (sock == INVALID_SOCKET) return 0;
+#else
+    if (sock < 0) return 0;
+#endif
+
+    std::ostringstream req;
+    req << method << " " << (path.empty() ? "/" : path) << " HTTP/1.1\r\n"
+        << "Host: " << host << ":" << port << "\r\n";
+    if (!body.empty()) {
+        req << "Content-Type: application/json\r\n"
+            << "Content-Length: " << body.size() << "\r\n";
+    }
+    req << "Connection: close\r\n\r\n" << body;
+    const std::string req_str = req.str();
+
+    size_t sent = 0;
+    while (sent < req_str.size()) {
+        const auto n = ::send(sock, req_str.data() + sent, static_cast<int>(req_str.size() - sent), 0);
+        if (n <= 0) {
+            close_s(sock);
+            return 0;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string raw;
+    char buf[2048];
+    while (raw.size() < 65536) {
+        const auto n = ::recv(sock, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.append(buf, static_cast<size_t>(n));
+    }
+    close_s(sock);
+
+    const size_t he = raw.find("\r\n\r\n");
+    if (he == std::string::npos) return 0;
+    const size_t sp1 = raw.find(' ');
+    const int status = (sp1 != std::string::npos && sp1 < he) ? std::atoi(raw.c_str() + sp1 + 1) : 0;
+    out_body = raw.substr(he + 4);
+    return status;
+}
+
+inline bool json_field_is_true(const std::string & json, const char * key) {
+    const size_t pos = json.find(key);
+    if (pos == std::string::npos) return false;
+    size_t p = json.find(':', pos + std::strlen(key));
+    if (p == std::string::npos) return false;
+    ++p;
+    while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+    return json.compare(p, 4, "true") == 0;
+}
+
+} // namespace detail
+
+// Smart non-blocking wake pre-warm for llama.cpp servers (--sleep-idle-seconds / --cache-disk-dir):
+//   - If given a base URL (e.g. "http://127.0.0.1:8080"), checks GET /props first (< 1 ms, zero KV touch).
+//     Only sends POST /completion (n_predict=1, cache_prompt=false) when is_sleeping=true!
+//   - If given an explicit endpoint path (e.g. "http://127.0.0.1:8080/completion" or "/wake"),
+//     sends POST directly to that path.
+inline LlmPrewarmResult prewarm_llm_endpoint(const std::string & raw_url, int timeout_ms = 5000) {
+    LlmPrewarmResult r;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string host, port, path;
+    if (!detail::parse_raw_http_url(raw_url, host, port, path)) return r;
+
+    while (!path.empty() && path.back() == '/') path.pop_back();
+    const bool smart_props_mode = path.empty() || path == "/v1";
+    const std::string wake_body = "{\"prompt\":\"hi\",\"n_predict\":1,\"cache_prompt\":false}";
+    std::string resp;
+
+    if (smart_props_mode) {
+        const int st = detail::http_oneshot_request(host, port, "GET", "/props", "", std::min(timeout_ms, 1500), resp);
+        r.http_status = st;
+        if (st >= 200 && st < 300) {
+            r.reachable    = true;
+            r.was_sleeping = detail::json_field_is_true(resp, "\"is_sleeping\"");
+            if (r.was_sleeping) {
+                const int wst = detail::http_oneshot_request(host, port, "POST", "/completion", wake_body, std::max(timeout_ms, 5000), resp);
+                r.http_status = wst;
+                r.woke        = (wst >= 200 && wst < 300);
+            }
+        }
+    } else {
+        const int wst = detail::http_oneshot_request(host, port, "POST", path, wake_body, timeout_ms, resp);
+        r.http_status = wst;
+        r.reachable   = (wst > 0);
+        r.woke        = (wst >= 200 && wst < 300);
+    }
+
+    r.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return r;
 }
 
 } // namespace llama_voice

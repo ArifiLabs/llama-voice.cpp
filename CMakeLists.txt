@@ -271,6 +271,18 @@ if(LLAMA_VOICE_BUILD_TESTS)
     )
     add_test(NAME test_turn_controller COMMAND test_turn_controller)
 
+    add_executable(test_server_helpers tests/test_server_helpers.cpp)
+    target_include_directories(test_server_helpers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_server_helpers PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(test_server_helpers PRIVATE ws2_32 psapi)
+    endif()
+    target_compile_options(test_server_helpers PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_server_helpers COMMAND test_server_helpers)
+
     add_executable(test_ggml_vulkan tests/test_ggml_vulkan.cpp)
     target_link_libraries(test_ggml_vulkan PRIVATE llama_voice_ggml)
     target_compile_options(test_ggml_vulkan PRIVATE
