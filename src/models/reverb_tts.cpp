@@ -2107,7 +2107,15 @@ std::vector<int32_t> ReverbTtsModel::generate_codes(
         : TextNormalizer::normalize(text, target_lang);
     const std::string ref_text = voice.n_frames > 0 ? voice.transcript : std::string("Nice to meet you.");
     const int ref_pace = voice.n_frames > 0 ? voice.pace_frames() : 25;
-    const int F = BpeTokenizer::estimate_frames(cleaned, ref_text, ref_pace, scfg.speed);
+    // Bosnian/Croatian/Serbian are strictly phonetic (every letter articulated, no silent English letters),
+    // so English reference pace under-estimates frame budget by ~20% unless compensated.
+    float eff_speed = scfg.speed;
+    if (is_omni && voice.n_frames > 0 &&
+        (voice.language.empty() || voice.language == "en") &&
+        (target_lang == "bs" || target_lang == "hr" || target_lang == "sr")) {
+        eff_speed = scfg.speed * 0.80f;
+    }
+    const int F = BpeTokenizer::estimate_frames(cleaned, ref_text, ref_pace, eff_speed);
     const std::string prompt = is_omni
         ? BpeTokenizer::format_omnivoice_prompt(
               cleaned,

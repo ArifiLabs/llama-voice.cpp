@@ -269,6 +269,21 @@
       "http_batch_sse_speed_realtime": 95.5,
       "parity_exact_match": true,
       "live_b1_path_impact_ms": 0.0
+    },
+    "l054_bosnian_croatian_serbian_routing_and_pacing": {
+      "languages_added_auto_routing": ["bs", "hr", "sr", "uk"],
+      "serbian_cyrillic_disambiguated_from_russian": true,
+      "polish_c_acute_false_trigger_fixed": true,
+      "phonetic_pacing_factor_bcs_from_en_voice": 0.80,
+      "omnivoice_lazy_wake_ms": 199.0,
+      "live_bs_auto_ms": 1347.5,
+      "live_hr_auto_ms": 1341.4,
+      "live_sr_cyr_auto_ms": 1129.9,
+      "live_sr_lat_auto_ms": 1116.3,
+      "standard_eu_reverb_langs_untouched": ["en", "fr", "es", "it", "de", "pt", "pl"],
+      "live_eu_reverb_ms_range": "337.3 to 396.5",
+      "lazy_whisper_stt_canonical_bcs": true,
+      "live_wyoming_tts_ttfa_ms": 476
     }
   }
 }

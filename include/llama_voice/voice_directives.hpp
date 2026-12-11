@@ -174,7 +174,19 @@ public:
         if (s.rfind("ar-", 0) == 0) return "arb";
         // Romanian
         if (s == "ro" || s == "ron" || s == "rum" || s.rfind("ro-", 0) == 0 || s == "romanian" || s == "romana" || s == "rom\xc3\xa2n\xc4\x83") return "ro";
+        // Bosnian, Croatian, Serbian (OmniVoice native IDs: bs / hr / sr)
+        if (s == "bs" || s == "bos" || s.rfind("bs-", 0) == 0 || s == "bosnian" || s == "bosanski") return "bs";
+        if (s == "hr" || s == "hrv" || s.rfind("hr-", 0) == 0 || s == "croatian" || s == "hrvatski" ||
+            s == "hbs" || s == "sh" || s == "serbo-croatian") return "hr";
+        if (s == "sr" || s == "srp" || s.rfind("sr-", 0) == 0 || s == "serbian" || s == "srpski" ||
+            s == "\xd1\x81\xd1\x80\xd0\xbf\xd1\x81\xd0\xba\xd0\xb8") return "sr";
         // Other common OmniVoice languages
+        if (s == "sl" || s == "slv" || s.rfind("sl-", 0) == 0 || s == "slovenian" || s == "slovene") return "sl";
+        if (s == "mk" || s == "mkd" || s.rfind("mk-", 0) == 0 || s == "macedonian") return "mk";
+        if (s == "bg" || s == "bul" || s.rfind("bg-", 0) == 0 || s == "bulgarian") return "bg";
+        if (s == "cs" || s == "ces" || s == "cze" || s.rfind("cs-", 0) == 0 || s == "czech") return "cs";
+        if (s == "sk" || s == "slk" || s == "slo" || s.rfind("sk-", 0) == 0 || s == "slovak") return "sk";
+        if (s == "hu" || s == "hun" || s.rfind("hu-", 0) == 0 || s == "hungarian") return "hu";
         if (s == "ru" || s.rfind("ru-", 0) == 0 || s == "russian") return "ru";
         if (s == "uk" || s.rfind("uk-", 0) == 0 || s == "ukrainian") return "uk";
         if (s == "tr" || s.rfind("tr-", 0) == 0 || s == "turkish") return "tr";
@@ -214,15 +226,20 @@ public:
 
         // 1. Non-Latin Unicode script fast-path (unambiguous, 0% false triggers on English)
         int n_arabic = 0, n_persian_mark = 0, n_urdu_mark = 0;
-        int n_cyrillic = 0, n_greek = 0, n_hebrew = 0, n_devanagari = 0;
+        int n_cyrillic = 0, n_sr_cyr = 0, n_uk_cyr = 0, n_ru_only = 0;
+        int n_greek = 0, n_hebrew = 0, n_devanagari = 0;
         int n_hangul = 0, n_kana = 0, n_cjk = 0;
+        int n_pl_only = 0, n_west_eu_diac = 0, n_bcs_diac = 0;
+        bool has_bcs_unique = false;
         float ro_score = 0.0f;
+        float bcs_score = 0.0f;
         bool has_ro_unique = false;
-        std::vector<std::string> ro_words;
+        std::vector<std::string> latin_words;
         std::string cur_w;
-        auto flush_ro = [&]() {
+        std::string cyr_lower;
+        auto flush_word_buf = [&]() {
             if (!cur_w.empty()) {
-                ro_words.push_back(cur_w);
+                latin_words.push_back(cur_w);
                 cur_w.clear();
             }
         };
@@ -234,7 +251,10 @@ public:
             size_t len = 1;
             if (b0 < 0x80) {
                 if (std::isalpha(b0)) cur_w.push_back(static_cast<char>(std::tolower(b0)));
-                else flush_ro();
+                else flush_word_buf();
+                if (b0 == ' ' || b0 == '\t' || b0 == '\n' || b0 == '.' || b0 == ',' || b0 == '!' || b0 == '?') {
+                    if (!cyr_lower.empty() && cyr_lower.back() != ' ') cyr_lower.push_back(' ');
+                }
                 ++i;
                 continue;
             } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
@@ -253,6 +273,7 @@ public:
                      (static_cast<uint32_t>(static_cast<unsigned char>(text[i + 3]) & 0x3F));
                 len = 4;
             }
+            const size_t cp_start = i;
             i += len;
 
             // Non-Latin scripts
@@ -260,45 +281,147 @@ public:
                 ++n_arabic;
                 if (cp == 0x067E || cp == 0x0686 || cp == 0x0698 || cp == 0x06AF || cp == 0x06CC) ++n_persian_mark;
                 if (cp == 0x0679 || cp == 0x0688 || cp == 0x0691 || cp == 0x06D2 || cp == 0x06BA) ++n_urdu_mark;
-                flush_ro();
+                flush_word_buf();
                 continue;
             }
-            if (cp >= 0x0400 && cp <= 0x04FF) { ++n_cyrillic; flush_ro(); continue; }
-            if (cp >= 0x0370 && cp <= 0x03FF) { ++n_greek; flush_ro(); continue; }
-            if (cp >= 0x0590 && cp <= 0x05FF) { ++n_hebrew; flush_ro(); continue; }
-            if (cp >= 0x0900 && cp <= 0x097F) { ++n_devanagari; flush_ro(); continue; }
-            if (cp >= 0xAC00 && cp <= 0xD7AF) { ++n_hangul; flush_ro(); continue; }
-            if (cp >= 0x3040 && cp <= 0x30FF) { ++n_kana; flush_ro(); continue; }
-            if (cp >= 0x4E00 && cp <= 0x9FFF) { ++n_cjk; flush_ro(); continue; }
+            if (cp >= 0x0400 && cp <= 0x04FF) {
+                ++n_cyrillic;
+                // Serbian Cyrillic unique letters: Ђ/ђ, Ј/ј, Љ/љ, Њ/њ, Ћ/ћ, Џ/џ
+                if (cp == 0x0402 || cp == 0x0452 || cp == 0x0408 || cp == 0x0458 ||
+                    cp == 0x0409 || cp == 0x0459 || cp == 0x040A || cp == 0x045A ||
+                    cp == 0x040B || cp == 0x045B || cp == 0x040F || cp == 0x045F) {
+                    ++n_sr_cyr;
+                }
+                // Ukrainian Cyrillic unique letters: Є/є, І/і, Ї/ї, Ґ/ґ
+                if (cp == 0x0404 || cp == 0x0454 || cp == 0x0406 || cp == 0x0456 ||
+                    cp == 0x0407 || cp == 0x0457 || cp == 0x0490 || cp == 0x0491) {
+                    ++n_uk_cyr;
+                }
+                // Russian letters absent from Serbian Cyrillic: Ё/ё, Й/й, Щ/щ, Ъ/ъ, Ы/ы, Ь/ь, Э/э, Ю/ю, Я/я
+                if (cp == 0x0401 || cp == 0x0451 || cp == 0x0419 || cp == 0x0439 ||
+                    cp == 0x0429 || cp == 0x0449 || cp == 0x042A || cp == 0x044A ||
+                    cp == 0x042B || cp == 0x044B || cp == 0x042C || cp == 0x044C ||
+                    cp == 0x042D || cp == 0x044D || cp == 0x042E || cp == 0x044E ||
+                    cp == 0x042F || cp == 0x044F) {
+                    ++n_ru_only;
+                }
+                // Normalize Cyrillic uppercase (0x0410..0x042F -> +0x20, 0x0400..0x040F -> +0x50) for word check
+                uint32_t lcp = cp;
+                if (cp >= 0x0410 && cp <= 0x042F) lcp = cp + 0x20;
+                else if (cp >= 0x0400 && cp <= 0x040F) lcp = cp + 0x50;
+                if (lcp >= 0x0400 && lcp <= 0x04FF) {
+                    cyr_lower.push_back(static_cast<char>(0xC0 | (lcp >> 6)));
+                    cyr_lower.push_back(static_cast<char>(0x80 | (lcp & 0x3F)));
+                } else {
+                    cyr_lower.append(text, cp_start, len);
+                }
+                flush_word_buf();
+                continue;
+            }
+            if (cp >= 0x0370 && cp <= 0x03FF) { ++n_greek; flush_word_buf(); continue; }
+            if (cp >= 0x0590 && cp <= 0x05FF) { ++n_hebrew; flush_word_buf(); continue; }
+            if (cp >= 0x0900 && cp <= 0x097F) { ++n_devanagari; flush_word_buf(); continue; }
+            if (cp >= 0xAC00 && cp <= 0xD7AF) { ++n_hangul; flush_word_buf(); continue; }
+            if (cp >= 0x3040 && cp <= 0x30FF) { ++n_kana; flush_word_buf(); continue; }
+            if (cp >= 0x4E00 && cp <= 0x9FFF) { ++n_cjk; flush_word_buf(); continue; }
 
-            // Romanian diacritics (unique: ă/Ă, ș/Ș, ț/Ț, legacy ş/Ş, ţ/Ţ; shared: â/î)
+            // Latin diacritics: Romanian, Bosnian/Croatian/Serbian (Gaj's Latin), Polish-only, West-EU guards
             switch (cp) {
+                // Romanian unique
                 case 0x0102: case 0x0103: // Ă / ă
                     ro_score += 5.5f; has_ro_unique = true; cur_w.push_back('a'); break;
-                case 0x0218: case 0x0219: // Ș / ș (comma-below)
+                case 0x0218: case 0x0219: // Ș / ș
                     ro_score += 6.0f; has_ro_unique = true; cur_w.push_back('s'); break;
-                case 0x021A: case 0x021B: // Ț / ț (comma-below)
+                case 0x021A: case 0x021B: // Ț / ț
                     ro_score += 6.0f; has_ro_unique = true; cur_w.push_back('t'); break;
-                case 0x015E: case 0x015F: // Ş / ş (legacy cedilla)
+                case 0x015E: case 0x015F: // Ş / ş
                     ro_score += 3.5f; has_ro_unique = true; cur_w.push_back('s'); break;
-                case 0x0162: case 0x0163: // Ţ / ţ (legacy cedilla)
+                case 0x0162: case 0x0163: // Ţ / ţ
                     ro_score += 4.5f; has_ro_unique = true; cur_w.push_back('t'); break;
-                case 0x00C2: case 0x00E2: // Â / â (ro, fr, pt)
+                case 0x00C2: case 0x00E2: // Â / â
                     ro_score += 1.2f; cur_w.push_back('a'); break;
-                case 0x00CE: case 0x00EE: // Î / î (ro, fr)
+                case 0x00CE: case 0x00EE: // Î / î
                     ro_score += 1.8f; cur_w.push_back('i'); break;
+
+                // Bosnian / Croatian / Serbian Gaj's Latin diacritics (đ, č, š, ž, ć)
+                case 0x0110: case 0x0111: // Đ / đ (unique to BCS among European languages)
+                    bcs_score += 6.0f; ++n_bcs_diac; has_bcs_unique = true; cur_w.push_back('d'); break;
+                case 0x010C: case 0x010D: // Č / č
+                    bcs_score += 4.0f; ++n_bcs_diac; cur_w.push_back('c'); break;
+                case 0x0160: case 0x0161: // Š / š
+                    bcs_score += 4.0f; ++n_bcs_diac; cur_w.push_back('s'); break;
+                case 0x017D: case 0x017E: // Ž / ž
+                    bcs_score += 4.0f; ++n_bcs_diac; cur_w.push_back('z'); break;
+                case 0x0106: case 0x0107: // Ć / ć (shared with Polish; disambiguated via n_pl_only + BCS words)
+                    bcs_score += 2.5f; ++n_bcs_diac; cur_w.push_back('c'); break;
+
+                // Polish-only diacritics (absent in Bosnian/Croatian/Serbian)
+                case 0x0104: case 0x0105: // Ą / ą
+                case 0x0118: case 0x0119: // Ę / ę
+                case 0x0141: case 0x0142: // Ł / ł
+                case 0x0143: case 0x0144: // Ń / ń
+                case 0x015A: case 0x015B: // Ś / ś
+                case 0x0179: case 0x017A: // Ź / ź
+                case 0x017B: case 0x017C: // Ż / ż
+                case 0x00D3: case 0x00F3: // Ó / ó
+                    ++n_pl_only; flush_word_buf(); break;
+
+                // Western European diacritics absent in Bosnian/Croatian/Serbian
+                case 0x00C0: case 0x00E0: case 0x00C1: case 0x00E1:
+                case 0x00C3: case 0x00E3: case 0x00C4: case 0x00E4:
+                case 0x00C7: case 0x00E7: case 0x00C8: case 0x00E8:
+                case 0x00C9: case 0x00E9: case 0x00CA: case 0x00EA:
+                case 0x00CB: case 0x00EB: case 0x00D1: case 0x00F1:
+                case 0x00D5: case 0x00F5: case 0x00D6: case 0x00F6:
+                case 0x00DC: case 0x00FC: case 0x00DF:
+                case 0x00A1: case 0x00BF: case 0x0152: case 0x0153:
+                    ++n_west_eu_diac; flush_word_buf(); break;
+
                 default:
-                    flush_ro(); break;
+                    flush_word_buf(); break;
             }
         }
-        flush_ro();
+        flush_word_buf();
 
         if (n_arabic >= 2) {
             if (n_urdu_mark >= 2 && n_urdu_mark > n_persian_mark) return "ur";
             if (n_persian_mark >= 2) return "fa";
             return "arb";
         }
-        if (n_cyrillic >= 2) return "ru";
+        if (n_cyrillic >= 2) {
+            if (n_uk_cyr >= 1 && n_sr_cyr == 0) return "uk";
+            if (n_sr_cyr >= 1 && n_ru_only == 0) return "sr";
+            if (n_ru_only == 0 && !cyr_lower.empty()) {
+                // Catch short Serbian Cyrillic phrases that happen not to include ђ/ј/љ/њ/ћ/џ
+                const std::string padded = " " + cyr_lower + " ";
+                static const char * const kSrCyrWords[] = {
+                    " \xd0\xb4\xd0\xbe\xd0\xb1\xd0\xb0\xd1\x80 ", // добар
+                    " \xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb0\xd1\x81 ", // данас
+                    " \xd0\xb7\xd0\xb4\xd1\x80\xd0\xb0\xd0\xb2\xd0\xbe ", // здраво
+                    " \xd1\x85\xd0\xb2\xd0\xb0\xd0\xbb\xd0\xb0 ", // хвала
+                    " \xd0\xba\xd0\xb0\xd0\xba\xd0\xbe ",         // како
+                    " \xd1\x81\xd0\xb2\xd0\xb5 ",                 // све
+                    " \xd1\x81\xd1\x82\xd0\xb5 ",                 // сте
+                    " \xd1\x81\xd0\xbc\xd0\xbe ",                 // смо
+                    " \xd1\x81\xd1\x83 ",                         // су
+                    " \xd0\xbc\xd0\xbe\xd0\xbb\xd0\xb8\xd0\xbc ", // молим
+                    " \xd0\xbe\xd0\xb4\xd0\xbb\xd0\xb8\xd1\x87\xd0\xbd\xd0\xbe ", // одлично
+                    " \xd1\x81\xd1\x80\xd0\xbf\xd1\x81\xd0\xba\xd0\xb8 ", // српски
+                    " \xd0\xb4\xd0\xbe\xd0\xb1\xd1\x80\xd0\xbe ", // добро
+                    " \xd0\xbf\xd1\x83\xd0\xbd\xd0\xbe ",         // пуно
+                    " \xd1\x81\xd0\xb2\xd0\xb5\xd1\x82\xd0\xbb\xd0\xb0 ", // светла
+                    " \xd1\x81\xd0\xb2\xd0\xb5\xd1\x82\xd0\xbb\xd0\xbe ", // светло
+                    " \xd0\xbd\xd0\xb0\xd1\x80\xd0\xb0\xd0\xb2\xd0\xbd\xd0\xbe ", // наравно
+                    nullptr
+                };
+                int sr_hits = 0;
+                for (size_t k = 0; kSrCyrWords[k]; ++k) {
+                    if (padded.find(kSrCyrWords[k]) != std::string::npos) ++sr_hits;
+                }
+                if (sr_hits >= 1) return "sr";
+            }
+            return "ru";
+        }
         if (n_greek >= 2) return "el";
         if (n_hebrew >= 2) return "he";
         if (n_devanagari >= 2) return "hi";
@@ -326,7 +449,7 @@ public:
             "jarvis","joker","today","tomorrow","minutes","degrees","kitchen","bedroom", nullptr
         };
         float en_guard_score = 0.0f;
-        for (const auto & w : ro_words) {
+        for (const auto & w : latin_words) {
             for (size_t k = 0; kEnGuard[k]; ++k) {
                 if (w == kEnGuard[k]) { en_guard_score += 2.2f; break; }
             }
@@ -340,16 +463,106 @@ public:
                 }
             }
         }
-        if (ro_words.size() == 1 && en_guard_score < 0.1f &&
-            (ro_words[0] == "multumesc" || ro_words[0] == "buna")) {
+        if (latin_words.size() == 1 && en_guard_score < 0.1f &&
+            (latin_words[0] == "multumesc" || latin_words[0] == "buna")) {
             return "ro";
         }
         if ((has_ro_unique && ro_score >= 5.0f && ro_score > en_guard_score * 1.4f + 1.5f) ||
-            (ro_words.size() >= 2 && ro_score >= 5.0f && ro_score > en_guard_score * 1.5f + 2.0f)) {
+            (latin_words.size() >= 2 && ro_score >= 5.0f && ro_score > en_guard_score * 1.5f + 2.0f && n_bcs_diac == 0)) {
             return "ro";
         }
 
-        // 3. Fall back to the 7-language Reverb-TTS Latin detector
+        // 3. Bosnian / Croatian / Serbian Latin-script detection (Gaj's Latin đ/č/š/ž/ć + BCS vocabulary)
+        // Guarded against Polish-only diacritics (ł/ą/ę/ń/ś/ź/ż/ó), West-EU diacritics, and English.
+        if (n_pl_only == 0 && (n_bcs_diac > 0 || n_west_eu_diac == 0)) {
+            static const char * const kBcsStrong[] = {
+                "dobar","dobro","dobra","danas","sutra","jucer","juce","zdravo","pozdrav","hvala",
+                "molim","kako","zasto","gdje","gde","kada","ovdje","ovde","tamo","uvijek","uvek",
+                "nikad","nikada","nista","nesto","neko","netko","nitko","niko","svi","sve",
+                "svjetlo","svjetla","svetlo","svetla","kuhinja","kuhinji","soba","sobi","kuca","kuci",
+                "vrijeme","vreme","temperatura","stupanj","stupnja","stupnjeva","stepen","stepeni",
+                "ukljuceno","ukljucena","iskljuceno","iskljucena","odlicno","izvrsno","naravno",
+                "moze","mozemo","hocu","zelim","treba","trebam","imam","imas","imamo","nema",
+                "nije","nisam","jeste","jesam","smo","ste","jesu","biti","bilo","bila","bio",
+                "radim","radi","rade","znam","znas","razumijem","razumem","govorim","pricam",
+                "cujem","vidim","bosanski","hrvatski","srpski","bosna","hrvatska","srbija",
+                "covjek","covek","ljudi","dijete","dete","rijec","rec","mlijeko","mleko",
+                "hljeb","hleb","kruh","voz","vlak","tjedan","sedmica","nedelja","nedjelja",
+                "tisuca","hiljada","sto","sta","tko","koji","koja","koje","ovaj","ova","ovo",
+                "taj","ta","to","moj","moja","moje","tvoj","tvoja","nas","nasa","vas","vasa",
+                "samo","vec","jos","ali","ili","ako","dok","jer","nego","prema","izmedu",
+                "poslije","posle","prije","pre","sada","ovako","tako","vrlo","jako","malo",
+                "mnogo","puno","lijepo","lepo","dobrodosli","laku","noc","jutro","vece","vecer",
+                "dovidjenja","dovidenja","dnevnom","dnevnoj","boravku","bok","cao","selam","merhaba",
+                "kahva","kava","kafa","stanje","ured","redu","molimo","izvoli","izvolite", nullptr
+            };
+            static const char * const kBcsLight[] = {
+                "je","su","sam","si","se","da","ne","na","za","od","do","iz","sa","po","uz",
+                "bi","ce","cu","ces","cemo","cete","mi","ti","vi","on","ona","ono","oni",
+                "mu","ga","joj","ih","nam","vam","kod","bez","kao","u","i", nullptr
+            };
+            static const char * const kBsMarkers[] = {
+                "bosanski","bosna","selam","merhaba","kahva","hljeb","hiljada","sedmica","voz",
+                "sta","neko","niko","ba","bolan","jarane","mahala","avlija","komsija","amidza",
+                "dajdza","rahat","haber","bajram","sarajevo","mostar","tuzla","zenica", nullptr
+            };
+            static const char * const kHrMarkers[] = {
+                "hrvatski","hrvatska","bok","tko","netko","nitko","tisuca","vlak","kruh","tjedan",
+                "izvrsno","stupanj","stupnja","stupnjeva","glazba","kazaliste","knjiznica",
+                "kolodvor","zrak","otok","sveuciliste","susjed","opcenito","jucer","boravku",
+                "kava","zagreb","split","rijeka","osijek", nullptr
+            };
+            static const char * const kSrMarkers[] = {
+                "srpski","srbija","beograd","novi","sad","bre","cao","gde","ovde","uvek","lepo",
+                "rec","dete","mleko","svetlo","svetla","posle","pre","razumem","hleb","nedelja",
+                "stepen","stepeni","juce","covek","vreme","devojka","pesma","reka","sneg",
+                "zvezda","kafa","dnevnoj","sobi","ponedeljak","sreda", nullptr
+            };
+
+            int bcs_strong_hits = 0;
+            float bs_bias = 0.0f, hr_bias = 0.0f, sr_bias = 0.0f;
+            for (const auto & w : latin_words) {
+                bool hit = false;
+                for (size_t k = 0; kBcsStrong[k]; ++k) {
+                    if (w == kBcsStrong[k]) { bcs_score += 2.8f; ++bcs_strong_hits; hit = true; break; }
+                }
+                if (!hit) {
+                    for (size_t k = 0; kBcsLight[k]; ++k) {
+                        if (w == kBcsLight[k]) { bcs_score += 0.7f; break; }
+                    }
+                }
+                for (size_t k = 0; kBsMarkers[k]; ++k) if (w == kBsMarkers[k]) { bs_bias += 2.0f; break; }
+                for (size_t k = 0; kHrMarkers[k]; ++k) if (w == kHrMarkers[k]) { hr_bias += 2.0f; break; }
+                for (size_t k = 0; kSrMarkers[k]; ++k) if (w == kSrMarkers[k]) { sr_bias += 2.0f; break; }
+            }
+
+            auto pick_bcs_dialect = [&]() -> std::string {
+                if (bs_bias > hr_bias && bs_bias > sr_bias) return "bs";
+                if (sr_bias > hr_bias && sr_bias > bs_bias) return "sr";
+                if (hr_bias > 0.0f) return "hr";
+                // Default shared/neutral Ijekavian BCS to "hr" (2,795 h in OmniVoice vs 691 h bs)
+                return "hr";
+            };
+
+            if (latin_words.size() == 1 && en_guard_score < 0.1f) {
+                const auto & w0 = latin_words[0];
+                if (w0 == "hvala" || w0 == "zdravo" || w0 == "dovidjenja" || w0 == "dovidenja" ||
+                    w0 == "odlicno" || w0 == "izvrsno" || w0 == "naravno" || w0 == "molim" ||
+                    w0 == "pozdrav" || w0 == "bok" || w0 == "cao" || w0 == "selam" || w0 == "merhaba") {
+                    return pick_bcs_dialect();
+                }
+            }
+            const bool bcs_by_unique = has_bcs_unique && bcs_score >= 6.0f && bcs_score > en_guard_score * 1.4f + 1.5f;
+            const bool bcs_by_diac   = (n_bcs_diac >= 1) && (bcs_strong_hits >= 1) &&
+                                       bcs_score >= 5.5f && bcs_score > en_guard_score * 1.4f + 1.5f;
+            const bool bcs_by_words  = (latin_words.size() >= 2) && (bcs_strong_hits >= 2) &&
+                                       bcs_score >= 5.5f && bcs_score > en_guard_score * 1.5f + 2.0f;
+            if (bcs_by_unique || bcs_by_diac || bcs_by_words) {
+                return pick_bcs_dialect();
+            }
+        }
+
+        // 4. Fall back to the 7-language Reverb-TTS Latin detector
         return detect_reverb_language(text, is_reverb_native_language(fb) ? fb : std::string("en"));
     }
 

@@ -323,6 +323,57 @@ int main() {
         CHECK(ar_frames >= 75 && ar_frames <= 180, "Arabic frame estimate should be realistic (~3-7s)");
     }
 
+    // 11. Bosnian, Croatian, and Serbian (Cyrillic + Latin) detection without breaking Polish/Russian/West-EU/English
+    {
+        CHECK(VoiceDirectives::normalize_tts_language("Bosnian") == "bs", "Bosnian should normalize to bs");
+        CHECK(VoiceDirectives::normalize_tts_language("bosanski") == "bs", "bosanski should normalize to bs");
+        CHECK(VoiceDirectives::normalize_tts_language("Croatian") == "hr", "Croatian should normalize to hr");
+        CHECK(VoiceDirectives::normalize_tts_language("hrvatski") == "hr", "hrvatski should normalize to hr");
+        CHECK(VoiceDirectives::normalize_tts_language("Serbian") == "sr", "Serbian should normalize to sr");
+        CHECK(VoiceDirectives::normalize_tts_language("srpski") == "sr", "srpski should normalize to sr");
+        CHECK(!VoiceDirectives::is_reverb_native_language("bs") &&
+              !VoiceDirectives::is_reverb_native_language("hr") &&
+              !VoiceDirectives::is_reverb_native_language("sr"),
+              "bs, hr, and sr must route to OmniVoice");
+
+        // Bosnian (with dialect markers & diacritics)
+        CHECK(VoiceDirectives::detect_tts_language("Selam, kako si ba? Gdje si, ho\xc4\x87" "emo li na kahvu u Sarajevo?") == "bs",
+              "Bosnian dialect sentence must detect as bs");
+        CHECK(VoiceDirectives::detect_tts_language("Dobar dan! Kako si danas? Sve radi odli\xc4\x8dno, svjetla u kuhinji su uklju\xc4\x8d" "ena.") == "hr",
+              "Shared Ijekavian BCS with diacritics must route to OmniVoice (hr/bs, not en/pl)");
+        // Croatian (with Croatian markers & diacritics, incl. 'ć' which must NOT misfire as Polish!)
+        CHECK(VoiceDirectives::detect_tts_language("Bok! Kako ste danas? Sve radi izvrsno, temperatura u dnevnom boravku je dvadeset dva stupnja.") == "hr",
+              "Croatian sentence must detect as hr");
+        CHECK(VoiceDirectives::detect_tts_language("Idemo ku\xc4\x87i vlakom, bit \xc4\x87" "e izvrsno.") == "hr",
+              "Croatian with c-acute must detect as hr, not Polish");
+        // ASCII-typed BCS
+        CHECK(VoiceDirectives::detect_tts_language("Dobar dan, kako si danas? Sve radi odlicno, hvala puno.") == "hr",
+              "ASCII-typed BCS sentence must detect as BCS (OmniVoice)");
+        // Serbian Cyrillic (with unique ђ/ј/љ/њ/ћ/џ AND without unique letters)
+        CHECK(VoiceDirectives::detect_tts_language("\xd0\x94\xd0\xbe\xd0\xb1\xd0\xb0\xd1\x80 \xd0\xb4\xd0\xb0\xd0\xbd! \xd0\x9a\xd0\xb0\xd0\xba\xd0\xbe \xd1\x81\xd1\x82\xd0\xb5 \xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb0\xd1\x81? \xd0\xa1\xd0\xb2\xd0\xb5 \xd1\x80\xd0\xb0\xd0\xb4\xd0\xb8 \xd0\xbe\xd0\xb4\xd0\xbb\xd0\xb8\xd1\x87\xd0\xbd\xd0\xbe, \xd1\x81\xd0\xb2\xd0\xb5\xd1\x82\xd0\xbb\xd0\xb0 \xd1\x83 \xd0\xb4\xd0\xbd\xd0\xb5\xd0\xb2\xd0\xbd\xd0\xbe\xd1\x98 \xd1\x81\xd0\xbe\xd0\xb1\xd0\xb8 \xd1\x81\xd1\x83 \xd1\x83\xd0\xba\xd1\x99\xd1\x83\xd1\x87\xd0\xb5\xd0\xbd\xd0\xb0.") == "sr",
+              "Serbian Cyrillic with unique letters must detect as sr, not ru");
+        CHECK(VoiceDirectives::detect_tts_language("\xd0\x94\xd0\xbe\xd0\xb1\xd0\xb0\xd1\x80 \xd0\xb4\xd0\xb0\xd0\xbd, \xd0\xba\xd0\xb0\xd0\xba\xd0\xbe \xd1\x81\xd1\x82\xd0\xb5 \xd0\xb4\xd0\xb0\xd0\xbd\xd0\xb0\xd1\x81? \xd0\xa5\xd0\xb2\xd0\xb0\xd0\xbb\xd0\xb0 \xd0\xbf\xd1\x83\xd0\xbd\xd0\xbe.") == "sr",
+              "Serbian Cyrillic without unique letters must still detect as sr");
+        // Serbian Latin (Ekavian)
+        CHECK(VoiceDirectives::detect_tts_language("Zdravo! Kako ste danas? Sve radi odli\xc4\x8dno, svetla u dnevnoj sobi su uklju\xc4\x8d" "ena.") == "sr",
+              "Serbian Ekavian Latin must detect as sr");
+        // Russian & Ukrainian Cyrillic must remain unaffected
+        CHECK(VoiceDirectives::detect_tts_language("\xd0\x94\xd0\xbe\xd0\xb1\xd1\x80\xd1\x8b\xd0\xb9 \xd0\xb4\xd0\xb5\xd0\xbd\xd1\x8c! \xd0\x9a\xd0\xb0\xd0\xba \xd0\xb4\xd0\xb5\xd0\xbb\xd0\xb0 \xd1\x81\xd0\xb5\xd0\xb3\xd0\xbe\xd0\xb4\xd0\xbd\xd1\x8f?") == "ru",
+              "Russian Cyrillic must still detect as ru");
+        CHECK(VoiceDirectives::detect_tts_language("\xd0\x94\xd0\xbe\xd0\xb1\xd1\x80\xd0\xb8\xd0\xb9 \xd0\xb4\xd0\xb5\xd0\xbd\xd1\x8c! \xd0\xaf\xd0\xba \xd1\x81\xd0\xbf\xd1\x80\xd0\xb0\xd0\xb2\xd0\xb8 \xd1\x81\xd1\x8c\xd0\xbe\xd0\xb3\xd0\xbe\xd0\xb4\xd0\xbd\xd1\x96?") == "uk",
+              "Ukrainian Cyrillic must detect as uk");
+        // Polish with c-acute + Polish-only letters must still detect as pl
+        CHECK(VoiceDirectives::detect_tts_language("Dzi\xc4\x99kuj\xc4\x99 bardzo, \xc5\x9bwiat\xc5\x82o mo\xc5\xbc" "e by\xc4\x87 w\xc5\x82\xc4\x85" "czone.") == "pl",
+              "Polish with c-acute and Polish-only diacritics must stay pl");
+        // Standard 7 European languages must stay routed to Reverb-TTS cleanly
+        CHECK(VoiceDirectives::detect_tts_language("Bonjour, toutes les lumi\xc3\xa8res sont allum\xc3\xa9" "es.") == "fr", "French stays fr");
+        CHECK(VoiceDirectives::detect_tts_language("Buenas tardes, las luces de la cocina est\xc3\xa1n encendidas.") == "es", "Spanish stays es");
+        CHECK(VoiceDirectives::detect_tts_language("Buongiorno, le luci della cucina sono accese.") == "it", "Italian stays it");
+        CHECK(VoiceDirectives::detect_tts_language("Guten Tag, die Lichter in der K\xc3\xbc" "che sind eingeschaltet.") == "de", "German stays de");
+        CHECK(VoiceDirectives::detect_tts_language("Bom dia, as luzes da cozinha est\xc3\xa3o acesas.") == "pt", "Portuguese stays pt");
+        CHECK(VoiceDirectives::detect_tts_language("Set the chandelier to 100 percent and turn off the heat.") == "en", "English stays en");
+    }
+
     std::printf("PASS: test_voice_directives (all mood, cue, expr, lang, OmniVoice, per-voice sidecar, pronunciation-safety, and round-robin checks passed)\n");
     return EXIT_SUCCESS;
 }

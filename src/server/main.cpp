@@ -2784,14 +2784,23 @@ struct ServerState {
         return !llama_voice::VoiceDirectives::is_reverb_native_language(det);
     }
 
-    bool should_use_lazy_whisper_for_lang(const std::string & req_lang) const {
-        if (!has_lazy_whisper() || !stt_is_cohere || req_lang.empty()) return false;
+    static std::string canonical_stt_lang(const std::string & req_lang) {
         std::string l = llama_voice::VoiceDirectives::to_lower_ascii(llama_voice::VoiceDirectives::trim(req_lang));
-        if (l.empty() || l == "auto") return false;
+        if (l.empty() || l == "auto") return l;
         const size_t dash = l.find_first_of("-_");
         if (dash != std::string::npos) l = l.substr(0, dash);
-        if (l == "ron" || l == "rum" || l == "romanian") l = "ro";
-        if (l == "arb" || l == "arz" || l == "apc" || l == "afb" || l == "ary" || l == "arabic") l = "ar";
+        if (l == "ron" || l == "rum" || l == "romanian") return "ro";
+        if (l == "bos" || l == "bosnian" || l == "bosanski") return "bs";
+        if (l == "hrv" || l == "croatian" || l == "hrvatski" || l == "hbs" || l == "sh") return "hr";
+        if (l == "srp" || l == "serbian" || l == "srpski") return "sr";
+        if (l == "arb" || l == "arz" || l == "apc" || l == "afb" || l == "ary" || l == "arabic") return "ar";
+        return l;
+    }
+
+    bool should_use_lazy_whisper_for_lang(const std::string & req_lang) const {
+        if (!has_lazy_whisper() || !stt_is_cohere || req_lang.empty()) return false;
+        const std::string l = canonical_stt_lang(req_lang);
+        if (l.empty() || l == "auto") return false;
         if (cohere_stt.is_loaded()) {
             return cohere_stt.config().lang_to_id.find(l) == cohere_stt.config().lang_to_id.end();
         }
@@ -3164,9 +3173,17 @@ struct ServerState {
                 if (should_route_to_omnivoice(seg.text, opts.language, opts.sampler.instruct)) {
                     std::string oerr;
                     if (ensure_omnivoice_loaded_locked(&oerr)) {
+                        const std::string ov_l = llama_voice::VoiceDirectives::normalize_tts_language(opts.language);
+                        const std::string det_l = ov_l.empty()
+                            ? llama_voice::VoiceDirectives::detect_tts_language(seg.text, "en")
+                            : ov_l;
                         sub = llama_voice::ReverbTtsModel::synthesize_with_dac(
                             omnivoice, pipeline.vocoder_mut(), seg.text, seg_entry.profile, opts);
                         omnivoice_last_used_ms.store(now_ms());
+                        std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu -> %.2fs in %.1f ms\n",
+                                     voice_name.c_str(), det_l.c_str(), seg.text.size(),
+                                     static_cast<double>(sub.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, sub.sample_rate)),
+                                     sub.total_ms);
                     } else {
                         std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
                         sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
@@ -3414,7 +3431,7 @@ struct ServerState {
                 std::string werr;
                 if (ensure_lazy_whisper_loaded_locked(&werr)) {
                     llama_voice::WhisperTranscribeOptions wopts;
-                    wopts.language      = req_lang;
+                    wopts.language      = canonical_stt_lang(req_lang);
                     wopts.translate     = stt_translate;
                     wopts.timestamps    = want_timestamps;
                     wopts.beam_size     = eff_beam;
@@ -3624,7 +3641,7 @@ struct ServerState {
                 std::string werr;
                 if (ensure_lazy_whisper_loaded_locked(&werr)) {
                     llama_voice::WhisperTranscribeOptions wopts;
-                    wopts.language      = req_lang;
+                    wopts.language      = canonical_stt_lang(req_lang);
                     wopts.translate     = stt_translate;
                     wopts.timestamps    = ext_req.want_timestamps;
                     wopts.beam_size     = eff_beam;
@@ -3695,7 +3712,7 @@ struct ServerState {
                 std::string werr;
                 if (ensure_lazy_whisper_loaded_locked(&werr)) {
                     llama_voice::WhisperTranscribeOptions wopts;
-                    wopts.language      = req_lang;
+                    wopts.language      = canonical_stt_lang(req_lang);
                     wopts.translate     = stt_translate;
                     wopts.beam_size     = stt_decode_opts.beam_size;
                     wopts.hotword_boost = stt_decode_opts.hotword_boost;
@@ -3956,7 +3973,7 @@ struct ServerState {
                     std::string werr;
                     if (ensure_lazy_whisper_loaded_locked(&werr)) {
                         llama_voice::WhisperTranscribeOptions wopts;
-                        wopts.language      = req_lang;
+                        wopts.language      = canonical_stt_lang(req_lang);
                         wopts.translate     = stt_translate;
                         wopts.beam_size     = stt_decode_opts.beam_size;
                         wopts.hotword_boost = stt_decode_opts.hotword_boost;
