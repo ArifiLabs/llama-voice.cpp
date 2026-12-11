@@ -99,7 +99,7 @@ def build_all(facts):
          ["Voice biometrics with", "Person Cards, heard-only", "barge-in trim, and quiet", "async task callbacks."],
          "0 MiB VRAM · Atomic JSON", "#f472b6"),
         ("5", "600+ Lang TTS", "Reverb + OmniVoice + Kokoro",
-         ["Hot 7-lang Reverb plus", "lazy 600+ lang OmniVoice", "with Voice Design, [sigh],", "and [laughter] tags."],
+         ["Hot 7-lang Reverb plus", "lazy 600+ lang OmniVoice", "with zero-ref Voice Design,", "whisper, accents, & [sigh]."],
          f"{L55['reverb_q8_0_speed_realtime']:.0f}x Reverb · {L55['live_http_en_instruct_omni_warm_ms']:.0f} ms Omni", "#4ade80"),
     ]
     b1 = [
@@ -263,7 +263,7 @@ def build_all(facts):
     # 5. Clean Launch Hero / Thumbnail Card
     stats5 = [
         ("17 + 5", "Native Neural Engines\n+ Zero-VRAM DSP"),
-        ("600+", "Languages + Voice\nDesign & [laughter]"),
+        ("600+", "Languages + Zero-Ref\nVoice Design & Whisper"),
         ("177x RT", "Batched Cohere STT\n(79x RT Pure CPU)"),
         ("311x RT", "LavaSR v2 48 kHz\nSpeech Restorer"),
         ("1.05 GiB", "Honest Total Memory\n(8 Hot Engines)"),

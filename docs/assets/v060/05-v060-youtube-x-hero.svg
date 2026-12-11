@@ -50,8 +50,8 @@
   <rect x="358" y="476" width="280" height="214" rx="18" fill="#101726" stroke="#24324d" stroke-width="1.6" filter="url(#cardShadow)"/>
   <rect x="358" y="476" width="280" height="6" rx="3" fill="url(#accentGrad)"/>
   <text x="498.0" y="562" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="40" font-weight="700" fill="#ffb347">600+</text>
-  <text x="498.0" y="614" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Languages + Voice</text>
-  <text x="498.0" y="642" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Design &amp; [laughter]</text>
+  <text x="498.0" y="614" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Languages + Zero-Ref</text>
+  <text x="498.0" y="642" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Voice Design &amp; Whisper</text>
   <rect x="660" y="476" width="280" height="214" rx="18" fill="#101726" stroke="#24324d" stroke-width="1.6" filter="url(#cardShadow)"/>
   <rect x="660" y="476" width="280" height="6" rx="3" fill="url(#accentGrad)"/>
   <text x="800.0" y="562" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="40" font-weight="700" fill="#ffb347">177x RT</text>
