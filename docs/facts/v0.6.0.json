@@ -23,9 +23,10 @@
     "python_in_hot_path": false
   },
   "summary": {
-    "headline": "16 native C++20/ggml neural voice engines + 5 zero-VRAM DSP stages in one binary: causal stereo Srota-Turn full-duplex turn-taking, 48 kHz LavaSR v2 generative speech restoration, streaming partial STT + speculative LLM prefill, Sophon thinking bridges, pure C++20 push-to-talk dictation, WebRTC signaling, and opt-in AMD XDNA 2 NPU probing.",
-    "engines_total": 16,
+    "headline": "17 native C++20/ggml neural voice engines + 5 zero-VRAM DSP stages in one binary: 600+-language OmniVoice with [instruct:...] emotion control, 310.9x RT 48 kHz LavaSR v2 speech restoration, Srota-Turn full-duplex turn-taking (#1 open-weight on Sesame TurnBench v2, 0.894 AUC), 177.4x RT batched Cohere STT + live amber frontier auto-correction, heard-words-only barge-in truncation, non-blocking async task delegation, Speaker Person Cards, pure C++20 push-to-talk dictation, WebRTC signaling, and opt-in AMD XDNA 2 NPU probing.",
+    "engines_total": 17,
     "dsp_engines_total": 5,
+    "hf_gguf_repos_total": 12,
     "ctest_passed": 35,
     "ctest_total": 35,
     "portable_x86_64_v3_passed": true,
@@ -111,6 +112,11 @@
         "backchannels_ignored": "3/4 (vs 0/4 energy VAD barge-in)",
         "barge_ins_caught": "4/4",
         "median_eval_ms_cpu_4t": 179.22
+      },
+      "sesame_turnbench_v2": {
+        "overall_rank": "3 of 15",
+        "open_weight_rank": "1 (top open-weight model)",
+        "hidden_test_auc": 0.894
       }
     },
     "day0_jarvis_expr_override": {

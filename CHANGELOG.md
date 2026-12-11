@@ -2,9 +2,9 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
-## v0.6.0-dev (Unreleased, verified on SER7)
+## v0.6.0 (2026-12-11)
 
-**16 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-043..L-056`, `35/35` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings):**
+**17 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-043..L-056`, `35/35` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `1.05 GiB` live idle `fdinfo` footprint):**
 
 - **Zero-VRAM Conversational UX Upgrades: Heard-Words-Only Barge-In Truncation, Non-Blocking Async Task Delegation & Speaker Person Cards (`L-056`, LIVE on SER7):**
   - **Heard-Words-Only Barge-In Truncation (`include/llama_voice/barge_in_tracker.hpp`, `src/server/main.cpp`, `include/llama_voice/web_ui.hpp`):** Tracks exact streamed clause audio spans (`start_ms`/`end_ms`) on `/v1/realtime` so barge-in cancellations trim LLM `chat_history` down to ONLY the words the user actually heard (word-weighted boundary split, never cuts mid-word, strips `[mood:...]`/`[instruct:...]` tags). Emits `played_ms`, `total_audio_ms`, `truncated`, `spoken_text`, and `unspoken_text` on `response.cancelled`, supports client `played_ms`/`audio_end_ms` overrides on `response.cancel`, and adds OpenAI-compatible `conversation.item.truncate` -> `conversation.item.truncated`.

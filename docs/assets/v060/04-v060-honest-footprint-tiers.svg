@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a12"/>
+      <stop offset="100%" stop-color="#101828"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.40"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1600" height="6" fill="url(#accentGrad)"/>
+
+  <rect x="56" y="34" width="498" height="32" rx="16" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="305.0" y="55" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#ffb347">HONEST LINUX FDINFO MEMORY · NO HIDDEN GPU GTT</text>
+  <text x="56" y="114" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="34" font-weight="700" fill="#f8fafc">True Total Memory Footprint (Host CPU RSS + GPU VRAM + GPU GTT)</text>
+  <text x="56" y="148" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" fill="#94a3b8">Measured live on SER7 UMA via /proc/&lt;pid&gt;/status + /proc/&lt;pid&gt;/fdinfo, with external LLMs accounted for separately</text>
+
+  <rect x="56" y="196" width="1488" height="190" rx="18" fill="#101726" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <text x="86" y="240" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Tier 1: Pure-CPU Voice Stack</text>
+  <text x="1514" y="244" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="28" font-weight="700" fill="#38bdf8">0.40 GiB</text>
+  <text x="86" y="270" font-family="DejaVu Sans Mono, monospace" font-size="14.5" fill="#38bdf8">396 MiB RSS | 0 MiB VRAM | 0 MiB GTT</text>
+  <text x="86" y="300" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#94a3b8">Cohere Nano Q4_K (78.7x RT) + Kale-Nano (118x RT) + DPDFNet-8 + Silero VAD + openWakeWord + Sidechat</text>
+  <rect x="86" y="324" width="1428" height="34" rx="10" fill="#1e293b"/>
+  <rect x="86" y="324" width="314" height="34" rx="8" fill="#38bdf8"/>
+  <text x="243.0" y="346" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#070a12">Host CPU RSS 396 MiB</text>
+  <rect x="56" y="408" width="1488" height="190" rx="18" fill="#101726" stroke="#4ade80" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <text x="86" y="452" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Tier 2: Live 8-Engine Always-Hot Hub (Default)</text>
+  <text x="1514" y="456" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="28" font-weight="700" fill="#4ade80">1.05 GiB</text>
+  <text x="86" y="482" font-family="DejaVu Sans Mono, monospace" font-size="14.5" fill="#4ade80">202.5 MiB RSS | 861.3 MiB VRAM | 9.3 MiB GTT</text>
+  <text x="86" y="512" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#94a3b8">Reverb-TTS Q8_0 + Cohere Nano Q5_0 + DPDFNet-8 + WeSpeaker + openWakeWord + Silero VAD + Sidechat + AEC (OmniVoice/Kokoro/Whisper 0 MiB idle)</text>
+  <rect x="86" y="536" width="1428" height="34" rx="10" fill="#1e293b"/>
+  <rect x="86" y="536" width="160" height="34" rx="8" fill="#38bdf8"/>
+  <text x="166.0" y="558" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#070a12">CPU RSS 202 MiB</text>
+  <rect x="249" y="536" width="683" height="34" rx="8" fill="#4ade80"/>
+  <text x="590.5" y="558" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#070a12">GPU VRAM 861 MiB</text>
+  <rect x="935" y="536" width="14" height="34" rx="8" fill="#f59e0b"/>
+  <rect x="56" y="620" width="1488" height="190" rx="18" fill="#101726" stroke="#ffb347" stroke-opacity="0.55" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <text x="86" y="664" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Tier 3: Active + Lazy OmniVoice 600+ Lang Awake</text>
+  <text x="1514" y="668" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="28" font-weight="700" fill="#ffb347">1.64 GiB</text>
+  <text x="86" y="694" font-family="DejaVu Sans Mono, monospace" font-size="14.5" fill="#ffb347">227.3 MiB RSS | 762.3 MiB VRAM | 691.6 MiB GTT</text>
+  <text x="86" y="724" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#94a3b8">Adds 613M OmniVoice Q5_0 (600+ languages + [instruct:...], 178 ms lazy wake, shared HiggsDAC); auto-evicts back to 1.05 GiB after 5 min idle</text>
+  <rect x="86" y="748" width="1428" height="34" rx="10" fill="#1e293b"/>
+  <rect x="86" y="748" width="180" height="34" rx="8" fill="#38bdf8"/>
+  <text x="176.0" y="770" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#070a12">CPU RSS 227 MiB</text>
+  <rect x="269" y="748" width="604" height="34" rx="8" fill="#4ade80"/>
+  <text x="571.0" y="770" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#070a12">GPU VRAM 762 MiB</text>
+  <rect x="876" y="748" width="548" height="34" rx="8" fill="#ff9e44"/>
+  <text x="1150.0" y="770" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#070a12">GPU GTT 692 MiB</text>
+
+  <line x1="56" y1="836" x2="1544" y2="836" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="870" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">Zero-VRAM DSP stages &amp; lazy auto-eviction keep daily memory at 1.05 GiB</text>
+  <text x="1544" y="870" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13.5" fill="#64748b">ArifiLabs/llama-voice.cpp v0.6.0 | AMD Radeon 780M (RADV) | Zero Python</text>
+</svg>

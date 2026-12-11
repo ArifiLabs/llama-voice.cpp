@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a12"/>
+      <stop offset="100%" stop-color="#101828"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.40"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1600" height="6" fill="url(#accentGrad)"/>
+
+  <rect x="56" y="34" width="440" height="32" rx="16" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="276.0" y="55" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#ffb347">VERIFIED 4-PASS ABBA BENCHMARKS · v0.6.0</text>
+  <text x="56" y="114" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="34" font-weight="700" fill="#f8fafc">Consumer iGPU &amp; Pure-CPU Throughput Gains (Zero Quality Loss)</text>
+  <text x="56" y="148" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" fill="#94a3b8">Every optimization verified bit-exact or gated by Microsoft DNSMOS P.835, WeSpeaker cosine, Cohere/Whisper WER, and direct ear check</text>
+
+  <rect x="56" y="188" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="220" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">LavaSR v2 48 kHz Restorer (Q8_0 Vulkan0)</text>
+  <text x="82" y="246" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">9.65 ms / 3 s audio (5.49x speedup, corr 0.9997)</text>
+  <rect x="880" y="216" width="440" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="216" width="440" height="22" rx="11" fill="url(#blueGrad)"/>
+  <text x="1518" y="234" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="22" font-weight="700" fill="#38bdf8">310.9x RT</text>
+  <rect x="56" y="278" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="310" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Cohere Transcribe 2.0 Nano Batched (Q5_0 Vulkan0)</text>
+  <text x="82" y="336" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">72.8 s in 410.2 ms (1.88x batch, 4.96x decoder, exact parity)</text>
+  <rect x="880" y="306" width="440" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="306" width="316" height="22" rx="11" fill="url(#accentGrad)"/>
+  <text x="1518" y="324" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="22" font-weight="700" fill="#ffb347">177.4x RT</text>
+  <rect x="56" y="368" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="400" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">LavaSR v2 48 kHz Restorer (Q8_0 Pure CPU)</text>
+  <text x="82" y="426" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">19.50 ms / 3 s audio (0 MiB VRAM, 3.19x speedup)</text>
+  <rect x="880" y="396" width="440" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="396" width="286" height="22" rx="11" fill="url(#blueGrad)"/>
+  <text x="1518" y="414" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="22" font-weight="700" fill="#38bdf8">153.8x RT</text>
+  <rect x="56" y="458" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="490" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Srota-Turn Causal Stereo Duplex (Q5_0/Q4_K Vulkan0)</text>
+  <text x="82" y="516" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">80 ms stream tick (5.65x cache speedup, 1.000 barge-in AUC)</text>
+  <rect x="880" y="486" width="440" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="486" width="387" height="22" rx="11" fill="url(#purpleGrad)"/>
+  <text x="1518" y="504" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="22" font-weight="700" fill="#c084fc">8.35 ms / tick</text>
+  <rect x="56" y="548" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="580" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Cohere Transcribe 2.0 Nano Batched (Q4_K Pure CPU)</text>
+  <text x="82" y="606" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">72.8 s in 924.0 ms (0 MiB VRAM, 1.37x batch, exact parity)</text>
+  <rect x="880" y="576" width="440" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="576" width="211" height="22" rx="11" fill="url(#accentGrad)"/>
+  <text x="1518" y="594" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="22" font-weight="700" fill="#ffb347">78.7x RT</text>
+  <rect x="56" y="638" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="670" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Reverb-TTS Q8_0 (03557e8be7 Fused ROPE+SET_ROWS)</text>
+  <text x="82" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">279.1 ms / 3.36 s Jarvis EN (Gate 2 cos 0.999983 vs PyTorch)</text>
+  <rect x="880" y="666" width="440" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="666" width="246" height="22" rx="11" fill="url(#greenGrad)"/>
+  <text x="1518" y="684" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="22" font-weight="700" fill="#4ade80">12.0x RT</text>
+  <rect x="56" y="728" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="760" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">OmniVoice Q5_0 (600+ Lang + [instruct:...], Vulkan0)</text>
+  <text x="82" y="786" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">534 ms warm [instruct] / 788 ms 3.56 s (-14.7% bit-exact ABBA)</text>
+  <rect x="880" y="756" width="440" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="756" width="184" height="22" rx="11" fill="url(#greenGrad)"/>
+  <text x="1518" y="774" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="22" font-weight="700" fill="#4ade80">4.52x RT</text>
+
+  <line x1="56" y1="836" x2="1544" y2="836" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="870" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">Linked to ArifiLabs/llama.cpp v1.2.5-dev (03557e8be7) | Zero Python, zero PyTorch, zero ONNX Runtime in hot path</text>
+  <text x="1544" y="870" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13.5" fill="#64748b">ArifiLabs/llama-voice.cpp v0.6.0 | AMD Radeon 780M (RADV) | Zero Python</text>
+</svg>

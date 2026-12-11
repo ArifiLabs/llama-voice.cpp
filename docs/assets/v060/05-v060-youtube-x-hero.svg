@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a12"/>
+      <stop offset="100%" stop-color="#101828"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.40"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1600" height="6" fill="url(#accentGrad)"/>
+
+  <rect x="56" y="34" width="360" height="32" rx="16" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="236.0" y="55" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#ffb347">ARIFILABS · RELEASE v0.6.0</text>
+  <text x="56" y="114" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="38" font-weight="700" fill="#f8fafc">One Native C++20 Binary for the Entire Voice Stack</text>
+  <text x="56" y="148" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" fill="#94a3b8">Built and verified on consumer AMD Ryzen 7 7840HS / Radeon 780M integrated GPU with zero cloud dependencies</text>
+
+  <rect x="56" y="198" width="1488" height="236" rx="22" fill="#101726" stroke="#ff7a00" stroke-opacity="0.55" stroke-width="2" filter="url(#cardShadow)"/>
+  <text x="104" y="274" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="56" font-weight="700" fill="#f8fafc">llama-voice.cpp <tspan fill="#ff9e44">v0.6.0</tspan></text>
+  <text x="104" y="330" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="24" fill="#cbd5e1">Local-First C++20 &amp; ggml-vulkan Voice AI: Full-Duplex, 48 kHz Restoration, 600+ Languages</text>
+  <text x="104" y="382" font-family="DejaVu Sans Mono, monospace" font-size="17" fill="#94a3b8">Linux Vulkan · Windows Vulkan · NVIDIA CUDA · macOS Metal · Pure CPU AVX2/AVX-512 · Zero Python</text>
+  <rect x="56" y="476" width="280" height="214" rx="18" fill="#101726" stroke="#24324d" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <rect x="56" y="476" width="280" height="6" rx="3" fill="url(#accentGrad)"/>
+  <text x="196.0" y="562" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="40" font-weight="700" fill="#ffb347">17 + 5</text>
+  <text x="196.0" y="614" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Native Neural Engines</text>
+  <text x="196.0" y="642" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">+ Zero-VRAM DSP</text>
+  <rect x="358" y="476" width="280" height="214" rx="18" fill="#101726" stroke="#24324d" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <rect x="358" y="476" width="280" height="6" rx="3" fill="url(#accentGrad)"/>
+  <text x="498.0" y="562" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="40" font-weight="700" fill="#ffb347">600+</text>
+  <text x="498.0" y="614" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Languages &amp; Live</text>
+  <text x="498.0" y="642" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">[instruct:...] Acting</text>
+  <rect x="660" y="476" width="280" height="214" rx="18" fill="#101726" stroke="#24324d" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <rect x="660" y="476" width="280" height="6" rx="3" fill="url(#accentGrad)"/>
+  <text x="800.0" y="562" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="40" font-weight="700" fill="#ffb347">177x RT</text>
+  <text x="800.0" y="614" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Batched Cohere STT</text>
+  <text x="800.0" y="642" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">(79x RT Pure CPU)</text>
+  <rect x="962" y="476" width="280" height="214" rx="18" fill="#101726" stroke="#24324d" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <rect x="962" y="476" width="280" height="6" rx="3" fill="url(#accentGrad)"/>
+  <text x="1102.0" y="562" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="40" font-weight="700" fill="#ffb347">311x RT</text>
+  <text x="1102.0" y="614" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">LavaSR v2 48 kHz</text>
+  <text x="1102.0" y="642" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Speech Restorer</text>
+  <rect x="1264" y="476" width="280" height="214" rx="18" fill="#101726" stroke="#24324d" stroke-width="1.6" filter="url(#cardShadow)"/>
+  <rect x="1264" y="476" width="280" height="6" rx="3" fill="url(#accentGrad)"/>
+  <text x="1404.0" y="562" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="40" font-weight="700" fill="#ffb347">1.05 GiB</text>
+  <text x="1404.0" y="614" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Honest Total Memory</text>
+  <text x="1404.0" y="642" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">(8 Hot Engines)</text>
+  <rect x="56" y="738" width="350" height="32" rx="16" fill="#4ade80" fill-opacity="0.14" stroke="#4ade80" stroke-opacity="0.48"/>
+  <text x="231.0" y="759" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14.0" font-weight="700" fill="#4ade80">Apache-2.0 / MIT Open Source</text>
+
+  <rect x="426" y="738" width="390" height="32" rx="16" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.48"/>
+  <text x="621.0" y="759" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14.0" font-weight="700" fill="#38bdf8">12 Standalone Hugging Face Repos</text>
+
+  <rect x="836" y="738" width="360" height="32" rx="16" fill="#c084fc" fill-opacity="0.14" stroke="#c084fc" stroke-opacity="0.48"/>
+  <text x="1016.0" y="759" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14.0" font-weight="700" fill="#c084fc">OpenAI + WebRTC + HA Wyoming</text>
+
+  <rect x="1216" y="738" width="328" height="32" rx="16" fill="#ffb347" fill-opacity="0.14" stroke="#ffb347" stroke-opacity="0.48"/>
+  <text x="1380.0" y="759" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14.0" font-weight="700" fill="#ffb347">35/35 Native &amp; Portable Tests</text>
+
+
+  <line x1="56" y1="836" x2="1544" y2="836" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="870" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">github.com/ArifiLabs/llama-voice.cpp | huggingface.co/ArifiLabs | arifilabs.com/llama-voice-cpp</text>
+  <text x="1544" y="870" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13.5" fill="#64748b">ArifiLabs/llama-voice.cpp v0.6.0 | AMD Radeon 780M (RADV) | Zero Python</text>
+</svg>

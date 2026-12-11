@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a12"/>
+      <stop offset="100%" stop-color="#101828"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.40"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1600" height="6" fill="url(#accentGrad)"/>
+
+  <rect x="56" y="34" width="430" height="32" rx="16" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="271.0" y="55" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#ffb347">CONVERSATIONAL REALTIME ENGINE · v0.6.0</text>
+  <text x="56" y="114" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="34" font-weight="700" fill="#f8fafc">Natural Full-Duplex Voice UX Without a 12 GB Experimental S2S Model</text>
+  <text x="56" y="148" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" fill="#94a3b8">Combine 80 ms neural turn-taking, heard-words barge-in, non-blocking tool delegation, and speaker memory with ANY local or cloud LLM</text>
+
+  <rect x="56" y="196" width="728" height="286" rx="18" fill="#101726" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="56" y="196" width="728" height="7" rx="3" fill="#c084fc"/>
+  <text x="84" y="244" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Srota-Turn 80 ms Stereo Duplex</text>
+  <line x1="84" y1="262" x2="756" y2="262" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="94" cy="298" r="4" fill="#c084fc"/>
+  <text x="112" y="304" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">#1 open-weight on Sesame TurnBench v2</text>
+  <circle cx="94" cy="334" r="4" fill="#c084fc"/>
+  <text x="112" y="340" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">(0.894 AUC hidden test, #3 of 15 overall)</text>
+  <circle cx="94" cy="370" r="4" fill="#c084fc"/>
+  <text x="112" y="376" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">4/4 mid-thought pauses held (vs 0/4 timer)</text>
+  <circle cx="94" cy="406" r="4" fill="#c084fc"/>
+  <text x="112" y="412" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">1.000 backchannel vs barge-in separation</text>
+  <circle cx="94" cy="442" r="4" fill="#c084fc"/>
+  <text x="112" y="448" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">8.35 ms GPU / 22.4 ms CPU per 80 ms tick</text>
+  <rect x="816" y="196" width="728" height="286" rx="18" fill="#101726" stroke="#ff9e44" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="816" y="196" width="728" height="7" rx="3" fill="#ff9e44"/>
+  <text x="844" y="244" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Heard-Words-Only Barge-In Trim</text>
+  <line x1="844" y1="262" x2="1516" y2="262" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="854" cy="298" r="4" fill="#ff9e44"/>
+  <text x="872" y="304" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Tracks exact clause playback spans</text>
+  <circle cx="854" cy="334" r="4" fill="#ff9e44"/>
+  <text x="872" y="340" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Trims LLM chat history strictly to</text>
+  <circle cx="854" cy="370" r="4" fill="#ff9e44"/>
+  <text x="872" y="376" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">the whole words you actually heard</text>
+  <circle cx="854" cy="406" r="4" fill="#ff9e44"/>
+  <text x="872" y="412" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Emits spoken_text &amp; played_ms on cancel</text>
+  <circle cx="854" cy="442" r="4" fill="#ff9e44"/>
+  <text x="872" y="448" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Supports conversation.item.truncate</text>
+  <rect x="56" y="514" width="728" height="286" rx="18" fill="#101726" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="56" y="514" width="728" height="7" rx="3" fill="#38bdf8"/>
+  <text x="84" y="562" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Non-Blocking Async Task Delegation</text>
+  <line x1="84" y1="580" x2="756" y2="580" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="94" cy="616" r="4" fill="#38bdf8"/>
+  <text x="112" y="622" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">POST /v1/realtime/tasks + WS task.*</text>
+  <circle cx="94" cy="652" r="4" fill="#38bdf8"/>
+  <text x="112" y="658" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Run web search, coding, or HA tools</text>
+  <circle cx="94" cy="688" r="4" fill="#38bdf8"/>
+  <text x="112" y="694" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">while conversation keeps flowing</text>
+  <circle cx="94" cy="724" r="4" fill="#38bdf8"/>
+  <text x="112" y="730" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Spaced-out coalesced progress notes</text>
+  <circle cx="94" cy="760" r="4" fill="#38bdf8"/>
+  <text x="112" y="766" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Speaks results only during quiet pauses</text>
+  <rect x="816" y="514" width="728" height="286" rx="18" fill="#101726" stroke="#4ade80" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="816" y="514" width="728" height="7" rx="3" fill="#4ade80"/>
+  <text x="844" y="562" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Speaker Person Cards &amp; Live Context</text>
+  <line x1="844" y1="580" x2="1516" y2="580" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="854" cy="616" r="4" fill="#4ade80"/>
+  <text x="872" y="622" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Persisted atomically in .speaker JSON</text>
+  <circle cx="854" cy="652" r="4" fill="#4ade80"/>
+  <text x="872" y="658" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">display_name, relationship, notes, voice</text>
+  <circle cx="854" cy="688" r="4" fill="#4ade80"/>
+  <text x="872" y="694" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">100% backward compatible with existing</text>
+  <circle cx="854" cy="724" r="4" fill="#4ade80"/>
+  <text x="872" y="730" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Forwards X-Voice-Speaker-Info to LLM</text>
+  <circle cx="854" cy="760" r="4" fill="#4ade80"/>
+  <text x="872" y="766" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Editable live in Web Console or REST</text>
+
+  <line x1="56" y1="836" x2="1544" y2="836" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="870" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">0 MiB extra VRAM | OpenAI /v1/realtime WebSocket + WebRTC + Home Assistant Wyoming</text>
+  <text x="1544" y="870" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13.5" fill="#64748b">ArifiLabs/llama-voice.cpp v0.6.0 | AMD Radeon 780M (RADV) | Zero Python</text>
+</svg>
