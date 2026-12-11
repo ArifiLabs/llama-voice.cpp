@@ -204,6 +204,34 @@
       "owner_weak_wake_logged_false_clips_rejected": "3/3",
       "owner_real_wake_clips_accepted": "4/4",
       "chatter_gate_owner_bypass_min_peak": 0.62
+    },
+    "l052_omnivoice_zero_loss_acceleration": {
+      "optimizations": [
+        "Concatenated ffn_gate_up (m=6144 CoopMat1 ~5.89 TFLOPS/s on wide n=200-400; GGML_ARIFI_OMNI_FUSED_GU=0)",
+        "Single-pass packed [Cond, Uncond] block-diagonal FlashAttn + GPU CFG softmax (GGML_ARIFI_OMNI_PACKED_CFG=1)",
+        "Single-kernel CPY F32->F16 KV transpose (eliminates 56 CONT + 56 CAST per pass) + persistent gallocr reuse",
+        "Delayed Prefix KV Cache dKV-Cache-Decode (freeze after 3 full bidirectional steps; GGML_ARIFI_OMNI_PREFIX_FREEZE=3)",
+        "Opt-in GPU-cached Uncond CFG stride reuse (GGML_ARIFI_OMNI_CFG_STRIDE=1 default, >=2 opt-in)"
+      ],
+      "four_clip_avg_before_ms": 1398.5,
+      "four_clip_avg_after_ms": 863.4,
+      "four_clip_speedup_x": 1.62,
+      "four_clip_avg_speed_realtime": 4.48,
+      "jarvis_ar_before_ms": 1210.7,
+      "jarvis_ar_after_ms": 723.7,
+      "jarvis_ar_speed_realtime": 4.75,
+      "jarvis_ro_before_ms": 1124.8,
+      "jarvis_ro_after_ms": 653.8,
+      "jarvis_ro_speed_realtime": 4.41,
+      "clause1_streaming_ttfa_ar_ms": 436.3,
+      "clause1_streaming_ttfa_ro_ms": 490.7,
+      "dnsmos_ovrl_before_avg": 2.10,
+      "dnsmos_ovrl_after_avg": 2.39,
+      "wespeaker_cos_before_avg": 0.680,
+      "wespeaker_cos_after_avg": 0.705,
+      "abba_jarvis_ar_base_ms": [1125.4, 1357.6],
+      "abba_jarvis_ar_l052_ms": [861.0, 873.4],
+      "ear_verified_ar_and_ro_jarvis_and_joker": true
     }
   }
 }
