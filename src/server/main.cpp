@@ -4992,7 +4992,7 @@ void handle_realtime_websocket(
         const bool  fx_snap    = sess_fx;
         const std::string instr_snap = sess_instructions;
         const std::string user_snap  = last_user_text;
-        const std::string lang_snap  = llama_voice::VoiceDirectives::normalize_reverb_language(r_lang.empty() ? sess_lang : r_lang);
+        const std::string lang_snap  = llama_voice::VoiceDirectives::normalize_tts_language(r_lang.empty() ? sess_lang : r_lang);
 
         resp_thread = std::thread([&, resp_id, item_id, cid_json, cancel, tracker, explicit_text, r_voice, r_model,
                                    use_llm_bridge, speed_snap, fx_snap, instr_snap, user_snap, lang_snap]() {
@@ -5362,6 +5362,7 @@ void handle_realtime_websocket(
 
         llama_voice::MoonshineResult res;
         uint32_t spk_sr = static_cast<uint32_t>(input_sr);
+        const std::string rt_stt_lang = (state.stt_lang == "auto" && sess_lang == "en") ? std::string{} : sess_lang;
         if (pre_res) {
             res = *pre_res;
             release_stt_stream();
@@ -5376,13 +5377,13 @@ void handle_realtime_websocket(
                 spk_sr = 16000;
             }
             if (!input_pcm.empty()) {
-                res = state.transcribe_locked(input_pcm, 16000);
+                res = state.transcribe_locked(input_pcm, 16000, 0, true, rt_stt_lang);
             }
         } else if (stt_streaming) {
-            res = state.stt_stream_finish_locked();
+            res = state.stt_stream_finish_locked(rt_stt_lang);
             stt_streaming = false;
         } else if (!input_pcm.empty()) {
-            res = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
+            res = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr), 0, true, rt_stt_lang);
         }
         llama_voice::SpeakerMatch spk_match{"unknown", 0.0f, 0.0f, {}, -1.0f};
         bool spk_identified = false;
@@ -5565,7 +5566,7 @@ void handle_realtime_websocket(
             if (json_get_string(payload, "voice", s) && !s.empty()) sess_voice = s;
             if (json_get_string(payload, "model", s) && !s.empty()) sess_model = s;
             if (json_get_string(payload, "language", s)) {
-                sess_lang = llama_voice::VoiceDirectives::normalize_reverb_language(s);
+                sess_lang = llama_voice::VoiceDirectives::normalize_tts_language(s);
             }
             if (json_get_string(payload, "instructions", s)) sess_instructions = s;
             if (json_get_number(payload, "input_sample_rate", d) && (d == 16000.0 || d == 24000.0 || d == 8000.0 || d == 48000.0)) {
@@ -8571,7 +8572,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         {
             std::string req_lang;
             if (json_get_string(body, "language", req_lang) && !req_lang.empty()) {
-                opts.language = llama_voice::VoiceDirectives::normalize_reverb_language(req_lang);
+                opts.language = llama_voice::VoiceDirectives::normalize_tts_language(req_lang);
             }
         }
 
@@ -8773,9 +8774,9 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
     const bool show_kale   = ((role_mask & kWyoKale)   != 0) && state.has_kale();
     const bool show_kokoro = ((role_mask & (kWyoReverb | kWyoKale)) != 0) && state.has_kokoro();
     if (show_reverb || show_kale || show_kokoro) {
-        js << "\"tts\":[{\"name\":\"llama-voice.cpp\",\"description\":\"Native C++20/ggml-vulkan & CPU Unified TTS (Reverb-TTS + Kale-Nano)\","
+        js << "\"tts\":[{\"name\":\"llama-voice.cpp\",\"description\":\"Native C++20/ggml-vulkan & CPU Unified TTS (Reverb-TTS + OmniVoice + Kokoro-82M + Kale-Nano)\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
-           << "\"installed\":true,\"version\":\"0.1.0\",\"supports_synthesize_streaming\":true,\"voices\":[";
+           << "\"installed\":true,\"version\":\"0.6.0\",\"supports_synthesize_streaming\":true,\"voices\":[";
         bool first = true;
         if (show_reverb) {
             std::lock_guard<std::mutex> lk(state.synth_mu);
@@ -8786,7 +8787,11 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
                 js << "{\"name\":\"" << json_escape(k) << "\",\"description\":\"" << json_escape(v.description)
                    << "\",\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
                    << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(v.profile.language)
-                   << "\",\"en-us\",\"en-gb\",\"fr\",\"es\",\"it\",\"de\",\"pl\",\"pt\"]}";
+                   << "\",\"en-us\",\"en-gb\",\"fr\",\"fr-fr\",\"es\",\"it\",\"de\",\"pl\",\"pt\"";
+                if (state.has_omnivoice()) {
+                    js << ",\"bs\",\"hr\",\"sr\",\"ar\",\"arb\",\"ro\",\"ru\",\"uk\",\"tr\",\"el\",\"nl\",\"he\",\"fa\",\"hi\",\"ja\",\"ko\",\"zh\",\"vi\",\"th\"";
+                }
+                js << "]}";
             }
         }
         if (show_kale && state.kale.is_loaded()) {
@@ -8804,7 +8809,12 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
                 first = false;
                 js << "{\"name\":\"" << json_escape(kv.id) << "\",\"description\":\"Kokoro-82M (" << json_escape(kv.language) << ")\""
                    << ",\"attribution\":{\"name\":\"hexgrad/Kokoro-82M\",\"url\":\"https://huggingface.co/hexgrad/Kokoro-82M\"},"
-                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(kv.language) << "\"]}";
+                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(kv.language) << "\"";
+                const auto dash = kv.language.find('-');
+                if (dash != std::string::npos && dash > 0) {
+                    js << ",\"" << json_escape(kv.language.substr(0, dash)) << "\"";
+                }
+                js << "]}";
             }
         }
         js << "]}]";
@@ -8813,17 +8823,37 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
     if (((role_mask & kWyoStt) != 0) && state.has_stt()) {
         if (need_comma) js << ",";
         const bool ext_vad = !state.wyoming_server_vad_active();
-        js << "\"asr\":[{\"name\":\"llama-voice.cpp-stt\",\"description\":\"Native C++20/ggml-vulkan Moonshine Streaming STT\","
+        const char * stt_desc = state.stt_is_cohere
+            ? (state.has_lazy_whisper()
+                ? "Native C++20/ggml-vulkan Cohere Transcribe 2.0 + Lazy Whisper Multilingual STT"
+                : "Native C++20/ggml-vulkan Cohere Transcribe 2.0 Multilingual STT")
+            : (state.stt_is_whisper
+                ? "Native C++20/ggml-vulkan Whisper Multilingual STT"
+                : "Native C++20/ggml-vulkan Moonshine Streaming STT");
+        const char * mdl_name = state.stt_is_cohere
+            ? "cohere-transcribe-2.0"
+            : (state.stt_is_whisper ? "whisper-gguf" : "moonshine-streaming-medium");
+        const char * mdl_desc = state.stt_is_cohere
+            ? (state.has_lazy_whisper()
+                ? "Cohere Transcribe 2.0 (14 langs) + Lazy Whisper Turbo (BS/HR/SR/RO + 99 langs)"
+                : "Cohere Transcribe 2.0 (14 languages, Vulkan)")
+            : (state.stt_is_whisper ? "Whisper Multilingual GGUF (99 languages)" : "Moonshine Streaming Medium (Vulkan)");
+        const char * mdl_langs = (state.stt_is_cohere && state.has_lazy_whisper()) || state.stt_is_whisper
+            ? "[\"en\",\"fr\",\"bs\",\"hr\",\"sr\",\"es\",\"it\",\"de\",\"pt\",\"ar\",\"ro\",\"pl\",\"nl\",\"el\",\"zh\",\"ja\",\"ko\",\"vi\",\"ru\",\"uk\",\"tr\",\"he\",\"fa\",\"ur\",\"hi\",\"th\",\"sv\",\"cs\",\"sk\",\"hu\",\"bg\",\"sl\",\"mk\"]"
+            : (state.stt_is_cohere
+                ? "[\"en\",\"fr\",\"es\",\"it\",\"de\",\"pt\",\"ar\",\"pl\",\"nl\",\"el\",\"zh\",\"ja\",\"ko\",\"vi\"]"
+                : "[\"en\"]");
+        js << "\"asr\":[{\"name\":\"llama-voice.cpp-stt\",\"description\":\"" << stt_desc << "\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
-           << "\"installed\":true,\"version\":\"0.1.0\","
+           << "\"installed\":true,\"version\":\"0.6.0\","
            << "\"supports_transcript_streaming\":false,"
            << "\"requires_external_vad\":" << (ext_vad ? "true" : "false") << ","
            << "\"prefers_auto_gain_enabled\":true,"
            << "\"prefers_noise_reduction_enabled\":true,"
-           << "\"models\":[{\"name\":\"moonshine-streaming-medium\","
-           << "\"description\":\"Moonshine Streaming Medium (Vulkan)\","
-           << "\"attribution\":{\"name\":\"Useful Sensors\",\"url\":\"https://huggingface.co/moonshine-ai/moonshine-streaming-medium\"},"
-           << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"en\"]}]}]";
+           << "\"models\":[{\"name\":\"" << mdl_name << "\","
+           << "\"description\":\"" << mdl_desc << "\","
+           << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
+           << "\"installed\":true,\"version\":\"1.0\",\"languages\":" << mdl_langs << "}]}]";
         need_comma = true;
     }
     if (((role_mask & kWyoWake) != 0) && state.has_wake()) {
@@ -9242,7 +9272,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                 }
                 if (!vad_no_speech) {
-                    res = state.transcribe_locked(asr_samples, asr_rate);
+                    res = state.transcribe_locked(asr_samples, asr_rate, 0, true, asr_req_lang);
                 }
             }
             // Symmetric adaptive filter rescue (--audio-filter-adaptive):
@@ -10134,7 +10164,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             (void) json_get_string(ev.data_json, "text", text);
             (void) json_get_string(ev.data_json, "name", req_voice);
             (void) json_get_string(ev.data_json, "language", req_lang);
-            const std::string norm_lang = llama_voice::VoiceDirectives::normalize_reverb_language(req_lang);
+            const std::string norm_lang = llama_voice::VoiceDirectives::normalize_tts_language(req_lang);
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             wyo_active_expr.clear();
@@ -10162,7 +10192,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             std::string req_voice, req_lang;
             (void) json_get_string(ev.data_json, "name", req_voice);
             (void) json_get_string(ev.data_json, "language", req_lang);
-            const std::string norm_lang = llama_voice::VoiceDirectives::normalize_reverb_language(req_lang);
+            const std::string norm_lang = llama_voice::VoiceDirectives::normalize_tts_language(req_lang);
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             wyo_active_expr.clear();
