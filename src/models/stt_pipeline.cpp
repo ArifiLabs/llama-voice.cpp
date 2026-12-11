@@ -593,21 +593,21 @@ std::pair<std::string, std::string> ChatterGate::check(
     bool  weak_unverified = false;
     if (ctx.has_wake_context) {
         wake_peak       = ctx.wake_peak;
-        has_strong_wake = ctx.wake_verified_owner || (wake_peak >= cfg_.strong_wake_peak);
+        has_strong_wake = (wake_peak >= cfg_.strong_wake_peak);
         weak_unverified = !has_strong_wake && (wake_peak > 0.0f);
     } else if (check_recent_strong_wake(wake_peak)) {
         has_strong_wake = true;
     }
 
-    // 2. Owner-verified or strong wake passes immediately.
-    if (ctx.wake_verified_owner) {
-        char buf[80];
-        std::snprintf(buf, sizeof(buf), "ChatterGate: pass (owner wake %.2f)", wake_peak);
-        return {text, buf};
-    }
+    // 2. Only strong wakes (>= strong_wake_peak) bypass Sidechat-GGUF immediately.
+    // Weak or rescued owner wakes (< strong_wake_peak) still pass through Sidechat-GGUF
+    // so owner room/call chatter cannot bypass chatter filtering.
     if (has_strong_wake) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "ChatterGate: pass (strong wake %.2f)", wake_peak);
+        char buf[80];
+        std::snprintf(buf, sizeof(buf),
+                      ctx.wake_verified_owner ? "ChatterGate: pass (strong owner wake %.2f)"
+                                              : "ChatterGate: pass (strong wake %.2f)",
+                      wake_peak);
         return {text, buf};
     }
 

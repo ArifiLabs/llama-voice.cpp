@@ -25,11 +25,16 @@ public:
     int32_t eos_id() const noexcept { return eos_id_; }
     int32_t pad_id() const noexcept { return pad_id_; }
 
-    // Reverb-TTS text helpers (matching reverb_tts/text.py and reverb_tts/tts.py).
-    static std::string clean_text(const std::string & text);
+    // Reverb-TTS & OmniVoice text helpers (matching reverb_tts/text.py and omnivoice/models/omnivoice.py).
+    static std::string clean_text(const std::string & text, bool keep_brackets = false);
     static std::string format_reverb_prompt(const std::string & text,
                                             const std::string & reference_text,
                                             const std::string & language = "en");
+    static std::string format_omnivoice_prompt(const std::string & text,
+                                               const std::string & reference_text = "",
+                                               const std::string & language       = "None",
+                                               const std::string & instruct       = "None",
+                                               bool                denoise        = true);
     static int estimate_frames(const std::string & text,
                                const std::string & reference_text,
                                int reference_frames,

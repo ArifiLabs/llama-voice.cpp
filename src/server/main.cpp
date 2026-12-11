@@ -686,10 +686,12 @@ struct VoiceEntry {
 
 struct ServerState {
     llama_voice::ReverbPipeline        pipeline;
+    llama_voice::ReverbTtsModel        omnivoice;
     llama_voice::KaleTtsModel          kale;
     llama_voice::KokoroTtsModel        kokoro;
     llama_voice::MoonshineSttModel                  stt;
     llama_voice::WhisperSttModel                    whisper_stt;
+    llama_voice::WhisperSttModel                    lazy_whisper_stt;
     llama_voice::CohereAsrModel                     cohere_stt;
     bool                                            stt_is_whisper      = false;
     bool                                            stt_is_cohere       = false;
@@ -747,6 +749,9 @@ struct ServerState {
     std::unique_ptr<llama_voice::ChatterGate>       chatter_gate;
     std::string                        reverb_path;
     std::string                        dac_path;
+    std::string                        omnivoice_path;
+    bool                               omnivoice_lazy           = false;
+    std::atomic<int64_t>               omnivoice_last_used_ms{0};
     std::string                        clone_encoder_path;
     std::string                        voices_dir;
     std::string                        cues_dir;
@@ -759,6 +764,8 @@ struct ServerState {
     int                                lazy_idle_s              = 300;
     std::atomic<int64_t>               kokoro_last_used_ms{0};
     std::string                        stt_path;
+    std::string                        lazy_whisper_stt_path;
+    std::atomic<int64_t>               lazy_whisper_last_used_ms{0};
     std::string                        omni_path;
     std::string                        speaker_id_path;
     std::string                        speaker_dir;
@@ -924,8 +931,10 @@ struct ServerState {
         omni.unload();
         stt.unload();
         whisper_stt.unload();
+        lazy_whisper_stt.unload();
         cohere_stt.unload();
         kokoro.unload();
+        omnivoice.unload();
         pipeline.unload();
         if (gpu_allocr) {
             llama_voice::free_shared_gpu_allocr(gpu_allocr);
@@ -939,8 +948,10 @@ struct ServerState {
 
     bool has_llm() const noexcept      { return !llm_cfg.base_url.empty(); }
 
-    bool has_reverb() const noexcept   { return !reverb_path.empty() && !dac_path.empty() && voice_count_.load(std::memory_order_acquire) > 0; }
-    bool has_clone() const noexcept    { return !clone_encoder_path.empty() && !reverb_path.empty() && !dac_path.empty(); }
+    bool has_reverb() const noexcept       { return !reverb_path.empty() && !dac_path.empty() && voice_count_.load(std::memory_order_acquire) > 0; }
+    bool has_omnivoice() const noexcept    { return !omnivoice_path.empty() && !dac_path.empty(); }
+    bool has_lazy_whisper() const noexcept { return !lazy_whisper_stt_path.empty(); }
+    bool has_clone() const noexcept        { return !clone_encoder_path.empty() && !reverb_path.empty() && !dac_path.empty(); }
     bool has_kale() const noexcept     { return !kale_path.empty(); }
     bool has_kokoro() const noexcept   { return !kokoro_path.empty(); }
     bool has_tts() const noexcept      { return has_reverb() || has_kale() || has_kokoro(); }
@@ -999,8 +1010,8 @@ struct ServerState {
     }
 
     bool any_gpu_loaded() const noexcept {
-        return (use_gpu_for_tts() && (pipeline.is_loaded() || kokoro.is_loaded())) ||
-               (use_gpu_for_stt() && (stt.is_loaded() || whisper_stt.is_loaded() || cohere_stt.is_loaded())) ||
+        return (use_gpu_for_tts() && (pipeline.is_loaded() || kokoro.is_loaded() || omnivoice.is_loaded())) ||
+               (use_gpu_for_stt() && (stt.is_loaded() || whisper_stt.is_loaded() || lazy_whisper_stt.is_loaded() || cohere_stt.is_loaded())) ||
                voice_isolator.is_loaded() || omni.is_loaded() ||
                (use_gpu_for_speaker_id() && speaker_id.is_loaded()) ||
                (use_gpu_for_restorer() && restorer.is_loaded()) ||
@@ -1111,6 +1122,7 @@ struct ServerState {
         void * old = gpu_allocr;
         gpu_allocr = fresh;
         pipeline.set_shared_allocr(fresh);
+        omnivoice.set_shared_allocr(fresh);
         kokoro.set_shared_allocr(fresh);
         cohere_stt.set_shared_allocr(fresh);
         stt.set_shared_allocr(fresh);
@@ -1538,6 +1550,7 @@ struct ServerState {
         }
 
         bool owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
+        const bool has_phonetic_stt = has_stt() && !stt_is_whisper && audio_f32.size() >= 6400;
 
         // Normal (non-nearmiss) fast paths:
         if (!det.is_nearmiss) {
@@ -1608,8 +1621,11 @@ struct ServerState {
                 return finish(true, "strong_verified", false);
             }
 
-            // Weak wake or playback barge-in: enrolled household speaker passes immediately
-            if (owner_ok) {
+            // Playback barge-in (or non-STT fallback): enrolled household speaker passes immediately.
+            // Weak non-playback owner wakes (< wake_strong_thresh) MUST run Stage-2 phonetic STT/LLR
+            // confirmation so owner room/call homophones ("jealous", etc.) cannot trigger false wakes.
+            if (llama_voice::allow_owner_wake_without_phonetic_confirm(
+                    det.probability, wake_strong_thresh, owner_ok, playback_on, has_phonetic_stt)) {
                 return finish(true, playback_on ? "playback+owner" : "owner", true);
             }
         }
@@ -1665,7 +1681,9 @@ struct ServerState {
                     return finish(false, "self_voice_clean:" + best_self_name, false);
                 }
                 owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
-                if (!det.is_nearmiss && owner_ok) {
+                if (!det.is_nearmiss &&
+                    llama_voice::allow_owner_wake_without_phonetic_confirm(
+                        det.probability, wake_strong_thresh, owner_ok, playback_on, has_phonetic_stt)) {
                     return finish(true, playback_on ? "playback+owner_clean" : "owner_clean", true);
                 }
             }
@@ -1723,9 +1741,9 @@ struct ServerState {
             return !(ev && ev[0] == '0');
         }();
 
-        // When --wake-verify-strong is enabled and the voice is not an enrolled owner, never allow
-        // Pass-2 / floor-recovery openWakeWord peaks to bypass STT + LLR verification (blocks Zoom/meeting hits).
-        const bool block_oww_bypass = wake_verify_strong && !owner_ok && has_stt() && !stt_is_whisper;
+        // When --wake-verify-strong is enabled, never allow Pass-2 / floor-recovery openWakeWord peaks
+        // to bypass STT + LLR verification on weak wakes (blocks meeting and owner conversation homophones).
+        const bool block_oww_bypass = wake_verify_strong && has_stt() && !stt_is_whisper;
 
         // Stage-2 pure-physics noisy over-suppression recovery (0% idle CPU, 0 VRAM):
         // Only invoked AFTER Pass-1 100%-wet DPDFNet8 failed AND estimate_clip_snr_db(raw) < 10 dB.
@@ -1962,7 +1980,7 @@ struct ServerState {
             return finish(false, "playback_non_owner", false);
         }
 
-        // Weak wake from an unknown speaker (guest OR phone/TV false wake):
+        // Weak wake (owner or guest / phone / TV / call):
         // require Stage-2 phonetic wake confirmation (greedy STT OR ~4ms cached GPU acoustic LLR).
         if (has_stt() && audio_f32.size() >= 6400) {
             try {
@@ -1978,10 +1996,10 @@ struct ServerState {
                     record_llr(llr_sc, llr_ph);
                 }
                 if (matches_wake_phrase_stt(det.model, mres.text) && mres.avg_logprob >= -1.15f) {
-                    return finish(true, !clean_wake_f32.empty() ? "stt_confirm_clean" : "stt_confirm", false);
+                    return finish(true, !clean_wake_f32.empty() ? "stt_confirm_clean" : "stt_confirm", owner_ok);
                 }
                 if (llr_pass_stage1(llr_sc)) {
-                    return finish(true, "stt_llr_confirm", false);
+                    return finish(true, "stt_llr_confirm", owner_ok);
                 }
                 // Focused 1.5 s active-speech peak crop when 2.5 s buffer diluted Moonshine attention
                 if (stt_clip.size() > 24000) {
@@ -1998,12 +2016,12 @@ struct ServerState {
                         if (matches_wake_phrase_stt(det.model, mcr.text) && mcr.avg_logprob >= -1.15f) {
                             out.stt_text    = mcr.text;
                             out.stt_logprob = mcr.avg_logprob;
-                            return finish(true, "stt_confirm_crop", false);
+                            return finish(true, "stt_confirm_crop", owner_ok);
                         }
                         if (llr_pass_stage1(llr_cr)) {
                             out.stt_text    = mcr.text;
                             out.stt_logprob = mcr.avg_logprob;
-                            return finish(true, "stt_llr_crop", false);
+                            return finish(true, "stt_llr_crop", owner_ok);
                         }
                     }
                 }
@@ -2021,12 +2039,12 @@ struct ServerState {
                     if (matches_wake_phrase_stt(det.model, mraw.text) && mraw.avg_logprob >= -1.00f) {
                         out.stt_text    = mraw.text;
                         out.stt_logprob = mraw.avg_logprob;
-                        return finish(true, "stt_confirm_raw", false);
+                        return finish(true, "stt_confirm_raw", owner_ok);
                     }
                     if (llr_pass_stage1(llr_raw)) {
                         out.stt_text    = mraw.text;
                         out.stt_logprob = mraw.avg_logprob;
-                        return finish(true, "stt_llr_confirm_raw", false);
+                        return finish(true, "stt_llr_confirm_raw", owner_ok);
                     }
                 }
                 // Stage-2 Pass-2 DPDFNet8 + AGC Acoustic-Cascade Rescue ONLY on noisy clips (SNR < 10 dB; 0% idle CPU, 0 VRAM):
@@ -2045,7 +2063,7 @@ struct ServerState {
                             const float pk2 = wake.scan_clip_peak(det.model, c2_pcm, /*with_room_noise_filter=*/false);
                             const float strong2 = std::max(wake_strong_thresh, 0.65f);
                             if (!block_oww_bypass && pk2 >= strong2) {
-                                return finish(true, "cascade2_strong", false);
+                                return finish(true, "cascade2_strong", owner_ok);
                             }
                             if (pk2 >= 0.30f) {
                                 WakeLlrScore llr_c2;
@@ -2059,12 +2077,12 @@ struct ServerState {
                                 if (matches_wake_phrase_stt(det.model, mc2.text) && mc2.avg_logprob >= -1.10f) {
                                     out.stt_text    = mc2.text;
                                     out.stt_logprob = mc2.avg_logprob;
-                                    return finish(true, "cascade2_stt", false);
+                                    return finish(true, "cascade2_stt", owner_ok);
                                 }
                                 if (llr_pass_stage1(llr_c2)) {
                                     out.stt_text    = mc2.text;
                                     out.stt_logprob = mc2.avg_logprob;
-                                    return finish(true, "cascade2_llr", false);
+                                    return finish(true, "cascade2_llr", owner_ok);
                                 }
                             }
                         }
@@ -2074,11 +2092,12 @@ struct ServerState {
                     std::string r_rec;
                     if (try_noisy_stage2_recovery(det.model, audio_f32, /*max_toks=*/16, -1.10f,
                                                   /*strict_stt=*/false, llr_pass_stage1, record_llr, "stage1", r_rec)) {
-                        return finish(true, std::move(r_rec), false);
+                        return finish(true, std::move(r_rec), owner_ok);
                     }
                 }
                 return finish(false, "stt_mismatch", false);
             } catch (...) {
+                if (owner_ok) return finish(true, "stt_error_owner", true);
                 if (!has_household_profiles) return finish(true, "stt_error_open", false);
                 return finish(false, "stt_error_non_owner", false);
             }
@@ -2714,6 +2733,78 @@ struct ServerState {
         return true;
     }
 
+    bool ensure_omnivoice_loaded_locked(std::string * err = nullptr) {
+        if (!has_omnivoice()) return false;
+        if (!ensure_reverb_loaded_locked(err)) return false; // Ensures shared HiggsDAC vocoder is hot
+        if (omnivoice.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        auto oopts = load_opts;
+        oopts.use_vulkan     = use_gpu_for_tts();
+        oopts.shared_backend = oopts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
+        oopts.shared_allocr  = oopts.use_vulkan ? shared_gpu_allocr() : nullptr;
+        if (!omnivoice.load(omnivoice_path, oopts, err)) return false;
+        omnivoice_last_used_ms.store(now_ms());
+        llama_voice::platform::trim_heap();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke OmniVoice (%s, shared HiggsDAC) in %.0f ms\n",
+                     oopts.use_vulkan ? "GPU" : "CPU", ms);
+        return true;
+    }
+
+    bool ensure_lazy_whisper_loaded_locked(std::string * err = nullptr) {
+        if (!has_lazy_whisper()) return false;
+        if (lazy_whisper_stt.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool stt_gpu = use_gpu_for_stt();
+        llama_voice::WhisperLoadOptions wopts;
+        wopts.use_vulkan     = stt_gpu;
+        wopts.gpu_device     = load_opts.gpu_device;
+        wopts.cpu_threads    = load_opts.cpu_threads;
+        wopts.shared_backend = stt_gpu ? ensure_gpu_backend_locked() : nullptr;
+        if (!lazy_whisper_stt.load(lazy_whisper_stt_path, wopts, err)) return false;
+        lazy_whisper_last_used_ms.store(now_ms());
+        llama_voice::platform::trim_heap();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke fallback Whisper STT (%s) in %.0f ms\n",
+                     stt_gpu ? "GPU" : "CPU", ms);
+        return true;
+    }
+
+    bool should_route_to_omnivoice(
+        const std::string & text,
+        const std::string & explicit_lang,
+        const std::string & instruct) const {
+        if (!has_omnivoice()) return false;
+        if (!instruct.empty()) return true;
+        const std::string norm_ov = llama_voice::VoiceDirectives::normalize_tts_language(explicit_lang);
+        if (!norm_ov.empty() && !llama_voice::VoiceDirectives::is_reverb_native_language(norm_ov)) {
+            return true;
+        }
+        const std::string det = llama_voice::VoiceDirectives::detect_tts_language(text, norm_ov.empty() ? "en" : norm_ov);
+        return !llama_voice::VoiceDirectives::is_reverb_native_language(det);
+    }
+
+    bool should_use_lazy_whisper_for_lang(const std::string & req_lang) const {
+        if (!has_lazy_whisper() || !stt_is_cohere || req_lang.empty()) return false;
+        std::string l = llama_voice::VoiceDirectives::to_lower_ascii(llama_voice::VoiceDirectives::trim(req_lang));
+        if (l.empty() || l == "auto") return false;
+        const size_t dash = l.find_first_of("-_");
+        if (dash != std::string::npos) l = l.substr(0, dash);
+        if (l == "ron" || l == "rum" || l == "romanian") l = "ro";
+        if (l == "arb" || l == "arz" || l == "apc" || l == "afb" || l == "ary" || l == "arabic") l = "ar";
+        if (cohere_stt.is_loaded()) {
+            return cohere_stt.config().lang_to_id.find(l) == cohere_stt.config().lang_to_id.end();
+        }
+        // Known Cohere Transcribe 2.0 14-language set
+        static const char * const kCohereLangs[] = {
+            "ar","de","el","en","es","fr","it","ja","ko","nl","pl","pt","vi","zh", nullptr
+        };
+        for (size_t i = 0; kCohereLangs[i]; ++i) {
+            if (l == kCohereLangs[i]) return false;
+        }
+        return true;
+    }
+
     static void parse_hotwords_text(const std::string & raw, std::vector<std::pair<std::string, float>> & out) {
         auto parsed = llama_voice::parse_hotwords_spec(raw);
         for (auto & kv : parsed) {
@@ -3043,6 +3134,9 @@ struct ServerState {
                 if (!seg.language.empty()) {
                     opts.language = seg.language;
                 }
+                if (!seg.instruct.empty()) {
+                    opts.sampler.instruct = seg.instruct;
+                }
                 // Expressiveness modulates mood contrast & diffusion prosody temperature cleanly:
                 // - steady: stays on base voice with calm uniform unmasking (pos_temp 3.5)
                 // - balanced: dedicated mood subprofile at natural 1.0x pace (default)
@@ -3066,7 +3160,20 @@ struct ServerState {
                     opts.sampler.position_temperature = llama_voice::VoiceDirectives::expressive_position_temperature(
                         seg.expressiveness, eff_mood, opts.sampler.position_temperature);
                 }
-                auto sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                llama_voice::SynthesisResult sub;
+                if (should_route_to_omnivoice(seg.text, opts.language, opts.sampler.instruct)) {
+                    std::string oerr;
+                    if (ensure_omnivoice_loaded_locked(&oerr)) {
+                        sub = llama_voice::ReverbTtsModel::synthesize_with_dac(
+                            omnivoice, pipeline.vocoder_mut(), seg.text, seg_entry.profile, opts);
+                        omnivoice_last_used_ms.store(now_ms());
+                    } else {
+                        std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
+                        sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                    }
+                } else {
+                    sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                }
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
                     // Preserve natural decay tail (65 ms) + breath lead-in (28 ms) and gently level
@@ -3151,7 +3258,20 @@ struct ServerState {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
         }
         refresh_pronunciations_locked(false);
-        auto res = pipeline.synthesize(text, entry.profile, opts);
+        llama_voice::SynthesisResult res;
+        if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct)) {
+            std::string oerr;
+            if (ensure_omnivoice_loaded_locked(&oerr)) {
+                res = llama_voice::ReverbTtsModel::synthesize_with_dac(
+                    omnivoice, pipeline.vocoder_mut(), text, entry.profile, opts);
+                omnivoice_last_used_ms.store(now_ms());
+            } else {
+                std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
+                res = pipeline.synthesize(text, entry.profile, opts);
+            }
+        } else {
+            res = pipeline.synthesize(text, entry.profile, opts);
+        }
         if (!res.audio_f32.empty()) {
             llama_voice::dsp::StudioFxChain::level_speech_rms(
                 res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
@@ -3191,7 +3311,20 @@ struct ServerState {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
         }
         refresh_pronunciations_locked(false);
-        const bool ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+        bool ok = false;
+        if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct)) {
+            std::string oerr;
+            if (ensure_omnivoice_loaded_locked(&oerr)) {
+                ok = llama_voice::ReverbTtsModel::synthesize_streaming_with_dac(
+                    omnivoice, pipeline.vocoder_mut(), text, entry.profile, opts, on_pcm_chunk, out_stats);
+                omnivoice_last_used_ms.store(now_ms());
+            } else {
+                std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
+                ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+            }
+        } else {
+            ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+        }
         maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         return ok;
@@ -3276,8 +3409,28 @@ struct ServerState {
         }
 
         if (stt_is_cohere) {
+            const std::string req_lang = eff_lang.empty() ? stt_lang : eff_lang;
+            if (should_use_lazy_whisper_for_lang(req_lang)) {
+                std::string werr;
+                if (ensure_lazy_whisper_loaded_locked(&werr)) {
+                    llama_voice::WhisperTranscribeOptions wopts;
+                    wopts.language      = req_lang;
+                    wopts.translate     = stt_translate;
+                    wopts.timestamps    = want_timestamps;
+                    wopts.beam_size     = eff_beam;
+                    wopts.hotword_boost = eff_boost;
+                    wopts.phonetic_snap = eff_snap;
+                    auto wr = lazy_whisper_stt.transcribe(audio, sample_rate, wopts);
+                    if (restored_hw) refresh_hotwords_locked(true);
+                    const int64_t tnow = now_ms();
+                    lazy_whisper_last_used_ms.store(tnow);
+                    last_activity_ms.store(tnow);
+                    return wr;
+                }
+                std::fprintf(stderr, "[Server] Lazy Whisper fallback failed (%s), using Cohere\n", werr.c_str());
+            }
             llama_voice::CohereAsrDecodeOptions dopts;
-            dopts.language        = eff_lang.empty() ? stt_lang : eff_lang;
+            dopts.language        = req_lang;
             dopts.clean_mode      = (ext_req && ext_req->clean_mode_override >= 0) ? (ext_req->clean_mode_override != 0) : stt_clean_mode;
             dopts.word_timestamps = want_timestamps || stt_word_timestamps || (ext_req && ext_req->want_word_timestamps);
             dopts.beam_size       = eff_beam;
@@ -3379,15 +3532,44 @@ struct ServerState {
         std::span<const float> audio,
         uint32_t sample_rate,
         int max_tokens = 0,
-        bool use_context = true) {
+        bool use_context = true,
+        const std::string & lang_override = "") {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_stt_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload STT after idle sleep: " + err);
         }
         if (stt_is_cohere) {
+            // Wake verification passes use_context=false: keep wake checks locked to "en" when stt_lang=="auto"
+            // so multilingual listening never perturbs English wake-word scoring.
+            const std::string req_lang = !use_context
+                ? ((stt_lang == "auto" || stt_lang.empty()) ? std::string("en") : stt_lang)
+                : (!lang_override.empty() ? lang_override : stt_lang);
+            if (use_context && should_use_lazy_whisper_for_lang(req_lang)) {
+                std::string werr;
+                if (ensure_lazy_whisper_loaded_locked(&werr)) {
+                    llama_voice::WhisperTranscribeOptions wopts;
+                    wopts.language      = req_lang;
+                    wopts.translate     = stt_translate;
+                    wopts.beam_size     = stt_decode_opts.beam_size;
+                    wopts.hotword_boost = stt_decode_opts.hotword_boost;
+                    auto wr = lazy_whisper_stt.transcribe(audio, sample_rate, wopts);
+                    const int64_t tnow = now_ms();
+                    lazy_whisper_last_used_ms.store(tnow);
+                    last_activity_ms.store(tnow);
+                    llama_voice::MoonshineResult res;
+                    res.text      = std::move(wr.text);
+                    res.tokens    = std::move(wr.tokens);
+                    res.audio_s   = wr.audio_s;
+                    res.encode_ms = wr.mel_ms + wr.encode_ms;
+                    res.decode_ms = wr.decode_ms;
+                    res.total_ms  = wr.total_ms;
+                    return res;
+                }
+                std::fprintf(stderr, "[Server] Lazy Whisper fallback failed (%s), using Cohere\n", werr.c_str());
+            }
             llama_voice::CohereAsrDecodeOptions dopts;
-            dopts.language      = stt_lang;
+            dopts.language      = req_lang;
             dopts.clean_mode    = stt_clean_mode;
             dopts.max_tokens    = max_tokens > 0 ? max_tokens : 256;
             dopts.beam_size     = stt_decode_opts.beam_size;
@@ -3618,13 +3800,38 @@ struct ServerState {
         }
     }
 
-    llama_voice::MoonshineResult stt_stream_finish_locked() {
+    llama_voice::MoonshineResult stt_stream_finish_locked(const std::string & lang_override = "") {
         std::lock_guard<std::mutex> lk(synth_mu);
         if (stt_is_cohere) {
             llama_voice::MoonshineResult res;
             if (cohere_stt.is_loaded() && cohere_stream_pcm.size() >= 320) {
+                const std::string req_lang = !lang_override.empty() ? lang_override : stt_lang;
+                if (should_use_lazy_whisper_for_lang(req_lang)) {
+                    std::string werr;
+                    if (ensure_lazy_whisper_loaded_locked(&werr)) {
+                        llama_voice::WhisperTranscribeOptions wopts;
+                        wopts.language      = req_lang;
+                        wopts.translate     = stt_translate;
+                        wopts.beam_size     = stt_decode_opts.beam_size;
+                        wopts.hotword_boost = stt_decode_opts.hotword_boost;
+                        auto wr = lazy_whisper_stt.transcribe(cohere_stream_pcm, 16000, wopts);
+                        res.text      = std::move(wr.text);
+                        res.tokens    = std::move(wr.tokens);
+                        res.audio_s   = wr.audio_s;
+                        res.encode_ms = wr.mel_ms + wr.encode_ms;
+                        res.decode_ms = wr.decode_ms;
+                        res.total_ms  = wr.total_ms;
+                        cohere_stream_pcm.clear();
+                        stt_stream_busy.store(false);
+                        const int64_t tnow = now_ms();
+                        lazy_whisper_last_used_ms.store(tnow);
+                        last_activity_ms.store(tnow);
+                        return res;
+                    }
+                    std::fprintf(stderr, "[Server] Lazy Whisper stream fallback failed (%s), using Cohere\n", werr.c_str());
+                }
                 llama_voice::CohereAsrDecodeOptions dopts;
-                dopts.language      = stt_lang;
+                dopts.language      = req_lang;
                 dopts.clean_mode    = stt_clean_mode;
                 dopts.beam_size     = stt_decode_opts.beam_size;
                 dopts.hotword_boost = stt_decode_opts.hotword_boost;
@@ -3933,6 +4140,32 @@ struct ServerState {
                 }
             }
         }
+        if (omnivoice_lazy && lazy_idle_s > 0 && omnivoice.is_loaded()) {
+            const int64_t o_idle = now_ms() - omnivoice_last_used_ms.load();
+            if (o_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                if (omnivoice.is_loaded() &&
+                    (now_ms() - omnivoice_last_used_ms.load()) >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                    omnivoice.unload();
+                    llama_voice::platform::trim_heap();
+                    std::fprintf(stderr, "[Server] Lazy engine OmniVoice idle for %ds -> unloaded (rss=%.1fMB)\n",
+                                 lazy_idle_s, cur_rss_mb());
+                }
+            }
+        }
+        if (has_lazy_whisper() && lazy_idle_s > 0 && lazy_whisper_stt.is_loaded()) {
+            const int64_t w_idle = now_ms() - lazy_whisper_last_used_ms.load();
+            if (w_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                if (lazy_whisper_stt.is_loaded() &&
+                    (now_ms() - lazy_whisper_last_used_ms.load()) >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                    lazy_whisper_stt.unload();
+                    llama_voice::platform::trim_heap();
+                    std::fprintf(stderr, "[Server] Lazy engine Whisper STT idle for %ds -> unloaded (rss=%.1fMB)\n",
+                                 lazy_idle_s, cur_rss_mb());
+                }
+            }
+        }
         if (idle_sleep_s <= 0) return;
         if (stt_stream_busy.load() || iso_stream_busy.load()) return;
         const int64_t idle_ms = now_ms() - last_activity_ms.load();
@@ -3949,10 +4182,12 @@ struct ServerState {
             if (use_gpu_for_stt()) {
                 stt.unload();
                 whisper_stt.unload();
+                lazy_whisper_stt.unload();
                 cohere_stt.unload();
             }
             if (use_gpu_for_tts()) {
                 kokoro.unload();
+                omnivoice.unload();
                 pipeline.unload();
             }
             if (gpu_allocr) {
@@ -5307,6 +5542,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << "\",\"gpu_sleeping\":" << (gpu_sleeping ? "true" : "false")
            << ",\"tts_enabled\":" << (state.has_tts() ? "true" : "false")
            << ",\"reverb_enabled\":" << (state.has_reverb() ? "true" : "false")
+           << ",\"omnivoice_enabled\":" << (state.has_omnivoice() ? "true" : "false")
+           << ",\"omnivoice_loaded\":" << (state.omnivoice.is_loaded() ? "true" : "false")
+           << ",\"lazy_whisper_enabled\":" << (state.has_lazy_whisper() ? "true" : "false")
+           << ",\"lazy_whisper_loaded\":" << (state.lazy_whisper_stt.is_loaded() ? "true" : "false")
            << ",\"clone_enabled\":" << (state.has_clone() ? "true" : "false")
            << ",\"kale_enabled\":" << (state.has_kale() ? "true" : "false")
            << ",\"kokoro_enabled\":" << (state.has_kokoro() ? "true" : "false")
@@ -7556,6 +7795,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
     std::vector<int16_t> pending_wake_preroll;
     bool                 asr_first_chunk = true;
+    std::string          asr_req_lang;
 
     // Wake-word streaming state (Wyoming Detect -> AudioStart -> AudioChunk* -> Detection / NotDetected)
     bool                                          wake_active          = false;
@@ -7829,9 +8069,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                     stt_stream_acq = false;
                     used_stream    = true;
-                    res            = state.stt_stream_finish_locked();
+                    res            = state.stt_stream_finish_locked(asr_req_lang);
                 } else {
-                    res = state.transcribe_locked(asr_samples, asr_rate);
+                    res = state.transcribe_locked(asr_samples, asr_rate, 0, true, asr_req_lang);
                 }
                 // Adaptive harsh-noise rescue (--audio-filter-adaptive): 0 ms overhead in clean/moderate
                 // rooms; if raw turn SNR < 5 dB (e.g. -3/-6 dB range hood) and streamed blend=0.50 was
@@ -7843,7 +8083,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         auto clean12 = state.dpdfnet.denoise(raw_asr_backup, 16000, /*attn_limit_db=*/12.0f);
                         if (clean12.size() >= 4800) {
                             apply_stage2_agc(clean12);
-                            auto r12 = state.transcribe_locked(clean12, 16000);
+                            auto r12 = state.transcribe_locked(clean12, 16000, 0, true, asr_req_lang);
                             if (!r12.text.empty() && (res.text.empty() || state.stt_is_whisper || r12.avg_logprob > res.avg_logprob + 0.05f)) {
                                 std::fprintf(stderr, "[Wyoming ASR] Adaptive 12dB floor rescue (SNR=%.1fdB, lp=%.2f->%.2f): %s\n",
                                              turn_snr, res.avg_logprob, r12.avg_logprob, r12.text.c_str());
@@ -7856,7 +8096,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             } else if (stt_stream_acq) {
                 stt_stream_acq = false;
                 used_stream    = true;
-                res            = state.stt_stream_finish_locked();
+                res            = state.stt_stream_finish_locked(asr_req_lang);
             } else {
                 if (iso_acq && !asr_pcm16.empty()) {
                     llama_voice::VoiceIsolatorStats iso_st;
@@ -8113,6 +8353,17 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_active  = true;
             asr_samples.clear();
             asr_pcm16.clear();
+            asr_req_lang.clear();
+            std::string req_l;
+            if (json_get_string(ev.data_json, "language", req_l) && !req_l.empty()) {
+                const std::string low_l = llama_voice::VoiceDirectives::to_lower_ascii(llama_voice::VoiceDirectives::trim(req_l));
+                // If server runs --stt-lang auto, let HA's default "en" fall through to "auto",
+                // while still honoring explicit non-English pipeline languages (e.g. "ro", "ar", "fr").
+                const bool is_default_en = (low_l == "en" || low_l.rfind("en-", 0) == 0 || low_l.rfind("en_", 0) == 0);
+                if (!(state.stt_lang == "auto" && is_default_en)) {
+                    asr_req_lang = low_l;
+                }
+            }
         } else if (ev.type == "detect") {
             release_asr_filter();
             asr_active    = false;
@@ -8888,11 +9139,14 @@ int main(int argc, char ** argv) {
 
     std::string reverb_path;
     std::string dac_path;
+    std::string omnivoice_path;
+    bool        omnivoice_lazy = true; // default lazy (0 MiB idle RAM/VRAM)
     std::string kale_path;
     std::string kokoro_path;
     bool        kokoro_lazy = false;
     int         lazy_idle_s = 300;
     std::string stt_path;
+    std::string lazy_whisper_stt_path;
     std::string stt_lang      = "en";
     bool        stt_translate = false;
     std::string omni_path;
@@ -9103,11 +9357,15 @@ int main(int argc, char ** argv) {
         else if (a == "--models-dir" && i + 1 < argc) { ++i; continue; }
         else if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
+        else if (a == "--omnivoice" && i + 1 < argc) omnivoice_path = argv[++i];
+        else if (a == "--lazy-omnivoice") omnivoice_lazy = true;
+        else if (a == "--hot-omnivoice") omnivoice_lazy = false;
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
         else if (a == "--lazy-kokoro") kokoro_lazy = true;
         else if (a == "--lazy-idle-s" && i + 1 < argc) lazy_idle_s = std::max(0, std::atoi(argv[++i]));
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
+        else if (a == "--lazy-whisper-stt" && i + 1 < argc) lazy_whisper_stt_path = argv[++i];
         else if (a == "--stt-lang" && i + 1 < argc) stt_lang = argv[++i];
         else if (a == "--stt-translate") stt_translate = true;
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
@@ -9310,6 +9568,8 @@ int main(int argc, char ** argv) {
     ServerState state;
     state.reverb_path    = reverb_path;
     state.dac_path       = dac_path;
+    state.omnivoice_path = omnivoice_path;
+    state.omnivoice_lazy = omnivoice_lazy;
     state.clone_encoder_path = want_reverb ? clone_encoder_path : "";
     state.voices_dir     = voices_dir;
     state.cues_dir       = cues_dir;
@@ -9318,7 +9578,8 @@ int main(int argc, char ** argv) {
     state.kokoro_path    = kokoro_path;
     state.kokoro_lazy    = kokoro_lazy;
     state.lazy_idle_s    = lazy_idle_s;
-    state.stt_path           = stt_path;
+    state.stt_path              = stt_path;
+    state.lazy_whisper_stt_path = lazy_whisper_stt_path;
     state.stt_is_cohere      = want_stt && llama_voice::CohereAsrModel::is_cohere_asr_gguf(stt_path);
     state.stt_is_whisper     = want_stt && !state.stt_is_cohere && llama_voice::WhisperSttModel::is_whisper_gguf(stt_path);
     state.stt_clean_mode      = stt_clean_mode;
@@ -9474,6 +9735,21 @@ int main(int argc, char ** argv) {
             return EXIT_FAILURE;
         }
         llama_voice::platform::trim_heap();
+    }
+    if (state.has_omnivoice()) {
+        if (state.omnivoice_lazy) {
+            std::fprintf(stderr, "[Server] OmniVoice configured in LAZY mode (0 MiB idle; auto-loads on Arabic/Romanian/600+ langs, idle eviction=%ds): %s\n",
+                         state.lazy_idle_s, state.omnivoice_path.c_str());
+        } else {
+            if (!state.ensure_omnivoice_loaded_locked(&err)) {
+                std::fprintf(stderr, "Failed to load OmniVoice: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+        }
+    }
+    if (state.has_lazy_whisper()) {
+        std::fprintf(stderr, "[Server] Fallback Whisper STT configured in LAZY mode (0 MiB idle; auto-loads on non-Cohere langs e.g. ro, idle eviction=%ds): %s\n",
+                     state.lazy_idle_s, state.lazy_whisper_stt_path.c_str());
     }
     if (want_kale) {
         llama_voice::KaleLoadOptions kopts;

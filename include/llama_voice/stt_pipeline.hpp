@@ -90,6 +90,24 @@ struct ChatterGateContext {
     std::vector<SidechatTurn> history;                     // Recent conversation turns for two-tower Sidechat context
 };
 
+// Returns true ONLY when an enrolled owner wake may skip Stage-2 phonetic STT/LLR confirmation:
+// - Strong Stage-1 wake (wake_prob >= strong_thresh, e.g. 0.62), OR
+// - Active external playback barge-in (playback_on), OR
+// - No fast phonetic STT backend is available (fail-open to speaker verification).
+// Weak non-playback owner wakes (< strong_thresh) MUST run Stage-2 phonetic confirmation so owner
+// conversation homophones ("jealous", etc.) cannot trigger false wakes.
+inline bool allow_owner_wake_without_phonetic_confirm(
+    float wake_prob,
+    float strong_thresh,
+    bool  owner_ok,
+    bool  playback_on,
+    bool  has_phonetic_stt) noexcept {
+    if (!owner_ok) return false;
+    if (playback_on) return true;
+    if (!has_phonetic_stt) return true;
+    return wake_prob >= strong_thresh;
+}
+
 // Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:
 //   stdin:  {"text":"..."}\n
 //   stdout: {"decision":"ignore|respond","respond":0.05,"open":0.02,"ms":4.2}\n

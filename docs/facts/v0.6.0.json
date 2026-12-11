@@ -34,11 +34,11 @@
   "footprint": {
     "measurement_rule": "Always report TRUE Total Memory (Host CPU RSS + GPU VRAM + GPU GTT) separately from optional external LLMs.",
     "live_ser7_post_e2e": {
-      "cpu_rss_mib": 187.5,
+      "cpu_rss_mib": 204.9,
       "gpu_vram_mib": 759.3,
       "gpu_gtt_mib": 245.4,
-      "true_total_mib": 1192.3,
-      "true_total_gib": 1.16,
+      "true_total_mib": 1209.7,
+      "true_total_gib": 1.18,
       "wyoming_tts_ttfa_ms": 506
     },
     "isolated_6engine_cpu_pinned": {
@@ -180,6 +180,30 @@
       "reverb_multilingual_cohere_wer_fr_es_it_pct": 0.0,
       "gpu_keepalive_default_linux": false,
       "gpu_keepalive_default_macos_metal": true
+    },
+    "l051_omnivoice_whisper_and_owner_weak_wake": {
+      "omnivoice_license": "Apache-2.0",
+      "omnivoice_source": "k2-fsa/OmniVoice (613M, 600+ languages incl. Arabic dialects & Romanian)",
+      "omnivoice_shared_higgs_dac_sha256_identical": true,
+      "omnivoice_q5_0_gguf_mib": 413.52,
+      "omnivoice_q4_k_gguf_mib": 412.56,
+      "omnivoice_q8_0_gguf_mib": 626.56,
+      "omnivoice_idle_vram_mib_when_lazy": 0.0,
+      "omnivoice_q5_0_active_vram_mib": 308.0,
+      "omnivoice_arabic_q5_0_12s_cfg055_ms": 1274.1,
+      "omnivoice_arabic_q5_0_12s_cfg055_speed_realtime": 3.1,
+      "omnivoice_arabic_q5_0_12s_cohere_wer_pct": 0.0,
+      "omnivoice_arabic_q5_0_16s_cfg055_ms": 1598.4,
+      "omnivoice_arabic_q5_0_16s_cfg055_speed_realtime": 2.4,
+      "omnivoice_romanian_q5_0_16s_cfg055_ms": 1609.7,
+      "omnivoice_romanian_q5_0_16s_cfg055_speed_realtime": 2.3,
+      "omnivoice_romanian_whisper_turbo_wer_pct": 0.0,
+      "whisper_large_v3_turbo_q5_0_gguf_mib": 581.82,
+      "whisper_large_v3_turbo_q5_0_romanian_ms": 793.0,
+      "whisper_large_v3_turbo_q5_0_speed_realtime": 4.5,
+      "owner_weak_wake_logged_false_clips_rejected": "3/3",
+      "owner_real_wake_clips_accepted": "4/4",
+      "chatter_gate_owner_bypass_min_peak": 0.62
     }
   }
 }

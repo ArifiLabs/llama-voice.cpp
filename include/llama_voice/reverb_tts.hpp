@@ -28,19 +28,22 @@ struct ReverbModelConfig {
     uint32_t n_codebooks  = 8;
     uint32_t audio_vocab  = 1025;
     uint32_t audio_mask   = 1024;
+    bool     is_omnivoice = false;
 };
 
 struct ReverbSamplerConfig {
-    int   steps                = 8;
-    bool  remasking            = true;
-    float remask_ratio         = 0.25f;
-    float t_shift              = 0.1f;
-    float codebook_penalty     = 5.0f;
-    float position_temperature = 5.0f;
-    float polish_bias          = 0.8f;
-    float polish_guidance      = 0.3f;
-    float speed                = 1.04f;
-    int   seed                 = 42;
+    int         steps                = 8;
+    bool        remasking            = true;
+    float       remask_ratio         = 0.25f;
+    float       t_shift              = 0.1f;
+    float       codebook_penalty     = 5.0f;
+    float       position_temperature = 5.0f;
+    float       polish_bias          = 0.8f;
+    float       polish_guidance      = 0.3f;
+    float       guidance_scale       = 2.0f; // OmniVoice CFG guidance scale (ignored by Reverb-TTS)
+    float       speed                = 1.04f;
+    int         seed                 = 42;
+    std::string instruct;                    // Optional OmniVoice voice-design instruction ("None" if empty)
 };
 
 struct ReverbLoadOptions {
@@ -74,6 +77,26 @@ struct ReverbGenStats {
     int    steps         = 0;
 };
 
+// End-to-end synthesis result & options
+struct SynthesisResult {
+    std::vector<float>   audio_f32;
+    std::vector<int16_t> audio_pcm16;
+    uint32_t             sample_rate = 24000;
+    ReverbGenStats       llm_stats{};
+    HiggsDacDecodeStats  dac_stats{};
+    double               dsp_ms   = 0.0;
+    double               total_ms = 0.0;
+};
+
+struct SynthesisOptions {
+    ReverbSamplerConfig sampler{};
+    bool                trim_silence = true;
+    bool                studio_fx    = true;
+    dsp::StudioFxConfig fx_config{};
+    float               end_cut_s    = 0.2f;
+    std::string         language;    // optional target language override ("" = auto-detect -> voice.language)
+};
+
 class ReverbTtsModel {
 public:
     ReverbTtsModel();
@@ -89,6 +112,7 @@ public:
     bool is_loaded() const noexcept;
 
     const ReverbModelConfig & config() const noexcept;
+    bool is_omnivoice() const noexcept { return config().is_omnivoice; }
     const BpeTokenizer & tokenizer() const noexcept;
     const std::string & backend_name() const noexcept;
     void * raw_backend() const noexcept; // non-owning ggml_backend_t for sharing with vocoder
@@ -114,6 +138,24 @@ public:
         ReverbGenStats *         stats             = nullptr,
         const std::string &      language_override = "");
 
+    // Shared end-to-end synthesis helper pairing any loaded ReverbTtsModel (Reverb-TTS or OmniVoice)
+    // with any shared HiggsDacDecoder (0 extra vocoder VRAM!).
+    static SynthesisResult synthesize_with_dac(
+        ReverbTtsModel &         model,
+        HiggsDacDecoder &        dac,
+        const std::string &      text,
+        const VoiceProfile &     voice,
+        const SynthesisOptions & opts = {});
+
+    static bool synthesize_streaming_with_dac(
+        ReverbTtsModel &                                              model,
+        HiggsDacDecoder &                                             dac,
+        const std::string &                                           text,
+        const VoiceProfile &                                          voice,
+        const SynthesisOptions &                                      opts,
+        const std::function<bool(std::span<const int16_t>, uint32_t)> & on_pcm_chunk,
+        SynthesisResult *                                             out_stats = nullptr);
+
     // Parity hook: run prefix prefill + one single pass on given [8, F] tokens, returning
     // FP32 log-probabilities [2, F, 1024] (cb01) for direct comparison against PyTorch FP32 reference.
     std::vector<float> eval_cb01_log_probs(
@@ -127,26 +169,6 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// End-to-end synthesis result
-struct SynthesisResult {
-    std::vector<float>   audio_f32;
-    std::vector<int16_t> audio_pcm16;
-    uint32_t             sample_rate = 24000;
-    ReverbGenStats       llm_stats{};
-    HiggsDacDecodeStats  dac_stats{};
-    double               dsp_ms   = 0.0;
-    double               total_ms = 0.0;
-};
-
-struct SynthesisOptions {
-    ReverbSamplerConfig sampler{};
-    bool                trim_silence = true;
-    bool                studio_fx    = true;
-    dsp::StudioFxConfig fx_config{};
-    float               end_cut_s    = 0.2f;
-    std::string         language;    // optional ISO-2 target language override ("" = auto-detect -> voice.language)
-};
-
 class ReverbPipeline {
 public:
     bool load(const std::string & reverb_gguf,
@@ -158,6 +180,7 @@ public:
 
     const ReverbTtsModel & acoustic_model() const noexcept { return reverb_; }
     const HiggsDacDecoder & vocoder() const noexcept { return dac_; }
+    HiggsDacDecoder & vocoder_mut() noexcept { return dac_; }
     void set_shared_allocr(void * allocr) noexcept {
         reverb_.set_shared_allocr(allocr);
         dac_.set_shared_allocr(allocr);

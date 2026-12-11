@@ -1,4 +1,5 @@
 #include "llama_voice/reverb_tts.hpp"
+#include "llama_voice/platform.hpp"
 #include "llama_voice/pronunciation.hpp"
 #include "llama_voice/text_normalizer.hpp"
 #include "llama_voice/voice_directives.hpp"
@@ -69,6 +70,11 @@ uint32_t kv_u32(gguf_context * gctx, const char * key, uint32_t def) {
 float kv_f32(gguf_context * gctx, const char * key, float def) {
     const int64_t id = gguf_find_key(gctx, key);
     return id >= 0 ? gguf_get_val_f32(gctx, id) : def;
+}
+
+bool kv_bool(gguf_context * gctx, const char * key, bool def) {
+    const int64_t id = gguf_find_key(gctx, key);
+    return id >= 0 ? gguf_get_val_bool(gctx, id) : def;
 }
 
 // Compute log_softmax over vocab=1025 and write first 1024 entries (dropping mask slot 1024).
@@ -154,14 +160,45 @@ struct ReverbTtsModel::Impl {
     ggml_gallocr_t        allocr      = nullptr;
     bool                  owns_allocr = true;
 
-    ggml_tensor * text_embd_table   = nullptr; // [256, 62035]
-    ggml_tensor * text_embd_project = nullptr; // [256, 1024]
+    ggml_tensor * text_embd_table   = nullptr; // [256, 62035] (Reverb-TTS on GPU)
+    ggml_tensor * text_embd_project = nullptr; // [256, 1024]  (Reverb-TTS on GPU)
     ggml_tensor * audio_embd        = nullptr; // [1024, 8200]
-    ggml_tensor * audio_heads_cb01  = nullptr; // [1024, 2050]
-    ggml_tensor * audio_heads_cb23  = nullptr; // [1024, 2050]
-    ggml_tensor * audio_heads_cb47  = nullptr; // [1024, 4100]
+    ggml_tensor * audio_heads_cb01  = nullptr; // [1024, 2050] (Reverb-TTS)
+    ggml_tensor * audio_heads_cb23  = nullptr; // [1024, 2050] (Reverb-TTS)
+    ggml_tensor * audio_heads_cb47  = nullptr; // [1024, 4100] (Reverb-TTS)
+    ggml_tensor * audio_heads_all   = nullptr; // [1024, 8200 or 8192] (OmniVoice)
     ggml_tensor * output_norm       = nullptr; // [1024]
     std::vector<Qwen3LayerWeights> layers;
+
+    // Zero-VRAM host mmap for large unfactorized text_embd.table (embd_rank == 0, e.g. OmniVoice [151676, 1024]).
+    // Only ~40-80 token rows are read ONCE per utterance (<0.05 ms CPU dequant), saving ~105-157 MiB GPU VRAM
+    // and eliminating ~30% of lazy-load upload latency.
+    platform::MappedFile text_embd_mmap;
+    size_t               text_embd_file_off  = 0;
+    ggml_type            text_embd_host_type = GGML_TYPE_COUNT;
+    size_t               text_embd_row_bytes = 0;
+    int64_t              text_embd_n_vocab   = 0;
+
+    bool dequantize_text_embd_host(std::span<const int32_t> text_ids, std::vector<float> & out) const {
+        if (!text_embd_mmap.is_open() || text_embd_row_bytes == 0 || text_embd_n_vocab <= 0) return false;
+        const size_t n_embd = static_cast<size_t>(cfg.n_embd);
+        out.resize(text_ids.size() * n_embd);
+        const auto * traits = ggml_get_type_traits(text_embd_host_type);
+        const uint8_t * base = text_embd_mmap.data() + text_embd_file_off;
+        for (size_t i = 0; i < text_ids.size(); ++i) {
+            const int64_t id = std::clamp<int64_t>(text_ids[i], 0, text_embd_n_vocab - 1);
+            const uint8_t * row = base + static_cast<size_t>(id) * text_embd_row_bytes;
+            float * dst = out.data() + i * n_embd;
+            if (text_embd_host_type == GGML_TYPE_F32) {
+                std::memcpy(dst, row, n_embd * sizeof(float));
+            } else if (traits && traits->to_float) {
+                traits->to_float(row, dst, static_cast<int64_t>(n_embd));
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
 
     // Persistent KV cache stored on backend:
     //   In-place mode (GGML_ARIFI_REVERB_KV_INPLACE=1, default):
@@ -244,6 +281,19 @@ struct ReverbTtsModel::Impl {
 
     void reset() {
         free_kv();
+        text_embd_mmap.close();
+        text_embd_file_off  = 0;
+        text_embd_host_type = GGML_TYPE_COUNT;
+        text_embd_row_bytes = 0;
+        text_embd_n_vocab   = 0;
+        text_embd_table     = nullptr;
+        text_embd_project   = nullptr;
+        audio_embd          = nullptr;
+        audio_heads_cb01    = nullptr;
+        audio_heads_cb23    = nullptr;
+        audio_heads_cb47    = nullptr;
+        audio_heads_all     = nullptr;
+        output_norm         = nullptr;
         if (allocr) {
             if (owns_allocr) ggml_gallocr_free(allocr);
             allocr      = nullptr;
@@ -293,20 +343,38 @@ struct ReverbTtsModel::Impl {
         std::vector<uint8_t> ctx_buf(ctx_size);
         ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
 
-        ggml_tensor * t_text_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_text);
-        ggml_tensor * t_ref_idx  = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_cb) * n_ref);
+        const bool host_text = text_embd_mmap.is_open();
+        std::vector<float> host_text_emb;
+        if (host_text && !dequantize_text_embd_host(text_ids, host_text_emb)) {
+            throw std::runtime_error("ReverbTtsModel: failed host text_embd dequantization");
+        }
+
+        ggml_tensor * t_text_ids = host_text ? nullptr : ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_text);
+        ggml_tensor * t_text_emb = host_text ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.n_embd, n_text) : nullptr;
+        ggml_tensor * t_ref_idx  = (n_ref > 0) ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_cb) * n_ref) : nullptr;
         ggml_tensor * t_pos      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, P);
-        ggml_set_input(t_text_ids);
-        ggml_set_input(t_ref_idx);
+        if (t_text_ids) ggml_set_input(t_text_ids);
+        if (t_text_emb) ggml_set_input(t_text_emb);
+        if (t_ref_idx)  ggml_set_input(t_ref_idx);
         ggml_set_input(t_pos);
 
-        // Text embedding: factorized table [256, V] -> project [256, 1024]
-        ggml_tensor * t_low = ggml_get_rows(ctx, text_embd_table, t_text_ids); // [256, n_text]
-        ggml_tensor * t_emb = ggml_mul_mat(ctx, text_embd_project, t_low);     // [1024, n_text]
+        // Text embedding: host mmap (embd_rank == 0) or factorized GPU table -> project
+        ggml_tensor * t_emb = nullptr;
+        if (host_text) {
+            t_emb = t_text_emb;
+        } else if (text_embd_project) {
+            ggml_tensor * t_low = ggml_get_rows(ctx, text_embd_table, t_text_ids); // [256, n_text]
+            t_emb = ggml_mul_mat(ctx, text_embd_project, t_low);                   // [1024, n_text]
+        } else {
+            t_emb = ggml_get_rows(ctx, text_embd_table, t_text_ids);               // [1024, n_text]
+        }
 
         // Reference audio embedding: sum over 8 codebooks -> [1024, n_ref]
-        ggml_tensor * a_emb = sum_audio_embeddings(ctx, audio_embd, t_ref_idx, cfg.n_embd, n_ref, n_cb);
-        ggml_tensor * h     = ggml_concat(ctx, t_emb, a_emb, 1);               // [1024, P]
+        ggml_tensor * h = t_emb;
+        if (n_ref > 0) {
+            ggml_tensor * a_emb = sum_audio_embeddings(ctx, audio_embd, t_ref_idx, cfg.n_embd, n_ref, n_cb);
+            h = ggml_concat(ctx, t_emb, a_emb, 1); // [1024, P]
+        }
 
         const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         ggml_cgraph * gf  = ggml_new_graph_custom(ctx, max_nodes, false);
@@ -382,8 +450,9 @@ struct ReverbTtsModel::Impl {
             throw std::runtime_error("ReverbTtsModel: prefix gallocr_alloc_graph failed");
         }
 
-        ggml_backend_tensor_set(t_text_ids, text_ids.data(), 0, text_ids.size() * sizeof(int32_t));
-        ggml_backend_tensor_set(t_ref_idx, ref_idx.data(), 0, ref_idx.size() * sizeof(int32_t));
+        if (t_text_ids) ggml_backend_tensor_set(t_text_ids, text_ids.data(), 0, text_ids.size() * sizeof(int32_t));
+        if (t_text_emb) ggml_backend_tensor_set(t_text_emb, host_text_emb.data(), 0, host_text_emb.size() * sizeof(float));
+        if (t_ref_idx)  ggml_backend_tensor_set(t_ref_idx, ref_idx.data(), 0, ref_idx.size() * sizeof(int32_t));
         ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
 
         const ggml_status st = ggml_backend_graph_compute(backend, gf);
@@ -395,7 +464,7 @@ struct ReverbTtsModel::Impl {
     }
 
     // Reusable target-pass graph builder for a given (P, F, head_mode, polish).
-    enum HeadMode { HEAD_CB01 = 0, HEAD_CB27 = 1, HEAD_CB47 = 2 };
+    enum HeadMode { HEAD_CB01 = 0, HEAD_CB27 = 1, HEAD_CB47 = 2, HEAD_ALL = 3 };
 
     struct TargetGraph {
         std::vector<uint8_t> ctx_buf;
@@ -534,6 +603,11 @@ struct ReverbTtsModel::Impl {
             ggml_set_output(tg->out_b);
             ggml_build_forward_expand(tg->gf, tg->out_a);
             ggml_build_forward_expand(tg->gf, tg->out_b);
+        } else if (mode == HEAD_ALL) {
+            tg->out_a = gpu_sm ? gpu_log_softmax(audio_heads_all, static_cast<int>(cfg.n_codebooks))
+                               : ggml_mul_mat(ctx, audio_heads_all, h);
+            ggml_set_output(tg->out_a);
+            ggml_build_forward_expand(tg->gf, tg->out_a);
         } else {
             tg->out_a = gpu_sm ? gpu_log_softmax(audio_heads_cb47, 4)
                                : ggml_mul_mat(ctx, audio_heads_cb47, h);
@@ -571,8 +645,12 @@ struct ReverbTtsModel::Impl {
         std::span<const int32_t> tokens_8xF,
         int                      F,
         std::vector<float> &     out_a_logits,
-        std::vector<float> *     out_b_logits = nullptr,
-        std::vector<int32_t> *   out_a_argmax = nullptr) {
+        std::vector<float> *     out_b_logits      = nullptr,
+        std::vector<int32_t> *   out_a_argmax      = nullptr,
+        bool                     realloc_graph     = false) {
+        if (realloc_graph && !ggml_gallocr_alloc_graph(allocr, tg.gf)) {
+            throw std::runtime_error("ReverbTtsModel: target realloc_graph failed");
+        }
         const int n_cb   = static_cast<int>(cfg.n_codebooks);
         const int avocab = static_cast<int>(cfg.audio_vocab);
         tg.tok_idx_buf.resize(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
@@ -605,6 +683,185 @@ struct ReverbTtsModel::Impl {
             out_b_logits->resize(static_cast<size_t>(ggml_nelements(tg.out_b)));
             ggml_backend_tensor_get(tg.out_b, out_b_logits->data(), 0, out_b_logits->size() * sizeof(float));
         }
+    }
+
+    // Full bidirectional OmniVoice pass (Cond: [text, ref, target] length P+F, or Uncond: [target] length F).
+    // Running Uncond at exact length F avoids PyTorch's [2, P+F] padding waste (~3x less Uncond compute!).
+    struct OmniGraph {
+        std::vector<uint8_t> ctx_buf;
+        ggml_context *       ctx        = nullptr;
+        ggml_cgraph *        gf         = nullptr;
+        ggml_tensor *        t_text_emb = nullptr; // [n_embd, n_text] F32 (Cond only)
+        ggml_tensor *        t_ref_idx  = nullptr; // [n_cb * n_ref] I32 (Cond + n_ref > 0)
+        ggml_tensor *        t_tgt_idx  = nullptr; // [n_cb * F] I32
+        ggml_tensor *        t_pos      = nullptr; // [N] I32
+        ggml_tensor *        out_lp     = nullptr; // [mask, n_cb * F] (GPU log_softmax) or [n_cb * avocab, F]
+        int                  n_text     = 0;
+        int                  n_ref      = 0;
+        int                  F          = 0;
+        bool                 is_cond    = true;
+        std::vector<int32_t> ref_idx_buf;
+        std::vector<int32_t> tgt_idx_buf;
+        std::vector<int32_t> pos_data;
+        std::vector<float>   text_emb_buf;
+
+        ~OmniGraph() {
+            if (ctx) ggml_free(ctx);
+        }
+    };
+
+    std::unique_ptr<OmniGraph> build_omni_graph(
+        std::span<const int32_t> text_ids,
+        const VoiceProfile &     voice,
+        int                      F,
+        bool                     is_cond) {
+        auto g = std::make_unique<OmniGraph>();
+        g->is_cond = is_cond;
+        g->n_text  = is_cond ? static_cast<int>(text_ids.size()) : 0;
+        g->n_ref   = is_cond ? voice.n_frames : 0;
+        g->F       = F;
+        const int P    = g->n_text + g->n_ref;
+        const int N    = P + F;
+        const int n_cb = static_cast<int>(cfg.n_codebooks);
+        const int avoc = static_cast<int>(cfg.audio_vocab);
+
+        if (is_cond) {
+            if (!dequantize_text_embd_host(text_ids, g->text_emb_buf)) {
+                throw std::runtime_error("OmniVoice: host text_embd dequantization failed");
+            }
+            if (g->n_ref > 0) {
+                g->ref_idx_buf.resize(static_cast<size_t>(n_cb) * static_cast<size_t>(g->n_ref));
+                for (int c = 0; c < n_cb; ++c) {
+                    const int32_t off = c * avoc;
+                    for (int f = 0; f < g->n_ref; ++f) {
+                        g->ref_idx_buf[static_cast<size_t>(c) * g->n_ref + f] =
+                            off + voice.codes[static_cast<size_t>(c) * g->n_ref + f];
+                    }
+                }
+            }
+        }
+        g->pos_data.resize(static_cast<size_t>(N));
+        std::iota(g->pos_data.begin(), g->pos_data.end(), 0);
+
+        const size_t max_nodes = 4096;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        g->ctx_buf.resize(ctx_size);
+        g->ctx = ggml_init({ctx_size, g->ctx_buf.data(), true});
+        ggml_context * ctx = g->ctx;
+
+        if (is_cond) {
+            g->t_text_emb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.n_embd, g->n_text);
+            ggml_set_input(g->t_text_emb);
+            if (g->n_ref > 0) {
+                g->t_ref_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_cb) * g->n_ref);
+                ggml_set_input(g->t_ref_idx);
+            }
+        }
+        g->t_tgt_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_cb) * F);
+        g->t_pos     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, N);
+        ggml_set_input(g->t_tgt_idx);
+        ggml_set_input(g->t_pos);
+
+        ggml_tensor * tgt_emb = sum_audio_embeddings(ctx, audio_embd, g->t_tgt_idx, cfg.n_embd, F, n_cb);
+        ggml_tensor * h = tgt_emb;
+        if (is_cond) {
+            ggml_tensor * pref = g->t_text_emb;
+            if (g->n_ref > 0) {
+                ggml_tensor * ref_emb = sum_audio_embeddings(ctx, audio_embd, g->t_ref_idx, cfg.n_embd, g->n_ref, n_cb);
+                pref = ggml_concat(ctx, pref, ref_emb, 1);
+            }
+            h = ggml_concat(ctx, pref, tgt_emb, 1); // [n_embd, N]
+        }
+
+        const float   scale  = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+        const int64_t q_dim  = static_cast<int64_t>(cfg.head_dim) * cfg.n_head;
+        const int64_t kv_dim = static_cast<int64_t>(cfg.head_dim) * cfg.n_head_kv;
+        g->gf = ggml_new_graph_custom(ctx, max_nodes, false);
+
+        for (uint32_t l = 0; l < cfg.n_layers; ++l) {
+            const auto & lw = layers[l];
+            ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), lw.attn_norm);
+
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            if (lw.attn_qkv) {
+                ggml_tensor * qkv = ggml_mul_mat(ctx, lw.attn_qkv, norm);
+                q = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    N, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
+                k = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, N, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
+                v = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, N, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+            } else {
+                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head,    N);
+                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, N);
+                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, N);
+            }
+
+            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
+            q = ggml_rope_ext(ctx, q, g->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            k = ggml_mul(ctx, ggml_rms_norm(ctx, k, cfg.rms_eps), lw.attn_k_norm);
+            k = ggml_rope_ext(ctx, k, g->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [D, N, Hq] F32
+            ggml_tensor * kp = ggml_cast(ctx, ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3)), GGML_TYPE_F16);
+            ggml_tensor * vp = ggml_cast(ctx, ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3)), GGML_TYPE_F16);
+            ggml_tensor * ao = ggml_flash_attn_ext(ctx, qp, kp, vp, nullptr, scale, 0.0f, 0.0f);
+
+            ao = ggml_reshape_2d(ctx, ao, cfg.head_dim * cfg.n_head, N);
+            h  = ggml_add(ctx, h, ggml_mul_mat(ctx, lw.attn_output, ao));
+            h  = apply_qwen3_ffn(ctx, h, lw, cfg.rms_eps);
+        }
+
+        ggml_tensor * h_tgt = (P > 0)
+            ? ggml_cont(ctx, ggml_view_2d(ctx, h, cfg.n_embd, F, h->nb[1], static_cast<size_t>(P) * h->nb[1]))
+            : h;
+        h_tgt = ggml_mul(ctx, ggml_rms_norm(ctx, h_tgt, cfg.rms_eps), output_norm);
+
+        const bool gpu_sm = heads_compacted && use_gpu_sampler();
+        if (gpu_sm) {
+            ggml_tensor * lg = ggml_mul_mat(ctx, audio_heads_all, h_tgt); // [8 * mask, F]
+            ggml_tensor * sm = ggml_soft_max(ctx, ggml_reshape_2d(ctx, lg, cfg.audio_mask, static_cast<int64_t>(n_cb) * F));
+            g->out_lp = ggml_log(ctx, ggml_clamp(ctx, sm, 1e-30f, 1.0f));
+        } else {
+            g->out_lp = ggml_mul_mat(ctx, audio_heads_all, h_tgt);
+        }
+        ggml_set_output(g->out_lp);
+        ggml_build_forward_expand(g->gf, g->out_lp);
+        return g;
+    }
+
+    void run_omni_graph(
+        OmniGraph &              g,
+        std::span<const int32_t> tokens_8xF,
+        std::vector<float> &     out_lp) {
+        if (!ggml_gallocr_alloc_graph(allocr, g.gf)) {
+            throw std::runtime_error("OmniVoice: gallocr_alloc_graph failed");
+        }
+        const int n_cb = static_cast<int>(cfg.n_codebooks);
+        const int avoc = static_cast<int>(cfg.audio_vocab);
+        g.tgt_idx_buf.resize(static_cast<size_t>(n_cb) * static_cast<size_t>(g.F));
+        for (int c = 0; c < n_cb; ++c) {
+            const int32_t off = c * avoc;
+            for (int f = 0; f < g.F; ++f) {
+                g.tgt_idx_buf[static_cast<size_t>(c) * g.F + f] = off + tokens_8xF[static_cast<size_t>(c) * g.F + f];
+            }
+        }
+        if (g.t_text_emb) {
+            ggml_backend_tensor_set(g.t_text_emb, g.text_emb_buf.data(), 0, g.text_emb_buf.size() * sizeof(float));
+        }
+        if (g.t_ref_idx) {
+            ggml_backend_tensor_set(g.t_ref_idx, g.ref_idx_buf.data(), 0, g.ref_idx_buf.size() * sizeof(int32_t));
+        }
+        ggml_backend_tensor_set(g.t_tgt_idx, g.tgt_idx_buf.data(), 0, g.tgt_idx_buf.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(g.t_pos, g.pos_data.data(), 0, g.pos_data.size() * sizeof(int32_t));
+
+        const ggml_status st = ggml_backend_graph_compute(backend, g.gf);
+        ggml_backend_synchronize(backend);
+        if (st != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("OmniVoice: graph_compute failed");
+        }
+        out_lp.resize(static_cast<size_t>(ggml_nelements(g.out_lp)));
+        ggml_backend_tensor_get(g.out_lp, out_lp.data(), 0, out_lp.size() * sizeof(float));
     }
 };
 
@@ -749,19 +1006,20 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
     }
     impl_->ctx_weights = ctx_meta;
 
-    impl_->cfg.n_layers    = kv_u32(gctx, "reverb_tts.block_count", 24);
-    impl_->cfg.n_embd      = kv_u32(gctx, "reverb_tts.embedding_length", 1024);
-    impl_->cfg.embd_rank   = kv_u32(gctx, "reverb_tts.embedding_rank", 256);
-    impl_->cfg.n_ff        = kv_u32(gctx, "reverb_tts.feed_forward_length", 2048);
-    impl_->cfg.n_head      = kv_u32(gctx, "reverb_tts.attention.head_count", 12);
-    impl_->cfg.n_head_kv   = kv_u32(gctx, "reverb_tts.attention.head_count_kv", 6);
-    impl_->cfg.head_dim    = kv_u32(gctx, "reverb_tts.attention.key_length", 128);
-    impl_->cfg.rms_eps     = kv_f32(gctx, "reverb_tts.attention.layer_norm_rms_epsilon", 1e-6f);
-    impl_->cfg.rope_theta  = kv_f32(gctx, "reverb_tts.rope.freq_base", 1000000.0f);
-    impl_->cfg.vocab_size  = kv_u32(gctx, "reverb_tts.vocab_size", 62035);
-    impl_->cfg.n_codebooks = kv_u32(gctx, "reverb_tts.num_audio_codebooks", 8);
-    impl_->cfg.audio_vocab = kv_u32(gctx, "reverb_tts.audio_vocab_size", 1025);
-    impl_->cfg.audio_mask  = kv_u32(gctx, "reverb_tts.audio_mask_id", 1024);
+    impl_->cfg.n_layers     = kv_u32(gctx, "reverb_tts.block_count", 24);
+    impl_->cfg.n_embd       = kv_u32(gctx, "reverb_tts.embedding_length", 1024);
+    impl_->cfg.embd_rank    = kv_u32(gctx, "reverb_tts.embedding_rank", 256);
+    impl_->cfg.n_ff         = kv_u32(gctx, "reverb_tts.feed_forward_length", 2048);
+    impl_->cfg.n_head       = kv_u32(gctx, "reverb_tts.attention.head_count", 12);
+    impl_->cfg.n_head_kv    = kv_u32(gctx, "reverb_tts.attention.head_count_kv", 6);
+    impl_->cfg.head_dim     = kv_u32(gctx, "reverb_tts.attention.key_length", 128);
+    impl_->cfg.rms_eps      = kv_f32(gctx, "reverb_tts.attention.layer_norm_rms_epsilon", 1e-6f);
+    impl_->cfg.rope_theta   = kv_f32(gctx, "reverb_tts.rope.freq_base", 1000000.0f);
+    impl_->cfg.vocab_size   = kv_u32(gctx, "reverb_tts.vocab_size", 62035);
+    impl_->cfg.n_codebooks  = kv_u32(gctx, "reverb_tts.num_audio_codebooks", 8);
+    impl_->cfg.audio_vocab  = kv_u32(gctx, "reverb_tts.audio_vocab_size", 1025);
+    impl_->cfg.audio_mask   = kv_u32(gctx, "reverb_tts.audio_mask_id", 1024);
+    impl_->cfg.is_omnivoice = kv_bool(gctx, "reverb_tts.is_omnivoice", false);
 
     if (!impl_->tokenizer.load_from_gguf(gctx, err)) {
         gguf_free(gctx);
@@ -769,33 +1027,67 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         return false;
     }
 
-    // Compact active audio heads [0..mask-1] per codebook (strip unused mask row 1024 -> exact power-of-2 m=2048/4096)
+    // Zero-VRAM host mmap for large unfactorized text_embd.table (embd_rank == 0, e.g. OmniVoice 151,676 rows).
+    const bool host_mmap_text_embd = (impl_->cfg.embd_rank == 0);
+    if (host_mmap_text_embd) {
+        if (!impl_->text_embd_mmap.open(gguf_path, err)) {
+            gguf_free(gctx);
+            impl_->reset();
+            return false;
+        }
+        const int64_t tid = gguf_find_tensor(gctx, "text_embd.table");
+        ggml_tensor * tt  = ggml_get_tensor(ctx_meta, "text_embd.table");
+        if (tid < 0 || !tt) {
+            if (err) *err = "Missing text_embd.table in unfactorized TTS GGUF";
+            gguf_free(gctx);
+            impl_->reset();
+            return false;
+        }
+        impl_->text_embd_file_off  = gguf_get_data_offset(gctx) + gguf_get_tensor_offset(gctx, tid);
+        impl_->text_embd_host_type = tt->type;
+        impl_->text_embd_row_bytes = tt->nb[1];
+        impl_->text_embd_n_vocab   = tt->ne[1];
+    }
+
+    // Compact active audio heads [0..mask-1] per codebook (strip unused mask row 1024 -> exact power-of-2 m=2048/4096/8192)
     impl_->heads_compacted = false;
     auto head_cb_count = [&](const char * name) -> int {
         if (std::strcmp(name, "audio_heads.cb01.weight") == 0) return 2;
         if (std::strcmp(name, "audio_heads.cb23.weight") == 0) return 2;
         if (std::strcmp(name, "audio_heads.cb47.weight") == 0) return 4;
+        if (std::strcmp(name, "audio_heads.all.weight") == 0)  return static_cast<int>(impl_->cfg.n_codebooks);
         return 0;
     };
     if (Impl::use_gpu_sampler() && impl_->cfg.audio_vocab > impl_->cfg.audio_mask) {
-        bool all_ok = true;
-        for (const char * hname : {"audio_heads.cb01.weight", "audio_heads.cb23.weight", "audio_heads.cb47.weight"}) {
-            ggml_tensor * ht = ggml_get_tensor(ctx_meta, hname);
-            const int ncb = head_cb_count(hname);
-            if (!ht || ht->ne[1] != static_cast<int64_t>(ncb) * impl_->cfg.audio_vocab) {
-                all_ok = false;
-                break;
-            }
-        }
-        if (all_ok) {
-            for (const char * hname : {"audio_heads.cb01.weight", "audio_heads.cb23.weight", "audio_heads.cb47.weight"}) {
-                ggml_tensor * ht = ggml_get_tensor(ctx_meta, hname);
-                const int ncb = head_cb_count(hname);
+        if (impl_->cfg.is_omnivoice) {
+            ggml_tensor * ht = ggml_get_tensor(ctx_meta, "audio_heads.all.weight");
+            const int ncb = head_cb_count("audio_heads.all.weight");
+            if (ht && ht->ne[1] == static_cast<int64_t>(ncb) * impl_->cfg.audio_vocab) {
                 ht->ne[1] = static_cast<int64_t>(ncb) * impl_->cfg.audio_mask;
                 ht->nb[2] = ht->nb[1] * static_cast<size_t>(ht->ne[1]);
                 ht->nb[3] = ht->nb[2];
+                impl_->heads_compacted = true;
             }
-            impl_->heads_compacted = true;
+        } else {
+            bool all_ok = true;
+            for (const char * hname : {"audio_heads.cb01.weight", "audio_heads.cb23.weight", "audio_heads.cb47.weight"}) {
+                ggml_tensor * ht = ggml_get_tensor(ctx_meta, hname);
+                const int ncb = head_cb_count(hname);
+                if (!ht || ht->ne[1] != static_cast<int64_t>(ncb) * impl_->cfg.audio_vocab) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                for (const char * hname : {"audio_heads.cb01.weight", "audio_heads.cb23.weight", "audio_heads.cb47.weight"}) {
+                    ggml_tensor * ht = ggml_get_tensor(ctx_meta, hname);
+                    const int ncb = head_cb_count(hname);
+                    ht->ne[1] = static_cast<int64_t>(ncb) * impl_->cfg.audio_mask;
+                    ht->nb[2] = ht->nb[1] * static_cast<size_t>(ht->ne[1]);
+                    ht->nb[3] = ht->nb[2];
+                }
+                impl_->heads_compacted = true;
+            }
         }
     }
 
@@ -838,7 +1130,7 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         const bool keep_sep_gu_for_vk = is_vk && ffn_is_quant && Impl::use_vk_fused_gu();
         const bool do_fuse_ffn = can_fuse_ffn && !keep_sep_gu_for_vk;
 
-        if (can_fuse_qkv || do_fuse_ffn) {
+        if (can_fuse_qkv || do_fuse_ffn || host_mmap_text_embd) {
             const int64_t n_t_total = gguf_get_n_tensors(gctx);
             const size_t fused_ctx_bytes = ggml_tensor_overhead() * static_cast<size_t>(n_t_total + impl_->cfg.n_layers * 2 + 16);
             ggml_context * ctx_fused = ggml_init({fused_ctx_bytes, nullptr, true});
@@ -870,6 +1162,7 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
                 }
                 for (int64_t i = 0; i < n_t_total; ++i) {
                     const char * name = gguf_get_tensor_name(gctx, i);
+                    if (host_mmap_text_embd && std::strcmp(name, "text_embd.table") == 0) continue;
                     if (fused_map.count(name)) continue;
                     ggml_tensor * orig = ggml_get_tensor(ctx_meta, name);
                     if (!orig) continue;
@@ -882,6 +1175,23 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
                 impl_->qkv_fused   = can_fuse_qkv;
                 impl_->ffn_fused   = do_fuse_ffn;
             }
+        }
+    } else if (host_mmap_text_embd) {
+        const int64_t n_t_total = gguf_get_n_tensors(gctx);
+        const size_t gpu_ctx_bytes = ggml_tensor_overhead() * static_cast<size_t>(n_t_total + 16);
+        ggml_context * ctx_gpu = ggml_init({gpu_ctx_bytes, nullptr, true});
+        if (ctx_gpu) {
+            for (int64_t i = 0; i < n_t_total; ++i) {
+                const char * name = gguf_get_tensor_name(gctx, i);
+                if (std::strcmp(name, "text_embd.table") == 0) continue;
+                ggml_tensor * orig = ggml_get_tensor(ctx_meta, name);
+                if (!orig) continue;
+                ggml_tensor * nt = ggml_new_tensor(ctx_gpu, orig->type, ggml_n_dims(orig), orig->ne);
+                ggml_set_name(nt, name);
+            }
+            ggml_free(ctx_meta);
+            ctx_meta = ctx_gpu;
+            impl_->ctx_weights = ctx_gpu;
         }
     }
 
@@ -963,17 +1273,28 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
     }
     gguf_free(gctx);
 
-    impl_->text_embd_table   = req_tensor(ctx_meta, "text_embd.table", err);
-    impl_->text_embd_project = req_tensor(ctx_meta, "text_embd.project", err);
-    impl_->audio_embd        = req_tensor(ctx_meta, "audio_embd.weight", err);
-    impl_->audio_heads_cb01  = req_tensor(ctx_meta, "audio_heads.cb01.weight", err);
-    impl_->audio_heads_cb23  = req_tensor(ctx_meta, "audio_heads.cb23.weight", err);
-    impl_->audio_heads_cb47  = req_tensor(ctx_meta, "audio_heads.cb47.weight", err);
-    impl_->output_norm       = req_tensor(ctx_meta, "output_norm.weight", err);
-    if (!impl_->text_embd_table || !impl_->text_embd_project || !impl_->audio_embd ||
-        !impl_->audio_heads_cb01 || !impl_->audio_heads_cb23 || !impl_->audio_heads_cb47 || !impl_->output_norm) {
-        impl_->reset();
-        return false;
+    if (!host_mmap_text_embd) {
+        impl_->text_embd_table   = req_tensor(ctx_meta, "text_embd.table", err);
+        impl_->text_embd_project = req_tensor(ctx_meta, "text_embd.project", err);
+    }
+    impl_->audio_embd  = req_tensor(ctx_meta, "audio_embd.weight", err);
+    impl_->output_norm = req_tensor(ctx_meta, "output_norm.weight", err);
+    if (impl_->cfg.is_omnivoice) {
+        impl_->audio_heads_all = req_tensor(ctx_meta, "audio_heads.all.weight", err);
+        if ((!host_mmap_text_embd && !impl_->text_embd_table) || !impl_->audio_embd ||
+            !impl_->audio_heads_all || !impl_->output_norm) {
+            impl_->reset();
+            return false;
+        }
+    } else {
+        impl_->audio_heads_cb01 = req_tensor(ctx_meta, "audio_heads.cb01.weight", err);
+        impl_->audio_heads_cb23 = req_tensor(ctx_meta, "audio_heads.cb23.weight", err);
+        impl_->audio_heads_cb47 = req_tensor(ctx_meta, "audio_heads.cb47.weight", err);
+        if (!impl_->text_embd_table || !impl_->text_embd_project || !impl_->audio_embd ||
+            !impl_->audio_heads_cb01 || !impl_->audio_heads_cb23 || !impl_->audio_heads_cb47 || !impl_->output_norm) {
+            impl_->reset();
+            return false;
+        }
     }
 
     impl_->layers.resize(impl_->cfg.n_layers);
@@ -1064,6 +1385,175 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
     const int mask   = static_cast<int>(impl_->cfg.audio_mask);
     const int n_text = static_cast<int>(text_ids.size());
     const int P      = n_text + voice.n_frames;
+
+    if (impl_->cfg.is_omnivoice) {
+        // OmniVoice 8-codebook masked diffusion with Classifier-Free Guidance (CFG).
+        // Kill-switches for ABBA tuning:
+        //   GGML_ARIFI_OMNI_STEPS=<int>         override diffusion step count (default: max(scfg.steps, 12))
+        //   GGML_ARIFI_OMNI_CFG_CUTOFF=<0..1>   skip Uncond pass after fraction of steps (default: 0.55; 1.0 = full CFG)
+        //   GGML_ARIFI_OMNI_PREFIX_KV=0|1       1 = cache prefix KV once like Reverb-TTS (default: 0 = exact bidir)
+        int steps = std::max(scfg.steps, 12);
+        if (const char * ev = std::getenv("GGML_ARIFI_OMNI_STEPS")) {
+            const int v = std::atoi(ev);
+            if (v >= 4 && v <= 64) steps = v;
+        }
+        float cfg_cutoff = 0.55f;
+        if (const char * ev = std::getenv("GGML_ARIFI_OMNI_CFG_CUTOFF")) {
+            cfg_cutoff = std::clamp(static_cast<float>(std::atof(ev)), 0.0f, 1.0f);
+        }
+        bool use_prefix_kv = false;
+        if (const char * ev = std::getenv("GGML_ARIFI_OMNI_PREFIX_KV")) {
+            use_prefix_kv = (ev[0] == '1');
+        }
+        const float g_scale = scfg.guidance_scale;
+        const bool  gpu_sm  = impl_->heads_compacted && Impl::use_gpu_sampler();
+
+        std::vector<int32_t> tokens(static_cast<size_t>(n_cb) * static_cast<size_t>(F), mask);
+        std::vector<double> sched(static_cast<size_t>(steps + 1));
+        for (int s = 0; s <= steps; ++s) {
+            const double u = static_cast<double>(s) / static_cast<double>(steps);
+            sched[static_cast<size_t>(s)] = scfg.t_shift * u / (1.0 - (1.0 - scfg.t_shift) * u);
+        }
+
+        double prefill_ms  = 0.0;
+        double main_gpu_ms = 0.0;
+        double sampler_ms  = 0.0;
+
+        std::unique_ptr<Impl::TargetGraph> tg_cond_kv;
+        std::unique_ptr<Impl::OmniGraph>   og_cond;
+        std::unique_ptr<Impl::OmniGraph>   og_uncond;
+
+        if (use_prefix_kv) {
+            const auto t_pf0 = std::chrono::steady_clock::now();
+            impl_->run_prefix_prefill(text_ids, voice, F);
+            prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+            tg_cond_kv = impl_->build_target_graph(P, n_text, F, Impl::HEAD_ALL, false, 0.0f);
+        } else {
+            og_cond = impl_->build_omni_graph(text_ids, voice, F, /*is_cond=*/true);
+        }
+        if (g_scale > 0.0f && cfg_cutoff > 0.0f) {
+            og_uncond = impl_->build_omni_graph({}, voice, F, /*is_cond=*/false);
+        }
+
+        std::mt19937 rng(static_cast<uint32_t>(scfg.seed));
+        std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
+
+        std::vector<float> c_raw, u_raw, c_lp_cpu, u_lp_cpu;
+        std::vector<float> cfg_row(static_cast<size_t>(mask));
+        std::vector<int32_t> pred(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
+        std::vector<std::pair<float, int>> score_idx;
+        score_idx.reserve(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
+
+        const int total_mask = n_cb * F;
+        int rem_mask = total_mask;
+
+        for (int step = 0; step < steps && rem_mask > 0; ++step) {
+            const bool run_cfg = (og_uncond != nullptr) &&
+                                 (g_scale > 0.0f) &&
+                                 (static_cast<float>(step) < cfg_cutoff * static_cast<float>(steps));
+
+            const auto ts0 = std::chrono::steady_clock::now();
+            if (use_prefix_kv) {
+                impl_->run_target_graph(*tg_cond_kv, tokens, F, c_raw, nullptr, nullptr, /*realloc_graph=*/run_cfg || (og_uncond != nullptr));
+            } else {
+                impl_->run_omni_graph(*og_cond, tokens, c_raw);
+            }
+            if (run_cfg) {
+                impl_->run_omni_graph(*og_uncond, tokens, u_raw);
+            }
+            const auto ts1 = std::chrono::steady_clock::now();
+            main_gpu_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+
+            if (!gpu_sm) {
+                logits_to_log_probs(c_raw.data(), n_cb, F, avocab, mask, c_lp_cpu);
+                if (run_cfg) {
+                    logits_to_log_probs(u_raw.data(), n_cb, F, avocab, mask, u_lp_cpu);
+                }
+            }
+
+            score_idx.clear();
+            for (int c = 0; c < n_cb; ++c) {
+                const float pen = scfg.codebook_penalty * static_cast<float>(c);
+                for (int f = 0; f < F; ++f) {
+                    const int slot = c * F + f;
+                    if (tokens[slot] != mask) continue;
+
+                    const float * c_row = gpu_sm
+                        ? (c_raw.data() + static_cast<size_t>(f * n_cb + c) * mask)
+                        : (c_lp_cpu.data() + static_cast<size_t>(slot) * mask);
+
+                    int   best_i = 0;
+                    float conf   = 0.0f;
+
+                    if (run_cfg) {
+                        const float * u_row = gpu_sm
+                            ? (u_raw.data() + static_cast<size_t>(f * n_cb + c) * mask)
+                            : (u_lp_cpu.data() + static_cast<size_t>(slot) * mask);
+                        float max_v = -std::numeric_limits<float>::infinity();
+                        for (int v = 0; v < mask; ++v) {
+                            const float val = c_row[v] + g_scale * (c_row[v] - u_row[v]);
+                            cfg_row[v] = val;
+                            if (val > max_v) {
+                                max_v  = val;
+                                best_i = v;
+                            }
+                        }
+                        double sum_exp = 0.0;
+                        for (int v = 0; v < mask; ++v) {
+                            sum_exp += std::exp(static_cast<double>(cfg_row[v] - max_v));
+                        }
+                        conf = -static_cast<float>(std::log(sum_exp)); // == max_v - (max_v + log(sum_exp))
+                    } else {
+                        float best_v = c_row[0];
+                        for (int v = 1; v < mask; ++v) {
+                            if (c_row[v] > best_v) {
+                                best_v = c_row[v];
+                                best_i = v;
+                            }
+                        }
+                        conf = best_v;
+                    }
+
+                    pred[slot] = best_i;
+                    float score = conf - pen;
+                    if (scfg.position_temperature > 0.0f) {
+                        const float u      = uniform01(rng);
+                        const float gumbel = -std::log(-std::log(u + 1e-10f) + 1e-10f);
+                        score = score / scfg.position_temperature + gumbel;
+                    }
+                    score_idx.push_back({score, slot});
+                }
+            }
+
+            const bool last  = (step == steps - 1);
+            const int  quota = static_cast<int>(std::ceil(static_cast<double>(total_mask) * (sched[step + 1] - sched[step])));
+            const int  k     = last ? rem_mask : std::min(rem_mask, quota);
+            const int  n_com = std::min(k, static_cast<int>(score_idx.size()));
+            if (n_com > 0) {
+                std::nth_element(score_idx.begin(), score_idx.begin() + n_com, score_idx.end(),
+                                 [](const auto & a, const auto & b) { return a.first > b.first; });
+                for (int i = 0; i < n_com; ++i) {
+                    const int slot = score_idx[i].second;
+                    tokens[slot]   = pred[slot];
+                }
+                rem_mask -= n_com;
+            }
+            sampler_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts1).count();
+        }
+
+        const auto t_total1 = std::chrono::steady_clock::now();
+        if (stats) {
+            stats->prefill_ms    = prefill_ms;
+            stats->main_steps_ms = main_gpu_ms;
+            stats->polish_ms     = 0.0;
+            stats->sampler_ms    = sampler_ms;
+            stats->total_ms      = std::chrono::duration<double, std::milli>(t_total1 - t_total0).count();
+            stats->prefix_tokens = P;
+            stats->target_frames = F;
+            stats->steps         = steps;
+        }
+        return tokens;
+    }
 
     // 1. Prefix KV prefill
     const auto t_pf0 = std::chrono::steady_clock::now();
@@ -1287,10 +1777,17 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
 
 namespace {
 
-std::string resolve_reverb_target_language(
+std::string resolve_target_language(
     const std::string & text,
     const std::string & voice_language,
-    const std::string & override_language) {
+    const std::string & override_language,
+    bool                is_omnivoice) {
+    if (is_omnivoice) {
+        const std::string ov = VoiceDirectives::normalize_tts_language(override_language);
+        if (!ov.empty()) return ov;
+        const std::string fb = VoiceDirectives::normalize_tts_language(voice_language);
+        return VoiceDirectives::detect_tts_language(text, fb.empty() ? std::string("en") : fb);
+    }
     const std::string ov = VoiceDirectives::normalize_reverb_language(override_language);
     if (!ov.empty()) {
         return ov;
@@ -1309,10 +1806,22 @@ std::vector<int32_t> ReverbTtsModel::generate_codes(
     ReverbGenStats *            stats,
     const std::string &         language_override) {
     const auto t0 = std::chrono::steady_clock::now();
-    const std::string target_lang = resolve_reverb_target_language(text, voice.language, language_override);
-    const std::string cleaned = TextNormalizer::normalize(text, target_lang);
-    const int F = BpeTokenizer::estimate_frames(cleaned, voice.transcript, voice.pace_frames(), scfg.speed);
-    const std::string prompt = BpeTokenizer::format_reverb_prompt(cleaned, voice.transcript, target_lang);
+    const bool is_omni = impl_->cfg.is_omnivoice;
+    const std::string target_lang = resolve_target_language(text, voice.language, language_override, is_omni);
+    const std::string cleaned = (is_omni && !VoiceDirectives::is_reverb_native_language(target_lang))
+        ? BpeTokenizer::clean_text(text, /*keep_brackets=*/true)
+        : TextNormalizer::normalize(text, target_lang);
+    const std::string ref_text = voice.n_frames > 0 ? voice.transcript : std::string("Nice to meet you.");
+    const int ref_pace = voice.n_frames > 0 ? voice.pace_frames() : 25;
+    const int F = BpeTokenizer::estimate_frames(cleaned, ref_text, ref_pace, scfg.speed);
+    const std::string prompt = is_omni
+        ? BpeTokenizer::format_omnivoice_prompt(
+              cleaned,
+              voice.n_frames > 0 ? voice.transcript : std::string{},
+              target_lang,
+              scfg.instruct.empty() ? std::string("None") : scfg.instruct,
+              /*denoise=*/voice.n_frames > 0)
+        : BpeTokenizer::format_reverb_prompt(cleaned, voice.transcript, target_lang);
     const auto ids = impl_->tokenizer.encode(prompt);
     const auto t1 = std::chrono::steady_clock::now();
     const double tok_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1326,52 +1835,26 @@ std::vector<int32_t> ReverbTtsModel::generate_codes(
     return codes;
 }
 
-// ============================================================================
-// End-to-End ReverbPipeline (ReverbTtsModel + HiggsDacDecoder + StudioFxChain)
-// ============================================================================
-
-bool ReverbPipeline::load(
-    const std::string & reverb_gguf,
-    const std::string & dac_gguf,
-    ReverbLoadOptions   opts,
-    std::string *       err) {
-    if (!reverb_.load(reverb_gguf, opts, err)) {
-        return false;
-    }
-    HiggsDacLoadOptions dac_opts;
-    dac_opts.use_vulkan     = opts.use_vulkan;
-    dac_opts.gpu_device     = opts.gpu_device;
-    dac_opts.cpu_threads    = opts.cpu_threads;
-    dac_opts.shared_backend = reverb_.raw_backend();
-    dac_opts.shared_allocr  = opts.shared_allocr ? opts.shared_allocr : reverb_.raw_allocr();
-    if (!dac_.load(dac_gguf, dac_opts, err)) {
-        return false;
-    }
-    return true;
-}
-
-bool ReverbPipeline::is_loaded() const noexcept {
-    return reverb_.is_loaded() && dac_.is_loaded();
-}
-
-void ReverbPipeline::unload() {
-    dac_.unload();
-    reverb_.unload();
-}
-
-SynthesisResult ReverbPipeline::synthesize(
+SynthesisResult ReverbTtsModel::synthesize_with_dac(
+    ReverbTtsModel &         model,
+    HiggsDacDecoder &        dac,
     const std::string &      text,
     const VoiceProfile &     voice,
     const SynthesisOptions & opts) {
     const auto t0 = std::chrono::steady_clock::now();
     SynthesisResult res;
-    res.sample_rate = dac_.config().sample_rate;
+    res.sample_rate = dac.config().sample_rate;
 
+    const bool is_omni = model.is_omnivoice();
     const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
     const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
-    const std::string target_lang = resolve_reverb_target_language(respelled, voice.language, opts.language);
-    const std::string cleaned = TextNormalizer::normalize(respelled, target_lang);
-    const auto pieces = BpeTokenizer::split_text(cleaned, voice.transcript, voice.pace_frames());
+    const std::string target_lang = resolve_target_language(respelled, voice.language, opts.language, is_omni);
+    const std::string cleaned = (is_omni && !VoiceDirectives::is_reverb_native_language(target_lang))
+        ? BpeTokenizer::clean_text(respelled, /*keep_brackets=*/true)
+        : TextNormalizer::normalize(respelled, target_lang);
+    const std::string ref_text = voice.n_frames > 0 ? voice.transcript : std::string("Nice to meet you.");
+    const int ref_pace = voice.n_frames > 0 ? voice.pace_frames() : 25;
+    const auto pieces = BpeTokenizer::split_text(cleaned, ref_text, ref_pace);
 
     for (size_t p_idx = 0; p_idx < pieces.size(); ++p_idx) {
         ReverbSamplerConfig scfg = opts.sampler;
@@ -1379,10 +1862,10 @@ SynthesisResult ReverbPipeline::synthesize(
 
         int F = 0;
         ReverbGenStats gstats{};
-        auto codes = reverb_.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats, target_lang);
+        auto codes = model.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats, target_lang);
 
         HiggsDacDecodeStats dstats{};
-        auto raw_wav = dac_.decode(codes, static_cast<size_t>(F), &dstats);
+        auto raw_wav = dac.decode(codes, static_cast<size_t>(F), &dstats);
 
         res.llm_stats.tokenize_ms   += gstats.tokenize_ms;
         res.llm_stats.prefill_ms    += gstats.prefill_ms;
@@ -1401,7 +1884,9 @@ SynthesisResult ReverbPipeline::synthesize(
         res.dac_stats.n_samples      += dstats.n_samples;
 
         const auto td0 = std::chrono::steady_clock::now();
-        const size_t cut_n = static_cast<size_t>(opts.end_cut_s * static_cast<float>(res.sample_rate));
+        // Reverb-TTS pads ~0.2s trailing silence that end_cut_s trims; OmniVoice targets exact utterance length.
+        const float eff_end_cut_s = is_omni ? 0.0f : opts.end_cut_s;
+        const size_t cut_n = static_cast<size_t>(std::max(0.0f, eff_end_cut_s) * static_cast<float>(res.sample_rate));
         if (raw_wav.size() > cut_n) {
             raw_wav.resize(raw_wav.size() - cut_n);
         }
@@ -1441,7 +1926,9 @@ SynthesisResult ReverbPipeline::synthesize(
     return res;
 }
 
-bool ReverbPipeline::synthesize_streaming(
+bool ReverbTtsModel::synthesize_streaming_with_dac(
+    ReverbTtsModel &                                              model,
+    HiggsDacDecoder &                                             dac,
     const std::string &                                           text,
     const VoiceProfile &                                          voice,
     const SynthesisOptions &                                      opts,
@@ -1449,13 +1936,18 @@ bool ReverbPipeline::synthesize_streaming(
     SynthesisResult *                                             out_stats) {
     const auto t0 = std::chrono::steady_clock::now();
     SynthesisResult res;
-    res.sample_rate = dac_.config().sample_rate;
+    res.sample_rate = dac.config().sample_rate;
 
+    const bool is_omni = model.is_omnivoice();
     const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
     const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
-    const std::string target_lang = resolve_reverb_target_language(respelled, voice.language, opts.language);
-    const std::string cleaned = TextNormalizer::normalize(respelled, target_lang);
-    const auto pieces = BpeTokenizer::split_text(cleaned, voice.transcript, voice.pace_frames());
+    const std::string target_lang = resolve_target_language(respelled, voice.language, opts.language, is_omni);
+    const std::string cleaned = (is_omni && !VoiceDirectives::is_reverb_native_language(target_lang))
+        ? BpeTokenizer::clean_text(respelled, /*keep_brackets=*/true)
+        : TextNormalizer::normalize(respelled, target_lang);
+    const std::string ref_text = voice.n_frames > 0 ? voice.transcript : std::string("Nice to meet you.");
+    const int ref_pace = voice.n_frames > 0 ? voice.pace_frames() : 25;
+    const auto pieces = BpeTokenizer::split_text(cleaned, ref_text, ref_pace);
 
     std::unique_ptr<dsp::StudioFxChain> fx;
     if (opts.studio_fx) {
@@ -1465,14 +1957,15 @@ bool ReverbPipeline::synthesize_streaming(
     }
 
     bool ok = true;
-    const size_t cut_n = static_cast<size_t>(std::max(0.0f, opts.end_cut_s) * static_cast<float>(res.sample_rate));
+    const float eff_end_cut_s = is_omni ? 0.0f : opts.end_cut_s;
+    const size_t cut_n = static_cast<size_t>(std::max(0.0f, eff_end_cut_s) * static_cast<float>(res.sample_rate));
     for (size_t p_idx = 0; p_idx < pieces.size() && ok; ++p_idx) {
         ReverbSamplerConfig scfg = opts.sampler;
         scfg.seed += static_cast<int>(p_idx);
 
         int F = 0;
         ReverbGenStats gstats{};
-        auto codes = reverb_.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats, target_lang);
+        auto codes = model.generate_codes(pieces[p_idx], voice, scfg, &F, &gstats, target_lang);
 
         res.llm_stats.tokenize_ms   += gstats.tokenize_ms;
         res.llm_stats.prefill_ms    += gstats.prefill_ms;
@@ -1487,7 +1980,7 @@ bool ReverbPipeline::synthesize_streaming(
         std::vector<float> pending;
         std::vector<int16_t> pcm_buf;
         HiggsDacDecodeStats dstats{};
-        ok = dac_.decode_chunked(
+        ok = dac.decode_chunked(
             codes,
             static_cast<size_t>(F),
             [&](std::span<const float> chunk_f32) -> bool {
@@ -1521,6 +2014,55 @@ bool ReverbPipeline::synthesize_streaming(
     res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (out_stats) *out_stats = std::move(res);
     return ok;
+}
+
+// ============================================================================
+// End-to-End ReverbPipeline (ReverbTtsModel + HiggsDacDecoder + StudioFxChain)
+// ============================================================================
+
+bool ReverbPipeline::load(
+    const std::string & reverb_gguf,
+    const std::string & dac_gguf,
+    ReverbLoadOptions   opts,
+    std::string *       err) {
+    if (!reverb_.load(reverb_gguf, opts, err)) {
+        return false;
+    }
+    HiggsDacLoadOptions dac_opts;
+    dac_opts.use_vulkan     = opts.use_vulkan;
+    dac_opts.gpu_device     = opts.gpu_device;
+    dac_opts.cpu_threads    = opts.cpu_threads;
+    dac_opts.shared_backend = reverb_.raw_backend();
+    dac_opts.shared_allocr  = opts.shared_allocr ? opts.shared_allocr : reverb_.raw_allocr();
+    if (!dac_.load(dac_gguf, dac_opts, err)) {
+        return false;
+    }
+    return true;
+}
+
+bool ReverbPipeline::is_loaded() const noexcept {
+    return reverb_.is_loaded() && dac_.is_loaded();
+}
+
+void ReverbPipeline::unload() {
+    dac_.unload();
+    reverb_.unload();
+}
+
+SynthesisResult ReverbPipeline::synthesize(
+    const std::string &      text,
+    const VoiceProfile &     voice,
+    const SynthesisOptions & opts) {
+    return ReverbTtsModel::synthesize_with_dac(reverb_, dac_, text, voice, opts);
+}
+
+bool ReverbPipeline::synthesize_streaming(
+    const std::string &                                           text,
+    const VoiceProfile &                                          voice,
+    const SynthesisOptions &                                      opts,
+    const std::function<bool(std::span<const int16_t>, uint32_t)> & on_pcm_chunk,
+    SynthesisResult *                                             out_stats) {
+    return ReverbTtsModel::synthesize_streaming_with_dac(reverb_, dac_, text, voice, opts, on_pcm_chunk, out_stats);
 }
 
 } // namespace llama_voice

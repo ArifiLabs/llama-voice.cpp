@@ -26,7 +26,8 @@ struct VoiceSegment {
     std::string text;           // spoken text (Text) or normalized cue name (Cue)
     std::string mood;           // active mood for Text (empty = base voice default)
     std::string expressiveness; // optional expressiveness tier: "steady", "balanced", "expressive", or ""
-    std::string language;       // optional target ISO-2 language override ("en","fr","es","it","de","pl","pt", or "")
+    std::string language;       // optional target language override (ISO-2/ISO-3, e.g. "fr","arb","ro", or "")
+    std::string instruct;       // optional OmniVoice style instruction (empty = "None")
     int         pause_ms = 0;
 };
 
@@ -35,6 +36,7 @@ struct VoiceDirectiveParseResult {
     std::string               final_mood;
     std::string               final_expressiveness;
     std::string               final_language;
+    std::string               final_instruct;
     bool                      had_directives = false;
 };
 
@@ -144,9 +146,211 @@ public:
         return {};
     }
 
+    static bool is_reverb_native_language(const std::string & code) {
+        return code == "en" || code == "fr" || code == "de" ||
+               code == "es" || code == "it" || code == "pl" || code == "pt";
+    }
+
+    // Canonicalize broad TTS languages (Reverb-TTS 7 + OmniVoice 600+, incl. Arabic dialects & Romanian).
+    // Maps common names & ISO-2/ISO-3 tags to OmniVoice / Reverb canonical codes ("arb","arz","apc","ro",...).
+    static std::string normalize_tts_language(const std::string & raw) {
+        std::string s = to_lower_ascii(trim(raw));
+        if (s.empty() || s == "auto" || s == "default" || s == "reset" || s == "none") return {};
+        const std::string rev = normalize_reverb_language(s);
+        if (!rev.empty()) return rev;
+        for (char & c : s) {
+            if (c == '_') c = '-';
+        }
+        // Arabic & major dialects (OmniVoice ISO 639-3 codes)
+        if (s == "ar" || s == "arb" || s == "ar-sa" || s == "ar-msa" || s == "arabic" || s == "standard arabic") return "arb";
+        if (s == "arz" || s == "ar-eg" || s == "egyptian" || s == "egyptian arabic") return "arz";
+        if (s == "apc" || s == "ar-lb" || s == "ar-sy" || s == "ar-jo" || s == "ar-ps" || s == "levantine" || s == "levantine arabic") return "apc";
+        if (s == "afb" || s == "ar-ae" || s == "ar-kw" || s == "ar-qa" || s == "ar-bh" || s == "gulf" || s == "gulf arabic") return "afb";
+        if (s == "ary" || s == "ar-ma" || s == "moroccan" || s == "moroccan arabic") return "ary";
+        if (s == "acm" || s == "ar-iq" || s == "iraqi" || s == "mesopotamian arabic") return "acm";
+        if (s == "ars" || s == "najdi" || s == "najdi arabic") return "ars";
+        if (s == "aeb" || s == "ar-tn" || s == "tunisian" || s == "tunisian arabic") return "aeb";
+        if (s == "arq" || s == "ar-dz" || s == "algerian" || s == "algerian arabic") return "arq";
+        if (s.rfind("ar-", 0) == 0) return "arb";
+        // Romanian
+        if (s == "ro" || s == "ron" || s == "rum" || s.rfind("ro-", 0) == 0 || s == "romanian" || s == "romana" || s == "rom\xc3\xa2n\xc4\x83") return "ro";
+        // Other common OmniVoice languages
+        if (s == "ru" || s.rfind("ru-", 0) == 0 || s == "russian") return "ru";
+        if (s == "uk" || s.rfind("uk-", 0) == 0 || s == "ukrainian") return "uk";
+        if (s == "tr" || s.rfind("tr-", 0) == 0 || s == "turkish") return "tr";
+        if (s == "el" || s.rfind("el-", 0) == 0 || s == "greek") return "el";
+        if (s == "nl" || s.rfind("nl-", 0) == 0 || s == "dutch") return "nl";
+        if (s == "he" || s == "iw" || s.rfind("he-", 0) == 0 || s == "hebrew") return "he";
+        if (s == "fa" || s.rfind("fa-", 0) == 0 || s == "persian" || s == "farsi") return "fa";
+        if (s == "ur" || s.rfind("ur-", 0) == 0 || s == "urdu") return "ur";
+        if (s == "hi" || s.rfind("hi-", 0) == 0 || s == "hindi") return "hi";
+        if (s == "ja" || s.rfind("ja-", 0) == 0 || s == "japanese") return "ja";
+        if (s == "ko" || s.rfind("ko-", 0) == 0 || s == "korean") return "ko";
+        if (s == "zh" || s.rfind("zh-", 0) == 0 || s == "chinese" || s == "mandarin") return "zh";
+        if (s == "vi" || s.rfind("vi-", 0) == 0 || s == "vietnamese") return "vi";
+        if (s == "th" || s.rfind("th-", 0) == 0 || s == "thai") return "th";
+        // Pass through any clean 2-letter or 3-letter ISO 639-1/639-3 code for OmniVoice's 600+ languages
+        if ((s.size() == 2 || s.size() == 3) &&
+            std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 'a' && c <= 'z'; })) {
+            return s;
+        }
+        return {};
+    }
+
     static bool is_reset_language(const std::string & raw) {
         const std::string s = to_lower_ascii(trim(raw));
         return s == "auto" || s == "default" || s == "reset" || s == "none";
+    }
+
+    // Zero-dependency (<0.05 ms) broad TTS language detector covering Unicode scripts
+    // (Arabic -> "arb", Russian/Cyrillic, Greek, Hebrew, Hindi, Korean, Japanese, Chinese),
+    // Romanian ("ro"), plus all 7 Reverb-TTS languages ("en","fr","de","es","it","pl","pt").
+    static std::string detect_tts_language(
+        const std::string & text,
+        const std::string & fallback = "en") {
+        const std::string fb_norm = normalize_tts_language(fallback);
+        const std::string fb      = fb_norm.empty() ? std::string("en") : fb_norm;
+        if (text.empty()) return fb;
+
+        // 1. Non-Latin Unicode script fast-path (unambiguous, 0% false triggers on English)
+        int n_arabic = 0, n_persian_mark = 0, n_urdu_mark = 0;
+        int n_cyrillic = 0, n_greek = 0, n_hebrew = 0, n_devanagari = 0;
+        int n_hangul = 0, n_kana = 0, n_cjk = 0;
+        float ro_score = 0.0f;
+        bool has_ro_unique = false;
+        std::vector<std::string> ro_words;
+        std::string cur_w;
+        auto flush_ro = [&]() {
+            if (!cur_w.empty()) {
+                ro_words.push_back(cur_w);
+                cur_w.clear();
+            }
+        };
+
+        const size_t n = text.size();
+        for (size_t i = 0; i < n; ) {
+            const unsigned char b0 = static_cast<unsigned char>(text[i]);
+            uint32_t cp = b0;
+            size_t len = 1;
+            if (b0 < 0x80) {
+                if (std::isalpha(b0)) cur_w.push_back(static_cast<char>(std::tolower(b0)));
+                else flush_ro();
+                ++i;
+                continue;
+            } else if ((b0 & 0xE0) == 0xC0 && i + 1 < n) {
+                cp = ((static_cast<uint32_t>(b0 & 0x1F)) << 6) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(text[i + 1]) & 0x3F));
+                len = 2;
+            } else if ((b0 & 0xF0) == 0xE0 && i + 2 < n) {
+                cp = ((static_cast<uint32_t>(b0 & 0x0F)) << 12) |
+                     ((static_cast<uint32_t>(static_cast<unsigned char>(text[i + 1]) & 0x3F)) << 6) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(text[i + 2]) & 0x3F));
+                len = 3;
+            } else if ((b0 & 0xF8) == 0xF0 && i + 3 < n) {
+                cp = ((static_cast<uint32_t>(b0 & 0x07)) << 18) |
+                     ((static_cast<uint32_t>(static_cast<unsigned char>(text[i + 1]) & 0x3F)) << 12) |
+                     ((static_cast<uint32_t>(static_cast<unsigned char>(text[i + 2]) & 0x3F)) << 6) |
+                     (static_cast<uint32_t>(static_cast<unsigned char>(text[i + 3]) & 0x3F));
+                len = 4;
+            }
+            i += len;
+
+            // Non-Latin scripts
+            if ((cp >= 0x0600 && cp <= 0x06FF) || (cp >= 0x0750 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF)) {
+                ++n_arabic;
+                if (cp == 0x067E || cp == 0x0686 || cp == 0x0698 || cp == 0x06AF || cp == 0x06CC) ++n_persian_mark;
+                if (cp == 0x0679 || cp == 0x0688 || cp == 0x0691 || cp == 0x06D2 || cp == 0x06BA) ++n_urdu_mark;
+                flush_ro();
+                continue;
+            }
+            if (cp >= 0x0400 && cp <= 0x04FF) { ++n_cyrillic; flush_ro(); continue; }
+            if (cp >= 0x0370 && cp <= 0x03FF) { ++n_greek; flush_ro(); continue; }
+            if (cp >= 0x0590 && cp <= 0x05FF) { ++n_hebrew; flush_ro(); continue; }
+            if (cp >= 0x0900 && cp <= 0x097F) { ++n_devanagari; flush_ro(); continue; }
+            if (cp >= 0xAC00 && cp <= 0xD7AF) { ++n_hangul; flush_ro(); continue; }
+            if (cp >= 0x3040 && cp <= 0x30FF) { ++n_kana; flush_ro(); continue; }
+            if (cp >= 0x4E00 && cp <= 0x9FFF) { ++n_cjk; flush_ro(); continue; }
+
+            // Romanian diacritics (unique: ă/Ă, ș/Ș, ț/Ț, legacy ş/Ş, ţ/Ţ; shared: â/î)
+            switch (cp) {
+                case 0x0102: case 0x0103: // Ă / ă
+                    ro_score += 5.5f; has_ro_unique = true; cur_w.push_back('a'); break;
+                case 0x0218: case 0x0219: // Ș / ș (comma-below)
+                    ro_score += 6.0f; has_ro_unique = true; cur_w.push_back('s'); break;
+                case 0x021A: case 0x021B: // Ț / ț (comma-below)
+                    ro_score += 6.0f; has_ro_unique = true; cur_w.push_back('t'); break;
+                case 0x015E: case 0x015F: // Ş / ş (legacy cedilla)
+                    ro_score += 3.5f; has_ro_unique = true; cur_w.push_back('s'); break;
+                case 0x0162: case 0x0163: // Ţ / ţ (legacy cedilla)
+                    ro_score += 4.5f; has_ro_unique = true; cur_w.push_back('t'); break;
+                case 0x00C2: case 0x00E2: // Â / â (ro, fr, pt)
+                    ro_score += 1.2f; cur_w.push_back('a'); break;
+                case 0x00CE: case 0x00EE: // Î / î (ro, fr)
+                    ro_score += 1.8f; cur_w.push_back('i'); break;
+                default:
+                    flush_ro(); break;
+            }
+        }
+        flush_ro();
+
+        if (n_arabic >= 2) {
+            if (n_urdu_mark >= 2 && n_urdu_mark > n_persian_mark) return "ur";
+            if (n_persian_mark >= 2) return "fa";
+            return "arb";
+        }
+        if (n_cyrillic >= 2) return "ru";
+        if (n_greek >= 2) return "el";
+        if (n_hebrew >= 2) return "he";
+        if (n_devanagari >= 2) return "hi";
+        if (n_hangul >= 2) return "ko";
+        if (n_kana >= 2) return "ja";
+        if (n_cjk >= 2) return "zh";
+
+        // 2. Romanian Latin-script stopword scoring (handles both diacritic and ASCII-typed Romanian)
+        static const char * const kRoStrong[] = {
+            "este","sunt","pentru","care","daca","cand","unde","acest","aceasta","aceste","acesti",
+            "fost","foarte","multumesc","buna","ziua","seara","noapte","romana","romania","bine",
+            "dinozaurii","pamantul","pamant","milioane","timp","ani","sau","dar","doar","acum",
+            "aici","acolo","mereu","niciodata","toate","toti","putin","mult","multi","multe",
+            "poate","putem","vreau","trebuie","fara","despre","intre","dupa","inainte","atunci",
+            "deci","inca","nici","nimic","cine","ceva","cum","mai","lui","lor","meu","mea","tau",
+            "noastra","nostru","voastra","vostru","sunteti","suntem","erau","eram","avea","avem", nullptr
+        };
+        static const char * const kRoLight[] = {
+            "si","in","cu","din","la","pe","de","un","o","nu","da","ca","ce","se","sa","te","rog","va","ne","ma", nullptr
+        };
+        static const char * const kEnGuard[] = {
+            "the","is","are","was","were","have","has","that","this","with","from","for",
+            "you","your","will","would","can","could","should","not","but","what","when",
+            "where","how","turn","lights","timer","weather","alarm","please","hello","thanks",
+            "jarvis","joker","today","tomorrow","minutes","degrees","kitchen","bedroom", nullptr
+        };
+        float en_guard_score = 0.0f;
+        for (const auto & w : ro_words) {
+            for (size_t k = 0; kEnGuard[k]; ++k) {
+                if (w == kEnGuard[k]) { en_guard_score += 2.2f; break; }
+            }
+            bool hit = false;
+            for (size_t k = 0; kRoStrong[k]; ++k) {
+                if (w == kRoStrong[k]) { ro_score += 2.6f; hit = true; break; }
+            }
+            if (!hit) {
+                for (size_t k = 0; kRoLight[k]; ++k) {
+                    if (w == kRoLight[k]) { ro_score += 0.8f; break; }
+                }
+            }
+        }
+        if (ro_words.size() == 1 && en_guard_score < 0.1f &&
+            (ro_words[0] == "multumesc" || ro_words[0] == "buna")) {
+            return "ro";
+        }
+        if ((has_ro_unique && ro_score >= 5.0f && ro_score > en_guard_score * 1.4f + 1.5f) ||
+            (ro_words.size() >= 2 && ro_score >= 5.0f && ro_score > en_guard_score * 1.5f + 2.0f)) {
+            return "ro";
+        }
+
+        // 3. Fall back to the 7-language Reverb-TTS Latin detector
+        return detect_reverb_language(text, is_reverb_native_language(fb) ? fb : std::string("en"));
     }
 
     // Lightweight (<0.05 ms, zero-dependency) 7-language detector for Reverb-TTS (en, fr, de, es, it, pl, pt).
@@ -530,12 +734,14 @@ public:
         const std::string & text,
         const std::string & initial_mood = "",
         const std::string & initial_expr = "",
-        const std::string & initial_lang = "") {
+        const std::string & initial_lang = "",
+        const std::string & initial_inst = "") {
         VoiceDirectiveParseResult res;
         std::string cur_mood = to_lower_ascii(trim(initial_mood));
         if (is_reset_mood(cur_mood)) cur_mood.clear();
         std::string cur_expr = normalize_expressiveness(initial_expr);
-        std::string cur_lang = normalize_reverb_language(initial_lang);
+        std::string cur_lang = normalize_tts_language(initial_lang);
+        std::string cur_inst = trim(initial_inst);
 
         std::string buf;
         auto flush_buf = [&]() {
@@ -548,6 +754,7 @@ public:
                 seg.mood           = cur_mood;
                 seg.expressiveness = cur_expr;
                 seg.language       = cur_lang;
+                seg.instruct       = cur_inst;
                 res.segments.push_back(std::move(seg));
             }
         };
@@ -558,7 +765,7 @@ public:
             if (text[i] == '[') {
                 const size_t close = text.find(']', i + 1);
                 // Do not intercept PronunciationLexicon inline overrides: [word](...)
-                if (close != std::string::npos && close > i + 1 && close - i <= 40 &&
+                if (close != std::string::npos && close > i + 1 && close - i <= 96 &&
                     (close + 1 >= n || text[close + 1] != '(')) {
                     const std::string raw_inner = trim(text.substr(i + 1, close - i - 1));
                     const std::string low = to_lower_ascii(raw_inner);
@@ -584,13 +791,22 @@ public:
                     } else if (low.rfind("lang:", 0) == 0 || low.rfind("language:", 0) == 0) {
                         const size_t colon = low.find(':');
                         const std::string raw_l = trim(low.substr(colon + 1));
-                        const std::string norm_l = normalize_reverb_language(raw_l);
+                        const std::string norm_l = normalize_tts_language(raw_l);
                         if (!norm_l.empty() || is_reset_language(raw_l)) {
                             flush_buf();
                             cur_lang = norm_l; // empty resets to auto-detect / voice default
                             res.had_directives = true;
                             matched = true;
                         }
+                    } else if (low.rfind("instruct:", 0) == 0) {
+                        const std::string inst_val = trim(raw_inner.substr(9));
+                        const std::string inst_low = to_lower_ascii(inst_val);
+                        flush_buf();
+                        cur_inst = (inst_low.empty() || inst_low == "none" || inst_low == "reset" || inst_low == "default")
+                                       ? std::string{}
+                                       : inst_val;
+                        res.had_directives = true;
+                        matched = true;
                     } else if (low.rfind("cue:", 0) == 0) {
                         const std::string c = canonical_cue_name(low.substr(4));
                         if (is_valid_token(c)) {
@@ -656,6 +872,7 @@ public:
         res.final_mood           = cur_mood;
         res.final_expressiveness = cur_expr;
         res.final_language       = cur_lang;
+        res.final_instruct       = cur_inst;
         return res;
     }
 

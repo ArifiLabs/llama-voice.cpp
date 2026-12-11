@@ -65,11 +65,47 @@ bool is_cp_digit(uint32_t cp) {
     return cp >= '0' && cp <= '9';
 }
 
+bool is_cp_mark(uint32_t cp) {
+    // Combining diacritical marks, Arabic harakat/tashkeel, Hebrew niqqud, Indic vowel signs
+    if (cp >= 0x0300 && cp <= 0x036F) return true;
+    if (cp >= 0x0591 && cp <= 0x05BD) return true;
+    if (cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2 || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7) return true;
+    if (cp >= 0x0610 && cp <= 0x061A) return true;
+    if (cp >= 0x064B && cp <= 0x065F) return true;
+    if (cp == 0x0670) return true;
+    if (cp >= 0x06D6 && cp <= 0x06ED) return true;
+    return false;
+}
+
 bool is_cp_letter(uint32_t cp) {
     if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
-    // Latin-1 / Latin Extended letters (for de, es, fr, it, pl, pt)
-    if (cp >= 0x00C0 && cp <= 0x024F && cp != 0x00D7 && cp != 0x00F7) return true;
+    // Latin-1 / Latin Extended (en, de, es, fr, it, pl, pt, ro, vi, tr, etc.)
+    if (cp >= 0x00C0 && cp <= 0x02AF && cp != 0x00D7 && cp != 0x00F7) return true;
     if (cp >= 0x1E00 && cp <= 0x1EFF) return true;
+    // Greek & Coptic
+    if (cp >= 0x0370 && cp <= 0x03FF) return true;
+    // Cyrillic
+    if (cp >= 0x0400 && cp <= 0x052F) return true;
+    // Armenian & Hebrew
+    if (cp >= 0x0530 && cp <= 0x05FF && !is_cp_mark(cp)) return true;
+    // Arabic, Syriac, Arabic Supplement / Extended
+    if (cp >= 0x0600 && cp <= 0x077F && !is_cp_mark(cp) && !(cp >= 0x0660 && cp <= 0x0669) && !(cp >= 0x06F0 && cp <= 0x06F9)) return true;
+    if (cp >= 0x08A0 && cp <= 0x08FF && !is_cp_mark(cp)) return true;
+    // Indic, Thai, Lao, Tibetan, Myanmar, Georgian, Ethiopic
+    if (cp >= 0x0900 && cp <= 0x137F) return true;
+    // Kana, CJK, Hangul
+    if (cp >= 0x3040 && cp <= 0x30FF) return true;
+    if (cp >= 0x4E00 && cp <= 0x9FFF) return true;
+    if (cp >= 0x3400 && cp <= 0x4DBF) return true;
+    if (cp >= 0xAC00 && cp <= 0xD7AF) return true;
+    if (cp >= 0x20000 && cp <= 0x2FA1F) return true;
+    return false;
+}
+
+bool is_cp_digit_any(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp >= 0x0660 && cp <= 0x0669) return true; // Arabic-Indic digits
+    if (cp >= 0x06F0 && cp <= 0x06F9) return true; // Extended Arabic-Indic digits
     return false;
 }
 
@@ -91,9 +127,28 @@ bool match_contraction(const std::string & s, size_t pos, size_t & out_len) {
     return false;
 }
 
+// Matches OmniVoice's RuleDurationEstimator character weights across 600+ languages.
 double char_weight(uint32_t cp) {
+    if (is_cp_mark(cp)) return 0.0;
     if (is_cp_space(cp)) return 0.2;
-    if (is_cp_digit(cp)) return 3.5;
+    if (is_cp_digit_any(cp)) return 3.5;
+    // Arabic / Hebrew (abjad, consonant-heavy)
+    if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x0600 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF)) {
+        if (cp == 0x060C || cp == 0x061B || cp == 0x061F) return 0.5; // Arabic comma/semicolon/question
+        return 1.5;
+    }
+    // Indic / Khmer / Myanmar / Tibetan (abugida)
+    if ((cp >= 0x0900 && cp <= 0x0DFF) || (cp >= 0x0F00 && cp <= 0x109F)) return 1.8;
+    // Thai / Lao
+    if (cp >= 0x0E00 && cp <= 0x0EFF) return 1.5;
+    // Ethiopic
+    if (cp >= 0x1200 && cp <= 0x137F) return 3.0;
+    // Kana
+    if (cp >= 0x3040 && cp <= 0x30FF) return 2.2;
+    // Hangul
+    if (cp >= 0xAC00 && cp <= 0xD7AF) return 2.5;
+    // CJK Ideographs
+    if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) || cp > 0x20000) return 3.0;
     if (is_cp_letter(cp)) return 1.0;
     // Punctuation / symbols
     return 0.5;
@@ -385,12 +440,15 @@ std::string BpeTokenizer::decode_debug(const std::vector<int32_t> & ids) const {
     return out;
 }
 
-std::string BpeTokenizer::clean_text(const std::string & text) {
+std::string BpeTokenizer::clean_text(const std::string & text, bool keep_brackets) {
     std::string tmp;
     tmp.reserve(text.size());
     bool prev_space = true;
     for (char c : text) {
-        if (c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}') {
+        if (c == '(' || c == ')' || c == '{' || c == '}') {
+            continue;
+        }
+        if (!keep_brackets && (c == '[' || c == ']')) {
             continue;
         }
         if (std::isspace(static_cast<unsigned char>(c))) {
@@ -415,6 +473,30 @@ std::string BpeTokenizer::format_reverb_prompt(
     const std::string & language) {
     return "<|denoise|><|lang_start|>" + language + "<|lang_end|><|instruct_start|>None<|instruct_end|><|text_start|>" +
            reference_text + " " + text + "<|text_end|>";
+}
+
+std::string BpeTokenizer::format_omnivoice_prompt(
+    const std::string & text,
+    const std::string & reference_text,
+    const std::string & language,
+    const std::string & instruct,
+    bool                denoise) {
+    std::string out;
+    if (denoise && !reference_text.empty()) {
+        out += "<|denoise|>";
+    }
+    const std::string lang_str = language.empty() ? std::string("None") : language;
+    const std::string inst_str = instruct.empty() ? std::string("None") : instruct;
+    out += "<|lang_start|>" + lang_str + "<|lang_end|>";
+    out += "<|instruct_start|>" + inst_str + "<|instruct_end|>";
+    out += "<|text_start|>";
+    if (!reference_text.empty()) {
+        out += reference_text;
+        if (!text.empty()) out.push_back(' ');
+    }
+    out += text;
+    out += "<|text_end|>";
+    return out;
 }
 
 int BpeTokenizer::estimate_frames(

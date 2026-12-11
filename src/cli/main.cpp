@@ -186,12 +186,13 @@ int main(int argc, char ** argv) {
     }
     llama_voice::SynthesisOptions  sopts;
     bool speed_set  = false;
+    bool lang_set   = false;
     bool warmup     = false;
     bool json_stats = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
+        if ((a == "--reverb" || a == "--omnivoice") && i + 1 < argc) reverb_path = argv[++i];
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
@@ -253,7 +254,9 @@ int main(int argc, char ** argv) {
         else if (a == "--clone-wav" && i + 1 < argc) clone_wav_path = argv[++i];
         else if (a == "--clone-text" && i + 1 < argc) clone_text = argv[++i];
         else if (a == "--save-voice" && i + 1 < argc) save_voice_path = argv[++i];
-        else if (a == "--lang" && i + 1 < argc) lang = argv[++i];
+        else if (a == "--lang" && i + 1 < argc) { lang = argv[++i]; lang_set = true; }
+        else if (a == "--instruct" && i + 1 < argc) sopts.sampler.instruct = argv[++i];
+        else if (a == "--guidance" && i + 1 < argc) sopts.sampler.guidance_scale = std::strtof(argv[++i], nullptr);
         else if (a == "--text" && i + 1 < argc) text = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (a == "--download" && i + 1 < argc) download_preset = argv[++i];
@@ -1228,17 +1231,24 @@ int main(int argc, char ** argv) {
         enc.unload();
     }
 
-    if (reverb_path.empty() || dac_path.empty() || (!have_cloned_voice && voice_path.empty()) || text.empty()) {
+    if (reverb_path.empty() || dac_path.empty() || text.empty() ||
+        (!have_cloned_voice && voice_path.empty() && sopts.sampler.instruct.empty())) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
     if (out_path.empty()) out_path = "out.wav";
 
-    if (!have_cloned_voice) {
+    if (!have_cloned_voice && !voice_path.empty()) {
         if (!voice.load_auto(voice_path, &err)) {
             std::fprintf(stderr, "Error loading voice: %s\n", err.c_str());
             return EXIT_FAILURE;
         }
+    } else if (!have_cloned_voice) {
+        voice.name     = "voice_design";
+        voice.language = lang_set ? lang : "en";
+    }
+    if (lang_set) {
+        sopts.language = lang;
     }
 
     llama_voice::ReverbPipeline pipe;
@@ -1264,15 +1274,17 @@ int main(int argc, char ** argv) {
 
     const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
     const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+    const char * eng_name = pipe.acoustic_model().is_omnivoice() ? "omnivoice" : "reverb-tts";
 
     if (json_stats) {
         std::printf(
-            "{\"engine\":\"reverb-tts\",\"backend\":\"%s\",\"voice\":\"%s\",\"steps\":%d,\"frames\":%d,\"audio_s\":%.4f,"
+            "{\"engine\":\"%s\",\"backend\":\"%s\",\"voice\":\"%s\",\"steps\":%d,\"frames\":%d,\"audio_s\":%.4f,"
             "\"prefill_ms\":%.2f,\"main_steps_ms\":%.2f,\"polish_ms\":%.2f,\"dac_ms\":%.2f,"
             "\"dsp_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+            eng_name,
             pipe.acoustic_model().backend_name().c_str(),
             voice.name.c_str(),
-            sopts.sampler.steps,
+            res.llm_stats.steps,
             res.llm_stats.target_frames,
             audio_s,
             res.llm_stats.prefill_ms,
@@ -1286,13 +1298,14 @@ int main(int argc, char ** argv) {
             out_path.c_str());
     } else {
         std::printf(
-            "Synthesized %s (%.2fs @ %uHz, engine=reverb-tts, backend=%s, steps=%d, frames=%d)\n"
+            "Synthesized %s (%.2fs @ %uHz, engine=%s, backend=%s, steps=%d, frames=%d)\n"
             "  prefill=%.1fms  main=%.1fms  polish=%.1fms  dac=%.1fms  dsp=%.2fms  |  TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
             out_path.c_str(),
             audio_s,
             res.sample_rate,
+            eng_name,
             pipe.acoustic_model().backend_name().c_str(),
-            sopts.sampler.steps,
+            res.llm_stats.steps,
             res.llm_stats.target_frames,
             res.llm_stats.prefill_ms,
             res.llm_stats.main_steps_ms,

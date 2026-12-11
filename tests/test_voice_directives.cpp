@@ -286,6 +286,43 @@ int main() {
         CHECK(prompt.find("Good evening, sir. " + fr_norm) != std::string::npos, "prompt must keep reference transcript intact");
     }
 
-    std::printf("PASS: test_voice_directives (all mood, cue, expr, lang, per-voice sidecar, pronunciation-safety, and round-robin checks passed)\n");
+    // 10. Broad OmniVoice language detection (Arabic dialects + Romanian), [instruct:...], and duration weight
+    {
+        CHECK(VoiceDirectives::normalize_tts_language("ar") == "arb", "ar should normalize to OmniVoice arb");
+        CHECK(VoiceDirectives::normalize_tts_language("ar-EG") == "arz", "ar-EG should normalize to Egyptian arz");
+        CHECK(VoiceDirectives::normalize_tts_language("levantine") == "apc", "levantine should normalize to apc");
+        CHECK(VoiceDirectives::normalize_tts_language("romanian") == "ro", "romanian should normalize to ro");
+        CHECK(VoiceDirectives::is_reverb_native_language("fr"), "fr is Reverb native");
+        CHECK(!VoiceDirectives::is_reverb_native_language("arb"), "arb routes to OmniVoice");
+        CHECK(!VoiceDirectives::is_reverb_native_language("ro"), "ro routes to OmniVoice");
+
+        CHECK(VoiceDirectives::detect_tts_language("\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7\xd9\x8b \xd9\x8a\xd8\xa7 \xd8\xb3\xd9\x8a\xd8\xaf\xd9\x8a\xd8\x8c \xd8\xac\xd9\x85\xd9\x8a\xd8\xb9 \xd8\xa7\xd9\x84\xd8\xa3\xd9\x86\xd8\xb8\xd9\x85\xd8\xa9 \xd8\xaa\xd8\xb9\xd9\x85\xd9\x84 \xd8\xa8\xd8\xb4\xd9\x83\xd9\x84 \xd9\x85\xd9\x85\xd8\xaa\xd8\xa7\xd8\xb2.") == "arb",
+              "Arabic sentence must detect as arb");
+        CHECK(VoiceDirectives::detect_tts_language("Bun\xc4\x83 ziua, toate luminile din buc\xc4\x83t\xc4\x83rie sunt oprite \xc8\x99i temperatura este perfect\xc4\x83.") == "ro",
+              "Romanian sentence with diacritics must detect as ro");
+        CHECK(VoiceDirectives::detect_tts_language("Buna ziua, toate luminile din bucatarie sunt oprite si temperatura este perfecta.") == "ro",
+              "ASCII-typed Romanian sentence must detect as ro");
+        CHECK(VoiceDirectives::detect_tts_language("Turn off the kitchen lights and set a timer.") == "en",
+              "English command must stay en in broad detector");
+
+        const auto ro = VoiceDirectives::parse_segments("[lang:arz] [instruct:whisper] Ahlan ya sidi.");
+        CHECK(ro.had_directives, "OmniVoice lang + instruct directives must parse");
+        CHECK(ro.segments.size() == 1, "expected 1 text segment");
+        CHECK(ro.segments[0].language == "arz", "Egyptian Arabic code arz must be preserved");
+        CHECK(ro.segments[0].instruct == "whisper", "instruct directive must be preserved");
+        CHECK(ro.final_instruct == "whisper", "final_instruct must persist");
+
+        const std::string op = llama_voice::BpeTokenizer::format_omnivoice_prompt(
+            "Ahlan", "Good evening, sir.", "arz", "None", true);
+        CHECK(op.find("<|denoise|><|lang_start|>arz<|lang_end|><|instruct_start|>None<|instruct_end|>") == 0,
+              "OmniVoice prompt format must match upstream");
+        // Arabic char weight must be 1.5 (not punctuation 0.5), giving realistic multi-second frame estimate
+        const int ar_frames = llama_voice::BpeTokenizer::estimate_frames(
+            "\xd9\x85\xd8\xb1\xd8\xad\xd8\xa8\xd8\xa7 \xd9\x8a\xd8\xa7 \xd8\xb3\xd9\x8a\xd8\xaf\xd9\x8a \xd8\xac\xd9\x85\xd9\x8a\xd8\xb9 \xd8\xa7\xd9\x84\xd8\xa3\xd9\x86\xd8\xb8\xd9\x85\xd8\xa9 \xd8\xaa\xd8\xb9\xd9\x85\xd9\x84 \xd8\xa8\xd8\xb4\xd9\x83\xd9\x84 \xd9\x85\xd9\x85\xd8\xaa\xd8\xa7\xd8\xb2",
+            "Good evening, sir. All systems are online.", 100, 1.0f);
+        CHECK(ar_frames >= 75 && ar_frames <= 180, "Arabic frame estimate should be realistic (~3-7s)");
+    }
+
+    std::printf("PASS: test_voice_directives (all mood, cue, expr, lang, OmniVoice, per-voice sidecar, pronunciation-safety, and round-robin checks passed)\n");
     return EXIT_SUCCESS;
 }

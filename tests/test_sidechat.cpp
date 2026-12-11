@@ -102,15 +102,69 @@ int main(int argc, char ** argv) {
             return EXIT_FAILURE;
         }
     }
-    // 4. Owner-verified weak wake passes immediately
+    // 4. Weak owner wakes (< strong_wake_peak=0.62) MUST NOT blindly bypass Sidechat-GGUF (INC-028):
+    //    real direct commands still pass via Sidechat-GGUF, while owner room/call side-chatter drops.
     {
+        // 4a. Stage-2 phonetic wake confirmation gating rule for enrolled owners
+        if (llama_voice::allow_owner_wake_without_phonetic_confirm(0.41f, 0.62f, true, false, true)) {
+            std::fprintf(stderr, "FAIL: weak owner wake (0.41 < 0.62) must require Stage-2 phonetic confirm\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::allow_owner_wake_without_phonetic_confirm(0.34f, 0.62f, true, false, true)) {
+            std::fprintf(stderr, "FAIL: weak owner wake (0.34 < 0.62) must require Stage-2 phonetic confirm\n");
+            return EXIT_FAILURE;
+        }
+        if (!llama_voice::allow_owner_wake_without_phonetic_confirm(0.62f, 0.62f, true, false, true) ||
+            !llama_voice::allow_owner_wake_without_phonetic_confirm(0.76f, 0.62f, true, false, true)) {
+            std::fprintf(stderr, "FAIL: strong owner wake (>= 0.62) must retain instant fast-path\n");
+            return EXIT_FAILURE;
+        }
+        if (!llama_voice::allow_owner_wake_without_phonetic_confirm(0.41f, 0.62f, true, true, true)) {
+            std::fprintf(stderr, "FAIL: owner playback barge-in must retain instant fast-path\n");
+            return EXIT_FAILURE;
+        }
+        if (!llama_voice::allow_owner_wake_without_phonetic_confirm(0.41f, 0.62f, true, false, false)) {
+            std::fprintf(stderr, "FAIL: owner wake without STT backend must fail-open to speaker verify\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::allow_owner_wake_without_phonetic_confirm(0.95f, 0.62f, false, true, false)) {
+            std::fprintf(stderr, "FAIL: non-owner must never take owner shortcut\n");
+            return EXIT_FAILURE;
+        }
+
+        // 4b. Weak owner wake + real direct command passes through Sidechat-GGUF (not blind owner bypass)
         llama_voice::ChatterGateContext ctx;
         ctx.has_wake_context    = true;
-        ctx.wake_peak           = 0.35f;
+        ctx.wake_peak           = 0.41f;
         ctx.wake_verified_owner = true;
-        auto [kept, note] = cg.check("Turn on the kitchen.", nullptr, ctx);
-        if (kept.empty()) {
-            std::fprintf(stderr, "FAIL: owner-verified wake must pass (%s)\n", note.c_str());
+        auto [kept_cmd, note_cmd] = cg.check("Turn on the kitchen lights please.", nullptr, ctx);
+        std::printf("  [Weak owner real cmd]    -> kept=%zu (%s)\n", kept_cmd.size(), note_cmd.c_str());
+        if (kept_cmd.empty() || note_cmd.find("owner wake") != std::string::npos) {
+            std::fprintf(stderr, "FAIL: weak owner command should pass via Sidechat, not owner bypass (%s)\n",
+                         note_cmd.c_str());
+            return EXIT_FAILURE;
+        }
+
+        // 4c. Weak owner wake + real logged call/room chatter MUST be dropped by Sidechat-GGUF
+        for (const char * chatter : {
+                 "It's funny because normally I have a very strong group.",
+                 "That's what we're seeing.",
+                 "You can see how the Atlas closed."}) {
+            auto [kept_c, note_c] = cg.check(chatter, nullptr, ctx);
+            std::printf("  [Weak owner chatter]     -> kept=%zu (%s) :: %s\n", kept_c.size(), note_c.c_str(), chatter);
+            if (!kept_c.empty()) {
+                std::fprintf(stderr, "FAIL: weak owner chatter must drop via Sidechat, got '%s' (%s)\n",
+                             kept_c.c_str(), note_c.c_str());
+                return EXIT_FAILURE;
+            }
+        }
+
+        // 4d. Strong owner wake (>= 0.62) STILL bypasses ChatterGate immediately
+        ctx.wake_peak = 0.72f;
+        auto [kept_s, note_s] = cg.check("That's what we're seeing.", nullptr, ctx);
+        std::printf("  [Strong owner wake]      -> kept=%zu (%s)\n", kept_s.size(), note_s.c_str());
+        if (kept_s.empty() || note_s.find("strong owner wake") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: strong owner wake must bypass immediately, got (%s)\n", note_s.c_str());
             return EXIT_FAILURE;
         }
     }
