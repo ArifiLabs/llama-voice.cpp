@@ -312,6 +312,16 @@ int main() {
         CHECK(ro.segments[0].instruct == "whisper", "instruct directive must be preserved");
         CHECK(ro.final_instruct == "whisper", "final_instruct must persist");
 
+        // Multi-word [instruct:...] directive stripping (regression test for direct synthesize_with_dac / CLI path)
+        const auto ri = VoiceDirectives::parse_segments(
+            "[instruct:whispering quietly] All systems are nominal.", "", "", "", "");
+        CHECK(ri.had_directives, "multi-word instruct directive must parse");
+        CHECK(ri.segments.size() == 1 && ri.segments[0].text == "All systems are nominal.",
+              "multi-word instruct tag must be stripped cleanly from spoken text");
+        CHECK(ri.final_instruct == "whispering quietly", "multi-word instruct text must be preserved");
+        CHECK(VoiceDirectives::strip_directives("[instruct:excited and cheerful] Good morning, sir!") == "Good morning, sir!",
+              "strip_directives must strip multi-word instruct tags");
+
         const std::string op = llama_voice::BpeTokenizer::format_omnivoice_prompt(
             "Ahlan", "Good evening, sir.", "arz", "None", true);
         CHECK(op.find("<|denoise|><|lang_start|>arz<|lang_end|><|instruct_start|>None<|instruct_end|>") == 0,

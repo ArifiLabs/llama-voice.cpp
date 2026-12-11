@@ -236,21 +236,37 @@ struct ReverbTtsModel::Impl {
     // Unlock ggml-vulkan's fused INT8-CM1 MUL_MAT_GATE_UP_SWIGLU (matmul_gu_*_q8_1) by keeping
     // quantized ffn_gate and ffn_up separate on Vulkan so ggml_swiglu_split fuses both GEMMs + SwiGLU
     // into one kernel with zero intermediate gate/up DRAM writeback.
-    // On Reverb-TTS (narrow n~80, n_ff=2048), fused GU wins (+10.4%); kill-switch: GGML_ARIFI_REVERB_FUSED_GU=0.
-    // On OmniVoice (wide n~200-400, n_ff=3072), concatenated ffn_gate_up (m=6144) hits ~4.9 TFLOPS CoopMat1
-    // (+12.3% faster bit-exact); opt-in override: GGML_ARIFI_OMNI_FUSED_GU=1.
+    // On arifi-v125-dev-03557e8be7 (wide-BN INT8-CM1 GU), fused GU wins on both Reverb-TTS (+10.4%)
+    // and OmniVoice (+11% to +12.4% on Q8_0/Q5_0/Q4_K/Q4_0, 100% bit-exact).
+    // Kill-switches: GGML_ARIFI_REVERB_FUSED_GU=0, GGML_ARIFI_OMNI_FUSED_GU=0.
     static bool use_vk_fused_gu(bool is_omnivoice = false) {
         if (is_omnivoice) {
             const char * env = std::getenv("GGML_ARIFI_OMNI_FUSED_GU");
-            return (env && std::strcmp(env, "1") == 0);
+            return !(env && std::strcmp(env, "0") == 0);
         }
         const char * env = std::getenv("GGML_ARIFI_REVERB_FUSED_GU");
         return !(env && std::strcmp(env, "0") == 0);
     }
 
-    bool heads_compacted = false;
-    bool qkv_fused       = false;
-    bool ffn_fused       = false;
+    // Fused RMS_NORM + MUL + ROPE + VIEW + SET_ROWS directly into [kv_dim, kv_cap] F16 KV cache
+    // (eliminates all 24-28 per-layer K CPY/permute ops and all prefix-export CPY ops, bit-exact).
+    // Kill-switch: GGML_ARIFI_REVERB_ROPE_SET_ROWS=0.
+    static bool use_rope_set_rows() {
+        const char * env = std::getenv("GGML_ARIFI_REVERB_ROPE_SET_ROWS");
+        return !(env && std::strcmp(env, "0") == 0);
+    }
+
+    // GPU-side ARGMAX + subgroup POOL_2D(MAX) for OmniVoice sampler (512x smaller GPU->CPU readback
+    // and zero CPU 1024-way scan per slot, 100% exact). Kill-switch: GGML_ARIFI_OMNI_GPU_ARGMAX=0.
+    static bool use_omni_gpu_argmax() {
+        const char * env = std::getenv("GGML_ARIFI_OMNI_GPU_ARGMAX");
+        return !(env && std::strcmp(env, "0") == 0);
+    }
+
+    bool heads_compacted  = false;
+    bool qkv_fused        = false;
+    bool ffn_fused        = false;
+    bool kv_row_layout    = false; // true when k_prefix/v_prefix use [kv_dim, kv_cap] F16 SET_ROWS layout
 
     ~Impl() { reset(); }
 
@@ -275,7 +291,8 @@ struct ReverbTtsModel::Impl {
         }
         k_prefix.clear();
         v_prefix.clear();
-        kv_cap = 0;
+        kv_cap        = 0;
+        kv_row_layout = false;
     }
 
     void alloc_uncond_lp(int need_slots) {
@@ -296,28 +313,35 @@ struct ReverbTtsModel::Impl {
         uncond_slots_cap = cap;
     }
 
-    void alloc_prefix_kv(int need_len, bool exact_len) {
-        if (buf_kv != nullptr) {
+    void alloc_prefix_kv(int need_len, bool exact_len, bool row_layout = false) {
+        if (buf_kv != nullptr && kv_row_layout == row_layout) {
             if (exact_len ? (kv_cap == need_len) : (kv_cap >= need_len)) {
                 return;
             }
         }
         free_kv();
         const int cap         = exact_len ? need_len : std::max(1024, static_cast<int>(GGML_PAD(need_len, 256)));
+        const int64_t kv_dim  = static_cast<int64_t>(cfg.head_dim) * cfg.n_head_kv;
         const size_t n_t      = cfg.n_layers * 2 + 4;
         const size_t ctx_size = ggml_tensor_overhead() * n_t;
         ctx_kv = ggml_init({ctx_size, nullptr, true});
         k_prefix.resize(cfg.n_layers);
         v_prefix.resize(cfg.n_layers);
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
-            k_prefix[l] = ggml_new_tensor_3d(ctx_kv, GGML_TYPE_F16, cfg.head_dim, cap, cfg.n_head_kv);
-            v_prefix[l] = ggml_new_tensor_3d(ctx_kv, GGML_TYPE_F16, cfg.head_dim, cap, cfg.n_head_kv);
+            if (row_layout) {
+                k_prefix[l] = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F16, kv_dim, cap);
+                v_prefix[l] = ggml_new_tensor_2d(ctx_kv, GGML_TYPE_F16, kv_dim, cap);
+            } else {
+                k_prefix[l] = ggml_new_tensor_3d(ctx_kv, GGML_TYPE_F16, cfg.head_dim, cap, cfg.n_head_kv);
+                v_prefix[l] = ggml_new_tensor_3d(ctx_kv, GGML_TYPE_F16, cfg.head_dim, cap, cfg.n_head_kv);
+            }
         }
         buf_kv = ggml_backend_alloc_ctx_tensors(ctx_kv, backend);
         if (!buf_kv) {
             throw std::runtime_error("ReverbTtsModel: failed to allocate prefix KV buffer");
         }
-        kv_cap = cap;
+        kv_cap        = cap;
+        kv_row_layout = row_layout;
     }
 
     void reset() {
@@ -365,9 +389,10 @@ struct ReverbTtsModel::Impl {
         const int P      = n_text + n_ref;
         const int n_cb   = static_cast<int>(cfg.n_codebooks);
         const int avocab = static_cast<int>(cfg.audio_vocab);
-        const bool inpl  = use_kv_inplace();
+        const bool inpl     = use_kv_inplace();
+        const bool use_rows = inpl && use_rope_set_rows();
 
-        alloc_prefix_kv(inpl ? (P + target_frames) : P, !inpl);
+        alloc_prefix_kv(inpl ? (P + target_frames) : P, !inpl, use_rows);
 
         std::vector<int32_t> ref_idx(static_cast<size_t>(n_cb) * static_cast<size_t>(n_ref));
         for (int c = 0; c < n_cb; ++c) {
@@ -378,6 +403,11 @@ struct ReverbTtsModel::Impl {
         }
         std::vector<int32_t> pos(P);
         std::iota(pos.begin(), pos.end(), 0);
+        std::vector<int64_t> kv_rows;
+        if (use_rows) {
+            kv_rows.resize(P);
+            std::iota(kv_rows.begin(), kv_rows.end(), 0);
+        }
 
         const size_t max_nodes = 4096;
         const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
@@ -394,10 +424,12 @@ struct ReverbTtsModel::Impl {
         ggml_tensor * t_text_emb = host_text ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cfg.n_embd, n_text) : nullptr;
         ggml_tensor * t_ref_idx  = (n_ref > 0) ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, static_cast<int64_t>(n_cb) * n_ref) : nullptr;
         ggml_tensor * t_pos      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, P);
+        ggml_tensor * t_kv_rows  = use_rows ? ggml_new_tensor_1d(ctx, GGML_TYPE_I64, P) : nullptr;
         if (t_text_ids) ggml_set_input(t_text_ids);
         if (t_text_emb) ggml_set_input(t_text_emb);
         if (t_ref_idx)  ggml_set_input(t_ref_idx);
         ggml_set_input(t_pos);
+        if (t_kv_rows)  ggml_set_input(t_kv_rows);
 
         // Text embedding: host mmap (embd_rank == 0) or factorized GPU table -> project
         ggml_tensor * t_emb = nullptr;
@@ -428,26 +460,30 @@ struct ReverbTtsModel::Impl {
             const bool is_last = (l + 1 == cfg.n_layers);
             ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), lw.attn_norm);
 
-            ggml_tensor * q = nullptr;
-            ggml_tensor * k = nullptr;
-            ggml_tensor * v = nullptr;
+            ggml_tensor * q     = nullptr;
+            ggml_tensor * k     = nullptr;
+            ggml_tensor * v     = nullptr;
+            ggml_tensor * v_2d  = nullptr;
             if (lw.attn_qkv) {
                 if (is_last) {
                     // Final prefill layer only needs K & V -> zero-copy view of [K; V] rows!
                     ggml_tensor * kv_w = ggml_view_2d(ctx, lw.attn_qkv, cfg.n_embd, 2 * kv_dim,
                                                       lw.attn_qkv->nb[1], static_cast<size_t>(q_dim) * lw.attn_qkv->nb[1]);
                     ggml_tensor * kv = ggml_mul_mat(ctx, kv_w, norm); // [2*kv_dim, P]
-                    k = ggml_view_3d(ctx, kv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), kv->nb[1], 0);
-                    v = ggml_view_3d(ctx, kv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), kv->nb[1], static_cast<size_t>(kv_dim) * sizeof(float));
+                    k    = ggml_view_3d(ctx, kv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), kv->nb[1], 0);
+                    v    = ggml_view_3d(ctx, kv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), kv->nb[1], static_cast<size_t>(kv_dim) * sizeof(float));
+                    v_2d = ggml_view_2d(ctx, kv, kv_dim, P, kv->nb[1], static_cast<size_t>(kv_dim) * sizeof(float));
                 } else {
                     ggml_tensor * qkv = ggml_mul_mat(ctx, lw.attn_qkv, norm); // [q_dim + 2*kv_dim, P]
-                    q = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    P, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
-                    k = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
-                    v = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+                    q    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    P, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
+                    k    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
+                    v    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, P, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+                    v_2d = ggml_view_2d(ctx, qkv, kv_dim, P, qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
                 }
             } else {
-                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, P);
-                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, P);
+                k    = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, P);
+                v_2d = ggml_mul_mat(ctx, lw.attn_v, norm);
+                v    = ggml_reshape_3d(ctx, v_2d, cfg.head_dim, cfg.n_head_kv, P);
                 if (!is_last) {
                     q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head, P);
                 }
@@ -456,20 +492,36 @@ struct ReverbTtsModel::Impl {
             k = ggml_mul(ctx, ggml_rms_norm(ctx, k, cfg.rms_eps), lw.attn_k_norm);
             k = ggml_rope_ext(ctx, k, t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-            ggml_tensor * k_perm = ggml_permute(ctx, k, 0, 2, 1, 3); // [D, P, Hkv] view
-            ggml_tensor * v_perm = ggml_permute(ctx, v, 0, 2, 1, 3); // [D, P, Hkv] view
+            ggml_tensor * k_fa = nullptr;
+            ggml_tensor * v_fa = nullptr;
+            if (use_rows) {
+                ggml_tensor * k_v2d = ggml_view_2d(ctx, k, kv_dim, P, static_cast<size_t>(kv_dim) * sizeof(float), 0);
+                ggml_tensor * set_k = ggml_set_rows(ctx, k_prefix[l], k_v2d, t_kv_rows);
+                ggml_build_forward_expand(gf, set_k);
+                ggml_tensor * set_v = ggml_set_rows(ctx, v_prefix[l], v_2d, t_kv_rows);
+                ggml_build_forward_expand(gf, set_v);
+                if (!is_last) {
+                    k_fa = ggml_permute(ctx, ggml_view_3d(ctx, set_k, cfg.head_dim, cfg.n_head_kv, P,
+                                                          cfg.head_dim * sizeof(ggml_fp16_t), k_prefix[l]->nb[1], 0), 0, 2, 1, 3);
+                    v_fa = ggml_permute(ctx, ggml_view_3d(ctx, set_v, cfg.head_dim, cfg.n_head_kv, P,
+                                                          cfg.head_dim * sizeof(ggml_fp16_t), v_prefix[l]->nb[1], 0), 0, 2, 1, 3);
+                }
+            } else {
+                ggml_tensor * k_perm = ggml_permute(ctx, k, 0, 2, 1, 3); // [D, P, Hkv] view
+                ggml_tensor * v_perm = ggml_permute(ctx, v, 0, 2, 1, 3); // [D, P, Hkv] view
 
-            ggml_tensor * k_dst = (kv_cap == P)
-                ? k_prefix[l]
-                : ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, P, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
-            ggml_tensor * v_dst = (kv_cap == P)
-                ? v_prefix[l]
-                : ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, P, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
+                ggml_tensor * k_dst = (kv_cap == P)
+                    ? k_prefix[l]
+                    : ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, P, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
+                ggml_tensor * v_dst = (kv_cap == P)
+                    ? v_prefix[l]
+                    : ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, P, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
 
-            ggml_tensor * cpy_k = ggml_cpy(ctx, k_perm, k_dst);
-            ggml_tensor * cpy_v = ggml_cpy(ctx, v_perm, v_dst);
-            ggml_build_forward_expand(gf, cpy_k);
-            ggml_build_forward_expand(gf, cpy_v);
+                k_fa = ggml_cpy(ctx, k_perm, k_dst);
+                v_fa = ggml_cpy(ctx, v_perm, v_dst);
+                ggml_build_forward_expand(gf, k_fa);
+                ggml_build_forward_expand(gf, v_fa);
+            }
 
             // On the final layer we only need its KV cache populated; skip attention + FFN!
             if (is_last) {
@@ -480,7 +532,7 @@ struct ReverbTtsModel::Impl {
             q = ggml_rope_ext(ctx, q, t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [D, P, Hq] F32 (contiguous rows, zero copy!)
-            ggml_tensor * ao = ggml_flash_attn_ext(ctx, qp, cpy_k, cpy_v, nullptr, scale, 0.0f, 0.0f); // [D, Hq, P, 1]
+            ggml_tensor * ao = ggml_flash_attn_ext(ctx, qp, k_fa, v_fa, nullptr, scale, 0.0f, 0.0f); // [D, Hq, P, 1]
             ao = ggml_reshape_2d(ctx, ao, cfg.head_dim * cfg.n_head, P);
             h  = ggml_add(ctx, h, ggml_mul_mat(ctx, lw.attn_output, ao));
             h  = apply_qwen3_ffn(ctx, h, lw, cfg.rms_eps);
@@ -495,6 +547,7 @@ struct ReverbTtsModel::Impl {
         if (t_text_emb) ggml_backend_tensor_set(t_text_emb, host_text_emb.data(), 0, host_text_emb.size() * sizeof(float));
         if (t_ref_idx)  ggml_backend_tensor_set(t_ref_idx, ref_idx.data(), 0, ref_idx.size() * sizeof(int32_t));
         ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+        if (t_kv_rows)  ggml_backend_tensor_set(t_kv_rows, kv_rows.data(), 0, kv_rows.size() * sizeof(int64_t));
 
         const ggml_status st = ggml_backend_graph_compute(backend, gf);
         ggml_backend_synchronize(backend);
@@ -513,12 +566,14 @@ struct ReverbTtsModel::Impl {
         ggml_cgraph *        gf         = nullptr;
         ggml_tensor *        t_tok_idx  = nullptr;
         ggml_tensor *        t_pos      = nullptr;
+        ggml_tensor *        t_kv_rows  = nullptr;
         ggml_tensor *        t_mask     = nullptr;
         ggml_tensor *        out_a      = nullptr; // cb01 or cb23 (argmax i32 when gpu_sampler) or cb47
         ggml_tensor *        out_b      = nullptr; // cb47 when HEAD_CB27
         bool                 out_a_i32  = false;
         std::vector<int32_t> tok_idx_buf;
         std::vector<int32_t> pos_data;
+        std::vector<int64_t> kv_rows_data;
         std::vector<ggml_fp16_t> mask_data;
 
         ~TargetGraph() {
@@ -532,10 +587,13 @@ struct ReverbTtsModel::Impl {
         int      F,
         HeadMode mode,
         bool     polish,
-        float    polish_bias) {
+        float    polish_bias,
+        bool     force_raw_logits = false) {
         auto tg = std::make_unique<TargetGraph>();
         const int n_cb = static_cast<int>(cfg.n_codebooks);
         const int Nkv  = P + F;
+        const bool inpl     = use_kv_inplace();
+        const bool use_rows = inpl && kv_row_layout;
         const size_t max_nodes = 4096;
         const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
         tg->ctx_buf.resize(ctx_size);
@@ -546,6 +604,12 @@ struct ReverbTtsModel::Impl {
         tg->t_pos     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, F);
         ggml_set_input(tg->t_tok_idx);
         ggml_set_input(tg->t_pos);
+        if (use_rows) {
+            tg->t_kv_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, F);
+            ggml_set_input(tg->t_kv_rows);
+            tg->kv_rows_data.resize(F);
+            for (int f = 0; f < F; ++f) tg->kv_rows_data[f] = P + f;
+        }
 
         const int64_t F_pad = GGML_PAD(F, 64);
         if (polish && polish_bias != 0.0f) {
@@ -556,7 +620,6 @@ struct ReverbTtsModel::Impl {
         ggml_tensor * h = sum_audio_embeddings(ctx, audio_embd, tg->t_tok_idx, cfg.n_embd, F, n_cb); // [1024, F]
 
         const float scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-        const bool  inpl  = use_kv_inplace();
         tg->gf = ggml_new_graph_custom(ctx, max_nodes, false);
 
         const int64_t q_dim  = static_cast<int64_t>(cfg.head_dim) * cfg.n_head;
@@ -566,49 +629,70 @@ struct ReverbTtsModel::Impl {
             const auto & lw = layers[l];
             ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), lw.attn_norm);
 
-            ggml_tensor * q = nullptr;
-            ggml_tensor * k = nullptr;
-            ggml_tensor * v = nullptr;
+            ggml_tensor * q    = nullptr;
+            ggml_tensor * k    = nullptr;
+            ggml_tensor * v    = nullptr;
+            ggml_tensor * v_2d = nullptr;
             if (lw.attn_qkv) {
                 ggml_tensor * qkv = ggml_mul_mat(ctx, lw.attn_qkv, norm); // [q_dim + 2*kv_dim, F]
-                q = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    F, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
-                k = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, F, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
-                v = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, F, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+                q    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    F, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
+                k    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, F, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
+                v    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, F, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+                v_2d = ggml_view_2d(ctx, qkv, kv_dim, F, qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
             } else {
-                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head, F);
-                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, F);
-                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, F);
+                q    = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head, F);
+                k    = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, F);
+                v_2d = ggml_mul_mat(ctx, lw.attn_v, norm);
+                v    = ggml_reshape_3d(ctx, v_2d, cfg.head_dim, cfg.n_head_kv, F);
             }
-
-            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
-            q = ggml_rope_ext(ctx, q, tg->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
             k = ggml_mul(ctx, ggml_rms_norm(ctx, k, cfg.rms_eps), lw.attn_k_norm);
             k = ggml_rope_ext(ctx, k, tg->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-            ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [D, F, Hq] F32 (contiguous rows, zero copy!)
             ggml_tensor * ao = nullptr;
+            if (use_rows) {
+                // Fuses RMS_NORM + MUL + ROPE + VIEW + SET_ROWS into one single Vulkan kernel!
+                ggml_tensor * k_v2d = ggml_view_2d(ctx, k, kv_dim, F, static_cast<size_t>(kv_dim) * sizeof(float), 0);
+                ggml_tensor * set_k = ggml_set_rows(ctx, k_prefix[l], k_v2d, tg->t_kv_rows);
+                ggml_build_forward_expand(tg->gf, set_k);
+                ggml_tensor * set_v = ggml_set_rows(ctx, v_prefix[l], v_2d, tg->t_kv_rows);
+                ggml_build_forward_expand(tg->gf, set_v);
 
-            if (inpl) {
-                const size_t off_k = static_cast<size_t>(P) * k_prefix[l]->nb[1];
-                const size_t off_v = static_cast<size_t>(P) * v_prefix[l]->nb[1];
-                ggml_tensor * k_tgt_view = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, F, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], off_k);
-                ggml_tensor * v_tgt_view = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, F, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], off_v);
-                ggml_tensor * cpy_k = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), k_tgt_view);
-                ggml_tensor * cpy_v = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), v_tgt_view);
-                ggml_build_forward_expand(tg->gf, cpy_k);
-                ggml_build_forward_expand(tg->gf, cpy_v);
-
-                ggml_tensor * k_all = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
-                ggml_tensor * v_all = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
+                q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
+                q = ggml_rope_ext(ctx, q, tg->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                ggml_tensor * qp    = ggml_permute(ctx, q, 0, 2, 1, 3);
+                ggml_tensor * k_all = ggml_permute(ctx, ggml_view_3d(ctx, set_k, cfg.head_dim, cfg.n_head_kv, Nkv,
+                                                                     cfg.head_dim * sizeof(ggml_fp16_t), k_prefix[l]->nb[1], 0), 0, 2, 1, 3);
+                ggml_tensor * v_all = ggml_permute(ctx, ggml_view_3d(ctx, set_v, cfg.head_dim, cfg.n_head_kv, Nkv,
+                                                                     cfg.head_dim * sizeof(ggml_fp16_t), v_prefix[l]->nb[1], 0), 0, 2, 1, 3);
                 ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, tg->t_mask, scale, 0.0f, 0.0f);
                 ggml_build_forward_expand(tg->gf, ao);
             } else {
-                ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, F, cfg.n_head_kv));
-                ggml_tensor * vp = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, F, cfg.n_head_kv));
-                ggml_tensor * k_all = ggml_concat(ctx, k_prefix[l], kp, 1);
-                ggml_tensor * v_all = ggml_concat(ctx, v_prefix[l], vp, 1);
-                ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, tg->t_mask, scale, 0.0f, 0.0f);
+                q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
+                q = ggml_rope_ext(ctx, q, tg->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [D, F, Hq] F32 (contiguous rows, zero copy!)
+
+                if (inpl) {
+                    const size_t off_k = static_cast<size_t>(P) * k_prefix[l]->nb[1];
+                    const size_t off_v = static_cast<size_t>(P) * v_prefix[l]->nb[1];
+                    ggml_tensor * k_tgt_view = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, F, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], off_k);
+                    ggml_tensor * v_tgt_view = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, F, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], off_v);
+                    ggml_tensor * cpy_k = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), k_tgt_view);
+                    ggml_tensor * cpy_v = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), v_tgt_view);
+                    ggml_build_forward_expand(tg->gf, cpy_k);
+                    ggml_build_forward_expand(tg->gf, cpy_v);
+
+                    ggml_tensor * k_all = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
+                    ggml_tensor * v_all = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
+                    ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, tg->t_mask, scale, 0.0f, 0.0f);
+                    ggml_build_forward_expand(tg->gf, ao);
+                } else {
+                    ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, F, cfg.n_head_kv));
+                    ggml_tensor * vp = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, F, cfg.n_head_kv));
+                    ggml_tensor * k_all = ggml_concat(ctx, k_prefix[l], kp, 1);
+                    ggml_tensor * v_all = ggml_concat(ctx, v_prefix[l], vp, 1);
+                    ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, tg->t_mask, scale, 0.0f, 0.0f);
+                }
             }
 
             ao = ggml_reshape_2d(ctx, ao, cfg.head_dim * cfg.n_head, F);
@@ -618,7 +702,7 @@ struct ReverbTtsModel::Impl {
 
         h = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), output_norm);
 
-        const bool gpu_sm = heads_compacted && use_gpu_sampler();
+        const bool gpu_sm = heads_compacted && use_gpu_sampler() && !force_raw_logits;
         auto gpu_log_softmax = [&](ggml_tensor * hw, int n_cb_head) -> ggml_tensor * {
             ggml_tensor * lg = ggml_mul_mat(ctx, hw, h); // [n_cb_head * mask, F]
             ggml_tensor * sm = ggml_soft_max(ctx, ggml_reshape_2d(ctx, lg, cfg.audio_mask, static_cast<int64_t>(n_cb_head) * F));
@@ -703,6 +787,9 @@ struct ReverbTtsModel::Impl {
         }
         ggml_backend_tensor_set(tg.t_tok_idx, tg.tok_idx_buf.data(), 0, tg.tok_idx_buf.size() * sizeof(int32_t));
         ggml_backend_tensor_set(tg.t_pos, tg.pos_data.data(), 0, tg.pos_data.size() * sizeof(int32_t));
+        if (tg.t_kv_rows && !tg.kv_rows_data.empty()) {
+            ggml_backend_tensor_set(tg.t_kv_rows, tg.kv_rows_data.data(), 0, tg.kv_rows_data.size() * sizeof(int64_t));
+        }
         if (tg.t_mask && !tg.mask_data.empty()) {
             ggml_backend_tensor_set(tg.t_mask, tg.mask_data.data(), 0, tg.mask_data.size() * sizeof(ggml_fp16_t));
         }
@@ -751,16 +838,20 @@ struct ReverbTtsModel::Impl {
         ggml_tensor *            t_ref_idx   = nullptr; // [n_cb * n_ref] I32
         ggml_tensor *            t_tgt_idx   = nullptr; // [n_cb * F] I32
         ggml_tensor *            t_pos       = nullptr; // [Nq] I32
+        ggml_tensor *            t_kv_rows   = nullptr; // [Nq] I64 (fused RMS_NORM_MUL_ROPE_VIEW_SET_ROWS)
         ggml_tensor *            t_mask      = nullptr; // [Nkv, Nq_pad, 1, 1] F16 (packed CFG modes)
         ggml_tensor *            out_lp      = nullptr; // [mask, n_cb * F] prob or log_prob, or [n_cb * avocab, F]
+        ggml_tensor *            out_argmax  = nullptr; // [n_cb * F] I32 (GPU argmax fast path)
+        ggml_tensor *            out_maxp    = nullptr; // [1, n_cb * F, 1, 1] F32 (GPU max-prob fast path)
         int                      n_text      = 0;
         int                      n_ref       = 0;
         int                      F           = 0;
         OmniGraphMode            mode        = OMNI_COND;
-        bool                     out_is_prob = false;   // true when out_lp holds softmax probs [0..1]
+        bool                     out_is_prob = false;   // true when out_lp / out_maxp holds softmax probs [0..1]
         std::vector<int32_t>     ref_idx_buf;
         std::vector<int32_t>     tgt_idx_buf;
         std::vector<int32_t>     pos_data;
+        std::vector<int64_t>     kv_rows_data;
         std::vector<float>       text_emb_buf;
         std::vector<ggml_fp16_t> mask_data;
 
@@ -776,7 +867,8 @@ struct ReverbTtsModel::Impl {
         OmniGraphMode            mode,
         float                    g_scale          = 2.0f,
         bool                     export_prefix_kv = false,
-        bool                     save_uncond_lp   = false) {
+        bool                     save_uncond_lp   = false,
+        bool                     gpu_argmax_out   = false) {
         auto g = std::make_unique<OmniGraph>();
         g->mode = mode;
         const bool is_full_cond  = (mode == OMNI_COND || mode == OMNI_PACKED_CFG);
@@ -792,6 +884,9 @@ struct ReverbTtsModel::Impl {
         const int n_cb = static_cast<int>(cfg.n_codebooks);
         const int avoc = static_cast<int>(cfg.audio_vocab);
         const int mask = static_cast<int>(cfg.audio_mask);
+        const bool inpl     = use_kv_inplace();
+        const bool use_rows = inpl && kv_row_layout && (buf_kv != nullptr) && (kv_cap >= Nkv) &&
+                              (is_target_kv || is_full_cond);
 
         if (is_full_cond) {
             if (!dequantize_text_embd_host(text_ids, g->text_emb_buf)) {
@@ -840,6 +935,13 @@ struct ReverbTtsModel::Impl {
         g->t_pos     = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, Nq);
         ggml_set_input(g->t_tgt_idx);
         ggml_set_input(g->t_pos);
+        if (use_rows) {
+            g->t_kv_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, Nq);
+            ggml_set_input(g->t_kv_rows);
+            g->kv_rows_data.resize(static_cast<size_t>(Nq));
+            const int64_t row_base = is_target_kv ? P : 0;
+            for (int i = 0; i < Nq; ++i) g->kv_rows_data[static_cast<size_t>(i)] = row_base + i;
+        }
 
         const int64_t Nq_pad = GGML_PAD(Nq, 64);
         if (is_packed_cfg) {
@@ -887,75 +989,96 @@ struct ReverbTtsModel::Impl {
         const float   scale  = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
         const int64_t q_dim  = static_cast<int64_t>(cfg.head_dim) * cfg.n_head;
         const int64_t kv_dim = static_cast<int64_t>(cfg.head_dim) * cfg.n_head_kv;
-        const bool    inpl   = use_kv_inplace();
         g->gf = ggml_new_graph_custom(ctx, max_nodes, false);
 
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
             const auto & lw = layers[l];
             ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), lw.attn_norm);
 
-            ggml_tensor * q = nullptr;
-            ggml_tensor * k = nullptr;
-            ggml_tensor * v = nullptr;
+            ggml_tensor * q    = nullptr;
+            ggml_tensor * k    = nullptr;
+            ggml_tensor * v    = nullptr;
+            ggml_tensor * v_2d = nullptr;
             if (lw.attn_qkv) {
                 ggml_tensor * qkv = ggml_mul_mat(ctx, lw.attn_qkv, norm);
-                q = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    Nq, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
-                k = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, Nq, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
-                v = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, Nq, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+                q    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head,    Nq, cfg.head_dim * sizeof(float), qkv->nb[1], 0);
+                k    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, Nq, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim) * sizeof(float));
+                v    = ggml_view_3d(ctx, qkv, cfg.head_dim, cfg.n_head_kv, Nq, cfg.head_dim * sizeof(float), qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
+                v_2d = ggml_view_2d(ctx, qkv, kv_dim, Nq, qkv->nb[1], static_cast<size_t>(q_dim + kv_dim) * sizeof(float));
             } else {
-                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head,    Nq);
-                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, Nq);
-                v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_v, norm), cfg.head_dim, cfg.n_head_kv, Nq);
+                q    = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_q, norm), cfg.head_dim, cfg.n_head,    Nq);
+                k    = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.attn_k, norm), cfg.head_dim, cfg.n_head_kv, Nq);
+                v_2d = ggml_mul_mat(ctx, lw.attn_v, norm);
+                v    = ggml_reshape_3d(ctx, v_2d, cfg.head_dim, cfg.n_head_kv, Nq);
             }
-
-            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
-            q = ggml_rope_ext(ctx, q, g->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
             k = ggml_mul(ctx, ggml_rms_norm(ctx, k, cfg.rms_eps), lw.attn_k_norm);
             k = ggml_rope_ext(ctx, k, g->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-            ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [D, Nq, Hq] F32
             ggml_tensor * ao = nullptr;
+            if (use_rows) {
+                // Fuses RMS_NORM + MUL + ROPE + VIEW + SET_ROWS directly into k_prefix[l] F16!
+                // On full-cond steps, [0..P-1] is written in-place with ZERO extra export_prefix_kv copies!
+                ggml_tensor * k_v2d = ggml_view_2d(ctx, k, kv_dim, Nq, static_cast<size_t>(kv_dim) * sizeof(float), 0);
+                ggml_tensor * set_k = ggml_set_rows(ctx, k_prefix[l], k_v2d, g->t_kv_rows);
+                ggml_build_forward_expand(g->gf, set_k);
+                ggml_tensor * set_v = ggml_set_rows(ctx, v_prefix[l], v_2d, g->t_kv_rows);
+                ggml_build_forward_expand(g->gf, set_v);
 
-            if (is_target_kv) {
-                if (inpl) {
-                    const size_t off_k = static_cast<size_t>(P) * k_prefix[l]->nb[1];
-                    const size_t off_v = static_cast<size_t>(P) * v_prefix[l]->nb[1];
-                    ggml_tensor * k_tgt_view = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, Nq, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], off_k);
-                    ggml_tensor * v_tgt_view = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, Nq, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], off_v);
-                    ggml_tensor * cpy_k = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), k_tgt_view);
-                    ggml_tensor * cpy_v = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), v_tgt_view);
-                    ggml_build_forward_expand(g->gf, cpy_k);
-                    ggml_build_forward_expand(g->gf, cpy_v);
+                q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
+                q = ggml_rope_ext(ctx, q, g->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                ggml_tensor * qp    = ggml_permute(ctx, q, 0, 2, 1, 3);
+                ggml_tensor * k_all = ggml_permute(ctx, ggml_view_3d(ctx, set_k, cfg.head_dim, cfg.n_head_kv, Nkv,
+                                                                     cfg.head_dim * sizeof(ggml_fp16_t), k_prefix[l]->nb[1], 0), 0, 2, 1, 3);
+                ggml_tensor * v_all = ggml_permute(ctx, ggml_view_3d(ctx, set_v, cfg.head_dim, cfg.n_head_kv, Nkv,
+                                                                     cfg.head_dim * sizeof(ggml_fp16_t), v_prefix[l]->nb[1], 0), 0, 2, 1, 3);
+                ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, g->t_mask, scale, 0.0f, 0.0f);
+                ggml_build_forward_expand(g->gf, ao);
+            } else {
+                q = ggml_mul(ctx, ggml_rms_norm(ctx, q, cfg.rms_eps), lw.attn_q_norm);
+                q = ggml_rope_ext(ctx, q, g->t_pos, nullptr, cfg.head_dim, GGML_ROPE_TYPE_NEOX, 0, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3); // [D, Nq, Hq] F32
 
-                    ggml_tensor * k_all = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
-                    ggml_tensor * v_all = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
-                    ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, g->t_mask, scale, 0.0f, 0.0f);
-                    ggml_build_forward_expand(g->gf, ao);
+                if (is_target_kv) {
+                    if (inpl) {
+                        const size_t off_k = static_cast<size_t>(P) * k_prefix[l]->nb[1];
+                        const size_t off_v = static_cast<size_t>(P) * v_prefix[l]->nb[1];
+                        ggml_tensor * k_tgt_view = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, Nq, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], off_k);
+                        ggml_tensor * v_tgt_view = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, Nq, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], off_v);
+                        ggml_tensor * cpy_k = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), k_tgt_view);
+                        ggml_tensor * cpy_v = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), v_tgt_view);
+                        ggml_build_forward_expand(g->gf, cpy_k);
+                        ggml_build_forward_expand(g->gf, cpy_v);
+
+                        ggml_tensor * k_all = ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
+                        ggml_tensor * v_all = ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, Nkv, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
+                        ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, g->t_mask, scale, 0.0f, 0.0f);
+                        ggml_build_forward_expand(g->gf, ao);
+                    } else {
+                        ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, Nq, cfg.n_head_kv));
+                        ggml_tensor * vp = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, Nq, cfg.n_head_kv));
+                        ggml_tensor * k_all = ggml_concat(ctx, k_prefix[l], kp, 1);
+                        ggml_tensor * v_all = ggml_concat(ctx, v_prefix[l], vp, 1);
+                        ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, g->t_mask, scale, 0.0f, 0.0f);
+                    }
                 } else {
+                    // Single CPY kernel performs permute + contiguous + F32->F16 cast in one pass (saves 56 CONT + 56 CAST!)
                     ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, Nq, cfg.n_head_kv));
                     ggml_tensor * vp = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, Nq, cfg.n_head_kv));
-                    ggml_tensor * k_all = ggml_concat(ctx, k_prefix[l], kp, 1);
-                    ggml_tensor * v_all = ggml_concat(ctx, v_prefix[l], vp, 1);
-                    ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, g->t_mask, scale, 0.0f, 0.0f);
+                    if (export_prefix_kv && is_full_cond && P > 0) {
+                        ggml_tensor * k_src = ggml_view_3d(ctx, kp, cfg.head_dim, P, cfg.n_head_kv, kp->nb[1], kp->nb[2], 0);
+                        ggml_tensor * v_src = ggml_view_3d(ctx, vp, cfg.head_dim, P, cfg.n_head_kv, vp->nb[1], vp->nb[2], 0);
+                        ggml_tensor * k_dst = (kv_cap == P)
+                            ? k_prefix[l]
+                            : ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, P, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
+                        ggml_tensor * v_dst = (kv_cap == P)
+                            ? v_prefix[l]
+                            : ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, P, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
+                        ggml_build_forward_expand(g->gf, ggml_cpy(ctx, k_src, k_dst));
+                        ggml_build_forward_expand(g->gf, ggml_cpy(ctx, v_src, v_dst));
+                    }
+                    ao = ggml_flash_attn_ext(ctx, qp, kp, vp, g->t_mask, scale, 0.0f, 0.0f);
                 }
-            } else {
-                // Single CPY kernel performs permute + contiguous + F32->F16 cast in one pass (saves 56 CONT + 56 CAST!)
-                ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, Nq, cfg.n_head_kv));
-                ggml_tensor * vp = ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), ggml_new_tensor_3d(ctx, GGML_TYPE_F16, cfg.head_dim, Nq, cfg.n_head_kv));
-                if (export_prefix_kv && is_full_cond && P > 0) {
-                    ggml_tensor * k_src = ggml_view_3d(ctx, kp, cfg.head_dim, P, cfg.n_head_kv, kp->nb[1], kp->nb[2], 0);
-                    ggml_tensor * v_src = ggml_view_3d(ctx, vp, cfg.head_dim, P, cfg.n_head_kv, vp->nb[1], vp->nb[2], 0);
-                    ggml_tensor * k_dst = (kv_cap == P)
-                        ? k_prefix[l]
-                        : ggml_view_3d(ctx, k_prefix[l], cfg.head_dim, P, cfg.n_head_kv, k_prefix[l]->nb[1], k_prefix[l]->nb[2], 0);
-                    ggml_tensor * v_dst = (kv_cap == P)
-                        ? v_prefix[l]
-                        : ggml_view_3d(ctx, v_prefix[l], cfg.head_dim, P, cfg.n_head_kv, v_prefix[l]->nb[1], v_prefix[l]->nb[2], 0);
-                    ggml_build_forward_expand(g->gf, ggml_cpy(ctx, k_src, k_dst));
-                    ggml_build_forward_expand(g->gf, ggml_cpy(ctx, v_src, v_dst));
-                }
-                ao = ggml_flash_attn_ext(ctx, qp, kp, vp, g->t_mask, scale, 0.0f, 0.0f);
             }
 
             ao = ggml_reshape_2d(ctx, ao, cfg.head_dim * cfg.n_head, Nq);
@@ -963,36 +1086,37 @@ struct ReverbTtsModel::Impl {
             h  = apply_qwen3_ffn(ctx, h, lw, cfg.rms_eps);
         }
 
-        const bool gpu_sm = heads_compacted && use_gpu_sampler();
+        const bool gpu_sm     = heads_compacted && use_gpu_sampler();
+        const bool do_gpu_arg = gpu_sm && gpu_argmax_out && use_omni_gpu_argmax() && (mode != OMNI_UNCOND);
+        const int64_t n_slots = static_cast<int64_t>(n_cb) * F;
+        ggml_tensor * probs   = nullptr;
+
         if (is_packed_cfg) {
-            // Packed [Cond_target(F), Uncond_target(F)] slice -> GPU-side CFG blend + softmax (zero CPU exp() loop!)
+            // Exact algebraic CFG identity: softmax(lp_c + g*(lp_c - lp_u)) == softmax(lg_c + g*(lg_c - lg_u))
+            // (per-slot logsumexp constants cancel identically inside softmax, eliminating 2*n_slots SOFT_MAX + CLAMP + LOG!)
             ggml_tensor * h_both = is_full_cond
                 ? ggml_cont(ctx, ggml_view_2d(ctx, h, cfg.n_embd, 2 * F, h->nb[1], static_cast<size_t>(P) * h->nb[1]))
                 : h;
             h_both = ggml_mul(ctx, ggml_rms_norm(ctx, h_both, cfg.rms_eps), output_norm);
-            ggml_tensor * lg = ggml_mul_mat(ctx, audio_heads_all, h_both); // [8 * mask, 2 * F]
-            const int64_t n_slots = static_cast<int64_t>(n_cb) * F;
-            ggml_tensor * sm = ggml_soft_max(ctx, ggml_reshape_2d(ctx, lg, mask, 2 * n_slots));
-            ggml_tensor * lp = ggml_log(ctx, ggml_clamp(ctx, sm, 1e-30f, 1.0f));
-            ggml_tensor * lp_c = ggml_view_2d(ctx, lp, mask, n_slots, lp->nb[1], 0);
-            ggml_tensor * lp_u = ggml_view_2d(ctx, lp, mask, n_slots, lp->nb[1], static_cast<size_t>(n_slots) * lp->nb[1]);
+            ggml_tensor * lg    = ggml_mul_mat(ctx, audio_heads_all, h_both); // [8 * mask, 2 * F]
+            ggml_tensor * lg_2d = ggml_reshape_2d(ctx, lg, mask, 2 * n_slots);
+            ggml_tensor * lg_c  = ggml_view_2d(ctx, lg_2d, mask, n_slots, lg_2d->nb[1], 0);
+            ggml_tensor * lg_u  = ggml_view_2d(ctx, lg_2d, mask, n_slots, lg_2d->nb[1], static_cast<size_t>(n_slots) * lg_2d->nb[1]);
             if (save_uncond_lp && t_uncond_lp != nullptr) {
                 ggml_tensor * u_dst = ggml_view_2d(ctx, t_uncond_lp, mask, n_slots, t_uncond_lp->nb[1], 0);
-                ggml_build_forward_expand(g->gf, ggml_cpy(ctx, lp_u, u_dst));
+                ggml_build_forward_expand(g->gf, ggml_cpy(ctx, lg_u, u_dst));
             }
-            ggml_tensor * guided = ggml_add(ctx, lp_c, ggml_scale(ctx, ggml_sub(ctx, lp_c, lp_u), g_scale));
-            g->out_lp      = ggml_soft_max(ctx, guided); // [mask, n_cb * F] exact guided probabilities
+            ggml_tensor * guided = ggml_add(ctx, lg_c, ggml_scale(ctx, ggml_sub(ctx, lg_c, lg_u), g_scale));
+            probs          = ggml_soft_max(ctx, guided); // [mask, n_cb * F] exact guided probabilities
             g->out_is_prob = true;
         } else if (mode == OMNI_TARGET_CACHED_CFG && gpu_sm && t_uncond_lp != nullptr) {
-            // Delayed-KV single-target Cond pass reusing GPU-cached Uncond log-probs (2x faster CFG step!)
-            ggml_tensor * h_tgt = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), output_norm);
-            ggml_tensor * lg = ggml_mul_mat(ctx, audio_heads_all, h_tgt); // [8 * mask, F]
-            const int64_t n_slots = static_cast<int64_t>(n_cb) * F;
-            ggml_tensor * sm = ggml_soft_max(ctx, ggml_reshape_2d(ctx, lg, mask, n_slots));
-            ggml_tensor * lp_c = ggml_log(ctx, ggml_clamp(ctx, sm, 1e-30f, 1.0f));
-            ggml_tensor * lp_u = ggml_view_2d(ctx, t_uncond_lp, mask, n_slots, t_uncond_lp->nb[1], 0);
-            ggml_tensor * guided = ggml_add(ctx, lp_c, ggml_scale(ctx, ggml_sub(ctx, lp_c, lp_u), g_scale));
-            g->out_lp      = ggml_soft_max(ctx, guided);
+            // Delayed-KV single-target Cond pass reusing GPU-cached Uncond logits (2x faster CFG step, exact identity!)
+            ggml_tensor * h_tgt  = ggml_mul(ctx, ggml_rms_norm(ctx, h, cfg.rms_eps), output_norm);
+            ggml_tensor * lg     = ggml_mul_mat(ctx, audio_heads_all, h_tgt); // [8 * mask, F]
+            ggml_tensor * lg_c   = ggml_reshape_2d(ctx, lg, mask, n_slots);
+            ggml_tensor * lg_u   = ggml_view_2d(ctx, t_uncond_lp, mask, n_slots, t_uncond_lp->nb[1], 0);
+            ggml_tensor * guided = ggml_add(ctx, lg_c, ggml_scale(ctx, ggml_sub(ctx, lg_c, lg_u), g_scale));
+            probs          = ggml_soft_max(ctx, guided);
             g->out_is_prob = true;
         } else {
             ggml_tensor * h_tgt = (is_full_cond && P > 0)
@@ -1001,13 +1125,12 @@ struct ReverbTtsModel::Impl {
             h_tgt = ggml_mul(ctx, ggml_rms_norm(ctx, h_tgt, cfg.rms_eps), output_norm);
             if (gpu_sm) {
                 ggml_tensor * lg = ggml_mul_mat(ctx, audio_heads_all, h_tgt); // [8 * mask, F]
-                ggml_tensor * sm = ggml_soft_max(ctx, ggml_reshape_2d(ctx, lg, mask, static_cast<int64_t>(n_cb) * F));
+                ggml_tensor * sm = ggml_soft_max(ctx, ggml_reshape_2d(ctx, lg, mask, n_slots));
                 if (mode == OMNI_UNCOND) {
-                    // Legacy separate Uncond needs log-probs for CPU CFG combine
                     g->out_lp      = ggml_log(ctx, ggml_clamp(ctx, sm, 1e-30f, 1.0f));
                     g->out_is_prob = false;
                 } else {
-                    g->out_lp      = sm; // Direct softmax probs -> skips 704K-element GPU LOG pass!
+                    probs          = sm;
                     g->out_is_prob = true;
                 }
             } else {
@@ -1015,8 +1138,21 @@ struct ReverbTtsModel::Impl {
                 g->out_is_prob = false;
             }
         }
-        ggml_set_output(g->out_lp);
-        ggml_build_forward_expand(g->gf, g->out_lp);
+
+        if (do_gpu_arg && probs != nullptr) {
+            // Compute exact argmax [n_slots] I32 + subgroup max-prob [1, n_slots] F32 on GPU (5.7 KB vs 2.9 MB!)
+            g->out_argmax = ggml_argmax(ctx, probs);
+            g->out_maxp   = ggml_pool_2d(ctx, ggml_reshape_4d(ctx, probs, mask, n_slots, 1, 1),
+                                         GGML_OP_POOL_MAX, mask, 1, mask, 1, 0, 0);
+            ggml_set_output(g->out_argmax);
+            ggml_set_output(g->out_maxp);
+            ggml_build_forward_expand(g->gf, g->out_argmax);
+            ggml_build_forward_expand(g->gf, g->out_maxp);
+        } else {
+            if (!g->out_lp) g->out_lp = probs;
+            ggml_set_output(g->out_lp);
+            ggml_build_forward_expand(g->gf, g->out_lp);
+        }
         return g;
     }
 
@@ -1024,7 +1160,9 @@ struct ReverbTtsModel::Impl {
         OmniGraph &              g,
         std::span<const int32_t> tokens_8xF,
         std::vector<float> &     out_lp,
-        bool                     realloc_graph = true) {
+        bool                     realloc_graph = true,
+        std::vector<int32_t> *   out_argmax    = nullptr,
+        std::vector<float> *     out_maxp      = nullptr) {
         if (realloc_graph && !ggml_gallocr_alloc_graph(allocr, g.gf)) {
             throw std::runtime_error("OmniVoice: gallocr_alloc_graph failed");
         }
@@ -1046,6 +1184,9 @@ struct ReverbTtsModel::Impl {
         if (g.t_mask && !g.mask_data.empty()) {
             ggml_backend_tensor_set(g.t_mask, g.mask_data.data(), 0, g.mask_data.size() * sizeof(ggml_fp16_t));
         }
+        if (g.t_kv_rows && !g.kv_rows_data.empty()) {
+            ggml_backend_tensor_set(g.t_kv_rows, g.kv_rows_data.data(), 0, g.kv_rows_data.size() * sizeof(int64_t));
+        }
         ggml_backend_tensor_set(g.t_tgt_idx, g.tgt_idx_buf.data(), 0, g.tgt_idx_buf.size() * sizeof(int32_t));
         ggml_backend_tensor_set(g.t_pos, g.pos_data.data(), 0, g.pos_data.size() * sizeof(int32_t));
 
@@ -1054,8 +1195,15 @@ struct ReverbTtsModel::Impl {
         if (st != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("OmniVoice: graph_compute failed");
         }
-        out_lp.resize(static_cast<size_t>(ggml_nelements(g.out_lp)));
-        ggml_backend_tensor_get(g.out_lp, out_lp.data(), 0, out_lp.size() * sizeof(float));
+        if (g.out_argmax && g.out_maxp && out_argmax && out_maxp) {
+            out_argmax->resize(static_cast<size_t>(ggml_nelements(g.out_argmax)));
+            out_maxp->resize(static_cast<size_t>(ggml_nelements(g.out_maxp)));
+            ggml_backend_tensor_get(g.out_argmax, out_argmax->data(), 0, out_argmax->size() * sizeof(int32_t));
+            ggml_backend_tensor_get(g.out_maxp,   out_maxp->data(),   0, out_maxp->size()   * sizeof(float));
+        } else {
+            out_lp.resize(static_cast<size_t>(ggml_nelements(g.out_lp)));
+            ggml_backend_tensor_get(g.out_lp, out_lp.data(), 0, out_lp.size() * sizeof(float));
+        }
     }
 };
 
@@ -1300,6 +1448,7 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
         bool can_fuse_qkv = true;
         bool can_fuse_ffn = true;
         bool ffn_is_quant = true;
+        bool ffn_cm1_gu_ok = true;
         for (uint32_t l = 0; l < impl_->cfg.n_layers; ++l) {
             const std::string p = "blk." + std::to_string(l);
             ggml_tensor * q  = ggml_get_tensor(ctx_meta, (p + ".attn_q.weight").c_str());
@@ -1316,12 +1465,19 @@ bool ReverbTtsModel::load(const std::string & gguf_path, ReverbLoadOptions opts,
             if (!g || !u || g->type != u->type || g->ne[0] != u->ne[0] || ggml_n_dims(g) != 2) {
                 can_fuse_ffn = false;
                 ffn_is_quant = false;
+                ffn_cm1_gu_ok = false;
             } else if (!ggml_is_quantized(g->type)) {
                 ffn_is_quant = false;
+                ffn_cm1_gu_ok = false;
+            } else if (g->type == GGML_TYPE_Q5_K || g->type == GGML_TYPE_Q6_K) {
+                // Q5_K/Q6_K do not have wide-BN INT8-CM1 MUL_MAT_GATE_UP_SWIGLU shaders -> keep concatenated gate_up
+                ffn_cm1_gu_ok = false;
             }
         }
         const bool is_vk = impl_->backend_name_str.rfind("Vulkan", 0) == 0;
-        const bool keep_sep_gu_for_vk = is_vk && ffn_is_quant && Impl::use_vk_fused_gu(impl_->cfg.is_omnivoice);
+        const bool keep_sep_gu_for_vk = is_vk && ffn_is_quant &&
+            (!impl_->cfg.is_omnivoice || ffn_cm1_gu_ok) &&
+            Impl::use_vk_fused_gu(impl_->cfg.is_omnivoice);
         const bool do_fuse_ffn = can_fuse_ffn && !keep_sep_gu_for_vk;
 
         if (can_fuse_qkv || do_fuse_ffn || host_mmap_text_embd) {
@@ -1543,25 +1699,14 @@ std::vector<float> ReverbTtsModel::eval_cb01_log_probs(
     const int n_text = static_cast<int>(text_ids.size());
     const int P      = n_text + voice.n_frames;
     impl_->run_prefix_prefill(text_ids, voice, n_frames);
-    auto tg = impl_->build_target_graph(P, n_text, n_frames, Impl::HEAD_CB01, false, 0.0f);
+    auto tg = impl_->build_target_graph(P, n_text, n_frames, Impl::HEAD_CB01, false, 0.0f, /*force_raw_logits=*/true);
     std::vector<float> logits;
     impl_->run_target_graph(*tg, tokens_8xF, n_frames, logits);
     std::vector<float> lp;
-    if (impl_->heads_compacted && Impl::use_gpu_sampler()) {
-        // logits is already GPU log_softmax in [mask, 2 * n_frames] (frame-major: (f*2 + c)*mask)
-        const int mask = static_cast<int>(impl_->cfg.audio_mask);
-        lp.resize(static_cast<size_t>(2) * n_frames * mask);
-        for (int f = 0; f < n_frames; ++f) {
-            for (int c = 0; c < 2; ++c) {
-                std::memcpy(
-                    lp.data() + static_cast<size_t>(c * n_frames + f) * mask,
-                    logits.data() + static_cast<size_t>(f * 2 + c) * mask,
-                    static_cast<size_t>(mask) * sizeof(float));
-            }
-        }
-    } else {
-        logits_to_log_probs(logits.data(), 2, n_frames, static_cast<int>(impl_->cfg.audio_vocab), static_cast<int>(impl_->cfg.audio_mask), lp);
-    }
+    const int stride = impl_->heads_compacted
+        ? static_cast<int>(impl_->cfg.audio_mask)
+        : static_cast<int>(impl_->cfg.audio_vocab);
+    logits_to_log_probs(logits.data(), 2, n_frames, stride, static_cast<int>(impl_->cfg.audio_mask), lp);
     return lp;
 }
 
@@ -1651,9 +1796,10 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
                 og_uncond = impl_->build_omni_graph({}, voice, F, Impl::OMNI_UNCOND);
             }
         } else {
-            if (do_delayed_kv) {
-                const bool inpl = Impl::use_kv_inplace();
-                impl_->alloc_prefix_kv(inpl ? (P + 2 * F) : P, !inpl);
+            const bool inpl     = Impl::use_kv_inplace();
+            const bool use_rows = inpl && Impl::use_rope_set_rows();
+            if (do_delayed_kv || use_rows) {
+                impl_->alloc_prefix_kv((inpl || use_rows) ? (P + 2 * F) : P, !inpl, use_rows);
             }
             if (do_cached_cfg) {
                 impl_->alloc_uncond_lp(n_cb * F);
@@ -1661,13 +1807,13 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
             if (do_packed_cfg) {
                 og_packed = impl_->build_omni_graph(
                     text_ids, voice, F, Impl::OMNI_PACKED_CFG, g_scale,
-                    /*export_prefix_kv=*/do_delayed_kv, /*save_uncond_lp=*/do_cached_cfg);
+                    /*export_prefix_kv=*/do_delayed_kv, /*save_uncond_lp=*/do_cached_cfg, /*gpu_argmax_out=*/true);
                 if (do_delayed_kv) {
                     const int cfg_steps = static_cast<int>(std::ceil(cfg_cutoff * static_cast<float>(steps)));
                     if (prefix_freeze < cfg_steps) {
                         if (do_cached_cfg) {
                             tg_omni_cached_cfg_kv = impl_->build_omni_graph(
-                                text_ids, voice, F, Impl::OMNI_TARGET_CACHED_CFG, g_scale, false, false);
+                                text_ids, voice, F, Impl::OMNI_TARGET_CACHED_CFG, g_scale, false, false, /*gpu_argmax_out=*/true);
                             bool need_target_refresh = false;
                             for (int s = prefix_freeze; s < cfg_steps; ++s) {
                                 if (((s - (prefix_freeze - 1)) % cfg_stride) == 0) {
@@ -1677,26 +1823,27 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
                             }
                             if (need_target_refresh) {
                                 tg_omni_packed_kv = impl_->build_omni_graph(
-                                    text_ids, voice, F, Impl::OMNI_TARGET_PACKED_CFG, g_scale, false, /*save_uncond_lp=*/true);
+                                    text_ids, voice, F, Impl::OMNI_TARGET_PACKED_CFG, g_scale, false, /*save_uncond_lp=*/true, /*gpu_argmax_out=*/true);
                             }
                         } else {
                             tg_omni_packed_kv = impl_->build_omni_graph(
-                                text_ids, voice, F, Impl::OMNI_TARGET_PACKED_CFG, g_scale, false, false);
+                                text_ids, voice, F, Impl::OMNI_TARGET_PACKED_CFG, g_scale, false, false, /*gpu_argmax_out=*/true);
                         }
                     }
                     if (any_nocfg_steps) {
-                        tg_omni_cond_kv = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_TARGET_COND, g_scale, false, false);
+                        tg_omni_cond_kv = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_TARGET_COND, g_scale, false, false, /*gpu_argmax_out=*/true);
                     }
                 } else if (any_nocfg_steps) {
-                    og_cond = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_COND, g_scale, false, false);
+                    og_cond = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_COND, g_scale, false, false, /*gpu_argmax_out=*/true);
                 }
             } else {
-                og_cond = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_COND, g_scale, /*export_prefix_kv=*/do_delayed_kv, false);
+                const bool cond_direct_arg = !any_cfg_steps;
+                og_cond = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_COND, g_scale, /*export_prefix_kv=*/do_delayed_kv, false, cond_direct_arg);
                 if (any_cfg_steps) {
                     og_uncond = impl_->build_omni_graph({}, voice, F, Impl::OMNI_UNCOND);
                 }
                 if (do_delayed_kv) {
-                    tg_omni_cond_kv = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_TARGET_COND, g_scale, false, false);
+                    tg_omni_cond_kv = impl_->build_omni_graph(text_ids, voice, F, Impl::OMNI_TARGET_COND, g_scale, false, false, cond_direct_arg);
                 }
             }
         }
@@ -1704,8 +1851,9 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
         std::mt19937 rng(static_cast<uint32_t>(scfg.seed));
         std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
 
-        std::vector<float> c_raw, u_raw, c_lp_cpu, u_lp_cpu;
-        std::vector<float> cfg_row(static_cast<size_t>(mask));
+        std::vector<float>   c_raw, u_raw, c_lp_cpu, u_lp_cpu, gpu_maxp;
+        std::vector<int32_t> gpu_argmax;
+        std::vector<float>   cfg_row(static_cast<size_t>(mask));
         std::vector<int32_t> pred(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
         std::vector<std::pair<float, int>> score_idx;
         score_idx.reserve(static_cast<size_t>(n_cb) * static_cast<size_t>(F));
@@ -1720,6 +1868,7 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
             const bool use_frozen_kv = do_delayed_kv && (step >= prefix_freeze);
             bool step_gpu_cfg_done = false;
             bool step_out_is_prob  = false;
+            bool step_has_gpu_arg  = false;
 
             const auto ts0 = std::chrono::steady_clock::now();
             if (use_prefix_kv) {
@@ -1737,17 +1886,19 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
                 Impl::OmniGraph & g = reuse_u ? *tg_omni_cached_cfg_kv
                                     : ((use_frozen_kv && tg_omni_packed_kv) ? *tg_omni_packed_kv : *og_packed);
                 const bool need_alloc = (last_gf != g.gf);
-                impl_->run_omni_graph(g, tokens, c_raw, need_alloc);
+                impl_->run_omni_graph(g, tokens, c_raw, need_alloc, &gpu_argmax, &gpu_maxp);
                 last_gf           = g.gf;
                 step_gpu_cfg_done = true;
                 step_out_is_prob  = g.out_is_prob;
+                step_has_gpu_arg  = (g.out_argmax != nullptr && g.out_maxp != nullptr);
             } else {
                 Impl::OmniGraph & g = (use_frozen_kv && tg_omni_cond_kv) ? *tg_omni_cond_kv
                                     : (og_cond ? *og_cond : *og_packed);
                 const bool need_alloc = (last_gf != g.gf);
-                impl_->run_omni_graph(g, tokens, c_raw, need_alloc);
+                impl_->run_omni_graph(g, tokens, c_raw, need_alloc, &gpu_argmax, &gpu_maxp);
                 last_gf          = g.gf;
                 step_out_is_prob = g.out_is_prob;
+                step_has_gpu_arg = (g.out_argmax != nullptr && g.out_maxp != nullptr);
                 if (run_cfg && og_uncond) {
                     const bool need_u = (last_gf != og_uncond->gf);
                     impl_->run_omni_graph(*og_uncond, tokens, u_raw, need_u);
@@ -1757,7 +1908,7 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
             const auto ts1 = std::chrono::steady_clock::now();
             main_gpu_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
 
-            if (!gpu_sm) {
+            if (!gpu_sm && !step_has_gpu_arg) {
                 logits_to_log_probs(c_raw.data(), n_cb, F, avocab, mask, c_lp_cpu);
                 if (run_cfg && !step_gpu_cfg_done) {
                     logits_to_log_probs(u_raw.data(), n_cb, F, avocab, mask, u_lp_cpu);
@@ -1771,14 +1922,17 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
                     const int slot = c * F + f;
                     if (tokens[slot] != mask) continue;
 
-                    const float * c_row = gpu_sm
-                        ? (c_raw.data() + static_cast<size_t>(f * n_cb + c) * mask)
-                        : (c_lp_cpu.data() + static_cast<size_t>(slot) * mask);
-
                     int   best_i = 0;
                     float conf   = 0.0f;
 
-                    if (run_cfg && !step_gpu_cfg_done) {
+                    if (step_has_gpu_arg) {
+                        const size_t gi = static_cast<size_t>(f * n_cb + c);
+                        best_i = gpu_argmax[gi];
+                        conf   = std::log(std::max(gpu_maxp[gi], 1e-30f));
+                    } else if (run_cfg && !step_gpu_cfg_done) {
+                        const float * c_row = gpu_sm
+                            ? (c_raw.data() + static_cast<size_t>(f * n_cb + c) * mask)
+                            : (c_lp_cpu.data() + static_cast<size_t>(slot) * mask);
                         const float * u_row = gpu_sm
                             ? (u_raw.data() + static_cast<size_t>(f * n_cb + c) * mask)
                             : (u_lp_cpu.data() + static_cast<size_t>(slot) * mask);
@@ -1798,6 +1952,9 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
                         }
                         conf = -static_cast<float>(std::log(sum_exp));
                     } else {
+                        const float * c_row = gpu_sm
+                            ? (c_raw.data() + static_cast<size_t>(f * n_cb + c) * mask)
+                            : (c_lp_cpu.data() + static_cast<size_t>(slot) * mask);
                         float best_v = c_row[0];
                         for (int v = 1; v < mask; ++v) {
                             if (c_row[v] > best_v) {
@@ -2148,9 +2305,31 @@ SynthesisResult ReverbTtsModel::synthesize_with_dac(
     res.sample_rate = dac.config().sample_rate;
 
     const bool is_omni = model.is_omnivoice();
-    const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
+    std::string effective_text     = text;
+    std::string effective_lang     = opts.language;
+    std::string effective_instruct = opts.sampler.instruct;
+    if (effective_text.find('[') != std::string::npos) {
+        const auto parsed = VoiceDirectives::parse_segments(effective_text, "", "", effective_lang, effective_instruct);
+        if (parsed.had_directives) {
+            std::string joined;
+            for (const auto & seg : parsed.segments) {
+                if (seg.kind == VoiceSegment::Kind::Text && !seg.text.empty()) {
+                    if (!joined.empty()) joined += ' ';
+                    joined += seg.text;
+                }
+            }
+            if (!joined.empty()) effective_text = std::move(joined);
+            if (effective_lang.empty() && !parsed.final_language.empty()) {
+                effective_lang = parsed.final_language;
+            }
+            if (effective_instruct.empty() && !parsed.final_instruct.empty()) {
+                effective_instruct = parsed.final_instruct;
+            }
+        }
+    }
+    const auto pre = PronunciationLexicon::preprocess_inline(effective_text, /*for_phoneme_engine=*/false);
     const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
-    const std::string target_lang = resolve_target_language(respelled, voice.language, opts.language, is_omni);
+    const std::string target_lang = resolve_target_language(respelled, voice.language, effective_lang, is_omni);
     const std::string cleaned = (is_omni && !VoiceDirectives::is_reverb_native_language(target_lang))
         ? BpeTokenizer::clean_text(respelled, /*keep_brackets=*/true)
         : TextNormalizer::normalize(respelled, target_lang);
@@ -2160,6 +2339,7 @@ SynthesisResult ReverbTtsModel::synthesize_with_dac(
 
     for (size_t p_idx = 0; p_idx < pieces.size(); ++p_idx) {
         ReverbSamplerConfig scfg = opts.sampler;
+        scfg.instruct = effective_instruct;
         scfg.seed += static_cast<int>(p_idx);
 
         int F = 0;
