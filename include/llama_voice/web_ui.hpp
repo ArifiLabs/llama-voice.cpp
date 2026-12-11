@@ -84,6 +84,10 @@ button.danger{background:rgba(242,100,100,.14);color:var(--err);border:1px solid
 .msg.user{align-self:flex-end;background:rgba(255,122,0,.15);border:1px solid rgba(255,122,0,.35)}
 .msg.asst{align-self:flex-start;background:var(--card2);border:1px solid var(--bdr)}
 .msg.sys{align-self:center;font-family:var(--mono);font-size:11px;color:var(--mut);background:transparent;padding:2px 6px}
+.stt-conf{color:var(--txt)}
+.stt-tent{color:#f5b942;border-bottom:1.5px dashed rgba(245,185,66,.78);padding-bottom:1px}
+.stt-tent.rev{background:rgba(245,185,66,.18);border-radius:4px;padding:0 3px}
+.stt-rev-pill{display:inline-block;margin-left:7px;font-family:var(--mono);font-size:10px;color:#fce3aa;background:rgba(245,185,66,.16);border:1px solid rgba(245,185,66,.4);border-radius:99px;padding:1px 6px;vertical-align:middle}
 .badge{display:inline-block;font-family:var(--mono);font-size:10.5px;padding:2px 7px;border-radius:99px;background:rgba(124,217,124,.15);color:var(--ok);border:1px solid rgba(124,217,124,.35);margin-right:6px}
 .mono-out{background:var(--bg);border:1px solid var(--bdr);border-radius:10px;padding:12px;font-family:var(--mono);font-size:12px;white-space:pre-wrap;min-height:120px;max-height:360px;overflow:auto}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
@@ -739,7 +743,11 @@ audio{width:100%;margin-top:10px}
   // TAB 2: LIVE REALTIME VOICE CHAT (/v1/realtime WS)
 )LVUI";
         s += R"LVUI(  let ws = null, liveCtx = null, liveStream = null, liveProc = null, playCtx = null, playNext = 0;
-  let activeSources = [], curAsstEl = null;
+  let activeSources = [], curAsstEl = null, curUserEl = null;
+
+  function escHtml(str) {
+    return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
 
   function addChat(cls, html) {
     const d = document.createElement('div');
@@ -780,6 +788,8 @@ audio{width:100%;margin-top:10px}
     if (liveStream) { liveStream.getTracks().forEach(t => t.stop()); liveStream = null; }
     if (liveCtx) { await liveCtx.close(); liveCtx = null; }
     if (ws) { ws.close(); ws = null; }
+    curUserEl = null;
+    curAsstEl = null;
     stopPlayback();
     $('btnWsToggle').textContent = 'Connect & Start Mic';
     $('btnWsCancel').disabled = true;
@@ -866,12 +876,33 @@ audio{width:100%;margin-top:10px}
           pill.textContent = `TurnController [${m.style || 'balanced'}]: ${act} (score=${sc}, queued=${qms}ms)`;
         }
       } else if (m.type === 'input_audio_buffer.speech_started') {
+        curUserEl = null;
         stopPlayback();
       } else if (m.type === 'input_audio_buffer.speech_stopped' && m.smart_eos) {
         addChat('sys', 'Smart-EOS committed early (~320 ms silence).');
+      } else if (m.type === 'conversation.item.input_audio_transcription.delta') {
+        if (!curUserEl) curUserEl = addChat('user', '');
+        const conf = escHtml(m.confirmed || '');
+        const tent = escHtml(m.tentative || '');
+        const sep = (conf && tent) ? ' ' : '';
+        const revCls = m.revised ? ' rev' : '';
+        const revPill = (m.revised && m.prev_tentative)
+          ? `<span class="stt-rev-pill">revised: "${escHtml(m.prev_tentative)}" -&gt; "${tent}"</span>`
+          : '';
+        curUserEl.innerHTML =
+          (conf ? `<span class="stt-conf">${conf}</span>` : '') + sep +
+          (tent ? `<span class="stt-tent${revCls}">${tent}</span>` : '') + revPill;
+        $('chatLog').scrollTop = $('chatLog').scrollHeight;
       } else if (m.type === 'conversation.item.input_audio_transcription.completed') {
-        const spk = (m.speaker && m.speaker !== 'unknown') ? `<span class="badge">${m.speaker} · ${Math.round((m.speaker_score || 0) * 100)}%</span>` : '';
-        addChat('user', spk + (m.transcript || '<em>(empty)</em>'));
+        const spk = (m.speaker && m.speaker !== 'unknown') ? `<span class="badge">${escHtml(m.speaker)} · ${Math.round((m.speaker_score || 0) * 100)}%</span>` : '';
+        const finalHtml = spk + (m.transcript ? escHtml(m.transcript) : '<em>(empty)</em>');
+        if (curUserEl) {
+          curUserEl.innerHTML = finalHtml;
+          curUserEl = null;
+        } else {
+          addChat('user', finalHtml);
+        }
+        $('chatLog').scrollTop = $('chatLog').scrollHeight;
       } else if (m.type === 'response.created') {
         curAsstEl = addChat('asst', '');
       } else if (m.type === 'response.audio_transcript.delta') {

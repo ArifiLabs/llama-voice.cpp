@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -85,6 +86,14 @@ struct CohereAsrDecodeOptions {
     float       hotword_max_boost = 7.0f;   // max total boost per hotword phrase
     float       length_penalty    = 0.6f;   // beam length normalization exponent
     bool        phonetic_snap     = true;   // general phonetic keyterm snap when hotwords are loaded
+    int         long_batch_size   = 0;      // >35s chunk batch size (0 = auto [4], 1 = serial, 2..8 = batched)
+};
+
+struct CohereAsrBatchItem {
+    std::span<const float> audio;
+    uint32_t               sample_rate   = 16000;
+    CohereAsrDecodeOptions opts          = {};
+    double                 time_offset_s = 0.0;
 };
 
 struct CohereAsrWord {
@@ -148,11 +157,20 @@ public:
     void   set_weighted_hotwords(const std::vector<std::pair<std::string, float>> & weighted_phrases);
     size_t hotword_count() const noexcept;
 
-    // Transcribe mono float32 audio (automatically resamples to 16 kHz and splits >30s on quiet valleys).
+    // Transcribe mono float32 audio (automatically resamples to 16 kHz and splits >30s on quiet valleys,
+    // auto-batching multi-chunk long recordings for higher throughput).
     CohereAsrResult transcribe(
         std::span<const float> audio,
         uint32_t               sample_rate = 16000,
         CohereAsrDecodeOptions opts        = {});
+
+    // Native batched offline transcription: runs multiple clips (or >35 s chunks) through padded
+    // batched Conformer encoder + batched independent-KV decoder passes (~1.5x to 3x throughput).
+    // Invokes optional on_item_done(original_index, result) as each recording finishes.
+    std::vector<CohereAsrResult> transcribe_batch(
+        const std::vector<CohereAsrBatchItem> &              items,
+        int                                                  max_batch_size = 8,
+        std::function<void(size_t, const CohereAsrResult &)> on_item_done   = nullptr);
 
     // SentencePiece-style BPE encode / decode using embedded GGUF vocabulary & merges.
     std::vector<int32_t> encode_phrase(const std::string & phrase) const;

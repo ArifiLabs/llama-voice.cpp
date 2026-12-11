@@ -552,6 +552,7 @@ struct CohereAsrModel::Impl {
         int                   kv_win  = 0;
         bool                  want_logits = false;
         bool                  last_only   = false;
+        int                   stride_out  = 0; // 0 = all B (or 1 if last_only); >0 = every stride_out-th tail row
         int                   last_L3     = -1;
 
         void reset() {
@@ -560,7 +561,7 @@ struct CohereAsrModel::Impl {
             if (io_ctx) { ggml_free(io_ctx); io_ctx = nullptr; }
             gf = nullptr;
             t_tok = t_pos = t_slot = t_smask = t_cmask = t_best = t_prob = t_logit = nullptr;
-            B = enc_cap = kv_win = 0;
+            B = enc_cap = kv_win = stride_out = 0;
             last_L3 = -1;
         }
         void destroy() {
@@ -573,6 +574,8 @@ struct CohereAsrModel::Impl {
     CachedDecGraph dec_prefill_cache; // B=6 prompt prefill
     CachedDecGraph dec_score_cache;   // B=16/32 cached teacher-forced phrase LLR scorer (~2 ms!)
     std::array<CachedDecGraph, 7> dec_beam_cache; // B=1..6 batched Tree-KV beam graphs!
+    CachedDecGraph dec_batch_prefill_cache;        // Batched N*6 prompt prefill (N=2..8)
+    std::array<CachedDecGraph, 9> dec_batch_greedy_cache; // Dynamic active-batch greedy graphs (A=1..8)
 
     // Cached encoder state from last transcribe_chunk() for zero-reencode score_phrase_cached()
     int                  last_enc_L3     = 0;
@@ -631,6 +634,8 @@ struct CohereAsrModel::Impl {
         dec_prefill_cache.destroy();
         dec_score_cache.destroy();
         for (auto & c : dec_beam_cache) c.destroy();
+        dec_batch_prefill_cache.destroy();
+        for (auto & c : dec_batch_greedy_cache) c.destroy();
     }
 
     void free_kv() {
@@ -1007,6 +1012,308 @@ struct CohereAsrModel::Impl {
         return {H3, L3};
     }
 
+    struct BatchEncOut {
+        int                             H3         = 0;
+        int                             enc_bucket = 0;
+        std::vector<int>                L3;
+        std::vector<std::vector<float>> tap_ctc;
+        std::vector<std::vector<float>> tap_wb;
+    };
+
+    // Run padded batched Conformer encoder + bridge + cross-attention F16 K/V precompute for N clips (N >= 2).
+    // Clip i cross-attention K/V is written to contiguous slice [i * H3 .. i * H3 + L3[i] - 1] in k_cross/v_cross.
+    // Exact per-clip masks prevent any cross-clip leakage, matching single-clip run_encoder() identically.
+    BatchEncOut run_encoder_batch(
+        const std::vector<std::vector<float>> & mels,
+        const std::vector<int> &                H0s,
+        const std::vector<int> &                L0s,
+        bool                                    need_align,
+        int                                     max_dec_slots) {
+        const int N = static_cast<int>(mels.size());
+        auto sub_len = [](int L) { return (L + 2 - 3) / 2 + 1; };
+
+        int H0_max = 0;
+        for (int i = 0; i < N; ++i) H0_max = std::max(H0_max, H0s[static_cast<size_t>(i)]);
+        const int H1 = sub_len(H0_max);
+        const int H2 = sub_len(H1);
+        const int H3 = sub_len(H2);
+
+        std::vector<int> L1(static_cast<size_t>(N)), L2(static_cast<size_t>(N)), L3(static_cast<size_t>(N));
+        bool any_m1 = false, any_m2 = false, any_m3 = false;
+        for (int i = 0; i < N; ++i) {
+            L1[static_cast<size_t>(i)] = sub_len(L0s[static_cast<size_t>(i)]);
+            L2[static_cast<size_t>(i)] = sub_len(L1[static_cast<size_t>(i)]);
+            L3[static_cast<size_t>(i)] = sub_len(L2[static_cast<size_t>(i)]);
+            if (L1[static_cast<size_t>(i)] < H1) any_m1 = true;
+            if (L2[static_cast<size_t>(i)] < H2) any_m2 = true;
+            if (L3[static_cast<size_t>(i)] < H3) any_m3 = true;
+        }
+
+        const int H3_tot     = H3 * N;
+        const int enc_bucket = std::max(64, ((H3_tot + 31) / 32) * 32);
+        ensure_kv(enc_bucket, max_dec_slots);
+        last_enc_L3     = 0;
+        last_enc_bucket = 0;
+
+        const int64_t M      = static_cast<int64_t>(cfg.n_mels);
+        const int64_t Csub   = static_cast<int64_t>(cfg.enc_sub_channels);
+        const int64_t D      = static_cast<int64_t>(cfg.enc_d_model);
+        const int64_t H      = static_cast<int64_t>(cfg.enc_n_heads);
+        const int64_t Dh     = static_cast<int64_t>(cfg.enc_head_dim);
+        const int64_t CK     = static_cast<int64_t>(cfg.enc_conv_kernel);
+        const float   escale = 1.0f / std::sqrt(static_cast<float>(Dh));
+        const int     H3_qpad = std::max(64, ((H3 + 15) / 16) * 16);
+
+        const size_t max_nodes = 4096 + static_cast<size_t>(cfg.enc_n_layers) * 96;
+        const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        std::vector<uint8_t> ctx_buf(ctx_size);
+        ggml_context * ctx = ggml_init({ctx_size, ctx_buf.data(), true});
+
+        ggml_tensor * t_mel = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, M, H0_max, 1, N);
+        ggml_set_input(t_mel);
+        ggml_tensor * t_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, H3_tot);
+        ggml_set_input(t_pos);
+
+        ggml_tensor * t_m1        = any_m1 ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H1, 1, N) : nullptr;
+        ggml_tensor * t_m2        = any_m2 ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H2, 1, N) : nullptr;
+        ggml_tensor * t_m3        = any_m3 ? ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H3, 1, N) : nullptr;
+        ggml_tensor * t_conv_mask = any_m3 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, H3_tot) : nullptr;
+        ggml_tensor * t_attn_mask = any_m3 ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, H3, H3_qpad, 1, N) : nullptr;
+        if (t_m1) ggml_set_input(t_m1);
+        if (t_m2) ggml_set_input(t_m2);
+        if (t_m3) ggml_set_input(t_m3);
+        if (t_conv_mask) ggml_set_input(t_conv_mask);
+        if (t_attn_mask) ggml_set_input(t_attn_mask);
+
+        // 1. Batched 8x Conv2d Subsampler (per-clip exact NeMo channel masking)
+        ggml_tensor * s = ggml_conv_2d_direct(ctx, sub_conv0_w, t_mel, 2, 2, 1, 1, 1, 1);
+        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_conv0_b, 1, 1, Csub, 1));
+        if (t_m1) s = ggml_mul(ctx, s, t_m1);
+        s = ggml_silu(ctx, s);
+
+        s = ggml_conv_2d_dw_direct(ctx, sub_c1_dw_w, s, 2, 2, 1, 1, 1, 1);
+        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_c1_dw_b, 1, 1, Csub, 1));
+        if (t_m2) s = ggml_mul(ctx, s, t_m2);
+        {
+            ggml_tensor * cwh = ggml_cont(ctx, ggml_permute(ctx, s, 1, 2, 0, 3));
+            cwh = lin_bias(ctx, cwh, sub_c1_pw_w, sub_c1_pw_b);
+            s   = ggml_cont(ctx, ggml_permute(ctx, cwh, 2, 0, 1, 3));
+            if (t_m2) s = ggml_mul(ctx, s, t_m2);
+            s = ggml_silu(ctx, s);
+        }
+
+        s = ggml_conv_2d_dw_direct(ctx, sub_c2_dw_w, s, 2, 2, 1, 1, 1, 1);
+        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_c2_dw_b, 1, 1, Csub, 1));
+        if (t_m3) s = ggml_mul(ctx, s, t_m3);
+        {
+            ggml_tensor * cwh = ggml_cont(ctx, ggml_permute(ctx, s, 1, 2, 0, 3));
+            cwh = lin_bias(ctx, cwh, sub_c2_pw_w, sub_c2_pw_b);
+            s   = ggml_cont(ctx, ggml_permute(ctx, cwh, 2, 0, 1, 3));
+            if (t_m3) s = ggml_mul(ctx, s, t_m3);
+            s = ggml_silu(ctx, s);
+        }
+
+        ggml_tensor * x = ggml_cont(ctx, ggml_permute(ctx, s, 0, 2, 1, 3));
+        x = ggml_reshape_2d(ctx, x, (M / cfg.enc_sub_factor) * Csub, H3_tot);
+        x = lin_bias(ctx, x, sub_out_w, sub_out_b);
+
+        ggml_tensor * tap_ctc_t = nullptr;
+        ggml_tensor * tap_wb_t  = nullptr;
+
+        // 2. Batched Macaron Conformer blocks (all GEMMs batched across H3 * N, 4D FA & CWHN DW conv isolated per clip)
+        for (uint32_t l = 0; l < cfg.enc_n_layers; ++l) {
+            const auto & lw = enc_layers[l];
+
+            // 2a. FFN1
+            {
+                ggml_tensor * h  = rms_norm_scale(ctx, x, lw.ff1_norm_w, cfg.enc_rms_eps);
+                ggml_tensor * gu = lin_bias(ctx, h, lw.ff1_gu_w, lw.ff1_gu_b);
+                ggml_tensor * d  = lin_bias(ctx, ggml_swiglu(ctx, gu), lw.ff1_down_w, lw.ff1_down_b);
+                x = ggml_add(ctx, x, ggml_scale(ctx, d, 0.5f));
+            }
+
+            // 2b. 4D Batched Bidirectional Self-Attention
+            {
+                ggml_tensor * h   = rms_norm_scale(ctx, x, lw.att_norm_w, cfg.enc_rms_eps);
+                ggml_tensor * qkv = ggml_mul_mat(ctx, lw.att_qkv_w, h); // [3*D, H3*N]
+                const size_t d_b  = static_cast<size_t>(D) * sizeof(float);
+                const size_t hd_b = static_cast<size_t>(Dh) * sizeof(float);
+                ggml_tensor * q   = ggml_cont(ctx, ggml_view_3d(ctx, qkv, Dh, H, H3_tot, hd_b, qkv->nb[1], 0));
+                ggml_tensor * k   = ggml_cont(ctx, ggml_view_3d(ctx, qkv, Dh, H, H3_tot, hd_b, qkv->nb[1], d_b));
+                ggml_tensor * v   = ggml_cont(ctx, ggml_view_3d(ctx, qkv, Dh, H, H3_tot, hd_b, qkv->nb[1], 2 * d_b));
+
+                q = rms_norm_scale(ctx, q, lw.att_q_norm_w, cfg.enc_rms_eps);
+                k = rms_norm_scale(ctx, k, lw.att_k_norm_w, cfg.enc_rms_eps);
+
+                q = ggml_rope_ext(ctx, q, t_pos, nullptr, static_cast<int>(Dh), GGML_ROPE_TYPE_NEOX, 0,
+                                  cfg.enc_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                k = ggml_rope_ext(ctx, k, t_pos, nullptr, static_cast<int>(Dh), GGML_ROPE_TYPE_NEOX, 0,
+                                  cfg.enc_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+                ggml_tensor * q4 = ggml_reshape_4d(ctx, q, Dh, H, H3, N);
+                ggml_tensor * k4 = ggml_reshape_4d(ctx, k, Dh, H, H3, N);
+                ggml_tensor * v4 = ggml_reshape_4d(ctx, v, Dh, H, H3, N);
+
+                ggml_tensor * qp = ggml_permute(ctx, q4, 0, 2, 1, 3); // [Dh, H3, H, N]
+                ggml_tensor * kp = ggml_cpy(ctx, ggml_permute(ctx, k4, 0, 2, 1, 3),
+                                            ggml_new_tensor_4d(ctx, GGML_TYPE_F16, Dh, H3, H, N));
+                ggml_tensor * vp = ggml_cpy(ctx, ggml_permute(ctx, v4, 0, 2, 1, 3),
+                                            ggml_new_tensor_4d(ctx, GGML_TYPE_F16, Dh, H3, H, N));
+
+                ggml_tensor * ao = ggml_flash_attn_ext(ctx, qp, kp, vp, t_attn_mask, escale, 0.0f, 0.0f);
+                ao = ggml_reshape_2d(ctx, ao, D, H3_tot);
+                x  = ggml_add(ctx, x, lin_bias(ctx, ao, lw.att_o_w, lw.att_o_b));
+            }
+
+            // 2c. Batched Conformer ConvModule (zero-copy CWHN BN-folded depthwise conv isolated per clip)
+            {
+                ggml_tensor * h   = rms_norm_scale(ctx, x, lw.conv_norm_w, cfg.enc_rms_eps);
+                ggml_tensor * pw1 = lin_bias(ctx, h, lw.conv_pw1_w, lw.conv_pw1_b);
+                ggml_tensor * a   = ggml_cont(ctx, ggml_view_2d(ctx, pw1, D, H3_tot, pw1->nb[1], 0));
+                ggml_tensor * b   = ggml_cont(ctx, ggml_view_2d(ctx, pw1, D, H3_tot, pw1->nb[1], static_cast<size_t>(D) * sizeof(float)));
+                ggml_tensor * g   = ggml_mul(ctx, a, ggml_sigmoid(ctx, b));
+                if (t_conv_mask) g = ggml_mul(ctx, g, t_conv_mask);
+
+                ggml_tensor * g_cwhn = ggml_permute(ctx, ggml_reshape_4d(ctx, g, D, H3, 1, N), 2, 0, 1, 3);
+                ggml_tensor * dw_k   = ggml_permute(ctx, ggml_reshape_4d(ctx, lw.conv_dw_w, D, 1, CK, 1), 3, 2, 0, 1);
+                ggml_tensor * dw     = ggml_conv_2d_dw_direct(ctx, dw_k, g_cwhn, 1, 1, static_cast<int>(CK / 2), 0, 1, 1);
+                dw = ggml_reshape_2d(ctx, ggml_permute(ctx, dw, 1, 2, 0, 3), D, H3_tot);
+                dw = ggml_silu(ctx, ggml_add(ctx, dw, lw.conv_dw_b));
+                x  = ggml_add(ctx, x, lin_bias(ctx, dw, lw.conv_pw2_w, lw.conv_pw2_b));
+            }
+
+            // 2d. FFN2
+            {
+                ggml_tensor * h  = rms_norm_scale(ctx, x, lw.ff2_norm_w, cfg.enc_rms_eps);
+                ggml_tensor * gu = lin_bias(ctx, h, lw.ff2_gu_w, lw.ff2_gu_b);
+                ggml_tensor * d  = lin_bias(ctx, ggml_swiglu(ctx, gu), lw.ff2_down_w, lw.ff2_down_b);
+                x = ggml_add(ctx, x, ggml_scale(ctx, d, 0.5f));
+            }
+
+            if (need_align && cfg.has_align) {
+                if (l == cfg.align_ctc_layer) {
+                    tap_ctc_t = ggml_cont(ctx, x);
+                    ggml_set_output(tap_ctc_t);
+                }
+                if (l == cfg.align_wb_layer) {
+                    tap_wb_t = ggml_cont(ctx, x);
+                    ggml_set_output(tap_wb_t);
+                }
+            }
+        }
+
+        // 3. Final RMSNorm + Bridge + Batched Cross-Attention F16 KV Precompute
+        ggml_tensor * enc_out  = rms_norm_scale(ctx, x, enc_out_norm_w, cfg.enc_rms_eps);
+        ggml_tensor * enc_proj = ggml_mul_mat(ctx, enc_proj_w, enc_out);
+
+        const int64_t DD    = static_cast<int64_t>(cfg.dec_d_model);
+        const int64_t DH    = static_cast<int64_t>(cfg.dec_n_heads);
+        const int64_t DDh   = static_cast<int64_t>(cfg.dec_head_dim);
+        const size_t  dd_b  = static_cast<size_t>(DD) * sizeof(float);
+        const size_t  ddh_b = static_cast<size_t>(DDh) * sizeof(float);
+
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
+            const auto & dl = dec_layers[l];
+            ggml_tensor * ckv = ggml_mul_mat(ctx, dl.ca_kv_w, enc_proj); // [2*DD, H3*N]
+            ggml_tensor * kc  = ggml_cont(ctx, ggml_view_3d(ctx, ckv, DDh, DH, H3_tot, ddh_b, ckv->nb[1], 0));
+            kc = rms_norm_scale(ctx, kc, dl.ca_k_norm_w, cfg.dec_rms_eps);
+            ggml_tensor * vc  = ggml_view_3d(ctx, ckv, DDh, DH, H3_tot, ddh_b, ckv->nb[1], dd_b);
+
+            ggml_tensor * kc_dst = ggml_view_3d(ctx, k_cross[l], DDh, H3_tot, DH, k_cross[l]->nb[1], k_cross[l]->nb[2], 0);
+            ggml_tensor * vc_dst = ggml_view_3d(ctx, v_cross[l], DDh, H3_tot, DH, v_cross[l]->nb[1], v_cross[l]->nb[2], 0);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, kc, 0, 2, 1, 3), kc_dst));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, vc, 0, 2, 1, 3), vc_dst));
+        }
+        if (tap_ctc_t) ggml_build_forward_expand(gf, tap_ctc_t);
+        if (tap_wb_t)  ggml_build_forward_expand(gf, tap_wb_t);
+
+        if (!ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("CohereAsrModel: batched encoder gallocr_alloc_graph failed");
+        }
+
+        // Upload padded batch mels
+        const size_t mel_clip_stride = static_cast<size_t>(M) * static_cast<size_t>(H0_max);
+        std::vector<float> mel_batch(mel_clip_stride * static_cast<size_t>(N), 0.0f);
+        for (int i = 0; i < N; ++i) {
+            const auto & mi = mels[static_cast<size_t>(i)];
+            const size_t copy_n = std::min(mi.size(), mel_clip_stride);
+            std::memcpy(mel_batch.data() + static_cast<size_t>(i) * mel_clip_stride, mi.data(), copy_n * sizeof(float));
+        }
+        ggml_backend_tensor_set(t_mel, mel_batch.data(), 0, mel_batch.size() * sizeof(float));
+
+        // Upload per-clip RoPE positions [0..H3-1] repeated N times
+        std::vector<int32_t> pos_v(static_cast<size_t>(H3_tot));
+        for (int i = 0; i < N; ++i) {
+            for (int t = 0; t < H3; ++t) pos_v[static_cast<size_t>(i * H3 + t)] = t;
+        }
+        ggml_backend_tensor_set(t_pos, pos_v.data(), 0, pos_v.size() * sizeof(int32_t));
+
+        auto upload_batch_1d_mask = [&](ggml_tensor * t, int Hc, const std::vector<int> & Lc) {
+            if (!t) return;
+            std::vector<float> mv(static_cast<size_t>(Hc) * static_cast<size_t>(N), 0.0f);
+            for (int i = 0; i < N; ++i) {
+                float * dst = mv.data() + static_cast<size_t>(i) * static_cast<size_t>(Hc);
+                const int lim = std::min(Hc, Lc[static_cast<size_t>(i)]);
+                for (int t = 0; t < lim; ++t) dst[t] = 1.0f;
+            }
+            ggml_backend_tensor_set(t, mv.data(), 0, mv.size() * sizeof(float));
+        };
+        upload_batch_1d_mask(t_m1, H1, L1);
+        upload_batch_1d_mask(t_m2, H2, L2);
+        upload_batch_1d_mask(t_m3, H3, L3);
+        upload_batch_1d_mask(t_conv_mask, H3, L3);
+
+        if (t_attn_mask) {
+            const ggml_fp16_t z0   = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+            std::vector<ggml_fp16_t> am(
+                static_cast<size_t>(H3) * static_cast<size_t>(H3_qpad) * static_cast<size_t>(N), z0);
+            for (int i = 0; i < N; ++i) {
+                const int li = L3[static_cast<size_t>(i)];
+                const size_t clip_off = static_cast<size_t>(i) * static_cast<size_t>(H3_qpad) * static_cast<size_t>(H3);
+                for (int q_i = 0; q_i < H3; ++q_i) {
+                    ggml_fp16_t * row = am.data() + clip_off + static_cast<size_t>(q_i) * static_cast<size_t>(H3);
+                    for (int k_i = li; k_i < H3; ++k_i) row[k_i] = ninf;
+                }
+            }
+            ggml_backend_tensor_set(t_attn_mask, am.data(), 0, am.size() * sizeof(ggml_fp16_t));
+        }
+
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_free(ctx);
+            throw std::runtime_error("CohereAsrModel: batched encoder graph_compute failed");
+        }
+
+        BatchEncOut out;
+        out.H3         = H3;
+        out.enc_bucket = enc_bucket;
+        out.L3         = std::move(L3);
+        if (tap_ctc_t) {
+            std::vector<float> all_ctc(static_cast<size_t>(D) * static_cast<size_t>(H3_tot));
+            ggml_backend_tensor_get(tap_ctc_t, all_ctc.data(), 0, all_ctc.size() * sizeof(float));
+            out.tap_ctc.resize(static_cast<size_t>(N));
+            for (int i = 0; i < N; ++i) {
+                const size_t n_el = static_cast<size_t>(D) * static_cast<size_t>(out.L3[static_cast<size_t>(i)]);
+                const float * src = all_ctc.data() + static_cast<size_t>(i) * static_cast<size_t>(H3) * static_cast<size_t>(D);
+                out.tap_ctc[static_cast<size_t>(i)].assign(src, src + n_el);
+            }
+        }
+        if (tap_wb_t) {
+            std::vector<float> all_wb(static_cast<size_t>(D) * static_cast<size_t>(H3_tot));
+            ggml_backend_tensor_get(tap_wb_t, all_wb.data(), 0, all_wb.size() * sizeof(float));
+            out.tap_wb.resize(static_cast<size_t>(N));
+            for (int i = 0; i < N; ++i) {
+                const size_t n_el = static_cast<size_t>(D) * static_cast<size_t>(out.L3[static_cast<size_t>(i)]);
+                const float * src = all_wb.data() + static_cast<size_t>(i) * static_cast<size_t>(H3) * static_cast<size_t>(D);
+                out.tap_wb[static_cast<size_t>(i)].assign(src, src + n_el);
+            }
+        }
+        ggml_free(ctx);
+        return out;
+    }
+
     // Build / reuse a STATIC-SHAPE cached decoder graph!
     // Uses ggml_set_rows for dynamic KV slot writing + bucketed enc_cap (multiple of 32) + bucketed kv_win
     // so ZERO ggml_init / ZERO gallocr / ZERO Vulkan descriptor reallocation happens across tokens or clips!
@@ -1016,9 +1323,10 @@ struct CohereAsrModel::Impl {
         int              enc_cap,
         int              kv_win,
         bool             want_logits,
-        bool             last_only) {
+        bool             last_only,
+        int              stride_out = 0) {
         if (cg.gf && cg.B == B && cg.enc_cap == enc_cap && cg.kv_win == kv_win &&
-            cg.want_logits == want_logits && cg.last_only == last_only) {
+            cg.want_logits == want_logits && cg.last_only == last_only && cg.stride_out == stride_out) {
             return;
         }
         cg.reset();
@@ -1136,7 +1444,15 @@ struct CohereAsrModel::Impl {
         }
 
         ggml_tensor * out_h = rms_norm_scale(ctx, x, dec_out_norm_w, cfg.dec_rms_eps);
-        if (last_only && B > 1) {
+        int64_t n_out = B;
+        if (stride_out > 1 && (B % stride_out) == 0) {
+            n_out = B / stride_out;
+            out_h = ggml_cont(ctx, ggml_view_2d(
+                ctx, out_h, DD, n_out,
+                out_h->nb[1] * static_cast<size_t>(stride_out),
+                static_cast<size_t>(stride_out - 1) * out_h->nb[1]));
+        } else if (last_only && B > 1) {
+            n_out = 1;
             out_h = ggml_view_2d(ctx, out_h, DD, 1, out_h->nb[1], static_cast<size_t>(B - 1) * out_h->nb[1]);
         }
         ggml_tensor * logits = ggml_mul_mat(ctx, dec_emb_w, out_h);
@@ -1147,13 +1463,14 @@ struct CohereAsrModel::Impl {
             ggml_set_output(logits);
             ggml_build_forward_expand(gf, logits);
         } else {
-            // Fast GPU argmax + max softmax probability (8 bytes total readback!)
-            t_best = ggml_argmax(ctx, logits);
+            // Fast GPU argmax + max softmax probability (8 bytes/item readback across 1..N items!)
+            t_best = ggml_argmax(ctx, logits); // [n_out] I32
             ggml_set_output(t_best);
             ggml_build_forward_expand(gf, t_best);
-            ggml_tensor * probs    = ggml_soft_max(ctx, logits);
-            ggml_tensor * probs_2d = ggml_reshape_2d(ctx, probs, 1, cfg.dec_vocab_size);
-            t_prob = ggml_get_rows(ctx, probs_2d, t_best);
+            ggml_tensor * probs    = ggml_soft_max(ctx, logits); // [V, n_out] F32
+            ggml_tensor * probs_3d = ggml_reshape_3d(ctx, probs, 1, cfg.dec_vocab_size, n_out);
+            ggml_tensor * best_2d  = ggml_reshape_2d(ctx, t_best, 1, n_out);
+            t_prob = ggml_get_rows(ctx, probs_3d, best_2d); // [1, 1, n_out] F32
             ggml_set_output(t_prob);
             ggml_build_forward_expand(gf, t_prob);
         }
@@ -1185,6 +1502,7 @@ struct CohereAsrModel::Impl {
         cg.kv_win      = kv_win;
         cg.want_logits = want_logits;
         cg.last_only   = last_only;
+        cg.stride_out  = stride_out;
         cg.last_L3     = -1;
     }
 
@@ -1199,6 +1517,36 @@ struct CohereAsrModel::Impl {
         }
         ggml_backend_tensor_set(cg.t_cmask, cm.data(), 0, cm.size() * sizeof(ggml_fp16_t));
         cg.last_L3 = L3;
+    }
+
+    void set_cmask_slice(CachedDecGraph & cg, int enc_off, int L3) {
+        const ggml_fp16_t z0   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<ggml_fp16_t> cm(static_cast<size_t>(cg.enc_cap) * static_cast<size_t>(cg.B), ninf);
+        const int k0 = std::max(0, enc_off);
+        const int k1 = std::min(cg.enc_cap, enc_off + L3);
+        for (int b = 0; b < cg.B; ++b) {
+            ggml_fp16_t * row = cm.data() + static_cast<size_t>(b) * static_cast<size_t>(cg.enc_cap);
+            for (int k = k0; k < k1; ++k) row[k] = z0;
+        }
+        ggml_backend_tensor_set(cg.t_cmask, cm.data(), 0, cm.size() * sizeof(ggml_fp16_t));
+        cg.last_L3 = -1;
+    }
+
+    std::vector<int32_t> build_prompt_tokens(const CohereAsrDecodeOptions & opts) const {
+        int32_t lang_tok = cfg.tok_unklang;
+        if (!opts.language.empty() && opts.language != "auto") {
+            auto it = cfg.lang_to_id.find(opts.language);
+            if (it != cfg.lang_to_id.end()) lang_tok = it->second;
+        }
+        return {
+            cfg.tok_dec_start,
+            cfg.tok_soc,
+            cfg.tok_bos,
+            opts.punctuation ? cfg.tok_pnc : cfg.tok_nopnc,
+            opts.clean_mode ? cfg.tok_clean : cfg.tok_verbatim,
+            lang_tok,
+        };
     }
 
     // 2-Step 10 ms Word Timestamp Alignment
@@ -1546,238 +1894,11 @@ struct CohereAsrModel::Impl {
             }
         } else {
             // Static-shape batched Tree-KV Beam Search + Refund-on-Abort Dynamic Hotword Shallow Fusion!
-            std::vector<float> logits(static_cast<size_t>(V));
-            ggml_backend_tensor_get(dec_prefill_cache.t_logit, logits.data(), 0, logits.size() * sizeof(float));
-
-            auto compute_log_softmax = [&](const float * src, std::vector<float> & lp_out) {
-                lp_out.resize(static_cast<size_t>(V));
-                float mx = src[0];
-                for (int v = 1; v < V; ++v) mx = std::max(mx, src[v]);
-                double se = 0.0;
-                for (int v = 0; v < V; ++v) se += std::exp(static_cast<double>(src[v] - mx));
-                const float lse = mx + static_cast<float>(std::log(se));
-                for (int v = 0; v < V; ++v) lp_out[static_cast<size_t>(v)] = src[v] - lse;
-            };
-
-            struct KvNode { int parent = -1; int32_t tok = 0; };
-            std::vector<KvNode> kv_nodes(static_cast<size_t>(prompt_n));
-            for (int i = 0; i < prompt_n; ++i) kv_nodes[static_cast<size_t>(i)] = {i - 1, prompt[static_cast<size_t>(i)]};
-
-            struct Beam {
-                int                  kv_slot       = 5;
-                int                  pos           = 5;
-                float                raw_lp        = 0.0f;
-                float                total_boost   = 0.0f;
-                float                pending_boost = 0.0f;
-                int                  hw_node       = 0;
-                bool                 finished      = false;
-                std::vector<int32_t> tokens;
-                std::vector<float>   tok_lps;
-                float score(float alpha) const {
-                    const float len  = static_cast<float>(std::max<size_t>(1, tokens.size()));
-                    const float norm = std::pow((5.0f + len) / 6.0f, alpha);
-                    return (raw_lp + total_boost + pending_boost) / norm;
-                }
-                float active_score() const { return raw_lp + total_boost + pending_boost; }
-            };
-
-            std::vector<Beam> beams(1);
-            beams[0].kv_slot = prompt_n - 1;
-            beams[0].pos     = prompt_n - 1;
-            std::vector<Beam> completed;
-            const bool has_hw = !hotword_trie.empty() && opts.hotword_boost > 0.0f;
-            std::vector<float> lp;
-
-            for (int step = 0; step < max_new && !beams.empty(); ++step) {
-                const int n_act = static_cast<int>(beams.size());
-                std::vector<Beam> cands;
-                cands.reserve(static_cast<size_t>(n_act * (beam_w + 4)));
-
-                for (int bi = 0; bi < n_act; ++bi) {
-                    const Beam & bm = beams[static_cast<size_t>(bi)];
-                    compute_log_softmax(logits.data() + static_cast<size_t>(bi) * static_cast<size_t>(V), lp);
-
-                    const int k_top = beam_w + 2;
-                    std::vector<std::pair<float, int32_t>> top;
-                    top.reserve(static_cast<size_t>(k_top + 16));
-                    for (int v = 0; v < V; ++v) {
-                        const float lpv = lp[static_cast<size_t>(v)];
-                        if (static_cast<int>(top.size()) < k_top) {
-                            top.emplace_back(lpv, v);
-                            if (static_cast<int>(top.size()) == k_top) {
-                                std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-                            }
-                        } else if (lpv > top.back().first) {
-                            top.back() = {lpv, v};
-                            for (int j = k_top - 1; j > 0 && top[static_cast<size_t>(j)].first > top[static_cast<size_t>(j - 1)].first; --j) {
-                                std::swap(top[static_cast<size_t>(j)], top[static_cast<size_t>(j - 1)]);
-                            }
-                        }
-                    }
-
-                    auto ensure_tok = [&](int32_t tok, float margin) {
-                        for (const auto & p : top) if (p.second == tok) return;
-                        if (lp[static_cast<size_t>(tok)] >= top[0].first - margin) {
-                            top.emplace_back(lp[static_cast<size_t>(tok)], tok);
-                        }
-                    };
-                    if (has_hw) {
-                        if (bm.hw_node > 0) {
-                            for (const auto & ch : hotword_trie[static_cast<size_t>(bm.hw_node)].children) ensure_tok(ch.first, 11.0f);
-                        }
-                        for (const auto & ch : hotword_trie[0].children) ensure_tok(ch.first, 10.0f);
-                    }
-
-                    for (const auto & [tok_lp, tok] : top) {
-                        Beam nb = bm;
-                        nb.raw_lp += tok_lp;
-                        if (tok == cfg.tok_eos) {
-                            nb.pending_boost = 0.0f;
-                            nb.hw_node       = 0;
-                            nb.finished      = true;
-                            completed.push_back(std::move(nb));
-                            continue;
-                        }
-                        nb.tokens.push_back(tok);
-                        nb.tok_lps.push_back(tok_lp);
-
-                        if (has_hw) {
-                            int nxt = (bm.hw_node > 0) ? trie_step(bm.hw_node, tok) : 0;
-                            if (nxt > 0) {
-                                const auto & nd    = hotword_trie[static_cast<size_t>(nxt)];
-                                const float step_b = opts.hotword_boost * nd.step_scale;
-                                const float cap_b  = opts.hotword_max_boost * nd.phrase_cap;
-                                nb.pending_boost   = std::min(cap_b, nb.pending_boost + step_b);
-                                nb.hw_node         = nxt;
-                                if (nd.terminal) {
-                                    nb.total_boost  += nb.pending_boost;
-                                    nb.pending_boost = 0.0f;
-                                    if (nd.children.empty()) nb.hw_node = 0;
-                                }
-                            } else {
-                                nb.pending_boost = 0.0f; // Refund-on-abort!
-                                int r_nxt = trie_step(0, tok);
-                                if (r_nxt > 0) {
-                                    const auto & nd    = hotword_trie[static_cast<size_t>(r_nxt)];
-                                    const float step_b = opts.hotword_boost * nd.step_scale;
-                                    const float cap_b  = opts.hotword_max_boost * nd.phrase_cap;
-                                    nb.pending_boost   = std::min(cap_b, step_b);
-                                    nb.hw_node         = r_nxt;
-                                    if (nd.terminal) {
-                                        nb.total_boost  += nb.pending_boost;
-                                        nb.pending_boost = 0.0f;
-                                        if (nd.children.empty()) nb.hw_node = 0;
-                                    }
-                                } else {
-                                    nb.hw_node = 0;
-                                }
-                            }
-                        }
-                        cands.push_back(std::move(nb));
-                    }
-                }
-
-                if (cands.empty()) break;
-                std::sort(cands.begin(), cands.end(), [](const Beam & a, const Beam & b) {
-                    return a.active_score() > b.active_score();
-                });
-
-                const float lead = cands[0].active_score();
-                float lead_raw = -1e30f;
-                for (const auto & c : cands) lead_raw = std::max(lead_raw, c.raw_lp);
-                // Keep rival beams within margin of EITHER boosted leader (widened by max_boost so a
-                // beam skipping a word to reach a hotword early cannot kill the acoustically true beam!)
-                // OR unboosted raw acoustic leader!
-                const float eff_margin = has_hw
-                    ? std::max(opts.beam_prune_margin, opts.hotword_max_boost + 3.0f)
-                    : opts.beam_prune_margin;
-                beams.clear();
-                for (auto & c : cands) {
-                    if (static_cast<int>(beams.size()) >= beam_w) break;
-                    if (beams.empty() ||
-                        c.active_score() >= lead - eff_margin ||
-                        c.raw_lp >= lead_raw - opts.beam_prune_margin) {
-                        beams.push_back(std::move(c));
-                    }
-                }
-
-                if (!completed.empty()) {
-                    float best_comp = -1e30f, best_act = -1e30f;
-                    for (const auto & cb : completed) best_comp = std::max(best_comp, cb.score(opts.length_penalty));
-                    for (const auto & ab : beams)     best_act  = std::max(best_act,  ab.score(opts.length_penalty));
-                    if (best_comp > best_act + 1.5f) break;
-                }
-                if (step + 1 >= max_new) break;
-
-                const int slot_base = static_cast<int>(kv_nodes.size());
-                const int n_next    = static_cast<int>(beams.size());
-                // Reserve top (beam_w) slots as distinct scratch sinks for padded inactive lanes so we
-                // reuse ONE fixed-width dec_beam_cache[beam_w] graph (cutting GPU scratch & warmup ~3x!).
-                if (slot_base + n_next + beam_w > kv_win) break;
-
-                auto & cg = dec_beam_cache[static_cast<size_t>(beam_w)];
-                ensure_dec_graph(cg, beam_w, enc_bucket, kv_win, /*want_logits=*/true, /*last_only=*/false);
-                update_cmask_if_needed(cg, L3);
-
-                std::vector<int32_t>     step_toks(static_cast<size_t>(beam_w), cfg.tok_eos);
-                std::vector<int32_t>     step_pos(static_cast<size_t>(beam_w), 0);
-                std::vector<int64_t>     step_slot(static_cast<size_t>(beam_w), 0);
-                std::vector<ggml_fp16_t> smask(static_cast<size_t>(kv_win) * static_cast<size_t>(beam_w), ninf);
-
-                for (int bi = 0; bi < n_next; ++bi) {
-                    const int new_slot = slot_base + bi;
-                    const int par_slot = beams[static_cast<size_t>(bi)].kv_slot;
-                    const int32_t tok  = beams[static_cast<size_t>(bi)].tokens.back();
-                    kv_nodes.push_back({par_slot, tok});
-                    beams[static_cast<size_t>(bi)].kv_slot = new_slot;
-                    beams[static_cast<size_t>(bi)].pos += 1;
-                    step_toks[static_cast<size_t>(bi)] = tok;
-                    step_pos[static_cast<size_t>(bi)]  = beams[static_cast<size_t>(bi)].pos;
-                    step_slot[static_cast<size_t>(bi)] = static_cast<int64_t>(new_slot);
-
-                    ggml_fp16_t * row = smask.data() + static_cast<size_t>(bi) * static_cast<size_t>(kv_win);
-                    for (int cur = new_slot; cur >= 0; cur = kv_nodes[static_cast<size_t>(cur)].parent) {
-                        row[cur] = z0;
-                    }
-                }
-                for (int bi = n_next; bi < beam_w; ++bi) {
-                    const int sink_slot = kv_win - 1 - (bi - n_next);
-                    step_slot[static_cast<size_t>(bi)] = static_cast<int64_t>(sink_slot);
-                    ggml_fp16_t * row = smask.data() + static_cast<size_t>(bi) * static_cast<size_t>(kv_win);
-                    row[0] = z0;
-                }
-                ggml_backend_tensor_set(cg.t_tok, step_toks.data(), 0, step_toks.size() * sizeof(int32_t));
-                ggml_backend_tensor_set(cg.t_pos, step_pos.data(), 0, step_pos.size() * sizeof(int32_t));
-                ggml_backend_tensor_set(cg.t_slot, step_slot.data(), 0, step_slot.size() * sizeof(int64_t));
-                ggml_backend_tensor_set(cg.t_smask, smask.data(), 0, smask.size() * sizeof(ggml_fp16_t));
-                if (ggml_backend_graph_compute(backend, cg.gf) != GGML_STATUS_SUCCESS) {
-                    throw std::runtime_error("CohereAsrModel: cached beam step failed");
-                }
-                logits.resize(static_cast<size_t>(n_next) * static_cast<size_t>(V));
-                ggml_backend_tensor_get(cg.t_logit, logits.data(), 0, logits.size() * sizeof(float));
-            }
-
-            const Beam * winner = nullptr;
-            float best_sc = -1e30f;
-            if (!completed.empty()) {
-                for (const auto & cb : completed) {
-                    const float sc = cb.score(opts.length_penalty);
-                    if (sc > best_sc) { best_sc = sc; winner = &cb; }
-                }
-            } else {
-                for (auto & ab : beams) {
-                    ab.pending_boost = 0.0f;
-                    const float sc = ab.score(opts.length_penalty);
-                    if (sc > best_sc) { best_sc = sc; winner = &ab; }
-                }
-            }
-            if (winner) {
-                gen_tokens = winner->tokens;
-                for (float tlp : winner->tok_lps) {
-                    sum_lp += static_cast<double>(tlp);
-                    sum_p  += std::exp(static_cast<double>(tlp));
-                }
-            }
+            std::vector<float> init_logits(static_cast<size_t>(V));
+            ggml_backend_tensor_get(dec_prefill_cache.t_logit, init_logits.data(), 0, init_logits.size() * sizeof(float));
+            run_beam_from_logits(
+                prompt, /*enc_off=*/0, L3, enc_bucket, kv_win, beam_w, max_new, opts,
+                std::move(init_logits), gen_tokens, sum_lp, sum_p);
         }
 
         const auto t3 = Clock::now();
@@ -1800,6 +1921,582 @@ struct CohereAsrModel::Impl {
         }
         res.total_ms = res.mel_ms + res.encode_ms + res.decode_ms + res.align_ms;
         return res;
+    }
+
+    void run_beam_from_logits(
+        const std::vector<int32_t> &   prompt,
+        int                            enc_off,
+        int                            L3,
+        int                            enc_bucket,
+        int                            kv_win,
+        int                            beam_w,
+        int                            max_new,
+        const CohereAsrDecodeOptions & opts,
+        std::vector<float>             logits,
+        std::vector<int32_t> &         gen_tokens,
+        double &                       sum_lp,
+        double &                       sum_p) {
+        const int prompt_n     = static_cast<int>(prompt.size());
+        const int V            = static_cast<int>(cfg.dec_vocab_size);
+        const ggml_fp16_t z0   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+
+        auto compute_log_softmax = [&](const float * src, std::vector<float> & lp_out) {
+            lp_out.resize(static_cast<size_t>(V));
+            float mx = src[0];
+            for (int v = 1; v < V; ++v) mx = std::max(mx, src[v]);
+            double se = 0.0;
+            for (int v = 0; v < V; ++v) se += std::exp(static_cast<double>(src[v] - mx));
+            const float lse = mx + static_cast<float>(std::log(se));
+            for (int v = 0; v < V; ++v) lp_out[static_cast<size_t>(v)] = src[v] - lse;
+        };
+
+        struct KvNode { int parent = -1; int32_t tok = 0; };
+        std::vector<KvNode> kv_nodes(static_cast<size_t>(prompt_n));
+        for (int i = 0; i < prompt_n; ++i) kv_nodes[static_cast<size_t>(i)] = {i - 1, prompt[static_cast<size_t>(i)]};
+
+        struct Beam {
+            int                  kv_slot       = 5;
+            int                  pos           = 5;
+            float                raw_lp        = 0.0f;
+            float                total_boost   = 0.0f;
+            float                pending_boost = 0.0f;
+            int                  hw_node       = 0;
+            bool                 finished      = false;
+            std::vector<int32_t> tokens;
+            std::vector<float>   tok_lps;
+            float score(float alpha) const {
+                const float len  = static_cast<float>(std::max<size_t>(1, tokens.size()));
+                const float norm = std::pow((5.0f + len) / 6.0f, alpha);
+                return (raw_lp + total_boost + pending_boost) / norm;
+            }
+            float active_score() const { return raw_lp + total_boost + pending_boost; }
+        };
+
+        std::vector<Beam> beams(1);
+        beams[0].kv_slot = prompt_n - 1;
+        beams[0].pos     = prompt_n - 1;
+        std::vector<Beam> completed;
+        const bool has_hw = !hotword_trie.empty() && opts.hotword_boost > 0.0f;
+        std::vector<float> lp;
+
+        for (int step = 0; step < max_new && !beams.empty(); ++step) {
+            const int n_act = static_cast<int>(beams.size());
+            std::vector<Beam> cands;
+            cands.reserve(static_cast<size_t>(n_act * (beam_w + 4)));
+
+            for (int bi = 0; bi < n_act; ++bi) {
+                const Beam & bm = beams[static_cast<size_t>(bi)];
+                compute_log_softmax(logits.data() + static_cast<size_t>(bi) * static_cast<size_t>(V), lp);
+
+                const int k_top = beam_w + 2;
+                std::vector<std::pair<float, int32_t>> top;
+                top.reserve(static_cast<size_t>(k_top + 16));
+                for (int v = 0; v < V; ++v) {
+                    const float lpv = lp[static_cast<size_t>(v)];
+                    if (static_cast<int>(top.size()) < k_top) {
+                        top.emplace_back(lpv, v);
+                        if (static_cast<int>(top.size()) == k_top) {
+                            std::sort(top.begin(), top.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+                        }
+                    } else if (lpv > top.back().first) {
+                        top.back() = {lpv, v};
+                        for (int j = k_top - 1; j > 0 && top[static_cast<size_t>(j)].first > top[static_cast<size_t>(j - 1)].first; --j) {
+                            std::swap(top[static_cast<size_t>(j)], top[static_cast<size_t>(j - 1)]);
+                        }
+                    }
+                }
+
+                auto ensure_tok = [&](int32_t tok, float margin) {
+                    for (const auto & p : top) if (p.second == tok) return;
+                    if (lp[static_cast<size_t>(tok)] >= top[0].first - margin) {
+                        top.emplace_back(lp[static_cast<size_t>(tok)], tok);
+                    }
+                };
+                if (has_hw) {
+                    if (bm.hw_node > 0) {
+                        for (const auto & ch : hotword_trie[static_cast<size_t>(bm.hw_node)].children) ensure_tok(ch.first, 11.0f);
+                    }
+                    for (const auto & ch : hotword_trie[0].children) ensure_tok(ch.first, 10.0f);
+                }
+
+                for (const auto & [tok_lp, tok] : top) {
+                    Beam nb = bm;
+                    nb.raw_lp += tok_lp;
+                    if (tok == cfg.tok_eos) {
+                        nb.pending_boost = 0.0f;
+                        nb.hw_node       = 0;
+                        nb.finished      = true;
+                        completed.push_back(std::move(nb));
+                        continue;
+                    }
+                    nb.tokens.push_back(tok);
+                    nb.tok_lps.push_back(tok_lp);
+
+                    if (has_hw) {
+                        int nxt = (bm.hw_node > 0) ? trie_step(bm.hw_node, tok) : 0;
+                        if (nxt > 0) {
+                            const auto & nd    = hotword_trie[static_cast<size_t>(nxt)];
+                            const float step_b = opts.hotword_boost * nd.step_scale;
+                            const float cap_b  = opts.hotword_max_boost * nd.phrase_cap;
+                            nb.pending_boost   = std::min(cap_b, nb.pending_boost + step_b);
+                            nb.hw_node         = nxt;
+                            if (nd.terminal) {
+                                nb.total_boost  += nb.pending_boost;
+                                nb.pending_boost = 0.0f;
+                                if (nd.children.empty()) nb.hw_node = 0;
+                            }
+                        } else {
+                            nb.pending_boost = 0.0f; // Refund-on-abort!
+                            int r_nxt = trie_step(0, tok);
+                            if (r_nxt > 0) {
+                                const auto & nd    = hotword_trie[static_cast<size_t>(r_nxt)];
+                                const float step_b = opts.hotword_boost * nd.step_scale;
+                                const float cap_b  = opts.hotword_max_boost * nd.phrase_cap;
+                                nb.pending_boost   = std::min(cap_b, step_b);
+                                nb.hw_node         = r_nxt;
+                                if (nd.terminal) {
+                                    nb.total_boost  += nb.pending_boost;
+                                    nb.pending_boost = 0.0f;
+                                    if (nd.children.empty()) nb.hw_node = 0;
+                                }
+                            } else {
+                                nb.hw_node = 0;
+                            }
+                        }
+                    }
+                    cands.push_back(std::move(nb));
+                }
+            }
+
+            if (cands.empty()) break;
+            std::sort(cands.begin(), cands.end(), [](const Beam & a, const Beam & b) {
+                return a.active_score() > b.active_score();
+            });
+
+            const float lead = cands[0].active_score();
+            float lead_raw = -1e30f;
+            for (const auto & c : cands) lead_raw = std::max(lead_raw, c.raw_lp);
+            const float eff_margin = has_hw
+                ? std::max(opts.beam_prune_margin, opts.hotword_max_boost + 3.0f)
+                : opts.beam_prune_margin;
+            beams.clear();
+            for (auto & c : cands) {
+                if (static_cast<int>(beams.size()) >= beam_w) break;
+                if (beams.empty() ||
+                    c.active_score() >= lead - eff_margin ||
+                    c.raw_lp >= lead_raw - opts.beam_prune_margin) {
+                    beams.push_back(std::move(c));
+                }
+            }
+
+            if (!completed.empty()) {
+                float best_comp = -1e30f, best_act = -1e30f;
+                for (const auto & cb : completed) best_comp = std::max(best_comp, cb.score(opts.length_penalty));
+                for (const auto & ab : beams)     best_act  = std::max(best_act,  ab.score(opts.length_penalty));
+                if (best_comp > best_act + 1.5f) break;
+            }
+            if (step + 1 >= max_new) break;
+
+            const int slot_base = static_cast<int>(kv_nodes.size());
+            const int n_next    = static_cast<int>(beams.size());
+            if (slot_base + n_next + beam_w > kv_win) break;
+
+            auto & cg = dec_beam_cache[static_cast<size_t>(beam_w)];
+            ensure_dec_graph(cg, beam_w, enc_bucket, kv_win, /*want_logits=*/true, /*last_only=*/false);
+            if (enc_off == 0) {
+                update_cmask_if_needed(cg, L3);
+            } else {
+                set_cmask_slice(cg, enc_off, L3);
+            }
+
+            std::vector<int32_t>     step_toks(static_cast<size_t>(beam_w), cfg.tok_eos);
+            std::vector<int32_t>     step_pos(static_cast<size_t>(beam_w), 0);
+            std::vector<int64_t>     step_slot(static_cast<size_t>(beam_w), 0);
+            std::vector<ggml_fp16_t> smask(static_cast<size_t>(kv_win) * static_cast<size_t>(beam_w), ninf);
+
+            for (int bi = 0; bi < n_next; ++bi) {
+                const int new_slot = slot_base + bi;
+                const int par_slot = beams[static_cast<size_t>(bi)].kv_slot;
+                const int32_t tok  = beams[static_cast<size_t>(bi)].tokens.back();
+                kv_nodes.push_back({par_slot, tok});
+                beams[static_cast<size_t>(bi)].kv_slot = new_slot;
+                beams[static_cast<size_t>(bi)].pos += 1;
+                step_toks[static_cast<size_t>(bi)] = tok;
+                step_pos[static_cast<size_t>(bi)]  = beams[static_cast<size_t>(bi)].pos;
+                step_slot[static_cast<size_t>(bi)] = static_cast<int64_t>(new_slot);
+
+                ggml_fp16_t * row = smask.data() + static_cast<size_t>(bi) * static_cast<size_t>(kv_win);
+                for (int cur = new_slot; cur >= 0; cur = kv_nodes[static_cast<size_t>(cur)].parent) {
+                    row[cur] = z0;
+                }
+            }
+            for (int bi = n_next; bi < beam_w; ++bi) {
+                const int sink_slot = kv_win - 1 - (bi - n_next);
+                step_slot[static_cast<size_t>(bi)] = static_cast<int64_t>(sink_slot);
+                ggml_fp16_t * row = smask.data() + static_cast<size_t>(bi) * static_cast<size_t>(kv_win);
+                row[0] = z0;
+            }
+            ggml_backend_tensor_set(cg.t_tok, step_toks.data(), 0, step_toks.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(cg.t_pos, step_pos.data(), 0, step_pos.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(cg.t_slot, step_slot.data(), 0, step_slot.size() * sizeof(int64_t));
+            ggml_backend_tensor_set(cg.t_smask, smask.data(), 0, smask.size() * sizeof(ggml_fp16_t));
+            if (ggml_backend_graph_compute(backend, cg.gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("CohereAsrModel: cached beam step failed");
+            }
+            logits.resize(static_cast<size_t>(n_next) * static_cast<size_t>(V));
+            ggml_backend_tensor_get(cg.t_logit, logits.data(), 0, logits.size() * sizeof(float));
+        }
+
+        const Beam * winner = nullptr;
+        float best_sc = -1e30f;
+        if (!completed.empty()) {
+            for (const auto & cb : completed) {
+                const float sc = cb.score(opts.length_penalty);
+                if (sc > best_sc) { best_sc = sc; winner = &cb; }
+            }
+        } else {
+            for (auto & ab : beams) {
+                ab.pending_boost = 0.0f;
+                const float sc = ab.score(opts.length_penalty);
+                if (sc > best_sc) { best_sc = sc; winner = &ab; }
+            }
+        }
+        if (winner) {
+            gen_tokens = winner->tokens;
+            for (float tlp : winner->tok_lps) {
+                sum_lp += static_cast<double>(tlp);
+                sum_p  += std::exp(static_cast<double>(tlp));
+            }
+        }
+    }
+
+    struct BatchChunkIn {
+        std::span<const float> audio_16k;
+        CohereAsrDecodeOptions opts;
+        double                 time_offset_s = 0.0;
+    };
+
+    // Transcribe 2..8 audio chunks in a single batched Conformer encoder pass + dynamic active-batch
+    // shrinking decoder loop (exact parity with transcribe_chunk, zero cross-clip leakage).
+    std::vector<CohereAsrResult> transcribe_chunks_batch(const std::vector<BatchChunkIn> & chunks) {
+        using Clock = std::chrono::steady_clock;
+        const size_t N_in = chunks.size();
+        std::vector<CohereAsrResult> results(N_in);
+        if (N_in == 0) return results;
+
+        // 1. Extract log-mels on CPU and compact non-empty chunks
+        std::vector<size_t>             valid_idx;
+        std::vector<std::vector<float>> mels;
+        std::vector<int>                H0s, L0s;
+        valid_idx.reserve(N_in);
+        mels.reserve(N_in);
+        H0s.reserve(N_in);
+        L0s.reserve(N_in);
+
+        bool any_align = false;
+        for (size_t i = 0; i < N_in; ++i) {
+            auto & r = results[i];
+            r.audio_s = static_cast<double>(chunks[i].audio_16k.size()) / static_cast<double>(cfg.sample_rate);
+            if (chunks[i].audio_16k.empty()) continue;
+            const auto tm0 = Clock::now();
+            std::vector<float> mel;
+            int H0 = 0, L0 = 0;
+            extract_mel(chunks[i].audio_16k, mel, H0, L0);
+            r.mel_ms = std::chrono::duration<double, std::milli>(Clock::now() - tm0).count();
+            if (L0 <= 0) continue;
+            if (chunks[i].opts.word_timestamps) any_align = true;
+            valid_idx.push_back(i);
+            mels.push_back(std::move(mel));
+            H0s.push_back(H0);
+            L0s.push_back(L0);
+        }
+
+        const int M = static_cast<int>(valid_idx.size());
+        if (M == 0) return results;
+        if (M == 1) {
+            const size_t oi = valid_idx[0];
+            results[oi] = transcribe_chunk(chunks[oi].audio_16k, chunks[oi].opts, chunks[oi].time_offset_s);
+            return results;
+        }
+
+        // 2. Partition into greedy clips (batched dynamic decode) and beam/hotword clips (shared cross-KV)
+        const int prompt_n = 6;
+        std::vector<int> greedy_enc;
+        std::vector<int> beam_enc;
+        std::vector<int> max_new_v(static_cast<size_t>(M), 256);
+        std::vector<int> beam_w_v(static_cast<size_t>(M), 1);
+
+        int greedy_kv_total = 0;
+        int max_beam_kv     = 0;
+        std::vector<int> kv_base_by_enc(static_cast<size_t>(M), 0);
+
+        for (int ei = 0; ei < M; ++ei) {
+            const auto & opts = chunks[valid_idx[static_cast<size_t>(ei)]].opts;
+            const bool use_b  = (opts.beam_size > 1) || (!hotword_trie.empty() && opts.hotword_boost > 0.0f);
+            const int  mn     = std::clamp(opts.max_tokens > 0 ? opts.max_tokens : 256, 1, 1024);
+            max_new_v[static_cast<size_t>(ei)] = mn;
+            if (!use_b) {
+                kv_base_by_enc[static_cast<size_t>(ei)] = greedy_kv_total;
+                greedy_kv_total += prompt_n + mn + 4;
+                greedy_enc.push_back(ei);
+            } else {
+                const int bw = std::clamp(std::max(opts.beam_size, 2), 2, 6);
+                beam_w_v[static_cast<size_t>(ei)] = bw;
+                max_beam_kv = std::max(max_beam_kv, prompt_n + mn * bw + 16);
+                beam_enc.push_back(ei);
+            }
+        }
+        const int need_dec_kv = std::max(greedy_kv_total + 16, max_beam_kv);
+
+        // 3. Single batched Conformer encoder pass for ALL M clips!
+        const auto te0 = Clock::now();
+        BatchEncOut enc = run_encoder_batch(mels, H0s, L0s, any_align, need_dec_kv);
+        const double encode_wall_ms = std::chrono::duration<double, std::milli>(Clock::now() - te0).count();
+        const int kv_win = kv_max_dec_T;
+        for (int ei = 0; ei < M; ++ei) {
+            auto & r = results[valid_idx[static_cast<size_t>(ei)]];
+            r.enc_frames = enc.L3[static_cast<size_t>(ei)];
+            r.encode_ms  = encode_wall_ms / static_cast<double>(M);
+        }
+
+        const ggml_fp16_t z0   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+
+        std::vector<std::vector<int32_t>> gen_tokens_all(static_cast<size_t>(M));
+        std::vector<double> sum_lp_all(static_cast<size_t>(M), 0.0);
+        std::vector<double> sum_p_all(static_cast<size_t>(M), 0.0);
+
+        // 4. Batched greedy prompt prefill + dynamic active-batch shrinking greedy decode (A = G -> 1)
+        const auto td0 = Clock::now();
+        const int G = static_cast<int>(greedy_enc.size());
+        if (G > 0) {
+            ensure_dec_graph(
+                dec_batch_prefill_cache, G * prompt_n, enc.enc_bucket, kv_win,
+                /*want_logits=*/false, /*last_only=*/false, /*stride_out=*/prompt_n);
+
+            std::vector<int32_t>     ptok(static_cast<size_t>(G * prompt_n), 0);
+            std::vector<int32_t>     ppos(static_cast<size_t>(G * prompt_n), 0);
+            std::vector<int64_t>     pslot(static_cast<size_t>(G * prompt_n), 0);
+            std::vector<ggml_fp16_t> psmask(static_cast<size_t>(kv_win) * static_cast<size_t>(G * prompt_n), ninf);
+            std::vector<ggml_fp16_t> pcmask(static_cast<size_t>(enc.enc_bucket) * static_cast<size_t>(G * prompt_n), ninf);
+
+            for (int g = 0; g < G; ++g) {
+                const int ei       = greedy_enc[static_cast<size_t>(g)];
+                const int kv_base  = kv_base_by_enc[static_cast<size_t>(ei)];
+                const int enc_off  = ei * enc.H3;
+                const int li       = enc.L3[static_cast<size_t>(ei)];
+                const auto prompt  = build_prompt_tokens(chunks[valid_idx[static_cast<size_t>(ei)]].opts);
+                for (int k = 0; k < prompt_n; ++k) {
+                    const size_t r_idx = static_cast<size_t>(g * prompt_n + k);
+                    ptok[r_idx]  = prompt[static_cast<size_t>(k)];
+                    ppos[r_idx]  = k;
+                    pslot[r_idx] = static_cast<int64_t>(kv_base + k);
+                    ggml_fp16_t * srow = psmask.data() + r_idx * static_cast<size_t>(kv_win);
+                    for (int c = 0; c <= k; ++c) srow[kv_base + c] = z0;
+                    ggml_fp16_t * crow = pcmask.data() + r_idx * static_cast<size_t>(enc.enc_bucket);
+                    for (int c = 0; c < li; ++c) crow[enc_off + c] = z0;
+                }
+            }
+
+            ggml_backend_tensor_set(dec_batch_prefill_cache.t_tok, ptok.data(), 0, ptok.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(dec_batch_prefill_cache.t_pos, ppos.data(), 0, ppos.size() * sizeof(int32_t));
+            ggml_backend_tensor_set(dec_batch_prefill_cache.t_slot, pslot.data(), 0, pslot.size() * sizeof(int64_t));
+            ggml_backend_tensor_set(dec_batch_prefill_cache.t_smask, psmask.data(), 0, psmask.size() * sizeof(ggml_fp16_t));
+            ggml_backend_tensor_set(dec_batch_prefill_cache.t_cmask, pcmask.data(), 0, pcmask.size() * sizeof(ggml_fp16_t));
+            dec_batch_prefill_cache.last_L3 = -1;
+
+            if (ggml_backend_graph_compute(backend, dec_batch_prefill_cache.gf) != GGML_STATUS_SUCCESS) {
+                throw std::runtime_error("CohereAsrModel: batched prefill graph_compute failed");
+            }
+
+            std::vector<int32_t> cur_tok(static_cast<size_t>(G), 0);
+            std::vector<float>   cur_prob(static_cast<size_t>(G), 1.0f);
+            ggml_backend_tensor_get(dec_batch_prefill_cache.t_best, cur_tok.data(), 0, cur_tok.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(dec_batch_prefill_cache.t_prob, cur_prob.data(), 0, cur_prob.size() * sizeof(float));
+
+            std::vector<int> cur_pos(static_cast<size_t>(G), prompt_n);
+            std::vector<int> active;
+            active.reserve(static_cast<size_t>(G));
+            for (int g = 0; g < G; ++g) {
+                const int ei      = greedy_enc[static_cast<size_t>(g)];
+                const int kv_base = kv_base_by_enc[static_cast<size_t>(ei)];
+                if (cur_tok[static_cast<size_t>(g)] != cfg.tok_eos) {
+                    gen_tokens_all[static_cast<size_t>(ei)].push_back(cur_tok[static_cast<size_t>(g)]);
+                    const double p_c = std::max(1e-12, static_cast<double>(cur_prob[static_cast<size_t>(g)]));
+                    sum_lp_all[static_cast<size_t>(ei)] += std::log(p_c);
+                    sum_p_all[static_cast<size_t>(ei)]  += p_c;
+                    if (1 < max_new_v[static_cast<size_t>(ei)] && kv_base + cur_pos[static_cast<size_t>(g)] < kv_win) {
+                        active.push_back(g);
+                    }
+                }
+            }
+
+            int  prev_A      = -1;
+            bool cmask_dirty = true;
+            std::vector<int32_t>     step_tok;
+            std::vector<int32_t>     step_pos;
+            std::vector<int64_t>     step_slot;
+            std::vector<ggml_fp16_t> smask;
+            std::vector<ggml_fp16_t> cmask;
+            std::vector<int32_t>     next_toks;
+            std::vector<float>       next_probs;
+            std::vector<int>         next_active;
+
+            while (!active.empty()) {
+                const int A = static_cast<int>(active.size());
+                auto & cg = dec_batch_greedy_cache[static_cast<size_t>(A)];
+                ensure_dec_graph(cg, A, enc.enc_bucket, kv_win, /*want_logits=*/false, /*last_only=*/false, /*stride_out=*/0);
+
+                step_tok.resize(static_cast<size_t>(A));
+                step_pos.resize(static_cast<size_t>(A));
+                step_slot.resize(static_cast<size_t>(A));
+                smask.assign(static_cast<size_t>(kv_win) * static_cast<size_t>(A), ninf);
+
+                const bool upload_cmask = (cmask_dirty || prev_A != A);
+                if (upload_cmask) {
+                    cmask.assign(static_cast<size_t>(enc.enc_bucket) * static_cast<size_t>(A), ninf);
+                }
+
+                for (int ai = 0; ai < A; ++ai) {
+                    const int g       = active[static_cast<size_t>(ai)];
+                    const int ei      = greedy_enc[static_cast<size_t>(g)];
+                    const int kv_base = kv_base_by_enc[static_cast<size_t>(ei)];
+                    const int pos_i   = cur_pos[static_cast<size_t>(g)];
+                    const int slot_i  = kv_base + pos_i;
+                    step_tok[static_cast<size_t>(ai)]  = cur_tok[static_cast<size_t>(g)];
+                    step_pos[static_cast<size_t>(ai)]  = pos_i;
+                    step_slot[static_cast<size_t>(ai)] = static_cast<int64_t>(slot_i);
+
+                    ggml_fp16_t * srow = smask.data() + static_cast<size_t>(ai) * static_cast<size_t>(kv_win);
+                    for (int c = kv_base; c <= slot_i; ++c) srow[c] = z0;
+
+                    if (upload_cmask) {
+                        const int enc_off = ei * enc.H3;
+                        const int li      = enc.L3[static_cast<size_t>(ei)];
+                        ggml_fp16_t * crow = cmask.data() + static_cast<size_t>(ai) * static_cast<size_t>(enc.enc_bucket);
+                        for (int c = 0; c < li; ++c) crow[enc_off + c] = z0;
+                    }
+                }
+
+                ggml_backend_tensor_set(cg.t_tok, step_tok.data(), 0, step_tok.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(cg.t_pos, step_pos.data(), 0, step_pos.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(cg.t_slot, step_slot.data(), 0, step_slot.size() * sizeof(int64_t));
+                ggml_backend_tensor_set(cg.t_smask, smask.data(), 0, smask.size() * sizeof(ggml_fp16_t));
+                if (upload_cmask) {
+                    ggml_backend_tensor_set(cg.t_cmask, cmask.data(), 0, cmask.size() * sizeof(ggml_fp16_t));
+                    cg.last_L3  = -1;
+                    cmask_dirty = false;
+                    prev_A      = A;
+                }
+
+                if (ggml_backend_graph_compute(backend, cg.gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("CohereAsrModel: batched greedy step failed");
+                }
+
+                next_toks.resize(static_cast<size_t>(A));
+                next_probs.resize(static_cast<size_t>(A));
+                ggml_backend_tensor_get(cg.t_best, next_toks.data(), 0, next_toks.size() * sizeof(int32_t));
+                ggml_backend_tensor_get(cg.t_prob, next_probs.data(), 0, next_probs.size() * sizeof(float));
+
+                next_active.clear();
+                for (int ai = 0; ai < A; ++ai) {
+                    const int g       = active[static_cast<size_t>(ai)];
+                    const int ei      = greedy_enc[static_cast<size_t>(g)];
+                    const int kv_base = kv_base_by_enc[static_cast<size_t>(ei)];
+                    cur_pos[static_cast<size_t>(g)] += 1;
+                    const int32_t nt = next_toks[static_cast<size_t>(ai)];
+                    const float   np = next_probs[static_cast<size_t>(ai)];
+                    if (nt == cfg.tok_eos) {
+                        continue;
+                    }
+                    gen_tokens_all[static_cast<size_t>(ei)].push_back(nt);
+                    const double p_c = std::max(1e-12, static_cast<double>(np));
+                    sum_lp_all[static_cast<size_t>(ei)] += std::log(p_c);
+                    sum_p_all[static_cast<size_t>(ei)]  += p_c;
+                    cur_tok[static_cast<size_t>(g)] = nt;
+                    if (static_cast<int>(gen_tokens_all[static_cast<size_t>(ei)].size()) < max_new_v[static_cast<size_t>(ei)] &&
+                        kv_base + cur_pos[static_cast<size_t>(g)] < kv_win) {
+                        next_active.push_back(g);
+                    }
+                }
+                if (next_active.size() != active.size()) cmask_dirty = true;
+                active.swap(next_active);
+            }
+        }
+        const double greedy_decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - td0).count();
+        for (int g = 0; g < G; ++g) {
+            const int ei = greedy_enc[static_cast<size_t>(g)];
+            results[valid_idx[static_cast<size_t>(ei)]].decode_ms = greedy_decode_ms / static_cast<double>(G);
+        }
+
+        // 5. Any beam/hotword clips in the batch decode directly off precomputed batched cross-KV (0 extra encodes!)
+        if (!beam_enc.empty()) {
+            const int V = static_cast<int>(cfg.dec_vocab_size);
+            const std::vector<int32_t> prompt_pos  = {0, 1, 2, 3, 4, 5};
+            const std::vector<int64_t> prompt_slot = {0, 1, 2, 3, 4, 5};
+            std::vector<ggml_fp16_t> pmask(static_cast<size_t>(kv_win) * static_cast<size_t>(prompt_n), ninf);
+            for (int r = 0; r < prompt_n; ++r) {
+                ggml_fp16_t * row = pmask.data() + static_cast<size_t>(r) * static_cast<size_t>(kv_win);
+                for (int c = 0; c <= r; ++c) row[c] = z0;
+            }
+            for (int ei : beam_enc) {
+                const auto tb0 = Clock::now();
+                const auto & ch     = chunks[valid_idx[static_cast<size_t>(ei)]];
+                const auto   prompt = build_prompt_tokens(ch.opts);
+                const int    enc_off = ei * enc.H3;
+                const int    li      = enc.L3[static_cast<size_t>(ei)];
+
+                ensure_dec_graph(dec_prefill_cache, prompt_n, enc.enc_bucket, kv_win, /*want_logits=*/true, /*last_only=*/true);
+                set_cmask_slice(dec_prefill_cache, enc_off, li);
+                ggml_backend_tensor_set(dec_prefill_cache.t_tok, prompt.data(), 0, prompt.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(dec_prefill_cache.t_pos, prompt_pos.data(), 0, prompt_pos.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(dec_prefill_cache.t_slot, prompt_slot.data(), 0, prompt_slot.size() * sizeof(int64_t));
+                ggml_backend_tensor_set(dec_prefill_cache.t_smask, pmask.data(), 0, pmask.size() * sizeof(ggml_fp16_t));
+                if (ggml_backend_graph_compute(backend, dec_prefill_cache.gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("CohereAsrModel: batched beam prefill failed");
+                }
+                std::vector<float> init_logits(static_cast<size_t>(V));
+                ggml_backend_tensor_get(dec_prefill_cache.t_logit, init_logits.data(), 0, init_logits.size() * sizeof(float));
+                run_beam_from_logits(
+                    prompt, enc_off, li, enc.enc_bucket, kv_win,
+                    beam_w_v[static_cast<size_t>(ei)], max_new_v[static_cast<size_t>(ei)], ch.opts,
+                    std::move(init_logits),
+                    gen_tokens_all[static_cast<size_t>(ei)],
+                    sum_lp_all[static_cast<size_t>(ei)],
+                    sum_p_all[static_cast<size_t>(ei)]);
+                results[valid_idx[static_cast<size_t>(ei)]].decode_ms =
+                    std::chrono::duration<double, std::milli>(Clock::now() - tb0).count();
+            }
+        }
+
+        // 6. Decode text + optional phonetic snap + optional 10 ms word alignment
+        for (int ei = 0; ei < M; ++ei) {
+            const size_t oi = valid_idx[static_cast<size_t>(ei)];
+            auto & r        = results[oi];
+            const auto & ch = chunks[oi];
+            r.tokens = std::move(gen_tokens_all[static_cast<size_t>(ei)]);
+            r.text   = vocab.decode(r.tokens);
+            if (ch.opts.phonetic_snap && !hotword_phrases.empty() && !r.text.empty()) {
+                r.text = apply_phonetic_keyterm_snap(r.text, hotword_phrases);
+            }
+            if (!r.tokens.empty()) {
+                r.avg_logprob = static_cast<float>(sum_lp_all[static_cast<size_t>(ei)] / static_cast<double>(r.tokens.size()));
+                r.avg_prob    = static_cast<float>(sum_p_all[static_cast<size_t>(ei)] / static_cast<double>(r.tokens.size()));
+            }
+            if (ch.opts.word_timestamps && cfg.has_align && !r.text.empty() &&
+                static_cast<size_t>(ei) < enc.tap_ctc.size() && static_cast<size_t>(ei) < enc.tap_wb.size()) {
+                const auto ta0 = Clock::now();
+                tap_ctc_h = std::move(enc.tap_ctc[static_cast<size_t>(ei)]);
+                tap_wb_h  = std::move(enc.tap_wb[static_cast<size_t>(ei)]);
+                r.words = run_word_alignment(
+                    r.text, mels[static_cast<size_t>(ei)], L0s[static_cast<size_t>(ei)],
+                    enc.L3[static_cast<size_t>(ei)], ch.time_offset_s);
+                r.align_ms = std::chrono::duration<double, std::milli>(Clock::now() - ta0).count();
+            }
+            r.total_ms = r.mel_ms + r.encode_ms + r.decode_ms + r.align_ms;
+        }
+        return results;
     }
 };
 
@@ -2353,6 +3050,70 @@ CohereAsrPhraseScore CohereAsrModel::score_phrase_cached(const std::vector<int32
     return out;
 }
 
+namespace {
+
+std::vector<std::pair<size_t, size_t>> split_quiet_chunks(
+    std::span<const float> a16,
+    size_t                 chunk_max,
+    size_t                 ctx_win) {
+    std::vector<std::pair<size_t, size_t>> spans;
+    const size_t win_e = 1600;
+    size_t idx = 0;
+    while (idx < a16.size()) {
+        size_t end = a16.size();
+        if (idx + chunk_max < a16.size()) {
+            const size_t s0 = (idx + chunk_max > ctx_win) ? (idx + chunk_max - ctx_win) : idx;
+            const size_t s1 = std::min(idx + chunk_max, a16.size());
+            size_t quiet = s0;
+            double min_e = 1e30;
+            for (size_t p = s0; p + win_e <= s1; p += win_e) {
+                double e = 0.0;
+                for (size_t k = 0; k < win_e; ++k) e += static_cast<double>(a16[p + k]) * static_cast<double>(a16[p + k]);
+                if (e < min_e) { min_e = e; quiet = p; }
+            }
+            end = std::max(idx + 1, std::min(quiet, a16.size()));
+        }
+        spans.emplace_back(idx, end - idx);
+        idx = end;
+    }
+    return spans;
+}
+
+CohereAsrResult stitch_chunk_results(
+    const std::vector<CohereAsrResult> & subs,
+    double                               audio_s) {
+    CohereAsrResult full;
+    full.audio_s = audio_s;
+    size_t n_toks = 0;
+    double sum_lp = 0.0, sum_p = 0.0;
+    for (const auto & sub : subs) {
+        if (!sub.text.empty()) {
+            if (!full.text.empty()) full.text.push_back(' ');
+            full.text += sub.text;
+        }
+        full.tokens.insert(full.tokens.end(), sub.tokens.begin(), sub.tokens.end());
+        full.words.insert(full.words.end(), sub.words.begin(), sub.words.end());
+        full.mel_ms     += sub.mel_ms;
+        full.encode_ms  += sub.encode_ms;
+        full.decode_ms  += sub.decode_ms;
+        full.align_ms   += sub.align_ms;
+        full.total_ms   += sub.total_ms;
+        full.enc_frames += sub.enc_frames;
+        if (!sub.tokens.empty()) {
+            sum_lp += static_cast<double>(sub.avg_logprob) * static_cast<double>(sub.tokens.size());
+            sum_p  += static_cast<double>(sub.avg_prob) * static_cast<double>(sub.tokens.size());
+            n_toks += sub.tokens.size();
+        }
+    }
+    if (n_toks > 0) {
+        full.avg_logprob = static_cast<float>(sum_lp / static_cast<double>(n_toks));
+        full.avg_prob    = static_cast<float>(sum_p / static_cast<double>(n_toks));
+    }
+    return full;
+}
+
+} // namespace
+
 CohereAsrResult CohereAsrModel::transcribe(
     std::span<const float> audio,
     uint32_t               sample_rate,
@@ -2376,51 +3137,195 @@ CohereAsrResult CohereAsrModel::transcribe(
         return impl_->transcribe_chunk(a16, opts, 0.0);
     }
 
-    const size_t win_e = 1600;
-    CohereAsrResult full;
-    full.audio_s = static_cast<double>(a16.size()) / static_cast<double>(sr);
-    size_t idx = 0, n_toks = 0;
-    double sum_lp = 0.0, sum_p = 0.0;
+    const auto spans = split_quiet_chunks(a16, chunk_max, ctx_win);
+    int batch_sz = opts.long_batch_size;
+    if (batch_sz <= 0) {
+        const char * env_b = std::getenv("GGML_ARIFI_COHERE_LONG_BATCH");
+        batch_sz = (env_b && env_b[0]) ? std::atoi(env_b) : 4;
+    }
+    batch_sz = std::clamp(batch_sz, 1, 8);
 
-    while (idx < a16.size()) {
-        size_t end = a16.size();
-        if (idx + chunk_max < a16.size()) {
-            const size_t s0 = (idx + chunk_max > ctx_win) ? (idx + chunk_max - ctx_win) : idx;
-            const size_t s1 = std::min(idx + chunk_max, a16.size());
-            size_t quiet = s0;
-            double min_e = 1e30;
-            for (size_t p = s0; p + win_e <= s1; p += win_e) {
-                double e = 0.0;
-                for (size_t k = 0; k < win_e; ++k) e += static_cast<double>(a16[p + k]) * static_cast<double>(a16[p + k]);
-                if (e < min_e) { min_e = e; quiet = p; }
+    std::vector<CohereAsrResult> subs(spans.size());
+    if (batch_sz <= 1 || spans.size() < 2) {
+        for (size_t i = 0; i < spans.size(); ++i) {
+            subs[i] = impl_->transcribe_chunk(
+                a16.subspan(spans[i].first, spans[i].second), opts,
+                static_cast<double>(spans[i].first) / static_cast<double>(sr));
+        }
+    } else {
+        // Group chunks sorted by duration with a <=1.65x padding ratio guard so short tail chunks
+        // never waste encoder FLOPs padded to 32 s, while full chunks batch at full width.
+        std::vector<size_t> order(spans.size());
+        for (size_t i = 0; i < spans.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return spans[a].second < spans[b].second;
+        });
+        size_t base = 0;
+        while (base < order.size()) {
+            const size_t min_len = std::max<size_t>(1, spans[order[base]].second);
+            size_t cnt = 1;
+            while (cnt < static_cast<size_t>(batch_sz) && base + cnt < order.size()) {
+                if (spans[order[base + cnt]].second * 100u > min_len * 165u) break;
+                ++cnt;
             }
-            end = std::max(idx + 1, std::min(quiet, a16.size()));
+            if (cnt == 1) {
+                const size_t ci = order[base];
+                subs[ci] = impl_->transcribe_chunk(
+                    a16.subspan(spans[ci].first, spans[ci].second), opts,
+                    static_cast<double>(spans[ci].first) / static_cast<double>(sr));
+            } else {
+                std::vector<Impl::BatchChunkIn> round;
+                round.reserve(cnt);
+                for (size_t j = 0; j < cnt; ++j) {
+                    const size_t ci = order[base + j];
+                    const auto [off, len] = spans[ci];
+                    round.push_back({a16.subspan(off, len), opts, static_cast<double>(off) / static_cast<double>(sr)});
+                }
+                auto r_out = impl_->transcribe_chunks_batch(round);
+                for (size_t j = 0; j < cnt; ++j) {
+                    subs[order[base + j]] = std::move(r_out[j]);
+                }
+            }
+            base += cnt;
         }
-        auto sub = impl_->transcribe_chunk(a16.subspan(idx, end - idx), opts, static_cast<double>(idx) / static_cast<double>(sr));
-        if (!sub.text.empty()) {
-            if (!full.text.empty()) full.text.push_back(' ');
-            full.text += sub.text;
-        }
-        full.tokens.insert(full.tokens.end(), sub.tokens.begin(), sub.tokens.end());
-        full.words.insert(full.words.end(), sub.words.begin(), sub.words.end());
-        full.mel_ms     += sub.mel_ms;
-        full.encode_ms  += sub.encode_ms;
-        full.decode_ms  += sub.decode_ms;
-        full.align_ms   += sub.align_ms;
-        full.total_ms   += sub.total_ms;
-        full.enc_frames += sub.enc_frames;
-        if (!sub.tokens.empty()) {
-            sum_lp += static_cast<double>(sub.avg_logprob) * static_cast<double>(sub.tokens.size());
-            sum_p  += static_cast<double>(sub.avg_prob) * static_cast<double>(sub.tokens.size());
-            n_toks += sub.tokens.size();
-        }
-        idx = end;
     }
-    if (n_toks > 0) {
-        full.avg_logprob = static_cast<float>(sum_lp / static_cast<double>(n_toks));
-        full.avg_prob    = static_cast<float>(sum_p / static_cast<double>(n_toks));
+    return stitch_chunk_results(subs, static_cast<double>(a16.size()) / static_cast<double>(sr));
+}
+
+std::vector<CohereAsrResult> CohereAsrModel::transcribe_batch(
+    const std::vector<CohereAsrBatchItem> &                items,
+    int                                                    max_batch_size,
+    std::function<void(size_t, const CohereAsrResult &)>   on_item_done) {
+    if (!is_loaded()) throw std::runtime_error("CohereAsrModel::transcribe_batch called before load()");
+    const size_t N = items.size();
+    std::vector<CohereAsrResult> results(N);
+    if (N == 0) return results;
+
+    const int batch_sz = std::clamp(max_batch_size > 0 ? max_batch_size : 4, 1, 8);
+    const size_t sr        = impl_->cfg.sample_rate;
+    const size_t chunk_max = static_cast<size_t>(std::round(impl_->cfg.max_audio_clip_s * static_cast<float>(sr)));
+    const size_t ctx_win   = static_cast<size_t>(std::round(impl_->cfg.overlap_chunk_s * static_cast<float>(sr)));
+    const size_t fast_lim  = (chunk_max > ctx_win) ? (chunk_max - ctx_win) : chunk_max;
+
+    // 1. Resample any non-16kHz items (parallelized across CPU cores when >= 2 items need resampling)
+    std::vector<std::vector<float>> resampled_bufs(N);
+    std::vector<size_t> need_resample;
+    need_resample.reserve(N);
+    for (size_t i = 0; i < N; ++i) {
+        if (!items[i].audio.empty() && items[i].sample_rate != sr) {
+            need_resample.push_back(i);
+        }
     }
-    return full;
+    if (need_resample.size() >= 2) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        const size_t n_thr = std::min<size_t>(need_resample.size(), std::clamp<size_t>(hw > 0 ? hw : 4u, 2u, 8u));
+        std::vector<std::thread> workers;
+        workers.reserve(n_thr);
+        for (size_t t = 0; t < n_thr; ++t) {
+            workers.emplace_back([&, t, n_thr]() {
+                for (size_t k = t; k < need_resample.size(); k += n_thr) {
+                    const size_t idx = need_resample[k];
+                    resampled_bufs[idx] = HiggsCodecEncoder::resample_sinc(
+                        items[idx].audio, items[idx].sample_rate, static_cast<uint32_t>(sr));
+                }
+            });
+        }
+        for (auto & w : workers) w.join();
+    } else if (need_resample.size() == 1) {
+        const size_t idx = need_resample[0];
+        resampled_bufs[idx] = HiggsCodecEncoder::resample_sinc(
+            items[idx].audio, items[idx].sample_rate, static_cast<uint32_t>(sr));
+    }
+
+    // 2. Flatten into quiet-valley chunks
+    struct FlatChunk {
+        size_t                 orig_idx      = 0;
+        size_t                 chunk_idx     = 0;
+        std::span<const float> audio_16k;
+        double                 time_offset_s = 0.0;
+    };
+
+    std::vector<double>                       audio_s_all(N, 0.0);
+    std::vector<std::vector<CohereAsrResult>> item_chunks(N);
+    std::vector<size_t>                       item_remaining(N, 0);
+    std::vector<FlatChunk>                    jobs;
+    jobs.reserve(N);
+
+    for (size_t i = 0; i < N; ++i) {
+        if (items[i].audio.empty()) {
+            if (on_item_done) on_item_done(i, results[i]);
+            continue;
+        }
+        std::span<const float> a16 = (items[i].sample_rate != sr)
+            ? std::span<const float>(resampled_bufs[i])
+            : items[i].audio;
+        audio_s_all[i] = static_cast<double>(a16.size()) / static_cast<double>(sr);
+        if (a16.size() <= fast_lim) {
+            item_chunks[i].resize(1);
+            item_remaining[i] = 1;
+            jobs.push_back({i, 0, a16, 0.0});
+        } else {
+            const auto spans = split_quiet_chunks(a16, chunk_max, ctx_win);
+            item_chunks[i].resize(spans.size());
+            item_remaining[i] = spans.size();
+            for (size_t ci = 0; ci < spans.size(); ++ci) {
+                const auto [off, len] = spans[ci];
+                jobs.push_back({i, ci, a16.subspan(off, len), static_cast<double>(off) / static_cast<double>(sr)});
+            }
+        }
+    }
+
+    if (jobs.empty()) return results;
+
+    // 3. Sort chunks by frame length to minimize encoder padding waste (and finish short clips first for SSE!)
+    if (batch_sz > 1 && jobs.size() > 1) {
+        std::stable_sort(jobs.begin(), jobs.end(), [](const FlatChunk & a, const FlatChunk & b) {
+            return a.audio_16k.size() < b.audio_16k.size();
+        });
+    }
+
+    auto commit_chunk = [&](const FlatChunk & jb, CohereAsrResult && sub) {
+        item_chunks[jb.orig_idx][jb.chunk_idx] = std::move(sub);
+        if (--item_remaining[jb.orig_idx] == 0) {
+            if (item_chunks[jb.orig_idx].size() == 1) {
+                results[jb.orig_idx] = std::move(item_chunks[jb.orig_idx][0]);
+            } else {
+                results[jb.orig_idx] = stitch_chunk_results(item_chunks[jb.orig_idx], audio_s_all[jb.orig_idx]);
+            }
+            if (on_item_done) on_item_done(jb.orig_idx, results[jb.orig_idx]);
+        }
+    };
+
+    // 4. Dispatch rounds of up to batch_sz chunks with a <=1.65x duration ratio guard
+    size_t base = 0;
+    while (base < jobs.size()) {
+        size_t cnt = 1;
+        if (batch_sz > 1) {
+            const size_t min_len = std::max<size_t>(1, jobs[base].audio_16k.size());
+            while (cnt < static_cast<size_t>(batch_sz) && base + cnt < jobs.size()) {
+                if (jobs[base + cnt].audio_16k.size() * 100u > min_len * 165u) break;
+                ++cnt;
+            }
+        }
+        if (cnt == 1 || batch_sz == 1) {
+            const auto & jb = jobs[base];
+            commit_chunk(jb, impl_->transcribe_chunk(jb.audio_16k, items[jb.orig_idx].opts, jb.time_offset_s));
+        } else {
+            std::vector<Impl::BatchChunkIn> round;
+            round.reserve(cnt);
+            for (size_t j = 0; j < cnt; ++j) {
+                const auto & jb = jobs[base + j];
+                round.push_back({jb.audio_16k, items[jb.orig_idx].opts, jb.time_offset_s});
+            }
+            auto r_out = impl_->transcribe_chunks_batch(round);
+            for (size_t j = 0; j < cnt; ++j) {
+                commit_chunk(jobs[base + j], std::move(r_out[j]));
+            }
+        }
+        base += cnt;
+    }
+
+    return results;
 }
 
 std::string CohereAsrModel::format_srt(const CohereAsrResult & res) {

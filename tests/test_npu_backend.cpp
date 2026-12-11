@@ -51,6 +51,35 @@ int main() {
         CHECK(u3.confirmed_text == "Turn on the kitchen lights", "5th word confirms on hop 3");
         CHECK(u3.newly_confirmed == "lights", "delta should be single newly confirmed word");
         CHECK(!u3.ready_for_prefill, "prefill should throttle until +2 more confirmed words");
+        CHECK(!u3.revised, "pure extension must not flag revised");
+
+        // 2b. 1-word frontier holdback prevents premature lock on unfinished words ("York" -> "Yorkshire")
+        stab.reset();
+        auto f1 = stab.update("I live in York");
+        CHECK(f1.confirmed_text.empty() && f1.tentative_tail == "I live in York" && !f1.revised,
+              "hop 1 holds entire phrase tentative");
+        auto f2 = stab.update("I live in York");
+        CHECK(f2.confirmed_text == "I live in", "frontier holdback keeps trailing word 'York' tentative");
+        CHECK(f2.tentative_tail == "York" && !f2.revised, "trailing frontier word remains unconfirmed");
+        auto f3 = stab.update("I live in Yorkshire");
+        CHECK(f3.confirmed_text == "I live in", "confirmed prefix stays intact across auto-correction");
+        CHECK(f3.tentative_tail == "Yorkshire", "tentative tail updates cleanly to Yorkshire");
+        CHECK(f3.revised && f3.prev_tentative == "York", "frontier auto-correction reports revised and prev_tentative");
+        auto f4 = stab.update("I live in Yorkshire today");
+        CHECK(f4.confirmed_text == "I live in Yorkshire" && f4.tentative_tail == "today" && !f4.revised,
+              "Yorkshire locks cleanly once a following word appears");
+        auto ff = stab.finalize("I live in Yorkshire today.");
+        CHECK(ff.confirmed_text == "I live in Yorkshire today." && ff.tentative_tail.empty(),
+              "finalize commits remaining frontier cleanly");
+
+        // 2c. Multi-word tentative self-correction ("not a mere" -> "not immediately")
+        stab.reset();
+        (void) stab.update("not a mere");
+        auto r2 = stab.update("not immediately");
+        CHECK(r2.confirmed_text == "not" && r2.tentative_tail == "immediately",
+              "confirmed prefix advances only to agreeing non-frontier word");
+        CHECK(r2.revised && r2.prev_tentative == "not a mere",
+              "multi-word revision flags revised=true with prev_tentative");
     }
 
     // 3. ProsodyAnalyzer (zero-VRAM F0 pitch + RMS + syllable rate + header formatting)

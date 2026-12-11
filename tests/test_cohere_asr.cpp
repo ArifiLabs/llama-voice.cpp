@@ -168,6 +168,79 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // 5. Batched Cohere STT parity check (variable-length clips + >35s long-audio auto-batching)
+    {
+        llama_voice::CohereAsrDecodeOptions bopts;
+        bopts.language        = "en";
+        bopts.clean_mode      = false;
+        bopts.word_timestamps = false;
+        bopts.beam_size       = 1;
+
+        std::vector<std::vector<float>> clips;
+        if (!wav_path.empty() && audio.size() >= sr * 2) {
+            const size_t n = audio.size();
+            clips.emplace_back(audio.begin(), audio.begin() + static_cast<ptrdiff_t>(n));
+            clips.emplace_back(audio.begin(), audio.begin() + static_cast<ptrdiff_t>((n * 7) / 10));
+            clips.emplace_back(audio.begin(), audio.begin() + static_cast<ptrdiff_t>((n * 5) / 10));
+            clips.emplace_back(audio.begin(), audio.begin() + static_cast<ptrdiff_t>((n * 85) / 100));
+        } else {
+            clips.emplace_back(sr, 0.0f);
+            clips.emplace_back((sr * 7) / 10, 0.0f);
+            clips.emplace_back((sr * 13) / 10, 0.0f);
+            clips.emplace_back((sr * 5) / 10, 0.0f);
+        }
+
+        std::vector<llama_voice::CohereAsrResult> serial_res;
+        serial_res.reserve(clips.size());
+        for (const auto & c : clips) {
+            serial_res.push_back(model.transcribe(c, sr, bopts));
+        }
+
+        std::vector<llama_voice::CohereAsrBatchItem> items;
+        items.reserve(clips.size());
+        for (const auto & c : clips) items.push_back({c, sr, bopts});
+
+        std::vector<int> cb_seen(clips.size(), 0);
+        auto batch_res = model.transcribe_batch(
+            items, /*max_batch_size=*/4,
+            [&](size_t idx, const llama_voice::CohereAsrResult & r) {
+                if (idx < cb_seen.size()) cb_seen[idx] += 1;
+                check(r.text == serial_res[idx].text, "batched callback transcript matches serial exactly");
+            });
+
+        check(batch_res.size() == clips.size(), "transcribe_batch returns exact item count");
+        for (size_t i = 0; i < clips.size(); ++i) {
+            check(cb_seen[i] == 1, "transcribe_batch fires on_item_done exactly once per item");
+            check(batch_res[i].text == serial_res[i].text, "transcribe_batch transcript matches B=1 serial exactly");
+            if (batch_res[i].text != serial_res[i].text) {
+                std::fprintf(stderr, "  clip %zu mismatch:\n    serial: \"%s\"\n    batch:  \"%s\"\n",
+                             i, serial_res[i].text.c_str(), batch_res[i].text.c_str());
+            }
+        }
+        std::printf("[test_cohere_asr] [batch B=4 parity] %zu variable-length clips matched B=1 serial 100%%\n", clips.size());
+
+        // Long-audio (>35s) automatic chunk batching parity check when a real speech clip is supplied
+        if (!wav_path.empty() && !audio.empty()) {
+            std::vector<float> long_audio;
+            const size_t target_samples = static_cast<size_t>(sr) * 42u;
+            const std::vector<float> gap(sr / 2, 0.0f);
+            while (long_audio.size() < target_samples) {
+                long_audio.insert(long_audio.end(), audio.begin(), audio.end());
+                long_audio.insert(long_audio.end(), gap.begin(), gap.end());
+            }
+            auto s_opts = bopts;
+            s_opts.long_batch_size = 1;
+            auto b_opts = bopts;
+            b_opts.long_batch_size = 4;
+            auto long_serial = model.transcribe(long_audio, sr, s_opts);
+            auto long_batch  = model.transcribe(long_audio, sr, b_opts);
+            check(long_batch.text == long_serial.text, ">35s auto-batched transcribe matches long_batch_size=1 serial exactly");
+            std::printf("[test_cohere_asr] [>35s long auto-batch] %.1fs: serial=%.1fms vs batch4=%.1fms (exact match=%d)\n",
+                        long_serial.audio_s, long_serial.total_ms, long_batch.total_ms,
+                        long_batch.text == long_serial.text ? 1 : 0);
+        }
+    }
+
     // Clean dictation mode + Tree-KV Beam Search (beam=3) + Hotword check
     if (!wav_path.empty()) {
         llama_voice::CohereAsrDecodeOptions dopts;

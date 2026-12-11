@@ -3528,6 +3528,152 @@ struct ServerState {
         return wr;
     }
 
+    struct BatchAudioIn {
+        std::span<const float> audio;
+        uint32_t               sample_rate = 16000;
+    };
+
+    struct BatchAudioOut {
+        std::string                             text;
+        double                                  audio_s   = 0.0;
+        double                                  mel_ms    = 0.0;
+        double                                  encode_ms = 0.0;
+        double                                  decode_ms = 0.0;
+        double                                  align_ms  = 0.0;
+        double                                  total_ms  = 0.0;
+        std::vector<llama_voice::CohereAsrWord> words;
+    };
+
+    // Native batched STT (Cohere Transcribe 2.0 batched encoder+decoder; sequential fallback for Moonshine/Whisper).
+    std::vector<BatchAudioOut> transcribe_batch_locked(
+        const std::vector<BatchAudioIn> &                      inputs,
+        const DetailedTranscribeReq &                          ext_req,
+        int                                                    max_batch_size,
+        std::function<void(size_t, const BatchAudioOut &)>     on_item_done = nullptr) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_stt_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to reload STT after idle sleep: " + err);
+        }
+        std::vector<BatchAudioOut> outs(inputs.size());
+        if (inputs.empty()) return outs;
+
+        const std::string & eff_lang = ext_req.language;
+        const std::string & eff_hw   = ext_req.prompt_hotwords;
+        const int   eff_beam   = (ext_req.beam_size_override > 0) ? ext_req.beam_size_override : stt_decode_opts.beam_size;
+        const float eff_boost  = (ext_req.hotword_boost_ov >= 0.0f) ? ext_req.hotword_boost_ov : stt_decode_opts.hotword_boost;
+        const bool  eff_snap   = ext_req.phonetic_snap;
+
+        std::vector<std::pair<std::string, float>> req_hw;
+        bool restored_hw = false;
+        if (!eff_hw.empty()) {
+            parse_hotwords_text(eff_hw, req_hw);
+            if (!req_hw.empty()) {
+                apply_weighted_hotwords_locked(req_hw);
+                restored_hw = true;
+            }
+        }
+
+        const std::string req_lang = eff_lang.empty() ? stt_lang : eff_lang;
+        const bool use_cohere_batch = stt_is_cohere && !should_use_lazy_whisper_for_lang(req_lang);
+
+        if (use_cohere_batch) {
+            llama_voice::CohereAsrDecodeOptions dopts;
+            dopts.language        = req_lang;
+            dopts.clean_mode      = (ext_req.clean_mode_override >= 0) ? (ext_req.clean_mode_override != 0) : stt_clean_mode;
+            dopts.word_timestamps = ext_req.want_timestamps || stt_word_timestamps || ext_req.want_word_timestamps;
+            dopts.beam_size       = eff_beam;
+            dopts.hotword_boost   = eff_boost;
+            dopts.phonetic_snap   = eff_snap;
+
+            std::vector<llama_voice::CohereAsrBatchItem> items;
+            items.reserve(inputs.size());
+            for (const auto & in : inputs) {
+                items.push_back({in.audio, in.sample_rate, dopts});
+            }
+
+            (void) cohere_stt.transcribe_batch(
+                items,
+                std::clamp(max_batch_size > 0 ? max_batch_size : 4, 1, 8),
+                [&](size_t idx, const llama_voice::CohereAsrResult & cr) {
+                    BatchAudioOut & bo = outs[idx];
+                    bo.text      = cr.text;
+                    bo.audio_s   = cr.audio_s;
+                    bo.mel_ms    = cr.mel_ms;
+                    bo.encode_ms = cr.encode_ms;
+                    bo.decode_ms = cr.decode_ms;
+                    bo.align_ms  = cr.align_ms;
+                    bo.total_ms  = cr.total_ms;
+                    bo.words     = cr.words;
+                    if (on_item_done) on_item_done(idx, bo);
+                });
+            if (restored_hw) refresh_hotwords_locked(true);
+            maybe_shrink_gpu_scratch_locked();
+            last_activity_ms.store(now_ms());
+            return outs;
+        }
+
+        // Sequential fallback for Moonshine, Whisper, or lazy-Whisper non-Cohere languages
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            BatchAudioOut & bo = outs[i];
+            if (inputs[i].audio.empty()) {
+                if (on_item_done) on_item_done(i, bo);
+                continue;
+            }
+            if (stt_is_cohere && should_use_lazy_whisper_for_lang(req_lang)) {
+                std::string werr;
+                if (ensure_lazy_whisper_loaded_locked(&werr)) {
+                    llama_voice::WhisperTranscribeOptions wopts;
+                    wopts.language      = req_lang;
+                    wopts.translate     = stt_translate;
+                    wopts.timestamps    = ext_req.want_timestamps;
+                    wopts.beam_size     = eff_beam;
+                    wopts.hotword_boost = eff_boost;
+                    wopts.phonetic_snap = eff_snap;
+                    auto wr = lazy_whisper_stt.transcribe(inputs[i].audio, inputs[i].sample_rate, wopts);
+                    bo.text      = std::move(wr.text);
+                    bo.audio_s   = wr.audio_s;
+                    bo.mel_ms    = wr.mel_ms;
+                    bo.encode_ms = wr.encode_ms;
+                    bo.decode_ms = wr.decode_ms;
+                    bo.total_ms  = wr.total_ms;
+                    lazy_whisper_last_used_ms.store(now_ms());
+                }
+            } else if (stt_is_whisper) {
+                llama_voice::WhisperTranscribeOptions wopts;
+                wopts.language      = req_lang;
+                wopts.translate     = stt_translate;
+                wopts.timestamps    = ext_req.want_timestamps;
+                wopts.beam_size     = eff_beam;
+                wopts.hotword_boost = eff_boost;
+                wopts.phonetic_snap = eff_snap;
+                auto wr = whisper_stt.transcribe(inputs[i].audio, inputs[i].sample_rate, wopts);
+                bo.text      = std::move(wr.text);
+                bo.audio_s   = wr.audio_s;
+                bo.mel_ms    = wr.mel_ms;
+                bo.encode_ms = wr.encode_ms;
+                bo.decode_ms = wr.decode_ms;
+                bo.total_ms  = wr.total_ms;
+            } else {
+                auto mr = stt.transcribe(inputs[i].audio, inputs[i].sample_rate);
+                if (eff_snap && !mr.text.empty()) {
+                    if (!req_hw.empty()) mr.text = llama_voice::apply_phonetic_keyterm_snap(mr.text, req_hw);
+                    else if (!stt_base_hotwords.empty()) mr.text = llama_voice::apply_phonetic_keyterm_snap(mr.text, stt_base_hotwords);
+                }
+                bo.text      = std::move(mr.text);
+                bo.audio_s   = mr.audio_s;
+                bo.encode_ms = mr.encode_ms;
+                bo.decode_ms = mr.decode_ms;
+                bo.total_ms  = mr.total_ms;
+            }
+            if (on_item_done) on_item_done(i, bo);
+        }
+        if (restored_hw) refresh_hotwords_locked(true);
+        maybe_shrink_gpu_scratch_locked();
+        last_activity_ms.store(now_ms());
+        return outs;
+    }
+
     llama_voice::MoonshineResult transcribe_locked(
         std::span<const float> audio,
         uint32_t sample_rate,
@@ -5237,7 +5383,9 @@ void handle_realtime_websocket(
                                         (void) send_event("conversation.item.input_audio_transcription.delta",
                                                           "\"confirmed\":\"" + json_escape(upd.confirmed_text) +
                                                           "\",\"tentative\":\"" + json_escape(upd.tentative_tail) +
-                                                          "\",\"delta\":\"" + json_escape(upd.newly_confirmed) + "\"");
+                                                          "\",\"delta\":\"" + json_escape(upd.newly_confirmed) +
+                                                          "\",\"revised\":" + std::string(upd.revised ? "true" : "false") +
+                                                          ",\"prev_tentative\":\"" + json_escape(upd.prev_tentative) + "\"");
                                     }
                                     const bool want_pre = state.speculative_prefill && state.has_llm() &&
                                                           !rt_spec_prefill_fired &&
@@ -5510,7 +5658,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return;
     }
     const int64_t http_body_deadline = ServerState::now_ms() + 60000;
-    while (body.size() < content_length && body.size() < 32 * 1024 * 1024) {
+    const size_t  http_body_limit    = (path == "/v1/batches/transcriptions") ? (128u * 1024u * 1024u) : (32u * 1024u * 1024u);
+    while (body.size() < content_length && body.size() < http_body_limit) {
         const auto r = ::recv(fd, buf, sizeof(buf), 0);
         if (r < 0 && is_recv_retryable()) {
             if (g_stop.load() || ServerState::now_ms() >= http_body_deadline) break;
@@ -5596,7 +5745,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
            << ",\"npu\":" << state.npu.health_json()
-           << ",\"realtime_ws\":true,\"webrtc_signaling\":true"
+           << ",\"realtime_ws\":true,\"webrtc_signaling\":true,\"batch_transcriptions\":true"
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.get_default_voice())
            << "\",\"rss_mb\":" << cur_rss_mb()
@@ -7261,6 +7410,243 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         std::fprintf(stderr, "[HTTP] /v1/audio/transcriptions fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f, %zu seg) -> %s\n",
                      resp_fmt.empty() ? "json" : resp_fmt.c_str(), res.audio_s, res.total_ms, rtf, res.segments.size(), res.text.c_str());
+        close_socket(fd);
+        return;
+    }
+
+    // Batched multi-file STT endpoint: POST /v1/batches/transcriptions (JSON list or indexed SSE)
+    if (method == "POST" && path == "/v1/batches/transcriptions") {
+        if (!state.has_stt()) {
+            const std::string e = "{\"error\":{\"message\":\"STT model not configured (pass --stt <model.gguf>)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+
+        struct UploadedPart {
+            std::string        filename;
+            std::vector<float> samples;
+            uint32_t           sr = 16000;
+            std::string        decode_err;
+        };
+        std::vector<UploadedPart> parts;
+        std::unordered_map<std::string, std::string> form_fields;
+
+        const size_t bpos = content_type.find("boundary=");
+        if (bpos != std::string::npos) {
+            std::string boundary = content_type.substr(bpos + 9);
+            while (!boundary.empty() && (boundary.front() == '"' || boundary.front() == ' ')) boundary.erase(boundary.begin());
+            while (!boundary.empty() && (boundary.back() == '"' || boundary.back() == ';' || boundary.back() == '\r' || boundary.back() == ' ')) boundary.pop_back();
+            const std::string delim = "--" + boundary;
+            size_t p = body.find(delim);
+            while (p != std::string::npos && parts.size() < 256) {
+                const size_t part_hdr = p + delim.size();
+                if (part_hdr + 2 <= body.size() && body.compare(part_hdr, 2, "--") == 0) break;
+                const size_t ph_end = body.find("\r\n\r\n", part_hdr);
+                if (ph_end == std::string::npos) break;
+                const std::string phdr = body.substr(part_hdr, ph_end - part_hdr);
+                const size_t data_start = ph_end + 4;
+                const size_t next_p = body.find("\r\n" + delim, data_start);
+                if (next_p == std::string::npos) break;
+
+                auto extract_attr = [&](const std::string & attr) -> std::string {
+                    const std::string k = attr + "=\"";
+                    const size_t ap = phdr.find(k);
+                    if (ap == std::string::npos) return {};
+                    const size_t ae = phdr.find('"', ap + k.size());
+                    if (ae == std::string::npos) return {};
+                    return phdr.substr(ap + k.size(), ae - (ap + k.size()));
+                };
+                const std::string pname = extract_attr("name");
+                const std::string fname = extract_attr("filename");
+                const bool is_audio_part = (pname == "file" || pname == "files" || pname == "file[]" ||
+                                            pname == "files[]" || pname == "audio" || !fname.empty());
+                if (is_audio_part) {
+                    UploadedPart up;
+                    up.filename = fname.empty() ? ("item_" + std::to_string(parts.size())) : fname;
+                    std::span<const uint8_t> ab(
+                        reinterpret_cast<const uint8_t *>(body.data() + data_start), next_p - data_start);
+                    if (!llama_voice::io::decode_audio_bytes(ab, up.samples, up.sr)) {
+                        if (ab.size() >= 2 && (ab.size() % 2 == 0) && ab.size() > 64) {
+                            const size_t n = ab.size() / 2;
+                            up.samples.resize(n);
+                            const int16_t * p16 = reinterpret_cast<const int16_t *>(ab.data());
+                            for (size_t i = 0; i < n; ++i) up.samples[i] = static_cast<float>(p16[i]) / 32768.0f;
+                            up.sr = 16000;
+                        } else {
+                            up.decode_err = "invalid or unsupported audio payload";
+                        }
+                    }
+                    parts.push_back(std::move(up));
+                } else if (!pname.empty()) {
+                    std::string v = body.substr(data_start, next_p - data_start);
+                    while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+                    form_fields[pname] = std::move(v);
+                }
+                p = next_p + 2;
+            }
+        } else if (!body.empty()) {
+            UploadedPart up;
+            up.filename = "item_0";
+            std::span<const uint8_t> ab(reinterpret_cast<const uint8_t *>(body.data()), body.size());
+            if (!llama_voice::io::decode_audio_bytes(ab, up.samples, up.sr)) {
+                up.decode_err = "invalid or unsupported audio payload";
+            }
+            parts.push_back(std::move(up));
+        }
+
+        if (parts.empty()) {
+            const std::string e = "{\"error\":{\"message\":\"no audio files provided (send multipart form fields named file or files)\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+
+        auto get_bparam = [&](const std::string & key) -> std::string {
+            const std::string qv = get_query_param(key);
+            if (!qv.empty()) return qv;
+            auto it = form_fields.find(key);
+            return (it != form_fields.end()) ? it->second : std::string{};
+        };
+
+        const std::string req_lang   = get_bparam("language");
+        const std::string req_bsz    = get_bparam("batch_size");
+        const std::string req_stream = get_bparam("stream");
+        const std::string resp_fmt   = get_bparam("response_format");
+        const std::string req_dmode  = get_bparam("dictation_mode");
+        const std::string req_clean  = get_bparam("clean");
+        const std::string req_wts    = get_bparam("word_timestamps");
+        const std::string req_beam   = get_bparam("beam_size");
+        const std::string req_boost  = get_bparam("hotword_boost");
+        const std::string req_snap   = get_bparam("phonetic_snap");
+        const std::string req_prompt = !get_bparam("keyterms").empty() ? get_bparam("keyterms")
+                                     : (!get_bparam("hotwords").empty() ? get_bparam("hotwords") : get_bparam("prompt"));
+
+        const int batch_sz = req_bsz.empty() ? 4 : std::clamp(std::atoi(req_bsz.c_str()), 1, 8);
+        const bool want_sse = (accept_hdr.find("text/event-stream") != std::string::npos) ||
+                              (req_stream == "1" || req_stream == "true") ||
+                              (resp_fmt == "sse");
+
+        ServerState::DetailedTranscribeReq dreq;
+        dreq.language             = req_lang;
+        dreq.want_word_timestamps = (req_wts == "1" || req_wts == "true");
+        dreq.want_timestamps      = dreq.want_word_timestamps;
+        if (req_dmode == "clean" || req_clean == "1" || req_clean == "true") dreq.clean_mode_override = 1;
+        else if (req_dmode == "verbatim" || req_clean == "0" || req_clean == "false") dreq.clean_mode_override = 0;
+        if (!req_beam.empty()) dreq.beam_size_override = std::clamp(std::atoi(req_beam.c_str()), 1, 6);
+        if (!req_boost.empty()) dreq.hotword_boost_ov = std::strtof(req_boost.c_str(), nullptr);
+        if (req_snap == "0" || req_snap == "false") dreq.phonetic_snap = false;
+        dreq.prompt_hotwords = req_prompt;
+
+        auto format_item_json = [&](size_t idx, const UploadedPart & up, const ServerState::BatchAudioOut & bo) -> std::string {
+            std::ostringstream os;
+            os << "{\"index\":" << idx
+               << ",\"filename\":\"" << json_escape(up.filename) << "\"";
+            if (!up.decode_err.empty()) {
+                os << ",\"error\":\"" << json_escape(up.decode_err) << "\",\"text\":\"\",\"audio_s\":0,\"total_ms\":0}";
+                return os.str();
+            }
+            os << ",\"text\":\"" << json_escape(bo.text) << "\""
+               << ",\"audio_s\":" << bo.audio_s
+               << ",\"total_ms\":" << bo.total_ms;
+            if (!bo.words.empty()) {
+                os << ",\"words\":[";
+                for (size_t wi = 0; wi < bo.words.size(); ++wi) {
+                    if (wi) os << ",";
+                    os << "{\"word\":\"" << json_escape(bo.words[wi].word)
+                       << "\",\"start\":" << bo.words[wi].start_s
+                       << ",\"end\":" << bo.words[wi].end_s << "}";
+                }
+                os << "]";
+            }
+            os << "}";
+            return os.str();
+        };
+
+        const char * eng_name = state.stt_is_cohere ? "cohere_asr_v2" : (state.stt_is_whisper ? "whisper" : "moonshine");
+        const auto t_batch0 = std::chrono::steady_clock::now();
+
+        if (want_sse) {
+            const std::string hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream; charset=utf-8\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Connection: close\r\n\r\n";
+            send_all(fd, hdr.data(), hdr.size());
+        }
+
+        std::vector<size_t> valid_map;
+        std::vector<ServerState::BatchAudioIn> valid_in;
+        valid_map.reserve(parts.size());
+        valid_in.reserve(parts.size());
+        std::vector<ServerState::BatchAudioOut> all_outs(parts.size());
+
+        for (size_t i = 0; i < parts.size(); ++i) {
+            if (!parts[i].decode_err.empty()) {
+                if (want_sse) {
+                    const std::string ev = "event: item\ndata: " + format_item_json(i, parts[i], all_outs[i]) + "\n\n";
+                    send_all(fd, ev.data(), ev.size());
+                }
+                continue;
+            }
+            valid_map.push_back(i);
+            valid_in.push_back({parts[i].samples, parts[i].sr});
+        }
+
+        double total_audio_s = 0.0;
+        if (!valid_in.empty()) {
+            auto batch_outs = state.transcribe_batch_locked(
+                valid_in, dreq, batch_sz,
+                [&](size_t vi, const ServerState::BatchAudioOut & bo) {
+                    const size_t oi = valid_map[vi];
+                    all_outs[oi] = bo;
+                    if (want_sse) {
+                        const std::string ev = "event: item\ndata: " + format_item_json(oi, parts[oi], bo) + "\n\n";
+                        send_all(fd, ev.data(), ev.size());
+                    }
+                });
+            for (size_t vi = 0; vi < valid_map.size(); ++vi) {
+                all_outs[valid_map[vi]] = std::move(batch_outs[vi]);
+                total_audio_s += all_outs[valid_map[vi]].audio_s;
+            }
+        }
+
+        const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_batch0).count();
+        const double speed_rt = (wall_ms > 1e-6) ? (total_audio_s / (wall_ms / 1000.0)) : 0.0;
+
+        if (want_sse) {
+            std::ostringstream dn;
+            dn << "event: done\ndata: {\"object\":\"list\",\"engine\":\"" << eng_name
+               << "\",\"count\":" << parts.size()
+               << ",\"batch_size\":" << batch_sz
+               << ",\"audio_s\":" << total_audio_s
+               << ",\"total_ms\":" << wall_ms
+               << ",\"speed_realtime\":" << speed_rt << "}\n\n";
+            const std::string ds = dn.str();
+            send_all(fd, ds.data(), ds.size());
+        } else {
+            std::ostringstream js;
+            js << "{\"object\":\"list\",\"engine\":\"" << eng_name
+               << "\",\"count\":" << parts.size()
+               << ",\"batch_size\":" << batch_sz
+               << ",\"audio_s\":" << total_audio_s
+               << ",\"total_ms\":" << wall_ms
+               << ",\"speed_realtime\":" << speed_rt
+               << ",\"results\":[";
+            for (size_t i = 0; i < parts.size(); ++i) {
+                if (i) js << ",";
+                js << format_item_json(i, parts[i], all_outs[i]);
+            }
+            js << "]}";
+            const std::string out_json = js.str();
+            char xhdr[256];
+            std::snprintf(xhdr, sizeof(xhdr),
+                          "X-Transcribe-Ms: %.2f\r\nX-Batch-Count: %zu\r\nX-Audio-Seconds: %.3f\r\nX-Speed-Realtime: %.2f\r\n",
+                          wall_ms, parts.size(), total_audio_s, speed_rt);
+            send_http_response(fd, 200, "OK", "application/json", out_json.data(), out_json.size(), xhdr);
+        }
+        std::fprintf(stderr, "[HTTP] /v1/batches/transcriptions count=%zu batch=%d mode=%s audio=%.2fs in %.1f ms (%.1fx RT)\n",
+                     parts.size(), batch_sz, want_sse ? "sse" : "json", total_audio_s, wall_ms, speed_rt);
         close_socket(fd);
         return;
     }

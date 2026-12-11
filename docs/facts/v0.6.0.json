@@ -7,7 +7,7 @@
   "target_release": "v0.6.0",
   "published_release": "v0.5.0",
   "status": "verified_local_ready_for_release",
-  "updated_at": "2026-12-10",
+  "updated_at": "2026-12-11",
   "ggml_vulkan_base": "ArifiLabs llama.cpp v1.2.5-dev (73a273bda1, automatic RMS_NORM_MUL_ROPE + CSPLIT + Q8_0 SUBROW + MUL_MAT_GATE_UP_SWIGLU CM1 + 13.96x CONV_TRANSPOSE_1D + 28.81x COL2IM_1D)",
   "units_standard": {
     "speed_multiplier": "real-time",
@@ -232,6 +232,43 @@
       "abba_jarvis_ar_base_ms": [1125.4, 1357.6],
       "abba_jarvis_ar_l052_ms": [861.0, 873.4],
       "ear_verified_ar_and_ro_jarvis_and_joker": true
+    },
+    "l053_batched_cohere_stt_and_frontier_stabilizer": {
+      "features": [
+        "Padded batched 4D Conformer encoder (zero-copy CWHN conv_2d_dw_direct + 4D FlashAttn) + dynamic active-batch shrinking greedy decoder (B=1..8, 8 bytes/clip/step readback)",
+        "Length-sorted round grouping with <=1.65x padding-ratio guard + multi-threaded sinc resampling for non-16kHz batches",
+        "Automatic >35s long-audio quiet-valley chunk batching inside CohereAsrModel::transcribe() (GGML_ARIFI_COHERE_LONG_BATCH=1..8, default 4)",
+        "HTTP POST /v1/batches/transcriptions (JSON list + shortest-first indexed SSE) and repeatable CLI --in + --batch-size",
+        "StreamingSttStabilizer 1-word frontier holdback + revised/prev_tentative WebSocket telemetry + live amber auto-correction UI in web_ui.hpp"
+      ],
+      "nano_q5_0_vulkan_8x16k_72_8s_b1_ms": 770.2,
+      "nano_q5_0_vulkan_8x16k_72_8s_b8_ms": 410.2,
+      "nano_q5_0_vulkan_8x16k_b8_speed_realtime": 177.4,
+      "nano_q5_0_vulkan_8x16k_b8_speedup_x": 1.88,
+      "nano_q5_0_vulkan_decoder_speedup_b8_x": 4.96,
+      "nano_q5_0_vulkan_8x16k_b4_ms": 461.4,
+      "nano_q5_0_vulkan_8x16k_b4_speed_realtime": 157.7,
+      "nano_q5_0_vulkan_8mixed_62_7s_b1_ms": 740.4,
+      "nano_q5_0_vulkan_8mixed_62_7s_b8_ms": 510.1,
+      "nano_q5_0_vulkan_8mixed_b8_speed_realtime": 122.9,
+      "nano_q5_0_vulkan_125s_long_b1_ms": 1222.5,
+      "nano_q5_0_vulkan_125s_long_b4_ms": 915.2,
+      "nano_q5_0_vulkan_125s_long_b4_speed_realtime": 136.3,
+      "nano_q4_k_cpu_8x16k_72_8s_b1_ms": 1263.2,
+      "nano_q4_k_cpu_8x16k_72_8s_b8_ms": 924.0,
+      "nano_q4_k_cpu_8x16k_b8_speed_realtime": 78.7,
+      "nano_q4_k_cpu_vram_mib": 0.0,
+      "cohere_2b_q5_0_vulkan_8x16k_b1_ms": 1834.6,
+      "cohere_2b_q5_0_vulkan_8x16k_b8_ms": 1261.8,
+      "cohere_2b_q5_0_vulkan_8x16k_b8_speed_realtime": 57.7,
+      "cohere_2b_q5_0_vulkan_125s_long_b1_ms": 3246.6,
+      "cohere_2b_q5_0_vulkan_125s_long_b4_ms": 2528.2,
+      "cohere_2b_q5_0_vulkan_125s_long_b4_speed_realtime": 49.3,
+      "http_batch_json_4clips_ms": 362.6,
+      "http_batch_sse_4clips_ms": 307.6,
+      "http_batch_sse_speed_realtime": 95.5,
+      "parity_exact_match": true,
+      "live_b1_path_impact_ms": 0.0
     }
   }
 }

@@ -44,7 +44,7 @@ void print_usage(const char * prog) {
         "  Clone:      %s --clone-encoder <higgs-enc.gguf> --clone-wav <ref.wav> [--clone-text <str> | --stt <moonshine.gguf>] --out <speaker.voice> [options]\n"
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
-        "  STT:        %s --stt <moonshine_or_whisper.gguf> --in <audio.wav> [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
+        "  STT:        %s --stt <cohere_or_whisper.gguf> --in <audio.wav> [--in <audio2.wav> ...] [--batch-size 4] [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
         "  Restore:    %s --restore <lavasr-v2.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio.wav> --out <48k.wav> [--restore-cutoff-hz 4000]\n"
         "  AEC:        %s --aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--aec-tail-ms 160] [--aec-delay-ms 0] [--denoise <dpdfnet.gguf>]\n"
@@ -98,7 +98,8 @@ void print_usage(const char * prog) {
         "  --word <name>            Wake word model to scan (default: all models in bundle)\n"
         "  --threshold <float>      Wake-word detection threshold (default: 0.50)\n"
         "  --room-filter            Enable RoomNoiseFilter dual-path for wake-word scanning\n"
-        "  --in <audio.wav>         Input WAV file for STT, Omni, or Wake Word\n"
+        "  --in <audio.wav>         Input WAV/FLAC/MP3/Opus file (repeatable in Cohere STT mode for native batching)\n"
+        "  --batch-size <1..8>      Cohere STT batch size for multi-file or >35s long-audio chunk batching (default: 4)\n"
         "  --steps <int>            Reverb diffusion steps (default: 8)\n"
         "  --speed <float>          Speech speed factor (default: 1.04 Reverb / 1.0 Kale)\n"
         "  --seed <int>             Random seed (default: 42)\n"
@@ -160,6 +161,8 @@ int main(int argc, char ** argv) {
     std::vector<std::pair<std::string, std::string>> speaker_refs;
     bool        diarize          = false;
     std::string in_wav_path;
+    std::vector<std::string> in_wav_paths;
+    int         stt_batch_size   = 0;
     std::string clone_enc_path;
     std::string clone_wav_path;
     std::string clone_text;
@@ -249,7 +252,8 @@ int main(int argc, char ** argv) {
         else if (a == "--word" && i + 1 < argc) wake_word = argv[++i];
         else if (a == "--threshold" && i + 1 < argc) wake_thresh = std::strtof(argv[++i], nullptr);
         else if (a == "--room-filter") wake_room_filter = true;
-        else if (a == "--in" && i + 1 < argc) in_wav_path = argv[++i];
+        else if (a == "--in" && i + 1 < argc) { in_wav_path = argv[++i]; in_wav_paths.push_back(in_wav_path); }
+        else if (a == "--batch-size" && i + 1 < argc) stt_batch_size = std::clamp(std::atoi(argv[++i]), 1, 8);
         else if (a == "--clone-encoder" && i + 1 < argc) clone_enc_path = argv[++i];
         else if (a == "--clone-wav" && i + 1 < argc) clone_wav_path = argv[++i];
         else if (a == "--clone-text" && i + 1 < argc) clone_text = argv[++i];
@@ -801,6 +805,52 @@ int main(int argc, char ** argv) {
             dopts.beam_size       = stt_decode_opts.beam_size;
             dopts.hotword_boost   = stt_decode_opts.hotword_boost;
             dopts.phonetic_snap   = stt_phonetic_snap;
+            dopts.long_batch_size = stt_batch_size;
+
+            if (in_wav_paths.size() >= 2) {
+                const int eff_bs = (stt_batch_size > 0) ? stt_batch_size : 4;
+                std::vector<std::vector<float>> audios(in_wav_paths.size());
+                std::vector<uint32_t>           srs(in_wav_paths.size(), 16000);
+                audios[0] = std::move(audio);
+                srs[0]    = sr;
+                for (size_t fi = 1; fi < in_wav_paths.size(); ++fi) {
+                    if (!llama_voice::io::read_audio_file(in_wav_paths[fi], audios[fi], srs[fi])) {
+                        std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_paths[fi].c_str());
+                        return EXIT_FAILURE;
+                    }
+                }
+                std::vector<llama_voice::CohereAsrBatchItem> items;
+                items.reserve(in_wav_paths.size());
+                for (size_t fi = 0; fi < in_wav_paths.size(); ++fi) {
+                    items.push_back({audios[fi], srs[fi], dopts});
+                }
+                if (warmup) (void) cohere.transcribe_batch(items, eff_bs);
+                const auto tb0 = std::chrono::steady_clock::now();
+                auto bres = cohere.transcribe_batch(items, eff_bs);
+                const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+                double total_audio_s = 0.0;
+                for (const auto & r : bres) total_audio_s += r.audio_s;
+                const double speed_rt = (wall_ms > 1e-6) ? (total_audio_s / (wall_ms / 1000.0)) : 0.0;
+
+                if (response_fmt == "json" || response_fmt == "verbose_json" || json_stats) {
+                    std::printf("{\"object\":\"list\",\"engine\":\"cohere_asr_v2\",\"backend\":\"%s\",\"count\":%zu,\"batch_size\":%d,\"audio_s\":%.4f,\"total_ms\":%.2f,\"speed_realtime\":%.2f,\"results\":[",
+                                cohere.backend_name().c_str(), bres.size(), eff_bs, total_audio_s, wall_ms, speed_rt);
+                    for (size_t fi = 0; fi < bres.size(); ++fi) {
+                        std::printf("%s{\"index\":%zu,\"file\":\"%s\",\"audio_s\":%.4f,\"total_ms\":%.2f,\"text\":\"%s\"}",
+                                    fi ? "," : "", fi, json_esc(in_wav_paths[fi]).c_str(),
+                                    bres[fi].audio_s, bres[fi].total_ms, json_esc(bres[fi].text).c_str());
+                    }
+                    std::printf("]}\n");
+                } else {
+                    for (size_t fi = 0; fi < bres.size(); ++fi) {
+                        std::printf("[%zu] %s: %s\n", fi, in_wav_paths[fi].c_str(), bres[fi].text.c_str());
+                    }
+                    std::fprintf(stderr, "Cohere Batch STT (%s, count=%zu, batch=%d): audio=%.2fs in %.1f ms (%.1fx RT)\n",
+                                 cohere.backend_name().c_str(), bres.size(), eff_bs, total_audio_s, wall_ms, speed_rt);
+                }
+                return EXIT_SUCCESS;
+            }
+
             if (warmup) (void) cohere.transcribe(audio, sr, dopts);
             auto res = cohere.transcribe(audio, sr, dopts);
             const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
