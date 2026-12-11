@@ -2259,16 +2259,66 @@ std::vector<int32_t> ReverbTtsModel::generate_codes(
     const auto t0 = std::chrono::steady_clock::now();
     const bool is_omni = impl_->cfg.is_omnivoice;
     const std::string target_lang = resolve_target_language(text, voice.language, language_override, is_omni);
-    const std::string cleaned = (is_omni && !VoiceDirectives::is_reverb_native_language(target_lang))
-        ? BpeTokenizer::clean_text(text, /*keep_brackets=*/true)
-        : TextNormalizer::normalize(text, target_lang);
-    const std::string ref_text = voice.n_frames > 0 ? voice.transcript : std::string("Nice to meet you.");
-    const int ref_pace = voice.n_frames > 0 ? voice.pace_frames() : 25;
+    // Normalize text while preserving OmniVoice's native non-verbal tags ([laughter], [sigh], [surprise-oh], etc.)
+    auto normalize_keeping_omni_tags = [&](const std::string & in_txt) -> std::string {
+        if (!is_omni) return TextNormalizer::normalize(in_txt, target_lang);
+        if (!VoiceDirectives::is_reverb_native_language(target_lang)) {
+            return BpeTokenizer::clean_text(in_txt, /*keep_brackets=*/true);
+        }
+        std::string out;
+        size_t pos = 0;
+        while (pos < in_txt.size()) {
+            const size_t lb = in_txt.find('[', pos);
+            if (lb == std::string::npos) {
+                out += TextNormalizer::normalize(in_txt.substr(pos), target_lang);
+                break;
+            }
+            const size_t rb = in_txt.find(']', lb + 1);
+            if (rb == std::string::npos) {
+                out += TextNormalizer::normalize(in_txt.substr(pos), target_lang);
+                break;
+            }
+            const std::string inner = in_txt.substr(lb + 1, rb - lb - 1);
+            if (VoiceDirectives::is_omnivoice_native_nonverbal_tag(inner)) {
+                if (lb > pos) {
+                    std::string seg = TextNormalizer::normalize(in_txt.substr(pos, lb - pos), target_lang);
+                    if (!seg.empty()) {
+                        if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                        out += seg;
+                    }
+                }
+                if (!out.empty() && out.back() != ' ') out.push_back(' ');
+                out += "[" + VoiceDirectives::to_lower_ascii(VoiceDirectives::trim(inner)) + "]";
+                pos = rb + 1;
+            } else {
+                out += TextNormalizer::normalize(in_txt.substr(pos, rb + 1 - pos), target_lang);
+                pos = rb + 1;
+            }
+        }
+        return out;
+    };
+    const std::string cleaned = normalize_keeping_omni_tags(text);
+
+    // Upstream k2-fsa/OmniVoice supports 3 distinct modes:
+    //   1) Voice Clone (ref audio + ref text, instruct="None")
+    //   2) Voice Design (NO ref audio, structured attributes: gender, age, pitch, whisper, accent)
+    //   3) Auto Voice (NO ref audio, instruct="None")
+    // When a valid Voice Design instruct is passed to OmniVoice, drop reference audio tokens so
+    // the reference voice does not override <|instruct_start|>...<|instruct_end|>!
+    const std::string norm_inst = is_omni ? VoiceDirectives::normalize_omnivoice_instruct(scfg.instruct) : std::string{};
+    const bool use_voice_design = is_omni && !norm_inst.empty();
+    VoiceProfile design_voice;
+    design_voice.name     = "voice_design";
+    design_voice.language = target_lang;
+    const VoiceProfile & eff_voice = use_voice_design ? design_voice : voice;
+
+    const std::string ref_text = eff_voice.n_frames > 0 ? eff_voice.transcript : std::string("Nice to meet you.");
+    const int ref_pace = eff_voice.n_frames > 0 ? eff_voice.pace_frames() : 25;
     // Bosnian/Croatian/Serbian are strictly phonetic (every letter articulated, no silent English letters),
     // so English reference pace under-estimates frame budget by ~20% unless compensated.
     float eff_speed = scfg.speed;
-    if (is_omni && voice.n_frames > 0 &&
-        (voice.language.empty() || voice.language == "en") &&
+    if (is_omni && eff_voice.n_frames > 0 &&
+        (eff_voice.language.empty() || eff_voice.language == "en") &&
         (target_lang == "bs" || target_lang == "hr" || target_lang == "sr")) {
         eff_speed = scfg.speed * 0.80f;
     }
@@ -2276,17 +2326,17 @@ std::vector<int32_t> ReverbTtsModel::generate_codes(
     const std::string prompt = is_omni
         ? BpeTokenizer::format_omnivoice_prompt(
               cleaned,
-              voice.n_frames > 0 ? voice.transcript : std::string{},
+              eff_voice.n_frames > 0 ? eff_voice.transcript : std::string{},
               target_lang,
-              scfg.instruct.empty() ? std::string("None") : scfg.instruct,
-              /*denoise=*/voice.n_frames > 0)
+              use_voice_design ? norm_inst : std::string("None"),
+              /*denoise=*/eff_voice.n_frames > 0)
         : BpeTokenizer::format_reverb_prompt(cleaned, voice.transcript, target_lang);
     const auto ids = impl_->tokenizer.encode(prompt);
     const auto t1 = std::chrono::steady_clock::now();
     const double tok_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     if (out_frames) *out_frames = F;
-    auto codes = generate_codes_from_ids(ids, voice, F, scfg, stats);
+    auto codes = generate_codes_from_ids(ids, eff_voice, F, scfg, stats);
     if (stats) {
         stats->tokenize_ms = tok_ms;
         stats->total_ms   += tok_ms;
@@ -2316,6 +2366,12 @@ SynthesisResult ReverbTtsModel::synthesize_with_dac(
                 if (seg.kind == VoiceSegment::Kind::Text && !seg.text.empty()) {
                     if (!joined.empty()) joined += ' ';
                     joined += seg.text;
+                } else if (is_omni && seg.kind == VoiceSegment::Kind::Cue && !seg.text.empty()) {
+                    const std::string mapped = (seg.text == "laugh") ? std::string("laughter") : seg.text;
+                    if (VoiceDirectives::is_omnivoice_native_nonverbal_tag(mapped)) {
+                        if (!joined.empty()) joined += ' ';
+                        joined += "[" + mapped + "]";
+                    }
                 }
             }
             if (!joined.empty()) effective_text = std::move(joined);
@@ -2330,7 +2386,9 @@ SynthesisResult ReverbTtsModel::synthesize_with_dac(
     const auto pre = PronunciationLexicon::preprocess_inline(effective_text, /*for_phoneme_engine=*/false);
     const std::string respelled = PronunciationLexicon::global().apply_text_respellings(pre.text);
     const std::string target_lang = resolve_target_language(respelled, voice.language, effective_lang, is_omni);
-    const std::string cleaned = (is_omni && !VoiceDirectives::is_reverb_native_language(target_lang))
+    // Keep OmniVoice native tags ([laughter], [sigh], etc.) intact through piece splitting;
+    // generate_codes() runs tag-preserving normalization cleanly per piece.
+    const std::string cleaned = is_omni
         ? BpeTokenizer::clean_text(respelled, /*keep_brackets=*/true)
         : TextNormalizer::normalize(respelled, target_lang);
     const std::string ref_text = voice.n_frames > 0 ? voice.transcript : std::string("Nice to meet you.");

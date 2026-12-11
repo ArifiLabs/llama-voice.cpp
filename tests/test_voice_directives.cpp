@@ -384,6 +384,38 @@ int main() {
         CHECK(VoiceDirectives::detect_tts_language("Set the chandelier to 100 percent and turn off the heat.") == "en", "English stays en");
     }
 
+    // 12. OmniVoice Voice Design attribute validation + native inline non-verbal tag detection
+    {
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("whisper") == "whisper",
+              "whisper attribute must validate");
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("whispering") == "whisper",
+              "whispering alias must map to whisper");
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("male, low pitch, british accent, whisper") ==
+              "male, low pitch, british accent, whisper",
+              "multi-attribute Voice Design instruct must validate");
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("female, young adult, high pitch, british") ==
+              "female, young adult, high pitch, british accent",
+              "british alias must expand to british accent");
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("male, elderly, very low pitch, american accent") ==
+              "male, elderly, very low pitch, american accent",
+              "elderly Voice Design instruct must validate");
+        // Free-form emotion strings are NOT supported by upstream OmniVoice instruct -> must return empty
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("warm and friendly").empty(),
+              "invalid free-form emotion prompt must return empty");
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("excited and cheerful").empty(),
+              "invalid free-form prompt must return empty");
+        CHECK(VoiceDirectives::normalize_omnivoice_instruct("None").empty(),
+              "None must return empty");
+
+        // Native inline non-verbal tags
+        CHECK(VoiceDirectives::is_omnivoice_native_nonverbal_tag("laughter"), "laughter is native");
+        CHECK(VoiceDirectives::is_omnivoice_native_nonverbal_tag("sigh"), "sigh is native");
+        CHECK(VoiceDirectives::is_omnivoice_native_nonverbal_tag("surprise-oh"), "surprise-oh is native");
+        CHECK(VoiceDirectives::is_omnivoice_native_nonverbal_tag("confirmation-en"), "confirmation-en is native");
+        CHECK(!VoiceDirectives::is_omnivoice_native_nonverbal_tag("chuckle"), "chuckle is not OmniVoice native");
+        CHECK(!VoiceDirectives::is_omnivoice_native_nonverbal_tag("hmm"), "hmm is not OmniVoice native");
+    }
+
     std::printf("PASS: test_voice_directives (all mood, cue, expr, lang, OmniVoice, per-voice sidecar, pronunciation-safety, and round-robin checks passed)\n");
     return EXIT_SUCCESS;
 }

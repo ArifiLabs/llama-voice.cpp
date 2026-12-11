@@ -2,6 +2,8 @@
 #include "llama_voice/platform.hpp"
 #include "llama_voice/barge_in_tracker.hpp"
 #include "llama_voice/async_delegator.hpp"
+#include "llama_voice/hotwords.hpp"
+#include "llama_voice/stt_pipeline.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -335,6 +337,84 @@ int main() {
         CHECK(del.pending_speech_count() == 1);
         CHECK(del.pop_ready_speech(upd, 20100, /*room_is_quiet=*/true, /*assistant_speaking=*/false, "sess_1"));
         CHECK(upd.kind == "complete" && upd.text == "Paris is 18 degrees and sunny.");
+    }
+
+    // 7. INC-029 regression: Hotword phonetic snap must NEVER overwrite "bedroom" -> "Bathroom"
+    {
+        const std::vector<std::pair<std::string, float>> terms = {
+            {"Bathroom", 1.0f},
+            {"Chandelier", 1.0f},
+            {"Jarvis", 1.0f},
+            {"Arifi", 1.0f},
+        };
+
+        // Common room noun "bedroom" MUST NOT snap to "Bathroom" even when "Bedroom" is absent from hotwords.txt
+        CHECK(llama_voice::apply_phonetic_keyterm_snap("Turn on the bedroom light.", terms) ==
+              "Turn on the bedroom light.");
+        CHECK(llama_voice::apply_phonetic_keyterm_snap("Turn on the bedroom and kitchen lights.", terms) ==
+              "Turn on the bedroom and kitchen lights.");
+        // Shared-suffix stem guard: "playroom" / "sunroom" must not snap to "Bathroom"
+        CHECK(llama_voice::apply_phonetic_keyterm_snap("Check the playroom.", terms) ==
+              "Check the playroom.");
+        CHECK(llama_voice::apply_phonetic_keyterm_snap("Open the sunroom blinds.", terms) ==
+              "Open the sunroom blinds.");
+        // Common room noun "bathroom" stays intact as well (never mutated)
+        CHECK(llama_voice::apply_phonetic_keyterm_snap("Turn on the bathroom light.", terms) ==
+              "Turn on the bathroom light.");
+        // True phonetic misspellings of real proper keyterms STILL snap cleanly
+        CHECK(llama_voice::apply_phonetic_keyterm_snap("Turn on the shandelier.", terms) ==
+              "Turn on the Chandelier.");
+        CHECK(llama_voice::apply_phonetic_keyterm_snap("Hey Jarvas.", terms) ==
+              "Hey Jarvis.");
+    }
+
+    // 8. INC-029 regression: Lossless one-breath wake handoff + leading wake-phrase stripping
+    {
+        // 8a. Leading wake phrase stripping
+        CHECK(llama_voice::strip_leading_wake_phrase("Jarvis, turn on the kitchen.", "hey_jarvis") ==
+              "Turn on the kitchen.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Hey Jarvis, turn on the bedroom light.", "hey_jarvis") ==
+              "Turn on the bedroom light.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Okay Jarvis turn off the chandelier.", "hey_jarvis") ==
+              "Turn off the chandelier.");
+        // Non-wake utterances untouched
+        CHECK(llama_voice::strip_leading_wake_phrase("Turn on the kitchen.", "hey_jarvis") ==
+              "Turn on the kitchen.");
+        // Bare wake phrase without follow-up command returns empty
+        CHECK(llama_voice::strip_leading_wake_phrase("Hey Jarvis.", "hey_jarvis").empty());
+
+        // 8b. One-breath wake handoff extraction (32000 samples = 2.0 s of 16 kHz audio with speech onset)
+        std::vector<int16_t> speech_2s(32000, 0);
+        for (size_t i = 4800; i < 30000; ++i) {
+            speech_2s[i] = static_cast<int16_t>((i % 2 == 0) ? 2400 : -2400);
+        }
+        // Case 1 (15:56:09): VAD-SPOTTER heard full one-breath "Jarvis, turn on the kitchen."
+        auto h_vs = llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Jarvis, turn on the kitchen.", "hey_jarvis",
+            /*settle_delay_ms=*/0, /*wake_preroll_ms=*/350,
+            /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true);
+        CHECK(h_vs.size() >= 24000); // Preserves full utterance from speech onset instead of dropping!
+
+        // Case 2 (13:34:34): Near-miss openWakeWord heard "Jarvis, turn on the"
+        auto h_nm = llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Jarvis, turn on the", "hey_jarvis",
+            /*settle_delay_ms=*/240, /*wake_preroll_ms=*/350,
+            /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/true);
+        CHECK(h_nm.size() >= 24000); // Preserves speech onset so "turn on" is never clipped!
+
+        // Case 3 (15:56:30): Weak wake where Stage-2 only caught "Jarvis" during 160ms settle + 110ms STT
+        auto h_wk = llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Jarvis", "hey_jarvis",
+            /*settle_delay_ms=*/160, /*wake_preroll_ms=*/350,
+            /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/true);
+        CHECK(h_wk.size() >= 6000); // Adds generous Stage-2 margin past 160ms settle!
+
+        // Case 4: Strong 2-breath wake ("Hey Jarvis." + pause, settle=0) -> empty handoff (zero noise carryover)
+        auto h_2b = llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Hey Jarvis.", "hey_jarvis",
+            /*settle_delay_ms=*/0, /*wake_preroll_ms=*/350,
+            /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/false);
+        CHECK(h_2b.empty());
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

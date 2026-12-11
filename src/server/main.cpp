@@ -852,6 +852,8 @@ struct ServerState {
     int                                wake_preroll_ms          = 0;
     mutable std::mutex                 wake_handoff_mu;
     std::vector<int16_t>               wake_handoff_pcm16;
+    std::string                        wake_handoff_text;
+    float                              wake_handoff_text_lp     = -10.0f;
     int64_t                            wake_handoff_ts_ms       = 0;
     mutable std::mutex                 wake_log_mu;
     llama_voice::ReverbLoadOptions     load_opts;
@@ -1317,6 +1319,13 @@ struct ServerState {
         touch_active_turn(10000);
     }
 
+    std::string get_recent_wake_model(double max_age_s) const {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        if (last_wake_ms <= 0 || last_wake_model.empty()) return {};
+        const double age_s = static_cast<double>(now_ms() - last_wake_ms) / 1000.0;
+        return (age_s >= 0.0 && age_s <= max_age_s) ? last_wake_model : std::string{};
+    }
+
     void record_stt_context(const std::string & text, const std::string & spk, float spk_cos) {
         std::lock_guard<std::mutex> lk(last_wake_mu);
         last_stt_ms          = now_ms();
@@ -1330,8 +1339,10 @@ struct ServerState {
     void begin_wake_handoff_capture(std::span<const int16_t> initial_post_peak = {}) {
         std::lock_guard<std::mutex> lk(wake_handoff_mu);
         wake_handoff_pcm16.clear();
+        wake_handoff_text.clear();
+        wake_handoff_text_lp = -10.0f;
         if (!initial_post_peak.empty()) {
-            const int eff_ms = std::max({wake_preroll_ms, (wake_followup_s > 0.0f) ? 3000 : 1000});
+            const int eff_ms = std::max(wake_preroll_ms, 4500);
             const size_t max_samp = static_cast<size_t>(std::max(0, eff_ms)) * 16u;
             const size_t take = std::min(initial_post_peak.size(), max_samp);
             const size_t off  = initial_post_peak.size() - take;
@@ -1343,9 +1354,7 @@ struct ServerState {
 
     void append_wake_handoff_pcm16(std::span<const int16_t> pcm16) {
         if (pcm16.empty() || (wake_preroll_ms <= 0 && wake_followup_s <= 0.0f)) return;
-        const int eff_ms = (wake_followup_s > 0.0f)
-            ? std::max(wake_preroll_ms, 3000)
-            : std::max(wake_preroll_ms, 1000);
+        const int eff_ms = std::max(wake_preroll_ms, 4500);
         const size_t max_samp = static_cast<size_t>(std::max(0, eff_ms)) * 16u;
         std::lock_guard<std::mutex> lk(wake_handoff_mu);
         if (wake_handoff_pcm16.size() >= max_samp) return;
@@ -1354,16 +1363,21 @@ struct ServerState {
         wake_handoff_ts_ms = now_ms();
     }
 
-    // Pre-seed wake-to-STT handoff buffer with already-spoken follow-up words so Home Assistant's
-    // Wyoming STT receives the full utterance from word 1 with zero clipped onset!
-    void seed_wake_handoff_pcm16(std::span<const int16_t> pcm16) {
+    // Pre-seed wake-to-STT handoff buffer with already-spoken follow-up or one-breath words so
+    // Home Assistant's Wyoming STT receives the full utterance from word 1 with zero clipped onset!
+    void seed_wake_handoff_pcm16(
+        std::span<const int16_t> pcm16,
+        const std::string &      verified_cmd_text = {},
+        float                    verified_lp       = -10.0f) {
         if (pcm16.empty()) return;
-        const size_t max_samp = static_cast<size_t>(std::max(wake_preroll_ms, 3000)) * 16u;
+        const size_t max_samp = static_cast<size_t>(std::max(wake_preroll_ms, 4500)) * 16u;
         std::lock_guard<std::mutex> lk(wake_handoff_mu);
         const size_t take = std::min(pcm16.size(), max_samp);
         const size_t off  = pcm16.size() - take;
         wake_handoff_pcm16.assign(pcm16.begin() + static_cast<std::ptrdiff_t>(off), pcm16.end());
-        wake_handoff_ts_ms = now_ms();
+        wake_handoff_text    = verified_cmd_text;
+        wake_handoff_text_lp = verified_lp;
+        wake_handoff_ts_ms   = now_ms();
     }
 
     void record_agent_turn(const std::string & text) {
@@ -1461,15 +1475,24 @@ struct ServerState {
         return js.str();
     }
 
-    std::vector<int16_t> consume_wake_handoff_pcm16(int64_t max_age_ms = 2200) {
+    std::vector<int16_t> consume_wake_handoff_pcm16(
+        int64_t       max_age_ms = 2200,
+        std::string * out_text   = nullptr,
+        float *       out_lp     = nullptr) {
         std::lock_guard<std::mutex> lk(wake_handoff_mu);
         std::vector<int16_t> out;
+        if (out_text) out_text->clear();
+        if (out_lp) *out_lp = -10.0f;
         if (wake_handoff_pcm16.empty() || wake_handoff_ts_ms <= 0) return out;
         const int64_t age = now_ms() - wake_handoff_ts_ms;
         if (age >= -500 && age <= max_age_ms) {
             out = std::move(wake_handoff_pcm16);
+            if (out_text) *out_text = std::move(wake_handoff_text);
+            if (out_lp) *out_lp = wake_handoff_text_lp;
         }
         wake_handoff_pcm16.clear();
+        wake_handoff_text.clear();
+        wake_handoff_text_lp = -10.0f;
         wake_handoff_ts_ms = 0;
         return out;
     }
@@ -2708,8 +2731,20 @@ struct ServerState {
         playback_ref_ring.push_audio(ref_f, rate, now_ms());
     }
 
+    static bool is_omnivoice_zero_ref_voice(const std::string & name) {
+        const std::string low = llama_voice::VoiceDirectives::to_lower_ascii(llama_voice::VoiceDirectives::trim(name));
+        return low == "auto" || low == "design" || low == "none" || low == "omnivoice";
+    }
+
     // Thread-safe Reverb voice resolution (protects against live /v1/audio/voices/clone & DELETE races).
     bool resolve_voice_locked(const std::string & requested, VoiceEntry & out) const {
+        if (has_omnivoice() && is_omnivoice_zero_ref_voice(requested)) {
+            out = VoiceEntry{};
+            out.profile.name     = requested;
+            out.profile.language = "en";
+            out.profile.n_frames = 0;
+            return true;
+        }
         if (voices.empty()) return false;
         if (!requested.empty()) {
             auto it = voices.find(requested);
@@ -2812,9 +2847,11 @@ struct ServerState {
     bool should_route_to_omnivoice(
         const std::string & text,
         const std::string & explicit_lang,
-        const std::string & instruct) const {
+        const std::string & instruct,
+        const std::string & voice_name = {}) const {
         if (!has_omnivoice()) return false;
-        if (!instruct.empty()) return true;
+        if (is_omnivoice_zero_ref_voice(voice_name)) return true;
+        if (!llama_voice::VoiceDirectives::normalize_omnivoice_instruct(instruct).empty()) return true;
         const std::string norm_ov = llama_voice::VoiceDirectives::normalize_tts_language(explicit_lang);
         if (!norm_ov.empty() && !llama_voice::VoiceDirectives::is_reverb_native_language(norm_ov)) {
             return true;
@@ -3105,14 +3142,37 @@ struct ServerState {
         const std::string root_base = llama_voice::VoiceDirectives::split_voice_name(eff_voice).root_base;
 
         // Fold unbacked [hmm] cues natively into adjacent speech so Reverb-TTS speaks "Hmm..."
-        // organically in one unbroken voice pass (and drop trailing unbacked cues cleanly).
+        // organically in one unbroken voice pass, and preserve OmniVoice native non-verbal tags
+        // ([laughter], [sigh], etc.) when the upcoming segment routes to OmniVoice.
         std::vector<llama_voice::VoiceSegment> eff_segments;
         eff_segments.reserve(segments.size());
         std::string pending_spoken_prefix;
-        for (const auto & seg : segments) {
+        for (size_t si = 0; si < segments.size(); ++si) {
+            const auto & seg = segments[si];
             if (seg.kind == llama_voice::VoiceSegment::Kind::Cue && !cue_lib.has_cue(root_base, seg.text)) {
                 if (seg.text == "hmm") {
-                    pending_spoken_prefix = "Hmm... ";
+                    pending_spoken_prefix += "Hmm... ";
+                } else if (has_omnivoice()) {
+                    const std::string mapped = (seg.text == "laugh") ? std::string("laughter") : seg.text;
+                    if (llama_voice::VoiceDirectives::is_omnivoice_native_nonverbal_tag(mapped)) {
+                        bool next_is_omni = is_omnivoice_zero_ref_voice(voice_name);
+                        for (size_t nj = si + 1; !next_is_omni && nj < segments.size(); ++nj) {
+                            if (segments[nj].kind == llama_voice::VoiceSegment::Kind::Text &&
+                                llama_voice::StreamChunker::has_speech_chars(segments[nj].text)) {
+                                const std::string nl = !segments[nj].language.empty()
+                                    ? segments[nj].language
+                                    : (override_opts ? override_opts->language : std::string{});
+                                const std::string ni = !segments[nj].instruct.empty()
+                                    ? segments[nj].instruct
+                                    : (override_opts ? override_opts->sampler.instruct : std::string{});
+                                next_is_omni = should_route_to_omnivoice(segments[nj].text, nl, ni, voice_name);
+                                break;
+                            }
+                        }
+                        if (next_is_omni) {
+                            pending_spoken_prefix += "[" + mapped + "] ";
+                        }
+                    }
                 }
                 continue;
             }
@@ -3209,7 +3269,7 @@ struct ServerState {
                         seg.expressiveness, eff_mood, opts.sampler.position_temperature);
                 }
                 llama_voice::SynthesisResult sub;
-                if (should_route_to_omnivoice(seg.text, opts.language, opts.sampler.instruct)) {
+                if (should_route_to_omnivoice(seg.text, opts.language, opts.sampler.instruct, voice_name)) {
                     std::string oerr;
                     if (ensure_omnivoice_loaded_locked(&oerr)) {
                         const std::string ov_l = llama_voice::VoiceDirectives::normalize_tts_language(opts.language);
@@ -3315,7 +3375,7 @@ struct ServerState {
         }
         refresh_pronunciations_locked(false);
         llama_voice::SynthesisResult res;
-        if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct)) {
+        if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct, voice_name)) {
             std::string oerr;
             if (ensure_omnivoice_loaded_locked(&oerr)) {
                 res = llama_voice::ReverbTtsModel::synthesize_with_dac(
@@ -3368,7 +3428,7 @@ struct ServerState {
         }
         refresh_pronunciations_locked(false);
         bool ok = false;
-        if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct)) {
+        if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct, voice_name)) {
             std::string oerr;
             if (ensure_omnivoice_loaded_locked(&oerr)) {
                 ok = llama_voice::ReverbTtsModel::synthesize_streaming_with_dac(
@@ -8706,7 +8766,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     llama_voice::MoonshineResult        smart_peek_res;
 
     std::vector<int16_t> pending_wake_preroll;
-    bool                 asr_first_chunk = true;
+    std::string          pending_wake_handoff_text;
+    float                pending_wake_handoff_lp  = -10.0f;
+    bool                 asr_first_chunk          = true;
+    bool                 asr_had_wake_preroll     = false;
+    int                  asr_preroll_speech_cnt   = 0;
+    bool                 asr_post_preroll_speech  = false;
     std::string          asr_req_lang;
 
     // Wake-word streaming state (Wyoming Detect -> AudioStart -> AudioChunk* -> Detection / NotDetected)
@@ -8920,6 +8985,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             bool used_smart_peek = false;
             bool vad_no_speech = force_no_speech;
             double filter_ms = 0.0;
+            std::vector<float> raw_asr_backup;
             llama_voice::MoonshineResult res;
             if (force_no_speech) {
                 has_smart_peek_res = false;
@@ -8930,6 +8996,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 // threshold — commit immediately with ZERO double-STT!
                 has_smart_peek_res = false;
                 if (dpdf_coupled) {
+                    if (state.audio_filter_adaptive && state.isolator_is_dpdfnet && state.dpdfnet.is_loaded() &&
+                        asr_rate == 16000 && asr_samples.size() >= 4800) {
+                        raw_asr_backup = asr_samples;
+                    }
                     dpdf_coupled = false;
                     used_filter  = true;
                 }
@@ -8956,7 +9026,6 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     asr_stt_pushed += asr_vad_buf.size();
                     asr_vad_buf.clear();
                 }
-                std::vector<float> raw_asr_backup;
                 if (state.audio_filter_adaptive && state.isolator_is_dpdfnet && state.dpdfnet.is_loaded() &&
                     asr_rate == 16000 && asr_samples.size() >= 4800) {
                     raw_asr_backup = asr_samples;
@@ -8984,26 +9053,6 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     res            = state.stt_stream_finish_locked(asr_req_lang);
                 } else {
                     res = state.transcribe_locked(asr_samples, asr_rate, 0, true, asr_req_lang);
-                }
-                // Adaptive harsh-noise rescue (--audio-filter-adaptive): 0 ms overhead in clean/moderate
-                // rooms; if raw turn SNR < 5 dB (e.g. -3/-6 dB range hood) and streamed blend=0.50 was
-                // uncertain/empty, re-denoise with 12 dB STFT floor + SpeechGatedAgc (~60 ms) and adopt if better.
-                if (!vad_no_speech && !raw_asr_backup.empty() &&
-                    (res.text.empty() || (!state.stt_is_whisper && res.avg_logprob < -0.50f))) {
-                    const float turn_snr = estimate_clip_snr_db(raw_asr_backup);
-                    if (turn_snr < 5.0f) {
-                        auto clean12 = state.dpdfnet.denoise(raw_asr_backup, 16000, /*attn_limit_db=*/12.0f);
-                        if (clean12.size() >= 4800) {
-                            apply_stage2_agc(clean12);
-                            auto r12 = state.transcribe_locked(clean12, 16000, 0, true, asr_req_lang);
-                            if (!r12.text.empty() && (res.text.empty() || state.stt_is_whisper || r12.avg_logprob > res.avg_logprob + 0.05f)) {
-                                std::fprintf(stderr, "[Wyoming ASR] Adaptive 12dB floor rescue (SNR=%.1fdB, lp=%.2f->%.2f): %s\n",
-                                             turn_snr, res.avg_logprob, r12.avg_logprob, r12.text.c_str());
-                                res = std::move(r12);
-                                asr_samples = std::move(clean12);
-                            }
-                        }
-                    }
                 }
             } else if (stt_stream_acq) {
                 stt_stream_acq = false;
@@ -9068,7 +9117,78 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     res = state.transcribe_locked(asr_samples, asr_rate);
                 }
             }
+            // Symmetric adaptive filter rescue (--audio-filter-adaptive):
+            // 1) Harsh noise (SNR < 5 dB, e.g. roaring range hood) with low confidence: re-denoise with 12 dB floor + AGC.
+            // 2) Quiet/moderate far-field room (SNR >= 8 dB) where DPDFNet suppressed faint consonants (lp < -0.20):
+            //    check raw audio (~45 ms) and adopt if Cohere is meaningfully more confident (+0.04 logprob).
+            // 0 ms overhead on normal high-confidence turns (lp >= -0.20).
+            const std::string recent_wmodel = asr_had_wake_preroll ? state.get_recent_wake_model(15.0) : std::string{};
+            const bool one_breath_lost_wake = asr_had_wake_preroll &&
+                raw_asr_backup.size() > 16000 &&
+                !res.text.empty() &&
+                !recent_wmodel.empty() &&
+                llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases) == res.text;
+            if (!vad_no_speech && !raw_asr_backup.empty() &&
+                (res.text.empty() || (!state.stt_is_whisper && res.avg_logprob < -0.20f) || one_breath_lost_wake)) {
+                const float turn_snr = estimate_clip_snr_db(raw_asr_backup);
+                if (turn_snr < 5.0f && (res.text.empty() || res.avg_logprob < -0.50f)) {
+                    auto clean12 = state.dpdfnet.denoise(raw_asr_backup, 16000, /*attn_limit_db=*/12.0f);
+                    if (clean12.size() >= 4800) {
+                        apply_stage2_agc(clean12);
+                        auto r12 = state.transcribe_locked(clean12, 16000, 0, true, asr_req_lang);
+                        if (!r12.text.empty() && (res.text.empty() || state.stt_is_whisper || r12.avg_logprob > res.avg_logprob + 0.05f)) {
+                            std::fprintf(stderr, "[Wyoming ASR] Adaptive 12dB floor rescue (SNR=%.1fdB, lp=%.2f->%.2f): %s\n",
+                                         turn_snr, res.avg_logprob, r12.avg_logprob, r12.text.c_str());
+                            res = std::move(r12);
+                            asr_samples = std::move(clean12);
+                        }
+                    }
+                } else if (turn_snr >= 5.0f || one_breath_lost_wake) {
+                    auto r_raw = state.transcribe_locked(raw_asr_backup, 16000, 0, true, asr_req_lang);
+                    const bool res_has_wake = !recent_wmodel.empty() && !res.text.empty() &&
+                        llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases) != res.text;
+                    const bool raw_has_wake = !recent_wmodel.empty() && !r_raw.text.empty() &&
+                        llama_voice::strip_leading_wake_phrase(r_raw.text, recent_wmodel, state.wake_custom_phrases) != r_raw.text;
+                    const bool raw_wins = !r_raw.text.empty() && (
+                        res.text.empty() ||
+                        r_raw.avg_logprob > res.avg_logprob + 0.03f ||
+                        (raw_has_wake && !res_has_wake && r_raw.avg_logprob >= res.avg_logprob - 0.12f));
+                    if (raw_wins) {
+                        std::fprintf(stderr, "[Wyoming ASR] Adaptive raw rescue (SNR=%.1fdB, lp=%.2f->%.2f, wake=%d->%d): %s\n",
+                                     turn_snr, res.avg_logprob, r_raw.avg_logprob,
+                                     res_has_wake ? 1 : 0, raw_has_wake ? 1 : 0, r_raw.text.c_str());
+                        res = std::move(r_raw);
+                        asr_samples = std::move(raw_asr_backup);
+                    }
+                }
+            }
+            // If VAD-SPOTTER already captured & verified a completed one-breath command ("Jarvis, turn on the kitchen.")
+            // and the user spoke ZERO new speech after wake, adopt that verified command if re-decoding lost the wake phrase!
+            if (!vad_no_speech && !pending_wake_handoff_text.empty() && !asr_post_preroll_speech) {
+                const bool still_lost_wake = res.text.empty() ||
+                    (!recent_wmodel.empty() &&
+                     llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases) == res.text);
+                if (still_lost_wake) {
+                    std::fprintf(stderr, "[Wyoming ASR] Adopted completed one-breath VAD-SPOTTER transcript (lp=%.2f): %s\n",
+                                 pending_wake_handoff_lp, pending_wake_handoff_text.c_str());
+                    res.text = pending_wake_handoff_text;
+                    res.avg_logprob = pending_wake_handoff_lp;
+                }
+            }
             transcript = vad_no_speech ? std::string{} : state.transcript_rules.normalize(res.text);
+            // Lossless one-breath wake handoff cleanup: when a wake handoff pre-roll was prepended
+            // (or a wake occurred within 4 s), strip any leading wake phrase ("Jarvis, turn on the kitchen."
+            // -> "Turn on the kitchen.") so we can pass full one-breath audio without ever clipping opening words!
+            if (!transcript.empty() && (asr_had_wake_preroll || !state.get_recent_wake_model(4.0).empty())) {
+                const std::string wmodel = state.get_recent_wake_model(15.0);
+                if (!wmodel.empty()) {
+                    const std::string stripped = llama_voice::strip_leading_wake_phrase(
+                        transcript, wmodel, state.wake_custom_phrases);
+                    if (!stripped.empty() && stripped != transcript) {
+                        transcript = stripped;
+                    }
+                }
+            }
             float rms_dbfs = -96.0f;
             const float snr_db = compute_audio_snr_db(asr_samples, rms_dbfs);
 
@@ -9415,19 +9535,17 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                     wake_detected = true;
                     if (state.wake_preroll_ms > 0) {
-                        // Preserve any one-breath command words spoken AFTER the wake peak during
-                        // rising-edge peak settling (up to 400 ms on weak/near-miss hits!) so the
-                        // first words of "Hey Jarvis, turn off all the lights" are never chopped!
-                        std::span<const int16_t> post_peak;
-                        if (h.settle_delay_ms > 0 && !recent_pcm.empty()) {
-                            const int64_t capped_ms = std::min<int64_t>(
-                                h.settle_delay_ms, std::max<int64_t>(state.wake_preroll_ms, 500));
-                            const size_t tail_samp = std::min(
-                                recent_pcm.size(), static_cast<size_t>(capped_ms) * 16u);
-                            post_peak = std::span<const int16_t>(
-                                recent_pcm.data() + (recent_pcm.size() - tail_samp), tail_samp);
-                        }
-                        state.begin_wake_handoff_capture(post_peak);
+                        // Lossless one-breath handoff: if Stage-2 STT already heard command words after
+                        // the wake phrase ("Jarvis, turn on the..."), preserve the full utterance from
+                        // speech onset and let Wyoming ASR strip the leading wake phrase cleanly.
+                        // On weak/nearmiss wakes without post-wake text, add extra margin past settle_delay_ms
+                        // so Stage-2 latency never chops "turn on" / "turn off".
+                        const bool weak_or_nm = h.is_nearmiss || (h.probability < state.wake_strong_thresh);
+                        auto handoff_pcm = llama_voice::extract_one_breath_wake_handoff(
+                            recent_pcm, ver.stt_text, h.model, h.settle_delay_ms,
+                            state.wake_preroll_ms, /*is_vad_spotter=*/false, weak_or_nm,
+                            state.wake_custom_phrases);
+                        state.begin_wake_handoff_capture(handoff_pcm);
                         wake_handoff_capture = true;
                     }
                     char djson[256];
@@ -9637,17 +9755,28 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             wake_sess->mark_triggered(vs_model);
                             wake_detected = true;
                             if (state.wake_preroll_ms > 0) {
-                                std::span<const int16_t> vs_post;
-                                // If the user spoke continuously without pausing past the wake phrase
-                                // (vs_sil_chunks < 4), preserve the trailing ~350 ms command onset!
-                                if (vs_sil_chunks < 4 && vs_speech_raw.size() > 16000) {
+                                // If VAD-SPOTTER captured a full one-breath wake+command ("Jarvis, turn on the kitchen."),
+                                // preserve the ENTIRE utterance from speech onset (even after the user paused!)
+                                // and let Wyoming ASR strip the leading wake phrase cleanly instead of timing out!
+                                auto vs_handoff = llama_voice::extract_one_breath_wake_handoff(
+                                    vs_speech_raw, vver.stt_text, vs_model, /*settle_delay_ms=*/0,
+                                    state.wake_preroll_ms, /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true,
+                                    state.wake_custom_phrases);
+                                if (vs_handoff.empty() && vs_sil_chunks < 4 && vs_speech_raw.size() > 16000) {
                                     const size_t tail_samp = std::min<size_t>(
                                         vs_speech_raw.size() - 12000,
                                         static_cast<size_t>(std::min(state.wake_preroll_ms, 380)) * 16u);
-                                    vs_post = std::span<const int16_t>(
-                                        vs_speech_raw.data() + (vs_speech_raw.size() - tail_samp), tail_samp);
+                                    vs_handoff.assign(
+                                        vs_speech_raw.end() - static_cast<std::ptrdiff_t>(tail_samp),
+                                        vs_speech_raw.end());
                                 }
-                                state.begin_wake_handoff_capture(vs_post);
+                                if (vs_handoff.size() > 12000) {
+                                    const std::string vs_cmd = llama_voice::strip_leading_wake_phrase(
+                                        vver.stt_text, vs_model, state.wake_custom_phrases);
+                                    state.seed_wake_handoff_pcm16(vs_handoff, vs_cmd, vver.stt_logprob);
+                                } else {
+                                    state.begin_wake_handoff_capture(vs_handoff);
+                                }
                                 wake_handoff_capture = true;
                             }
                             state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
@@ -9716,11 +9845,16 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_stt_pushed     = 0;
             has_smart_peek_res = false;
             smart_peek_res     = {};
-            asr_first_chunk    = true;
+            asr_first_chunk          = true;
+            asr_had_wake_preroll     = false;
+            asr_preroll_speech_cnt   = 0;
+            asr_post_preroll_speech  = false;
+            pending_wake_handoff_text.clear();
+            pending_wake_handoff_lp  = -10.0f;
             wyo_asr_aec_cursor = llama_voice::dsp::PlaybackRefRing::kCursorAuto;
             if (wyo_asr_dereverb) wyo_asr_dereverb->reset();
             pending_wake_preroll = ((state.wake_preroll_ms > 0 || state.wake_followup_s > 0.0f) && asr_rate == 16000)
-                ? state.consume_wake_handoff_pcm16()
+                ? state.consume_wake_handoff_pcm16(2200, &pending_wake_handoff_text, &pending_wake_handoff_lp)
                 : std::vector<int16_t>{};
             if (state.has_stt() && asr_rate == 16000) {
                 if (state.iso_is_coupled_dpdfnet_16k()) {
@@ -9757,12 +9891,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                 }
                 if (chunk_mono.empty()) continue;
+                const bool this_was_first_chunk = asr_first_chunk;
                 if (asr_first_chunk) {
                     asr_first_chunk = false;
                     if (!pending_wake_preroll.empty() && asr_rate == 16000) {
                         auto stitched = ServerState::dedup_preroll_overlap(pending_wake_preroll, chunk_mono);
                         pending_wake_preroll.clear();
                         if (!stitched.empty()) {
+                            asr_had_wake_preroll = true;
                             std::fprintf(stderr, "[Wyoming ASR] Prepended %.0f ms one-breath wake handoff pre-roll\n",
                                          static_cast<double>(stitched.size()) / 16.0);
                             stitched.insert(stitched.end(), chunk_mono.begin(), chunk_mono.end());
@@ -9824,6 +9960,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
                 if (!dpdf_coupled && state.wyoming_server_vad_active() && asr_rate == 16000 && eff_frames > 0) {
                     feed_uncoupled_asr_eos(std::span<const float>(asr_samples.data() + base, eff_frames));
+                }
+                if (this_was_first_chunk) {
+                    asr_preroll_speech_cnt = asr_vad_speech_cnt;
+                } else if (asr_vad_speech_cnt > asr_preroll_speech_cnt + 2) {
+                    asr_post_preroll_speech = true;
                 }
                 if (state.wyoming_server_vad_active() && asr_eos.finished()) {
                     const auto dec = asr_eos.decision();

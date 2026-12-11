@@ -1281,20 +1281,21 @@ int main(int argc, char ** argv) {
         enc.unload();
     }
 
+    const bool zero_ref_voice = (voice_path == "none" || voice_path == "auto" || voice_path == "design");
     if (reverb_path.empty() || dac_path.empty() || text.empty() ||
-        (!have_cloned_voice && voice_path.empty() && sopts.sampler.instruct.empty())) {
+        (!have_cloned_voice && voice_path.empty() && sopts.sampler.instruct.empty() && !zero_ref_voice)) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
     if (out_path.empty()) out_path = "out.wav";
 
-    if (!have_cloned_voice && !voice_path.empty()) {
+    if (!have_cloned_voice && !voice_path.empty() && !zero_ref_voice) {
         if (!voice.load_auto(voice_path, &err)) {
             std::fprintf(stderr, "Error loading voice: %s\n", err.c_str());
             return EXIT_FAILURE;
         }
     } else if (!have_cloned_voice) {
-        voice.name     = "voice_design";
+        voice.name     = zero_ref_voice ? voice_path : "voice_design";
         voice.language = lang_set ? lang : "en";
     }
     if (lang_set) {

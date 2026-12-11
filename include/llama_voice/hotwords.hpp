@@ -272,7 +272,9 @@ inline std::string phonetic_skeleton(const std::string & folded_alnum, bool drop
         if ((c == 'k' || c == 'g') && nx == 'n' && i == 0) { push('N'); i += 2; continue; }
         if (c == 'w' && nx == 'r' && i == 0) { push('R'); i += 2; continue; }
         if (c == 'w' && nx == 'h') { push('V'); i += 2; continue; }
-        if (c == 't' && nx == 'h') { push('T'); i += 2; continue; }
+        // Dental fricative 'th' (/θ, ð/) gets its own class 'D' distinct from alveolar stops 'd'/'t' ('T')
+        // so unrelated common words like "bedroom" (PATRAM) never collide as dp==0 with "bathroom" (PADRAM)!
+        if (c == 't' && nx == 'h') { push('D'); i += 2; continue; }
         if ((c == 'z' && nx == 'h') || (c == 'r' && nx == 'z') || (c == 'd' && nx == 'z')) {
             push('S'); i += 2; continue;
         }
@@ -353,6 +355,9 @@ inline float weighted_phonetic_dist(const std::string & a, const std::string & b
             (x == 'M' && y == 'N') || (x == 'S' && y == 'T') || (x == 'K' && y == 'T') ||
             (x == 'A' && y == 'H')) {
             return 0.45f;
+        }
+        if ((x == 'D' && y == 'T') || (x == 'D' && y == 'S') || (x == 'D' && y == 'F')) {
+            return 0.65f;
         }
         return 1.0f;
     };
@@ -444,7 +449,11 @@ inline const std::unordered_set<std::string> & common_english_guards() {
         "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december",
         "cloud", "export", "import", "index", "backup", "branch", "office", "access", "setup", "router", "ticket",
         "flight", "airport", "channel", "folder", "shared", "invoice", "invoices", "receipt", "receipts", "limits",
-        "reminder", "schedule", "review", "order", "migration", "quarter", "presentation", "conference"
+        "reminder", "schedule", "review", "order", "migration", "quarter", "presentation", "conference",
+        "bedroom", "bathroom", "living", "dining", "garage", "basement", "attic", "porch", "balcony", "stairs",
+        "entry", "hallway", "closet", "patio", "ceiling", "floor", "wall", "door", "window", "lamp", "lamps",
+        "bulb", "bulbs", "switch", "outlet", "plug", "fan", "fans", "heater", "cooler", "heating", "cooling",
+        "stove", "oven", "fridge", "washer", "dryer", "curtain", "blinds", "shade", "shades", "bed", "bath"
     };
     return s;
 }
@@ -777,6 +786,27 @@ inline std::string apply_phonetic_keyterm_snap(
                 // Tight length filter (prevents e.g. 8-char common word matching 6-char name)
                 const int len_diff = std::abs(static_cast<int>(norm.size()) - static_cast<int>(te.norm.size()));
                 if (len_diff > std::max(2, static_cast<int>(te.norm.size()) / 4 + (te.n_words >= 2 ? 2 : 0))) continue;
+
+                // Vocabulary-agnostic shared-suffix stem guard: if two distinct single words share a
+                // >= 4-char suffix (e.g. "bedroom" vs "bathroom", "sunlight" vs "midnight", "notebook"
+                // vs "cookbook"), never fuzzy-snap when their leading root stems diverge by >= 2 chars!
+                if (span == 1 && te.n_words == 1 && norm.size() >= 6 && te.norm.size() >= 6) {
+                    size_t suf = 0;
+                    const size_t min_l = std::min(norm.size(), te.norm.size());
+                    while (suf < min_l &&
+                           norm[norm.size() - 1 - suf] == te.norm[te.norm.size() - 1 - suf]) {
+                        ++suf;
+                    }
+                    if (suf >= 4 && suf < min_l) {
+                        const std::string stem_a = norm.substr(0, norm.size() - suf);
+                        const std::string stem_b = te.norm.substr(0, te.norm.size() - suf);
+                        const int stem_dch = detail::levenshtein_dist(stem_a, stem_b);
+                        const size_t stem_max = std::max(stem_a.size(), stem_b.size());
+                        if (stem_dch >= 2 && static_cast<float>(stem_dch) / static_cast<float>(std::max<size_t>(1, stem_max)) >= 0.45f) {
+                            continue;
+                        }
+                    }
+                }
 
                 const float max_ph   = static_cast<float>(std::max(ph.size(), te.ph.size()));
                 const float max_cons = static_cast<float>(std::max<size_t>(1, std::max(cons.size(), te.cons.size())));

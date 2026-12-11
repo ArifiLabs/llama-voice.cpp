@@ -108,6 +108,168 @@ inline bool allow_owner_wake_without_phonetic_confirm(
     return wake_prob >= strong_thresh;
 }
 
+// Strip a leading wake phrase ("Hey Jarvis, ...", "Jarvis, ...", "Okay Jarvis ...") from a transcript
+// ONLY when actual command words follow it. Returns empty string if the text is ONLY a wake phrase,
+// or returns the original text unchanged if it does not begin with the wake phrase.
+// Enables lossless one-breath wake-to-ASR handoff (pass full audio -> strip leading wake word cleanly
+// instead of guessing exact millisecond boundaries and clipping "turn on").
+inline std::string strip_leading_wake_phrase(
+    const std::string &              text,
+    const std::string &              model_name,
+    const std::vector<std::string> & custom_phrases = {}) {
+    if (text.empty()) return text;
+
+    auto split_words_spans = [](const std::string & s) {
+        struct WS { std::string low; size_t start; size_t end; };
+        std::vector<WS> out;
+        size_t i = 0;
+        while (i < s.size()) {
+            while (i < s.size() && !std::isalnum(static_cast<unsigned char>(s[i]))) ++i;
+            if (i >= s.size()) break;
+            const size_t a = i;
+            while (i < s.size() && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '\'')) ++i;
+            std::string w;
+            for (size_t k = a; k < i; ++k) {
+                if (std::isalnum(static_cast<unsigned char>(s[k]))) {
+                    w.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(s[k]))));
+                }
+            }
+            if (!w.empty()) out.push_back({std::move(w), a, i});
+        }
+        return out;
+    };
+
+    const auto words = split_words_spans(text);
+    if (words.empty()) return text;
+
+    // Build candidate leading wake token sequences from model_name (e.g. "hey_jarvis" -> ["hey","jarvis"], ["jarvis"], ["ok","jarvis"], ["okay","jarvis"])
+    // plus any caller-supplied custom wake phrases.
+    std::vector<std::vector<std::string>> patterns;
+    auto add_phrase_tokens = [&](const std::string & ph) {
+        std::vector<std::string> toks;
+        std::string cur;
+        for (unsigned char c : ph) {
+            if (std::isalnum(c)) {
+                cur.push_back(static_cast<char>(std::tolower(c)));
+            } else if (!cur.empty()) {
+                toks.push_back(std::move(cur));
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) toks.push_back(std::move(cur));
+        if (!toks.empty()) {
+            patterns.push_back(toks);
+            if (toks.size() >= 2 && (toks[0] == "hey" || toks[0] == "ok" || toks[0] == "okay" || toks[0] == "hi")) {
+                std::vector<std::string> tail(toks.begin() + 1, toks.end());
+                patterns.push_back(tail);
+                for (const char * pfx : {"hey", "ok", "okay", "hi"}) {
+                    std::vector<std::string> alt = {pfx};
+                    alt.insert(alt.end(), tail.begin(), tail.end());
+                    patterns.push_back(std::move(alt));
+                }
+            }
+        }
+    };
+    if (!model_name.empty()) add_phrase_tokens(model_name);
+    for (const auto & cp : custom_phrases) add_phrase_tokens(cp);
+
+    // Match longest leading wake pattern (up to 2 repeated wake prefixes, e.g. "Hey Jarvis, Jarvis, turn on...")
+    size_t consumed_words = 0;
+    for (int rep = 0; rep < 2; ++rep) {
+        size_t best_len = 0;
+        for (const auto & pat : patterns) {
+            if (consumed_words + pat.size() > words.size()) continue;
+            bool ok = true;
+            for (size_t k = 0; k < pat.size(); ++k) {
+                if (words[consumed_words + k].low != pat[k]) { ok = false; break; }
+            }
+            if (ok && pat.size() > best_len) best_len = pat.size();
+        }
+        if (best_len == 0) break;
+        consumed_words += best_len;
+    }
+
+    if (consumed_words == 0) return text;
+    if (consumed_words >= words.size()) return std::string{}; // Pure wake word with no trailing command
+
+    size_t pos = words[consumed_words].start;
+    std::string rem = text.substr(pos);
+    while (!rem.empty() && std::isspace(static_cast<unsigned char>(rem.front()))) rem.erase(rem.begin());
+    if (!rem.empty() && std::islower(static_cast<unsigned char>(rem.front()))) {
+        rem.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(rem.front())));
+    }
+    return rem;
+}
+
+// Compute the exact PCM16 handoff slice to seed into Wyoming ASR after a wake detection so one-breath
+// commands ("Jarvis, turn on the kitchen") are NEVER dropped or clipped:
+// - If wake STT already captured command words after the wake phrase (both VAD-SPOTTER and openWakeWord),
+//   preserve the ENTIRE utterance from active speech onset (up to 3.0 s) and let Wyoming ASR strip the
+//   leading wake phrase cleanly after transcription.
+// - Otherwise (pure wake word, or garbled weak/LLR wake), preserve post-peak audio covering settle_delay_ms
+//   plus extra margin on weak/nearmiss hits (where Stage-2 verification took 100-200 ms).
+inline std::vector<int16_t> extract_one_breath_wake_handoff(
+    std::span<const int16_t>         full_pcm16,
+    const std::string &              wake_stt_text,
+    const std::string &              model_name,
+    int64_t                          settle_delay_ms,
+    int                              wake_preroll_ms,
+    bool                             is_vad_spotter,
+    bool                             is_weak_or_nearmiss,
+    const std::vector<std::string> & custom_phrases = {}) {
+    if (full_pcm16.empty() || wake_preroll_ms <= 0) return {};
+
+    const std::string post_wake_cmd = strip_leading_wake_phrase(wake_stt_text, model_name, custom_phrases);
+    const bool has_post_wake_words = !wake_stt_text.empty() && !post_wake_cmd.empty() && post_wake_cmd != wake_stt_text;
+
+    if (has_post_wake_words) {
+        // VAD-SPOTTER buffers (`vs_speech_raw`) are ALREADY cropped to speech onset by Silero VAD,
+        // so preserve from `start_floor` directly without chopping soft initial consonants ("Jarvis").
+        // For longer rolling openWakeWord ring buffers, keep 350 ms lead-in before -42 dBFS onset.
+        constexpr size_t kMaxSamp = 64000; // 4.0 s @ 16 kHz
+        const size_t start_floor = (full_pcm16.size() > kMaxSamp) ? (full_pcm16.size() - kMaxSamp) : 0;
+        size_t speech_start = start_floor;
+        if (!is_vad_spotter) {
+            constexpr size_t kWin = 320; // 20 ms
+            for (size_t i = start_floor; i + kWin <= full_pcm16.size(); i += kWin) {
+                double e = 0.0;
+                for (size_t j = 0; j < kWin; ++j) {
+                    const double v = static_cast<double>(full_pcm16[i + j]) / 32768.0;
+                    e += v * v;
+                }
+                if (e / static_cast<double>(kWin) >= 0.000063) { // ~ -42 dBFS
+                    speech_start = (i > start_floor + 5600) ? (i - 5600) : start_floor; // keep 350 ms lead-in
+                    break;
+                }
+            }
+        }
+        return std::vector<int16_t>(
+            full_pcm16.begin() + static_cast<std::ptrdiff_t>(speech_start),
+            full_pcm16.end());
+    }
+
+    if (is_vad_spotter) {
+        // VAD-SPOTTER detected a pure wake phrase (no trailing command words yet).
+        // Keep only a short trailing margin if speech was still active at the end.
+        return {};
+    }
+
+    // Normal openWakeWord detection: preserve post-peak settle audio plus extra margin on weak/nearmiss
+    // hits (whose Stage-2 verification runs 100-180 ms while the user may already be saying "turn on").
+    int64_t keep_ms = std::max<int64_t>(0, settle_delay_ms);
+    if (is_weak_or_nearmiss) {
+        keep_ms = std::max<int64_t>(keep_ms + 260, 380);
+    }
+    if (keep_ms <= 0) return {};
+    const int64_t cap_ms = std::max<int64_t>(wake_preroll_ms, 600);
+    const size_t tail_samp = std::min(
+        full_pcm16.size(),
+        static_cast<size_t>(std::min(keep_ms, cap_ms)) * 16u);
+    return std::vector<int16_t>(
+        full_pcm16.end() - static_cast<std::ptrdiff_t>(tail_samp),
+        full_pcm16.end());
+}
+
 // Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:
 //   stdin:  {"text":"..."}\n
 //   stdout: {"decision":"ignore|respond","respond":0.05,"open":0.02,"ms":4.2}\n

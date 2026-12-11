@@ -214,6 +214,101 @@ public:
         return s == "auto" || s == "default" || s == "reset" || s == "none";
     }
 
+    // Check whether a bracketed token (without '[' ']') is one of k2-fsa/OmniVoice's native
+    // inline non-verbal tags (synthesized directly by the model rather than spliced as WAV cues).
+    static bool is_omnivoice_native_nonverbal_tag(const std::string & raw) {
+        const std::string t = to_lower_ascii(trim(raw));
+        static const char * const kNative[] = {
+            "laughter", "sigh", "confirmation-en", "question-en",
+            "question-ah", "question-oh", "question-ei", "question-yi",
+            "surprise-ah", "surprise-oh", "surprise-wa", "surprise-yo",
+            "dissatisfaction-hnn"
+        };
+        for (const char * k : kNative) {
+            if (t == k) return true;
+        }
+        return false;
+    }
+
+    // Validate & normalize k2-fsa/OmniVoice Voice Design instruct attributes (matching upstream
+    // omnivoice.py `_resolve_instruct`). Returns normalized comma-separated attributes when at least
+    // one recognized attribute is present (gender, age, pitch, whisper, accent, or Chinese dialect),
+    // or empty string when input is empty/reset/unrecognized free-form text.
+    static std::string normalize_omnivoice_instruct(const std::string & raw) {
+        std::string s = trim(raw);
+        if (s.empty()) return {};
+        const std::string low_all = to_lower_ascii(s);
+        if (low_all == "none" || low_all == "default" || low_all == "reset") return {};
+
+        static const char * const kValidEn[] = {
+            "male", "female",
+            "child", "teenager", "young adult", "middle-aged", "elderly",
+            "very low pitch", "low pitch", "moderate pitch", "high pitch", "very high pitch",
+            "whisper",
+            "american accent", "british accent", "australian accent", "canadian accent",
+            "indian accent", "chinese accent", "korean accent", "japanese accent",
+            "portuguese accent", "russian accent"
+        };
+        static const char * const kValidZh[] = {
+            "\xe7\x94\xb7", "\xe5\xa5\xb3",
+            "\xe5\x84\xbf\xe7\xab\xa5", "\xe5\xb0\x91\xe5\xb9\xb4", "\xe9\x9d\x92\xe5\xb9\xb4",
+            "\xe4\xb8\xad\xe5\xb9\xb4", "\xe8\x80\x81\xe5\xb9\xb4",
+            "\xe6\x9e\x81\xe4\xbd\x8e\xe9\x9f\xb3\xe8\xb0\x83", "\xe4\xbd\x8e\xe9\x9f\xb3\xe8\xb0\x83",
+            "\xe4\xb8\xad\xe9\x9f\xb3\xe8\xb0\x83", "\xe9\xab\x98\xe9\x9f\xb3\xe8\xb0\x83",
+            "\xe6\x9e\x81\xe9\xab\x98\xe9\x9f\xb3\xe8\xb0\x83",
+            "\xe8\x80\xb3\xe8\xaf\xad"
+        };
+
+        // Split on ASCII ',' or UTF-8 full-width '，' (0xEF 0xBC 0x8C)
+        std::vector<std::string> parts;
+        std::string cur;
+        for (size_t i = 0; i < s.size(); ) {
+            if (s[i] == ',') {
+                parts.push_back(trim(cur));
+                cur.clear();
+                ++i;
+            } else if (i + 2 < s.size() &&
+                       static_cast<unsigned char>(s[i]) == 0xEF &&
+                       static_cast<unsigned char>(s[i + 1]) == 0xBC &&
+                       static_cast<unsigned char>(s[i + 2]) == 0x8C) {
+                parts.push_back(trim(cur));
+                cur.clear();
+                i += 3;
+            } else {
+                cur.push_back(s[i++]);
+            }
+        }
+        if (!cur.empty()) parts.push_back(trim(cur));
+
+        std::string out;
+        for (const auto & raw_part : parts) {
+            if (raw_part.empty()) continue;
+            std::string p = to_lower_ascii(raw_part);
+            // Friendly aliases for upstream canonical tags
+            if (p == "whispering" || p == "whispered" || p == "soft whisper" || p == "quiet whisper") p = "whisper";
+            else if (p == "british") p = "british accent";
+            else if (p == "american") p = "american accent";
+            else if (p == "australian") p = "australian accent";
+            else if (p == "canadian") p = "canadian accent";
+            else if (p == "indian") p = "indian accent";
+
+            bool ok = false;
+            for (const char * v : kValidEn) {
+                if (p == v) { ok = true; break; }
+            }
+            if (!ok) {
+                for (const char * v : kValidZh) {
+                    if (raw_part == v) { p = raw_part; ok = true; break; }
+                }
+            }
+            if (ok) {
+                if (!out.empty()) out += ", ";
+                out += p;
+            }
+        }
+        return out;
+    }
+
     // Zero-dependency (<0.05 ms) broad TTS language detector covering Unicode scripts
     // (Arabic -> "arb", Russian/Cyrillic, Greek, Hebrew, Hindi, Korean, Japanese, Chinese),
     // Romanian ("ro"), plus all 7 Reverb-TTS languages ("en","fr","de","es","it","pl","pt").
