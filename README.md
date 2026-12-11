@@ -26,7 +26,7 @@ Running a private local voice assistant (Home Assistant, Open-WebUI, or a local 
 
 - **17 Native Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages** in one single-PID daemon:
   - **Speech Recognition & Diarization:** **Cohere Transcribe 2.0 & 2.0 Nano** (`177.4x` RT batched Vulkan / `78.7x` RT batched pure CPU, `56.4x` RT single-clip Vulkan, `14` langs, `10 ms` timestamps, automatic `>35 s` chunk batching, `POST /v1/batches/transcriptions` JSON + SSE, live 1-word frontier holdback & amber revision UI), lazy **Whisper Large-v3-Turbo / Tiny** fallback (Romanian, Bosnian, Croatian, Serbian + 99 languages, `0 MiB` idle), **Moonshine**, **WeSpeaker ResNet34-LM** (`37.3x` RT diarization to `.SRT`/`.VTT`/`.JSON` + persistent **Speaker Person Cards**).
-  - **Expressive & Multilingual Speech Synthesis:** **k2-fsa/OmniVoice** (`413.5 MiB Q5_0`, Apache-2.0, **600+ languages** incl. Arabic dialects, Romanian, Bosnian, Croatian, Serbian Cyrillic/Latin, inline `[instruct:...]` & `[lang:...]` emotion/style directives, `4.52x` RT Vulkan with `436 ms` clause-1 TTFA, lazy-loaded at `0 MiB` idle, shares bit-identical `HiggsDAC`), **Reverb-TTS** (`12.0x` RT Vulkan, `482 ms` live Wyoming TTFA, native 7-language auto-detection `en/fr/de/es/it/pl/pt`, per-voice `<voice>.expr.json`, zero-Python voice cloning), **Kokoro-82M** (`54` voices, `9` langs, `13.5x` RT, `160 ms` lazy load), **Kale-TTS Nano** (`118.5x` RT pure CPU), and **LFM3-Omni**.
+  - **Multilingual & Voice-Design Speech Synthesis:** **k2-fsa/OmniVoice** (`413.5 MiB Q5_0`, Apache-2.0, **600+ languages** incl. Arabic dialects, Romanian, Bosnian, Croatian, Serbian Cyrillic/Latin, zero-reference **Voice Design** attributes (`gender`, `age`, `pitch`, `accent`, `whisper`) plus native inline **`[laughter]`** & **`[sigh]`** non-verbal tags, `4.52x` RT Vulkan with `436 ms` clause-1 TTFA, lazy-loaded at `0 MiB` idle, shares bit-identical `HiggsDAC`), **Reverb-TTS** (`12.0x` RT Vulkan, `468 ms` live Wyoming TTFA, native 7-language auto-detection `en/fr/de/es/it/pl/pt`, per-voice `<voice>.expr.json`, zero-Python voice cloning), **Kokoro-82M** (`54` voices, `9` langs, `13.5x` RT, `160 ms` lazy load), **Kale-TTS Nano** (`118.5x` RT pure CPU), and **LFM3-Omni**.
   - **48 kHz Denoise & Generative Speech Restoration:** **Ceva-IP DPDFNet Natural Mode v3** (`0 MiB` VRAM, `DNSMOS 3.28 OVRL` at 5 dB / `3.41` at 10 dB) coupled with **LavaSR v2** (`14.95 MiB Q8_0`, `310.9x` RT Vulkan / `153.8x` RT pure CPU, `FastLRMerge` Linkwitz-Riley 48 kHz harmonic reconstruction via `--restore` and `POST /v1/audio/restore`).
   - **True Full-Duplex Turn-Taking & Conversational UX:** **Srota-Turn** (`123.3 MiB Q4_K`, Apache-2.0, **#1 open-weight model on Sesame `TurnBench v2` at `0.894` AUC, #3 of 15 overall**, `8.35 ms` per 80 ms streaming tick on Vulkan, `1.000` barge-in vs backchannel AUC, `4/4` mid-thought pauses held), **Heard-Words-Only Barge-In Truncation** (`BargeInTracker` + OpenAI `conversation.item.truncate`), **Non-Blocking Async Task Delegation** (`/v1/realtime/tasks` + room-quiet VAD delivery, zero talk-over), **Silero VAD v5/v6.3** (`1,819x` RT), **openWakeWord 3-Stage Wake Shield + Owner Weak-Wake & Meeting Loop Hardening** (`17/17` meeting clips rejected, `0/81` TV false wakes), **Sidechat**, and 5 zero-VRAM DSP stages (`AEC-RES`, `GSC Beamformer`, `WPE Dereverb`, `MMSE-LSA`, `AGC`).
 - **Pure C++20 Push-to-Talk Dictation (`llama-voice-dictate`), WebRTC Signaling & Sub-Second LLM Bridges:** Global hotkey desktop dictation (`268 to 295 ms`), ICE-Lite `opus/48000` WebRTC SDP signaling (`/v1/realtime/webrtc`), zero-LM-head speculative LLM KV pre-warm (`n_predict: 0` + `cache_prompt: true`), SSE chunk-0 `reasoning_auto` Sophon thinking bridges, live `X-Voice-Prosody` + `X-Voice-Speaker-Role/Notes` headers, room-quiet `/v1/realtime/proactive` turns, and opt-in dynamic AMD XDNA 2 NPU probing (`--npu-sidecar`, zero vendor SDK dependency).
@@ -68,7 +68,7 @@ Browse the full **[ArifiLabs: Local Voice AI (GGUF) Collection](https://huggingf
 
 | Model | Standalone Hugging Face Repo | Task | License | Highlights |
 | :--- | :--- | :--- | :--- | :--- |
-| **k2-fsa OmniVoice (613M)** | **[ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF)** | 600+-Lang & `[instruct]` TTS | Apache-2.0 | **NEW in v0.6.0:** `413.5 MiB Q5_0` (`4.52x` RT Vulkan, `436 ms` clause-1 TTFA) + `Q8_0`, 600+ langs (AR/RO/BS/HR/SR), shares `HiggsDAC`, **live audio demos** |
+| **k2-fsa OmniVoice (613M)** | **[ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF)** | 600+-Lang & Voice Design TTS | Apache-2.0 | **NEW in v0.6.0:** `413.5 MiB Q5_0` (`4.52x` RT Vulkan, `436 ms` clause-1 TTFA) + `Q8_0`, 600+ langs (AR/RO/BS/HR/SR), zero-ref Voice Design + `[laughter]`/`[sigh]`, shares `HiggsDAC`, **live audio demos** |
 | **LavaSR v2 (14.07M)** | **[ArifiLabs/LavaSR-v2-GGUF](https://huggingface.co/ArifiLabs/LavaSR-v2-GGUF)** | 48 kHz Speech Restorer | Apache-2.0 | **NEW in v0.6.0:** `14.95 MiB Q8_0` (`310.9x` RT Vulkan / `153.8x` RT CPU, `0` VRAM), `F16` (`27.13 MiB`, `corr 0.99985`), **before/after demos** |
 | **Srota-Turn (Stereo Duplex)** | **[ArifiLabs/Srota-Turn-GGUF](https://huggingface.co/ArifiLabs/Srota-Turn-GGUF)** | Full-Duplex Turn-Taking | Apache-2.0 | **NEW in v0.6.0:** `#1` open-weight on Sesame `TurnBench v2` (`0.894` AUC), `123.3 MiB Q4_K` (`8.35 ms` / 80 ms tick Vulkan), `Q5_0`, `F16` |
 | **Cohere Transcribe 2.0 Nano** | **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** | Fast Edge & Batch STT | Apache-2.0 | `273 MiB Q4_K` (`78.7x` RT batch CPU), `315 MiB Q5_0` (`177.4x` RT batch Vulkan / `56.4x` single-clip), `3.4%` WER over `-6 dB` fan |
@@ -94,7 +94,7 @@ Every number below is measured on the exact same consumer iGPU mini-PC (**Beelin
 | **Cohere Transcribe 2.0 (`2B Q5_0`, Batched `B=8`)** | Vulkan0 (`03557e8be7`) | **`1,261.8 ms`** for `72.8 s` (**`57.7x` RT**), `125 s` long clip **`49.3x` RT** | `6.5%` WER (tied `#1`), `3.4%` custom name error |
 | **Engine #15 `LavaSR v2` 48 kHz Restorer (`14.95 MiB Q8_0`)** | Vulkan0 / CPU AVX-512 | **`9.65 ms` (`310.9x` RT)** Vulkan · **`19.50 ms` (`153.8x` RT, `0` VRAM)** CPU | `corr=0.99985` (F16), `0 dB` fan Bark-LSD `14.09 -> 9.95`, `DNSMOS 3.29` coupled |
 | **Engine #16 `Srota-Turn` Stereo Duplex (`123.3 MiB Q4_K`)** | Vulkan0 / CPU AVX-512 | **`8.35 ms`** / 80 ms stream tick (`56.4 ms` / **`129x` RT** full) Vulkan · **`22.4 ms`** CPU | **`#1` open-weight on Sesame `TurnBench v2` (`0.894` AUC)**, `1.000` barge-in AUC, `4/4` pauses held |
-| **Engine #17 `OmniVoice` (`413.5 MiB Q5_0`, 600+ langs)** | Vulkan0 (`03557e8be7`) | **`787.9 ms`** (`3.56 s` audio, **`4.52x` RT**), **`436 ms`** clause-1 TTFA, **`178 ms`** lazy wake | `0.0%` AR/RO WER, `DNSMOS 3.30 to 3.46`, `[instruct:...]` & BS/HR/SR/AR/RO |
+| **Engine #17 `OmniVoice` (`413.5 MiB Q5_0`, 600+ langs)** | Vulkan0 (`03557e8be7`) | **`787.9 ms`** (`3.56 s` audio, **`4.52x` RT**), **`436 ms`** clause-1 TTFA, **`178 ms`** lazy wake | `0.0%` AR/RO WER, `DNSMOS 3.15 to 3.46`, Voice Design (`whisper`, `[laughter]`, `[sigh]`) & BS/HR/SR/AR/RO |
 | **Reverb-TTS (`Q8_0`, 12 steps, 7 EU langs + cloning)** | Vulkan0 (`03557e8be7`) | **`279.1 ms`** (**`12.0x` RT**), **`482 ms`** live Wyoming TTFA (`HiggsDAC 53.8x` RT) | `cos=0.999983` vs PyTorch FP32, `0.0%` FR/ES/IT WER |
 | **Kokoro-82M (`F16`, 54 voices, 9 langs)** | Vulkan0 (`03557e8be7`) | **`259.3 ms`** total (**`13.5x` RT**), `160 ms` lazy load | `0.00%` EN/FR/ES WER, `DNSMOS 3.44 to 3.72` |
 | **DPDFNet-8 Natural Mode v3 (`16 kHz` / `48 kHz`)** | Pure CPU AVX-512 (`0` VRAM) | **`35.8x` RT** (`16 kHz`) / **`19x to 35x` RT** (`48 kHz`) | `DNSMOS 1.08 -> 3.28` (`3.41` @ 10 dB), `Bark-LSD 11.78`, flat `+/-0.3 dB` tilt |
@@ -124,13 +124,20 @@ For full hardware recipes see **[`docs/RECIPES.md`](./docs/RECIPES.md)**, and fo
 LLAMA_VOICE_PROFILE=smart-home docker compose up -d
 ```
 
-### 1. New in `v0.6.0`: `OmniVoice` (`[instruct]` + 600+ Langs), `LavaSR v2` 48 kHz Restore, Batched STT & Full-Duplex
+### 1. New in `v0.6.0`: `OmniVoice` (Voice Design + 600+ Langs), `LavaSR v2` 48 kHz Restore, Batched STT & Full-Duplex
 ```bash
-# Expressive [instruct:...] and 600+-language voice cloning with OmniVoice (shares HiggsDAC, 0 MiB idle when lazy!)
+# Zero-reference Voice Design (whisper, age, pitch, accent) + native [laughter]/[sigh] + 600+ languages (0 MiB idle when lazy!)
 ./build/llama-voice-cli --reverb models/omnivoice-q5_0.gguf --dac models/higgs-dac-decoder-f16.gguf \
-  --voice voices/studio_george.voice \
-  --text "[instruct:whispering quietly and conspiratorially] Keep your voice down, every layer is running locally." \
+  --voice design --instruct "male, low pitch, british accent, whisper" \
+  --text "Listen closely. Every single word you are hearing runs locally on this computer, completely offline." \
   --out whisper.wav
+./build/llama-voice-cli --reverb models/omnivoice-q5_0.gguf --dac models/higgs-dac-decoder-f16.gguf \
+  --voice design --instruct "female, young adult, high pitch, british accent" \
+  --text "[laughter] Wait until you hear this! You just describe the voice you want, and it speaks right on your machine!" \
+  --out laugh.wav
+./build/llama-voice-cli --reverb models/omnivoice-q5_0.gguf --dac models/higgs-dac-decoder-f16.gguf \
+  --voice auto --lang bs --text "Dobar dan! Kako ste danas? Sve radi lokalno na vašem računaru, bez interneta." \
+  --out bosnian.wav
 
 # Coupled 48 kHz Denoise + LavaSR v2 Generative Studio Reconstruction (310.9x RT Vulkan / 153.8x RT CPU)
 ./build/llama-voice-cli --denoise models/dpdfnet8-48khz-hr-q8_0.gguf --denoise-natural \
@@ -189,7 +196,7 @@ Every engine and algorithmic win in `llama-voice.cpp` is grounded in published p
 
 | Component in `llama-voice.cpp` | Paper / Upstream Open-Weight Source | Key Contribution Adopted |
 | :--- | :--- | :--- |
-| **Engine #17: `OmniVoice` (600+ langs)** | [`k2-fsa/OmniVoice`](https://huggingface.co/k2-fsa/OmniVoice) (Apache-2.0) | 28-layer bidirectional masked-diffusion TTS with cross-lingual cloning & `[instruct:...]` style tags |
+| **Engine #17: `OmniVoice` (600+ langs)** | [`k2-fsa/OmniVoice`](https://huggingface.co/k2-fsa/OmniVoice) (Apache-2.0) | 28-layer bidirectional masked-diffusion TTS with cross-lingual cloning, zero-ref Voice Design & `[laughter]`/`[sigh]` tags |
 | **Delayed Prefix KV Cache** | [dKV-Cache (`arXiv:2505.15781`)](https://arxiv.org/abs/2505.15781) | Freezes bidirectional diffusion prefix K/V after 3 full warmup steps (`1.62x` faster, zero quality loss) |
 | **Engine #16: `Srota-Turn`** | [`Suraj527/srota-turn`](https://huggingface.co/Suraj527/srota-turn) · [Sesame TurnBench v2](https://www.sesame.com/) (Apache-2.0) | Causal stereo user+assistant turn-taking (`#1` open-weight on TurnBench v2, `0.894` AUC) |
 | **Engine #15: `LavaSR v2`** | [`YatharthS/LavaSR`](https://huggingface.co/YatharthS/LavaSR) · [Vocos (`arXiv:2306.00814`)](https://arxiv.org/abs/2306.00814) (Apache-2.0) | 48 kHz generative bandwidth extension + `FastLRMerge` Linkwitz-Riley crossover (`310.9x` RT Vulkan) |

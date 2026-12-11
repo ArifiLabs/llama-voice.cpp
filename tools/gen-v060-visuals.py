@@ -99,7 +99,7 @@ def build_all(facts):
          ["Voice biometrics with", "Person Cards, heard-only", "barge-in trim, and quiet", "async task callbacks."],
          "0 MiB VRAM · Atomic JSON", "#f472b6"),
         ("5", "600+ Lang TTS", "Reverb + OmniVoice + Kokoro",
-         ["Hot 7-lang Reverb plus", "lazy 600+ lang OmniVoice", "with [instruct:...] acting", "and IPA pronunciation."],
+         ["Hot 7-lang Reverb plus", "lazy 600+ lang OmniVoice", "with Voice Design, [sigh],", "and [laughter] tags."],
          f"{L55['reverb_q8_0_speed_realtime']:.0f}x Reverb · {L55['live_http_en_instruct_omni_warm_ms']:.0f} ms Omni", "#4ade80"),
     ]
     b1 = [
@@ -150,8 +150,8 @@ def build_all(facts):
         ("LavaSR v2 48 kHz Restorer (Q8_0 Pure CPU)", "153.8x RT", "19.50 ms / 3 s audio (0 MiB VRAM, 3.19x speedup)", 0.65, "url(#blueGrad)", "#38bdf8"),
         ("Srota-Turn Causal Stereo Duplex (Q5_0/Q4_K Vulkan0)", "8.35 ms / tick", "80 ms stream tick (5.65x cache speedup, 1.000 barge-in AUC)", 0.88, "url(#purpleGrad)", "#c084fc"),
         ("Cohere Transcribe 2.0 Nano Batched (Q4_K Pure CPU)", "78.7x RT", "72.8 s in 924.0 ms (0 MiB VRAM, 1.37x batch, exact parity)", 0.48, "url(#accentGrad)", "#ffb347"),
-        ("Reverb-TTS Q8_0 (03557e8be7 Fused ROPE+SET_ROWS)", "12.0x RT", "279.1 ms / 3.36 s Jarvis EN (Gate 2 cos 0.999983 vs PyTorch)", 0.56, "url(#greenGrad)", "#4ade80"),
-        ("OmniVoice Q5_0 (600+ Lang + [instruct:...], Vulkan0)", "4.52x RT", "534 ms warm [instruct] / 788 ms 3.56 s (-14.7% bit-exact ABBA)", 0.42, "url(#greenGrad)", "#4ade80"),
+        ("Reverb-TTS Q8_0 (03557e8be7 Fused ROPE+SET_ROWS)", "12.0x RT", "279.1 ms / 3.36 s EN voice (Gate 2 cos 0.999983 vs PyTorch)", 0.56, "url(#greenGrad)", "#4ade80"),
+        ("OmniVoice Q5_0 (600+ Lang + Voice Design, Vulkan0)", "4.52x RT", "534 ms warm Voice Design / 788 ms 3.56 s (-14.7% bit-exact ABBA)", 0.42, "url(#greenGrad)", "#4ade80"),
     ]
     b2 = []
     ry = 188
@@ -229,7 +229,7 @@ def build_all(facts):
          "Reverb-TTS Q8_0 + Cohere Nano Q5_0 + DPDFNet-8 + WeSpeaker + openWakeWord + Silero VAD + Sidechat + AEC (OmniVoice/Kokoro/Whisper 0 MiB idle)",
          "#4ade80", [("CPU RSS", 202.5, "#38bdf8"), ("GPU VRAM", 861.3, "#4ade80"), ("GTT", 9.3, "#f59e0b")]),
         ("Tier 3: Active + Lazy OmniVoice 600+ Lang Awake", "1.64 GiB", "227.3 MiB RSS | 762.3 MiB VRAM | 691.6 MiB GTT",
-         "Adds 613M OmniVoice Q5_0 (600+ languages + [instruct:...], 178 ms lazy wake, shared HiggsDAC); auto-evicts back to 1.05 GiB after 5 min idle",
+         "Adds 613M OmniVoice Q5_0 (600+ languages + Voice Design, 178 ms lazy wake, shared HiggsDAC); auto-evicts back to 1.05 GiB after 5 min idle",
          "#ffb347", [("CPU RSS", 227.3, "#38bdf8"), ("GPU VRAM", 762.3, "#4ade80"), ("GPU GTT", 691.6, "#ff9e44")]),
     ]
     b4 = []
@@ -263,7 +263,7 @@ def build_all(facts):
     # 5. Clean Launch Hero / Thumbnail Card
     stats5 = [
         ("17 + 5", "Native Neural Engines\n+ Zero-VRAM DSP"),
-        ("600+", "Languages & Live\n[instruct:...] Acting"),
+        ("600+", "Languages + Voice\nDesign & [laughter]"),
         ("177x RT", "Batched Cohere STT\n(79x RT Pure CPU)"),
         ("311x RT", "LavaSR v2 48 kHz\nSpeech Restorer"),
         ("1.05 GiB", "Honest Total Memory\n(8 Hot Engines)"),

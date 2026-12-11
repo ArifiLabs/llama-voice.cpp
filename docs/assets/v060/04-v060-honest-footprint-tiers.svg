@@ -61,7 +61,7 @@
   <text x="86" y="664" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Tier 3: Active + Lazy OmniVoice 600+ Lang Awake</text>
   <text x="1514" y="668" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="28" font-weight="700" fill="#ffb347">1.64 GiB</text>
   <text x="86" y="694" font-family="DejaVu Sans Mono, monospace" font-size="14.5" fill="#ffb347">227.3 MiB RSS | 762.3 MiB VRAM | 691.6 MiB GTT</text>
-  <text x="86" y="724" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#94a3b8">Adds 613M OmniVoice Q5_0 (600+ languages + [instruct:...], 178 ms lazy wake, shared HiggsDAC); auto-evicts back to 1.05 GiB after 5 min idle</text>
+  <text x="86" y="724" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#94a3b8">Adds 613M OmniVoice Q5_0 (600+ languages + Voice Design, 178 ms lazy wake, shared HiggsDAC); auto-evicts back to 1.05 GiB after 5 min idle</text>
   <rect x="86" y="748" width="1428" height="34" rx="10" fill="#1e293b"/>
   <rect x="86" y="748" width="180" height="34" rx="8" fill="#38bdf8"/>
   <text x="176.0" y="770" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#070a12">CPU RSS 227 MiB</text>

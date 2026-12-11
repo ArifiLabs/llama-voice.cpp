@@ -23,7 +23,7 @@
     "python_in_hot_path": false
   },
   "summary": {
-    "headline": "17 native C++20/ggml neural voice engines + 5 zero-VRAM DSP stages in one binary: 600+-language OmniVoice with [instruct:...] emotion control, 310.9x RT 48 kHz LavaSR v2 speech restoration, Srota-Turn full-duplex turn-taking (#1 open-weight on Sesame TurnBench v2, 0.894 AUC), 177.4x RT batched Cohere STT + live amber frontier auto-correction, heard-words-only barge-in truncation, non-blocking async task delegation, Speaker Person Cards, pure C++20 push-to-talk dictation, WebRTC signaling, and opt-in AMD XDNA 2 NPU probing.",
+    "headline": "17 native C++20/ggml neural voice engines + 5 zero-VRAM DSP stages in one binary: 600+-language OmniVoice with zero-ref Voice Design and native [laughter]/[sigh] tags, 310.9x RT 48 kHz LavaSR v2 speech restoration, Srota-Turn full-duplex turn-taking (#1 open-weight on Sesame TurnBench v2, 0.894 AUC), 177.4x RT batched Cohere STT + live amber frontier auto-correction, heard-words-only barge-in truncation, non-blocking async task delegation, Speaker Person Cards, pure C++20 push-to-talk dictation, WebRTC signaling, and opt-in AMD XDNA 2 NPU probing.",
     "engines_total": 17,
     "dsp_engines_total": 5,
     "hf_gguf_repos_total": 12,
@@ -41,7 +41,7 @@
       "true_total_mib": 1073.1,
       "true_total_gib": 1.05,
       "active_with_omnivoice_total_mib": 1681.1,
-      "wyoming_tts_ttfa_ms": 483
+      "wyoming_tts_ttfa_ms": 468
     },
     "isolated_6engine_cpu_pinned": {
       "engines": ["kokoro", "cohere_asr_v2", "dpdfnet", "silero_vad", "restorer", "srota_turn"],
