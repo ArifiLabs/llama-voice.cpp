@@ -1,5 +1,7 @@
 #include "llama_voice/llm_client.hpp"
 #include "llama_voice/platform.hpp"
+#include "llama_voice/barge_in_tracker.hpp"
+#include "llama_voice/async_delegator.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -257,6 +259,82 @@ int main() {
                 CHECK(thoughts.empty() != want_eng);
             }
         }
+    }
+
+    // 5. Heard-words-only BargeInTracker unit tests (zero VRAM)
+    {
+        llama_voice::BargeInTracker bt;
+        bt.set_full_text("[mood:dry] First sentence finished cleanly. Second sentence was interrupted halfway through. Third never started.");
+        bt.record_clause("[mood:dry] First sentence finished cleanly.", 0.0, 1200.0);
+        bt.record_clause("Second sentence was interrupted halfway through.", 1300.0, 3300.0);
+
+        // 5a. Cancelled before any audio played -> empty spoken_text, full unspoken_text
+        auto t0 = bt.compute_truncation(0.0);
+        CHECK(t0.spoken_text.empty());
+        CHECK(t0.truncated);
+        CHECK(t0.unspoken_text.find("First sentence") != std::string::npos);
+        CHECK(t0.unspoken_text.find("Third never started.") != std::string::npos);
+
+        // 5b. Interrupted mid-clause 2 (2100 ms = 40% into clause 2) -> keeps clause 1 + whole-word prefix of clause 2
+        auto t_mid = bt.compute_truncation(2100.0);
+        CHECK(t_mid.truncated);
+        CHECK(t_mid.spoken_text.rfind("First sentence finished cleanly. Second", 0) == 0);
+        CHECK(t_mid.spoken_text.find("through.") == std::string::npos);
+        CHECK(t_mid.unspoken_text.find("through.") != std::string::npos);
+        CHECK(t_mid.unspoken_text.find("Third never started.") != std::string::npos);
+        CHECK(t_mid.spoken_text.find("[mood:") == std::string::npos);
+
+        // 5c. Played all recorded audio when full_text matches -> not truncated
+        llama_voice::BargeInTracker bt_done;
+        bt_done.set_full_text("All lights are off.");
+        bt_done.record_clause("All lights are off.", 0.0, 900.0);
+        auto t_all = bt_done.compute_truncation(1200.0);
+        CHECK(!t_all.truncated);
+        CHECK(t_all.spoken_text == "All lights are off.");
+        CHECK(t_all.unspoken_text.empty());
+    }
+
+    // 6. Conversational AsyncTaskDelegator (anti-talk-over spacing, coalescing & completion)
+    {
+        llama_voice::AsyncTaskDelegator del;
+        bool ack_q = false;
+        const std::string tid = del.create_task(
+            "Web search: Paris weather", "Checking Paris weather for you.", "jarvis_studio",
+            "sess_1", 8000, 10000, &ack_q);
+        CHECK(ack_q);
+        CHECK(del.active_count() == 1);
+        CHECK(del.pending_speech_count() == 1);
+
+        // Strict anti-talk-over: never pops while assistant is speaking or room is not quiet
+        llama_voice::SpokenTaskUpdate upd;
+        CHECK(!del.pop_ready_speech(upd, 10100, /*room_is_quiet=*/true,  /*assistant_speaking=*/true,  "sess_1"));
+        CHECK(!del.pop_ready_speech(upd, 10100, /*room_is_quiet=*/false, /*assistant_speaking=*/false, "sess_1"));
+        // Wrong session must not steal pinned task speech
+        CHECK(!del.pop_ready_speech(upd, 10100, /*room_is_quiet=*/true,  /*assistant_speaking=*/false, "sess_2"));
+        // Matching quiet session pops initial ack cleanly
+        CHECK(del.pop_ready_speech(upd, 10200, /*room_is_quiet=*/true,   /*assistant_speaking=*/false, "sess_1"));
+        CHECK(upd.kind == "ack" && upd.task_id == tid);
+
+        // Progress note inside 8000 ms spacing window is suppressed (silent progress update only)
+        bool pq = true;
+        CHECK(del.post_progress(tid, "Querying forecast API...", 30, false, 13000, &pq));
+        CHECK(!pq);
+        CHECK(del.pending_speech_count() == 0);
+
+        // Progress note after 8000 ms spacing window is queued; a second update while waiting coalesces in-place
+        CHECK(del.post_progress(tid, "Halfway through results.", 50, false, 19000, &pq));
+        CHECK(pq);
+        CHECK(del.pending_speech_count() == 1);
+        CHECK(del.post_progress(tid, "Almost done, summarizing.", 80, false, 19500, &pq));
+        CHECK(pq);
+        CHECK(del.pending_speech_count() == 1);
+
+        // Completion purges stale unspoken progress notes and always queues the final result
+        CHECK(del.complete_task(tid, "Paris is 18 degrees and sunny.", "normal", 20000, false));
+        CHECK(del.active_count() == 0);
+        CHECK(del.pending_speech_count() == 1);
+        CHECK(del.pop_ready_speech(upd, 20100, /*room_is_quiet=*/true, /*assistant_speaking=*/false, "sess_1"));
+        CHECK(upd.kind == "complete" && upd.text == "Paris is 18 degrees and sunny.");
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

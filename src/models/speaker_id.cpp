@@ -658,6 +658,62 @@ std::string sanitize_profile_filename(const std::string & name) {
     return out.empty() ? "speaker" : out;
 }
 
+std::string json_escape_str(const std::string & s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b";  break;
+            case '\f': out += "\\f";  break;
+            case '\n': out += "\\n";  break;
+            case '\r': out += "\\r";  break;
+            case '\t': out += "\\t";  break;
+            default:
+                if (c < 0x20) out.push_back(' ');
+                else out.push_back(static_cast<char>(c));
+                break;
+        }
+    }
+    return out;
+}
+
+bool extract_json_string_field(const std::string & json, const std::string & key, std::string & out, size_t search_from = 0) {
+    const std::string pat = "\"" + key + "\"";
+    const size_t kpos = json.find(pat, search_from);
+    if (kpos == std::string::npos) return false;
+    const size_t cpos = json.find(':', kpos + pat.size());
+    if (cpos == std::string::npos) return false;
+    size_t i = cpos + 1;
+    while (i < json.size() && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    if (i >= json.size() || json[i] != '"') return false;
+    ++i;
+    std::string res;
+    while (i < json.size()) {
+        const char ch = json[i++];
+        if (ch == '"') {
+            out = std::move(res);
+            return true;
+        }
+        if (ch == '\\' && i < json.size()) {
+            const char esc = json[i++];
+            switch (esc) {
+                case '"':  res.push_back('"');  break;
+                case '\\': res.push_back('\\'); break;
+                case '/':  res.push_back('/');  break;
+                case 'n':  res.push_back('\n'); break;
+                case 'r':  res.push_back('\r'); break;
+                case 't':  res.push_back('\t'); break;
+                default:   res.push_back(esc);  break;
+            }
+        } else {
+            res.push_back(ch);
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 void SpeakerIdModel::enroll(const std::string & name, std::span<const float> embedding) {
@@ -672,7 +728,9 @@ bool SpeakerIdModel::enroll_sample(
     bool                   reset_existing) {
     if (!impl_ || name.empty() || embedding.empty()) return false;
     auto norm = l2_normalize(embedding);
+    SpeakerPersonCard preserved_card;
     if (reset_existing) {
+        (void) get_person_card(name, preserved_card);
         remove_speaker(name);
     }
     for (auto & p : impl_->gallery) {
@@ -692,6 +750,7 @@ bool SpeakerIdModel::enroll_sample(
     }
     SpeakerProfile prof;
     prof.name = name;
+    prof.card = std::move(preserved_card);
     prof.exemplars.push_back(std::move(norm));
     recompute_profile_stats(prof);
     impl_->gallery.push_back(std::move(prof));
@@ -707,6 +766,28 @@ bool SpeakerIdModel::remove_speaker(const std::string & name) {
                        [&](const SpeakerProfile & p) { return p.name == name; }),
         impl_->gallery.end());
     return impl_->gallery.size() != before;
+}
+
+bool SpeakerIdModel::set_person_card(const std::string & name, const SpeakerPersonCard & card) {
+    if (!impl_ || name.empty()) return false;
+    for (auto & p : impl_->gallery) {
+        if (p.name == name) {
+            p.card = card;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SpeakerIdModel::get_person_card(const std::string & name, SpeakerPersonCard & out) const {
+    if (!impl_ || name.empty()) return false;
+    for (const auto & p : impl_->gallery) {
+        if (p.name == name) {
+            out = p.card;
+            return true;
+        }
+    }
+    return false;
 }
 
 void SpeakerIdModel::clear_gallery() {
@@ -763,17 +844,27 @@ bool SpeakerIdModel::save_gallery_dir(const std::string & dir_path, std::string 
     }
     for (const auto & p : impl_->gallery) {
         const fs::path fpath = fs::path(dir_path) / (sanitize_profile_filename(p.name) + ".speaker");
-        std::ofstream ofs(fpath);
+        const fs::path tmp   = fs::path(fpath.string() + ".tmp");
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) {
             if (err) *err = "Failed to write speaker profile: " + fpath.string();
             return false;
         }
         ofs << std::setprecision(7);
         ofs << "{\n  \"format\": \"llama-voice-speaker-v1\",\n";
-        ofs << "  \"name\": \"" << p.name << "\",\n";
+        ofs << "  \"name\": \"" << json_escape_str(p.name) << "\",\n";
         ofs << "  \"mean_intra_cos\": " << p.mean_intra_cos << ",\n";
         ofs << "  \"min_intra_cos\": " << p.min_intra_cos << ",\n";
         ofs << "  \"threshold\": " << p.threshold << ",\n";
+        if (!p.card.empty()) {
+            ofs << "  \"card\": {\n";
+            ofs << "    \"display_name\": \"" << json_escape_str(p.card.display_name) << "\",\n";
+            ofs << "    \"relationship\": \"" << json_escape_str(p.card.relationship) << "\",\n";
+            ofs << "    \"notes\": \"" << json_escape_str(p.card.notes) << "\",\n";
+            ofs << "    \"preferred_voice\": \"" << json_escape_str(p.card.preferred_voice) << "\",\n";
+            ofs << "    \"preferred_language\": \"" << json_escape_str(p.card.preferred_language) << "\"\n";
+            ofs << "  },\n";
+        }
         ofs << "  \"exemplars\": [\n";
         for (size_t e = 0; e < p.exemplars.size(); ++e) {
             ofs << "    [";
@@ -784,6 +875,22 @@ bool SpeakerIdModel::save_gallery_dir(const std::string & dir_path, std::string 
             ofs << "]" << (e + 1 < p.exemplars.size() ? "," : "") << "\n";
         }
         ofs << "  ]\n}\n";
+        ofs.close();
+        if (!ofs) {
+            if (err) *err = "Failed to flush speaker profile: " + fpath.string();
+            return false;
+        }
+        fs::rename(tmp, fpath, ec);
+        if (ec) {
+            // Fallback copy+remove if rename across mount/platform fails
+            fs::remove(fpath, ec);
+            ec.clear();
+            fs::rename(tmp, fpath, ec);
+            if (ec) {
+                if (err) *err = "Failed to commit speaker profile: " + ec.message();
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -803,17 +910,25 @@ int SpeakerIdModel::load_gallery_dir(const std::string & dir_path, std::string *
         const std::string txt = ss.str();
 
         std::string name;
-        const size_t npos = txt.find("\"name\"");
-        if (npos != std::string::npos) {
-            const size_t q1 = txt.find('"', txt.find(':', npos) + 1);
-            const size_t q2 = (q1 != std::string::npos) ? txt.find('"', q1 + 1) : std::string::npos;
-            if (q1 != std::string::npos && q2 != std::string::npos) name = txt.substr(q1 + 1, q2 - q1 - 1);
-        }
+        (void) extract_json_string_field(txt, "name", name, 0);
         const size_t epos = txt.find("\"exemplars\"");
         if (name.empty() || epos == std::string::npos) continue;
 
         SpeakerProfile prof;
         prof.name = name;
+        const size_t cpos = txt.find("\"card\"");
+        if (cpos != std::string::npos && cpos < epos) {
+            const size_t cb = txt.find('{', cpos);
+            const size_t ce = (cb != std::string::npos) ? txt.find('}', cb + 1) : std::string::npos;
+            if (cb != std::string::npos && ce != std::string::npos && ce < epos) {
+                const std::string card_obj = txt.substr(cb, ce - cb + 1);
+                (void) extract_json_string_field(card_obj, "display_name", prof.card.display_name);
+                (void) extract_json_string_field(card_obj, "relationship", prof.card.relationship);
+                (void) extract_json_string_field(card_obj, "notes", prof.card.notes);
+                (void) extract_json_string_field(card_obj, "preferred_voice", prof.card.preferred_voice);
+                (void) extract_json_string_field(card_obj, "preferred_language", prof.card.preferred_language);
+            }
+        }
         size_t pos = txt.find('[', epos);
         if (pos == std::string::npos) continue;
         ++pos;

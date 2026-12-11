@@ -324,6 +324,19 @@
         "HiggsDAC F16_OUT+F16_XT+LC_MAX_OC=512 (flat -0.2% ABBA)",
         "Srota-Turn streaming view/cpy shortcut (diverged at commit boundary t=65)"
       ]
+    },
+    "l056_conversational_ux_bargein_delegation_speaker_cards": {
+      "vram_overhead_mib": 0.0,
+      "features": [
+        "Heard-words-only barge-in truncation (BargeInTracker): tracks exact streamed clause spans, trims /v1/realtime LLM chat_history to only spoken words before interruption, emits played_ms/total_audio_ms/spoken_text/unspoken_text on response.cancelled, and supports OpenAI-compatible conversation.item.truncate",
+        "Conversational async task delegation without talk-over (AsyncTaskDelegator): GET/POST/DELETE /v1/realtime/tasks + progress/complete/fail endpoints and WS task.* events, spaced-out progress throttling with in-place coalescing, and room-quiet 200 ms poll delivery",
+        "Speaker Person Cards (SpeakerPersonCard): optional display_name, relationship, notes, preferred_voice, preferred_language persisted atomically in .speaker JSON (100% backward compatible), live GET/POST/PUT /v1/audio/speakers/card, X-Voice-Speaker-Role/Notes/Info LLM headers, voice_context.json forwarding, and embedded Web Console editor"
+      ],
+      "web_ui_max_chunk_bytes": 14787,
+      "web_ui_node_check_exit": 0,
+      "isolated_e2e_passed": true,
+      "live_wyoming_tts_ttfa_ms": 482,
+      "ctest_native_and_portable": "35/35 PASS (0 warnings)"
     }
   }
 }

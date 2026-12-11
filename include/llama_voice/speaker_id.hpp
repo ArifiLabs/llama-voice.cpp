@@ -34,6 +34,38 @@ struct SpeakerMatch {
     float       runner_up_score = -1.0f;
 };
 
+struct SpeakerPersonCard {
+    std::string display_name;       // Optional friendly display name (defaults to profile name if empty)
+    std::string relationship;       // e.g. "owner", "sister", "guest", "partner"
+    std::string notes;              // Freeform context for the LLM (e.g. "Speaks French and English, prefers brief answers")
+    std::string preferred_voice;    // Optional voice override (e.g. "jarvis_studio", "joker_studio")
+    std::string preferred_language; // Optional language hint (e.g. "en", "fr", "bs")
+
+    bool empty() const noexcept {
+        return display_name.empty() && relationship.empty() && notes.empty() &&
+               preferred_voice.empty() && preferred_language.empty();
+    }
+
+    // Compact single-line header value safe for HTTP X-Voice-Speaker-Info forwarding
+    std::string header_summary(const std::string & fallback_name) const {
+        auto clean = [](const std::string & in) {
+            std::string out;
+            out.reserve(in.size());
+            for (unsigned char c : in) {
+                if (c == '\r' || c == '\n' || c == '\t') out.push_back(' ');
+                else if (c >= 0x20) out.push_back(static_cast<char>(c));
+            }
+            return out;
+        };
+        std::string s = clean(display_name.empty() ? fallback_name : display_name);
+        if (!relationship.empty()) s += " (" + clean(relationship) + ")";
+        if (!notes.empty())        s += ": " + clean(notes);
+        if (!preferred_language.empty()) s += " [lang=" + clean(preferred_language) + "]";
+        if (!preferred_voice.empty())    s += " [voice=" + clean(preferred_voice) + "]";
+        return s;
+    }
+};
+
 struct SpeakerProfile {
     std::string                     name;
     std::vector<float>              centroid;               // L2-normalized 256-dim centroid
@@ -41,6 +73,7 @@ struct SpeakerProfile {
     float                           mean_intra_cos = 1.0f;  // Mean cosine similarity across enrollment takes
     float                           min_intra_cos  = 1.0f;  // Minimum pairwise/centroid cosine across takes
     float                           threshold      = 0.42f; // Auto-calibrated per-speaker threshold
+    SpeakerPersonCard               card;                   // Optional human context card persisted in .speaker JSON
 };
 
 struct SpeakerSampleQuality {
@@ -117,6 +150,8 @@ public:
         bool                   reset_existing       = false);
 
     bool remove_speaker(const std::string & name);
+    bool set_person_card(const std::string & name, const SpeakerPersonCard & card);
+    bool get_person_card(const std::string & name, SpeakerPersonCard & out) const;
     void clear_gallery();
     size_t gallery_size() const noexcept;
     const std::vector<SpeakerProfile> & profiles() const noexcept;

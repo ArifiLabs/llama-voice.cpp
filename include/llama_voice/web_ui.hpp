@@ -631,20 +631,42 @@ audio{width:100%;margin-top:10px}
         $('spkList').innerHTML = `<div class="note">No voices enrolled yet. Complete the 5 guided prompts on the left to add your first person!</div>`;
         return;
       }
-      $('spkList').innerHTML = list.map(s => `
+      $('spkList').innerHTML = list.map(s => {
+        const c = s.card || {};
+        const role = c.relationship ? ` <span class="badge">${escHtml(c.relationship)}</span>` : '';
+        const notes = c.notes ? `<div class="spk-meta">${escHtml(c.notes)}</div>` : '';
+        const qn = s.name.replace(/'/g, "\\'");
+        return `
         <div class="spk-item">
           <div>
-            <div class="spk-name">${s.name}</div>
+            <div class="spk-name">${escHtml(c.display_name || s.name)}${role}</div>
             <div class="spk-meta">${s.samples} takes · consistency ${Math.round((s.mean_consistency || 1) * 100)}% · thresh ${(s.threshold || 0.42).toFixed(2)}</div>
+            ${notes}
           </div>
           <div class="row fit">
-            <button class="sec fit" onclick="window._addSamples('${s.name.replace(/'/g, "\\'")}')">+ Train</button>
-            <button class="danger fit" onclick="window._delSpeaker('${s.name.replace(/'/g, "\\'")}')">Remove</button>
+            <button class="sec fit" onclick="window._editCard('${qn}')">Card</button>
+            <button class="sec fit" onclick="window._addSamples('${qn}')">+ Train</button>
+            <button class="danger fit" onclick="window._delSpeaker('${qn}')">Remove</button>
           </div>
-        </div>
-      `).join('');
+        </div>`;
+      }).join('');
     } catch (e) {}
   }
+
+  window._editCard = async name => {
+    const cur = ((speakerData && speakerData.speakers) || []).find(s => s.name === name) || {};
+    const c = cur.card || {};
+    const rel = prompt(`Relationship / role for ${name} (e.g. owner, sister, guest):`, c.relationship || '');
+    if (rel === null) return;
+    const notes = prompt(`Notes for ${name} (language, preferences, context for the assistant):`, c.notes || '');
+    if (notes === null) return;
+    await fetch('/v1/audio/speakers/card', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, relationship: rel.trim(), notes: notes.trim() })
+    });
+    refreshSpeakers(); refreshHealth();
+  };
 
   window._addSamples = name => {
     $('enrollName').value = name;
@@ -894,7 +916,8 @@ audio{width:100%;margin-top:10px}
           (tent ? `<span class="stt-tent${revCls}">${tent}</span>` : '') + revPill;
         $('chatLog').scrollTop = $('chatLog').scrollHeight;
       } else if (m.type === 'conversation.item.input_audio_transcription.completed') {
-        const spk = (m.speaker && m.speaker !== 'unknown') ? `<span class="badge">${escHtml(m.speaker)} · ${Math.round((m.speaker_score || 0) * 100)}%</span>` : '';
+        const roleTag = (m.speaker_card && m.speaker_card.relationship) ? ` (${escHtml(m.speaker_card.relationship)})` : '';
+        const spk = (m.speaker && m.speaker !== 'unknown') ? `<span class="badge">${escHtml(m.speaker)}${roleTag} · ${Math.round((m.speaker_score || 0) * 100)}%</span>` : '';
         const finalHtml = spk + (m.transcript ? escHtml(m.transcript) : '<em>(empty)</em>');
         if (curUserEl) {
           curUserEl.innerHTML = finalHtml;
@@ -913,7 +936,16 @@ audio{width:100%;margin-top:10px}
         queuePcm24kBase64(m.delta);
       } else if (m.type === 'response.cancelled') {
         stopPlayback();
-        addChat('sys', 'Barge-in confirmed: assistant yielded and replayed queued speech.');
+        if (curAsstEl && typeof m.spoken_text === 'string' && m.truncated) {
+          curAsstEl.innerHTML = (m.spoken_text ? escHtml(m.spoken_text) : '<em>(interrupted)</em>') +
+            ' <span class="badge">interrupted · ' + Math.round(m.played_ms || 0) + ' ms heard</span>';
+        }
+        curAsstEl = null;
+        addChat('sys', 'Barge-in confirmed: kept heard words only' + (m.played_ms ? ` (${Math.round(m.played_ms)} ms heard).` : '.'));
+      } else if (m.type === 'task.started' || m.type === 'task.progress' || m.type === 'task.completed' || m.type === 'task.failed' || m.type === 'task.spoken') {
+        const tag = m.type.replace('task.', '');
+        const pct = (typeof m.pct === 'number' && m.pct >= 0) ? ` ${m.pct}%` : (typeof m.progress_pct === 'number' && m.progress_pct > 0 ? ` ${m.progress_pct}%` : '');
+        addChat('sys', `[Task ${tag}${pct}] ${m.label || m.task_id || ''}${m.text ? ': ' + m.text : ''}`);
       } else if (m.type === 'response.done') {
         curAsstEl = null;
       } else if (m.type === 'error') {

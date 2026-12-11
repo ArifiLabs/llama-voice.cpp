@@ -123,7 +123,34 @@ int main(int argc, char ** argv) {
                          m_ambig.name.c_str(), m_ambig.score, m_ambig.margin);
             return 1;
         }
-        // Save & reload .speaker profiles from temp dir
+        // Speaker Person Card persistence + escaping + preservation across re-enrollment
+        llama_voice::SpeakerPersonCard alice_card;
+        alice_card.display_name       = "Alice Arifi";
+        alice_card.relationship       = "owner";
+        alice_card.notes              = "Speaks French & English; prefers \"brief\" answers.";
+        alice_card.preferred_voice    = "jarvis_studio";
+        alice_card.preferred_language = "fr";
+        if (!unit_spk.set_person_card("Alice", alice_card)) {
+            std::fprintf(stderr, "FAIL: set_person_card(Alice) failed\n");
+            return 1;
+        }
+        if (alice_card.header_summary("Alice").find("Alice Arifi (owner)") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: header_summary mismatch\n");
+            return 1;
+        }
+        // Re-enrolling Alice with reset_existing=true must preserve her person card
+        if (!unit_spk.enroll_sample("Alice", e_alice1, &cons, 0.45f, true) ||
+            !unit_spk.enroll_sample("Alice", e_alice2, &cons, 0.45f, false)) {
+            std::fprintf(stderr, "FAIL: Alice re-enrollment failed\n");
+            return 1;
+        }
+        llama_voice::SpeakerPersonCard preserved;
+        if (!unit_spk.get_person_card("Alice", preserved) || preserved.relationship != "owner") {
+            std::fprintf(stderr, "FAIL: person card lost on reset_existing re-enrollment\n");
+            return 1;
+        }
+
+        // Save & reload .speaker profiles from temp dir (testing BOTH with card and without card)
         const fs::path tmp_dir = fs::temp_directory_path() / "llama_voice_spk_unit_test";
         std::error_code ec;
         fs::remove_all(tmp_dir, ec);
@@ -137,6 +164,20 @@ int main(int argc, char ** argv) {
         fs::remove_all(tmp_dir, ec);
         if (n_loaded != 2 || reloaded.gallery_size() != 2) {
             std::fprintf(stderr, "FAIL: expected 2 reloaded .speaker profiles, got %d (%s)\n", n_loaded, serr.c_str());
+            return 1;
+        }
+        llama_voice::SpeakerPersonCard loaded_alice_card, loaded_bob_card;
+        if (!reloaded.get_person_card("Alice", loaded_alice_card) ||
+            loaded_alice_card.display_name != "Alice Arifi" ||
+            loaded_alice_card.relationship != "owner" ||
+            loaded_alice_card.notes != "Speaks French & English; prefers \"brief\" answers." ||
+            loaded_alice_card.preferred_voice != "jarvis_studio" ||
+            loaded_alice_card.preferred_language != "fr") {
+            std::fprintf(stderr, "FAIL: Alice person card round-trip mismatch\n");
+            return 1;
+        }
+        if (!reloaded.get_person_card("Bob", loaded_bob_card) || !loaded_bob_card.empty()) {
+            std::fprintf(stderr, "FAIL: Bob legacy profile without card should remain empty\n");
             return 1;
         }
         auto m_alice = reloaded.identify(e_alice1, 0.35f, 0.06f);
