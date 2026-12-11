@@ -672,6 +672,13 @@ static void apply_stage2_agc(std::vector<float> & audio) {
     agc.process_inplace(audio);
 }
 
+static float compute_clip_rms(std::span<const float> audio) {
+    if (audio.empty()) return 0.0f;
+    double sq = 0.0;
+    for (float x : audio) sq += static_cast<double>(x) * static_cast<double>(x);
+    return static_cast<float>(std::sqrt(sq / static_cast<double>(audio.size())));
+}
+
 // Monotonic joint bottleneck score for wake phrase LLR candidate selection: favors candidates with
 // strong full-phrase + keyword-only log-prob AND strong worst keyword-token support (anti-homophone!).
 static inline float wake_llr_joint_score(const WakeLlrScore & ws) {
@@ -757,6 +764,7 @@ struct ServerState {
     std::string                        dac_path;
     std::string                        omnivoice_path;
     bool                               omnivoice_lazy           = false;
+    bool                               omnivoice_prefer_fr      = true;
     std::atomic<int64_t>               omnivoice_last_used_ms{0};
     std::string                        clone_encoder_path;
     std::string                        voices_dir;
@@ -1657,10 +1665,10 @@ struct ServerState {
                     }
                     const bool stt_is_wake = matches_wake_phrase_stt(det.model, sm.text) ||
                                              matches_wake_phrase_strict_or_custom(det.model, sm.text, wake_custom_phrases);
-                    const bool conf_non_wake = !stt_is_wake && !sm.text.empty() && sm.avg_logprob >= -0.75f &&
+                    const bool conf_non_wake = !stt_is_wake && !sm.text.empty() && sm.avg_logprob >= -1.10f &&
                                                (!wake_llr || s_llr.key_avg_logprob < -4.20f);
                     const bool absent_keyword = !stt_is_wake && wake_llr &&
-                                                s_llr.ps.avg_logprob > -99.0f && s_llr.key_avg_logprob < -8.00f;
+                                                s_llr.ps.avg_logprob > -99.0f && s_llr.key_avg_logprob < -6.50f;
                     if (conf_non_wake || absent_keyword) {
                         bool raw_saved = false;
                         if (!strong_is_raw && (stt_is_cohere || estimate_clip_snr_db(audio_f32) >= 10.0f)) {
@@ -1673,6 +1681,23 @@ struct ServerState {
                                 matches_wake_phrase_strict_or_custom(det.model, rm.text, wake_custom_phrases) ||
                                 (wake_llr && r_llr.key_avg_logprob >= -4.20f)) {
                                 raw_saved = true;
+                            } else if (rm.text.empty() || compute_clip_rms(audio_f32) < 0.035f) {
+                                auto raw_agc = (audio_f32.size() > 24000)
+                                    ? extract_active_speech_crop(audio_f32, 24000)
+                                    : audio_f32;
+                                apply_stage2_agc(raw_agc);
+                                if (raw_agc.size() >= 6400) {
+                                    WakeLlrScore ra_llr;
+                                    std::string ra_ph;
+                                    auto rma = transcribe_and_score_wake_locked(
+                                        raw_agc, 16000, /*max_tokens=*/16, det.model,
+                                        wake_llr, &ra_llr, &ra_ph);
+                                    if (matches_wake_phrase_stt(det.model, rma.text) ||
+                                        matches_wake_phrase_strict_or_custom(det.model, rma.text, wake_custom_phrases) ||
+                                        (wake_llr && ra_llr.key_avg_logprob >= -4.20f)) {
+                                        raw_saved = true;
+                                    }
+                                }
                             }
                         }
                         if (!raw_saved) {
@@ -1982,6 +2007,35 @@ struct ServerState {
                         out.stt_logprob = mraw.avg_logprob;
                         return finish(true, "nearmiss_llr_raw", owner_ok);
                     }
+                    // Far-field quiet raw AGC retry: lifts -34 dBFS kitchen voice for Cohere while still
+                    // enforcing strict phonetic wake confirmation (0% homophone/TV loosening).
+                    if (mraw.text.empty() || compute_clip_rms(audio_f32) < 0.035f) {
+                        auto raw_agc = (audio_f32.size() > 24000)
+                            ? extract_active_speech_crop(audio_f32, 24000)
+                            : audio_f32;
+                        apply_stage2_agc(raw_agc);
+                        if (raw_agc.size() >= 6400) {
+                            WakeLlrScore llr_ra;
+                            std::string llr_ra_ph;
+                            auto mra = transcribe_and_score_wake_locked(
+                                raw_agc, 16000, /*max_tokens=*/16, det.model,
+                                wake_llr && stt_has_llr(), &llr_ra, &llr_ra_ph);
+                            if (wake_llr && stt_has_llr() && llr_ra.ps.avg_logprob > -99.0f) {
+                                record_llr(llr_ra, llr_ra_ph);
+                            }
+                            if (matches_wake_phrase_strict_or_custom(det.model, mra.text, wake_custom_phrases) &&
+                                (stt_is_whisper || mra.avg_logprob >= wake_nearmiss_min_logprob)) {
+                                out.stt_text    = mra.text;
+                                out.stt_logprob = mra.avg_logprob;
+                                return finish(true, "nearmiss_stt_raw_agc", owner_ok);
+                            }
+                            if (llr_pass_nearmiss(llr_ra)) {
+                                out.stt_text    = mra.text;
+                                out.stt_logprob = mra.avg_logprob;
+                                return finish(true, "nearmiss_llr_raw_agc", owner_ok);
+                            }
+                        }
+                    }
                 }
                 // Stage-2 Pass-2 DPDFNet8 + AGC Cascade ONLY on noisy clips (SNR < 10 dB; never re-denoise clean rooms!)
                 if (allow_cascade2 && is_noisy_clip && !clean_wake_f32.empty() && det.probability >= 0.18f && wake.is_loaded()) {
@@ -2088,8 +2142,8 @@ struct ServerState {
                     }
                 }
                 // Dual-clip fallback ONLY on Stage-1 openWakeWord hits (!is_nearmiss) where 100% wet
-                // DPDFNet may have over-suppressed an unvoiced consonant: retry once on raw audio.
-                if (!clean_wake_f32.empty() && det.probability >= 0.30f) {
+                // DPDFNet may have over-suppressed an unvoiced consonant or far-field voice: retry on raw (+AGC if quiet).
+                if (!clean_wake_f32.empty() && det.probability >= 0.25f) {
                     WakeLlrScore llr_raw;
                     std::string llr_raw_ph;
                     auto mraw = transcribe_and_score_wake_locked(
@@ -2107,6 +2161,32 @@ struct ServerState {
                         out.stt_text    = mraw.text;
                         out.stt_logprob = mraw.avg_logprob;
                         return finish(true, "stt_llr_confirm_raw", owner_ok);
+                    }
+                    if (mraw.text.empty() || compute_clip_rms(audio_f32) < 0.035f) {
+                        auto raw_agc = (audio_f32.size() > 24000)
+                            ? extract_active_speech_crop(audio_f32, 24000)
+                            : audio_f32;
+                        apply_stage2_agc(raw_agc);
+                        if (raw_agc.size() >= 6400) {
+                            WakeLlrScore llr_ra;
+                            std::string llr_ra_ph;
+                            auto mra = transcribe_and_score_wake_locked(
+                                raw_agc, 16000, /*max_tokens=*/16, det.model,
+                                wake_llr && stt_has_llr(), &llr_ra, &llr_ra_ph);
+                            if (wake_llr && stt_has_llr() && llr_ra.ps.avg_logprob > -99.0f) {
+                                record_llr(llr_ra, llr_ra_ph);
+                            }
+                            if (matches_wake_phrase_stt(det.model, mra.text) && mra.avg_logprob >= -1.00f) {
+                                out.stt_text    = mra.text;
+                                out.stt_logprob = mra.avg_logprob;
+                                return finish(true, "stt_confirm_raw_agc", owner_ok);
+                            }
+                            if (llr_pass_stage1(llr_ra)) {
+                                out.stt_text    = mra.text;
+                                out.stt_logprob = mra.avg_logprob;
+                                return finish(true, "stt_llr_confirm_raw_agc", owner_ok);
+                            }
+                        }
                     }
                 }
                 // Stage-2 Pass-2 DPDFNet8 + AGC Acoustic-Cascade Rescue ONLY on noisy clips (SNR < 10 dB; 0% idle CPU, 0 VRAM):
@@ -2466,6 +2546,33 @@ struct ServerState {
                             out.stt_text    = mraw.text;
                             out.stt_logprob = mraw.avg_logprob;
                             return finish(true, "vad_llr_raw", owner_ok);
+                        }
+                        if (mraw.text.empty() || compute_clip_rms(raw_win) < 0.035f) {
+                            auto raw_agc = (raw_win.size() > 24000)
+                                ? extract_active_speech_crop(raw_win, 24000)
+                                : raw_win;
+                            apply_stage2_agc(raw_agc);
+                            if (raw_agc.size() >= 4800) {
+                                WakeLlrScore llr_ra;
+                                std::string llr_ra_ph;
+                                auto mra = transcribe_and_score_wake_locked(
+                                    raw_agc, 16000, /*max_tokens=*/14, model_name,
+                                    wake_llr && stt_has_llr(), &llr_ra, &llr_ra_ph, /*allow_short_suffix=*/false);
+                                if (wake_llr && stt_has_llr() && llr_ra.ps.avg_logprob > -99.0f) {
+                                    record_vs_llr(llr_ra, llr_ra_ph);
+                                }
+                                if (matches_wake_phrase_strict_or_custom(model_name, mra.text, wake_custom_phrases) &&
+                                    (stt_is_whisper || mra.avg_logprob >= wake_vad_min_logprob)) {
+                                    out.stt_text    = mra.text;
+                                    out.stt_logprob = mra.avg_logprob;
+                                    return finish(true, "vad_stt_raw_agc", owner_ok);
+                                }
+                                if (llr_pass_vad(llr_ra, mra.text)) {
+                                    out.stt_text    = mra.text;
+                                    out.stt_logprob = mra.avg_logprob;
+                                    return finish(true, "vad_llr_raw_agc", owner_ok);
+                                }
+                            }
                         }
                     }
                 }
@@ -2853,10 +2960,12 @@ struct ServerState {
         if (is_omnivoice_zero_ref_voice(voice_name)) return true;
         if (!llama_voice::VoiceDirectives::normalize_omnivoice_instruct(instruct).empty()) return true;
         const std::string norm_ov = llama_voice::VoiceDirectives::normalize_tts_language(explicit_lang);
-        if (!norm_ov.empty() && !llama_voice::VoiceDirectives::is_reverb_native_language(norm_ov)) {
-            return true;
+        if (!norm_ov.empty()) {
+            if (omnivoice_prefer_fr && norm_ov == "fr") return true;
+            if (!llama_voice::VoiceDirectives::is_reverb_native_language(norm_ov)) return true;
         }
         const std::string det = llama_voice::VoiceDirectives::detect_tts_language(text, norm_ov.empty() ? "en" : norm_ov);
+        if (omnivoice_prefer_fr && det == "fr") return true;
         return !llama_voice::VoiceDirectives::is_reverb_native_language(det);
     }
 
@@ -3378,9 +3487,17 @@ struct ServerState {
         if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct, voice_name)) {
             std::string oerr;
             if (ensure_omnivoice_loaded_locked(&oerr)) {
+                const std::string ov_l = llama_voice::VoiceDirectives::normalize_tts_language(opts.language);
+                const std::string det_l = ov_l.empty()
+                    ? llama_voice::VoiceDirectives::detect_tts_language(text, "en")
+                    : ov_l;
                 res = llama_voice::ReverbTtsModel::synthesize_with_dac(
                     omnivoice, pipeline.vocoder_mut(), text, entry.profile, opts);
                 omnivoice_last_used_ms.store(now_ms());
+                std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu -> %.2fs in %.1f ms\n",
+                             voice_name.c_str(), det_l.c_str(), text.size(),
+                             static_cast<double>(res.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, res.sample_rate)),
+                             res.total_ms);
             } else {
                 std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
                 res = pipeline.synthesize(text, entry.profile, opts);
@@ -3431,9 +3548,15 @@ struct ServerState {
         if (should_route_to_omnivoice(text, opts.language, opts.sampler.instruct, voice_name)) {
             std::string oerr;
             if (ensure_omnivoice_loaded_locked(&oerr)) {
+                const std::string ov_l = llama_voice::VoiceDirectives::normalize_tts_language(opts.language);
+                const std::string det_l = ov_l.empty()
+                    ? llama_voice::VoiceDirectives::detect_tts_language(text, "en")
+                    : ov_l;
                 ok = llama_voice::ReverbTtsModel::synthesize_streaming_with_dac(
                     omnivoice, pipeline.vocoder_mut(), text, entry.profile, opts, on_pcm_chunk, out_stats);
                 omnivoice_last_used_ms.store(now_ms());
+                std::fprintf(stderr, "[Server] OmniVoice stream voice=%s lang=%s chars=%zu ok=%d\n",
+                             voice_name.c_str(), det_l.c_str(), text.size(), ok ? 1 : 0);
             } else {
                 std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
                 ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
@@ -8825,7 +8948,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
     // Stage-1B VAD-Gated Acoustic Wake Spotter state (0 VRAM Silero VAD -> 49 ms Moonshine on post-pause onset)
     llama_voice::SileroVadModel::State vs_vad_state;
+    llama_voice::SileroVadModel::State vs_vad_raw_state;
     std::vector<float>                 vs_vad_buf;
+    std::vector<float>                 vs_vad_raw_buf;
     std::vector<float>                 vs_preroll_clean;
     std::vector<float>                 vs_speech_clean;
     std::vector<int16_t>               vs_preroll_raw;
@@ -8835,9 +8960,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     int                                vs_pre_blip_chunks   = 0; // isolated 32ms fan-blip tolerance
     int                                vs_speech_chunks     = 0;
     int                                vs_sil_chunks        = 0;
+    int                                vs_raw_cont_speech   = 0; // continuous raw-VAD fan-saturation guard
     int64_t                            vs_cooldown_until_ms = 0;
     auto reset_vad_spotter = [&](bool keep_armed) {
         vs_vad_buf.clear();
+        vs_vad_raw_buf.clear();
         vs_preroll_clean.clear();
         vs_speech_clean.clear();
         vs_preroll_raw.clear();
@@ -8846,6 +8973,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         vs_pre_blip_chunks = 0;
         vs_speech_chunks   = 0;
         vs_sil_chunks      = 0;
+        vs_raw_cont_speech = 0;
         vs_pre_sil_chunks  = keep_armed ? 6 : 0;
     };
 
@@ -9681,9 +9809,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         ? wake_sess->recent_dpdfnet_audio_16k(run_n)
                         : std::vector<float>{};
                     const auto raw_tail = wake_sess->recent_audio_16k(run_n);
+                    const bool vs_has_dual = !clean_tail.empty();
                     std::vector<float> cur_clean;
-                    if (!clean_tail.empty()) {
+                    if (vs_has_dual) {
                         cur_clean = clean_tail;
+                        vs_vad_raw_buf.reserve(vs_vad_raw_buf.size() + raw_tail.size());
+                        for (int16_t s : raw_tail) vs_vad_raw_buf.push_back(static_cast<float>(s) / 32768.0f);
                     } else {
                         cur_clean.resize(raw_tail.size());
                         for (size_t i = 0; i < raw_tail.size(); ++i) cur_clean[i] = static_cast<float>(raw_tail[i]) / 32768.0f;
@@ -9704,11 +9835,26 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                     constexpr size_t kVWin = llama_voice::SileroVadModel::kWindowSamples;
                     size_t vpos = 0;
+                    const float vs_start_th = std::min(0.36f, state.vad_threshold);
                     while (vpos + kVWin <= vs_vad_buf.size()) {
-                        const float vp = state.vad.process_chunk(
+                        const float vp_clean = state.vad.process_chunk(
                             std::span<const float>(vs_vad_buf.data() + vpos, kVWin), vs_vad_state);
+                        float vp = vp_clean;
+                        if (vs_has_dual && vpos + kVWin <= vs_vad_raw_buf.size()) {
+                            const float vp_raw = state.vad.process_chunk(
+                                std::span<const float>(vs_vad_raw_buf.data() + vpos, kVWin), vs_vad_raw_state);
+                            if (vp_raw >= vs_start_th) {
+                                vs_raw_cont_speech = std::min(100, vs_raw_cont_speech + 1);
+                            } else {
+                                vs_raw_cont_speech = 0;
+                            }
+                            // Dual clean+raw Silero VAD: prevents 100%-wet DPDFNet from blinding VAD-SPOTTER
+                            // on quiet far-field kitchen wakes while falling back to vp_clean under roaring fans!
+                            if (vs_raw_cont_speech <= 40) {
+                                vp = std::max(vp_clean, vp_raw);
+                            }
+                        }
                         vpos += kVWin;
-                        const float vs_start_th = std::min(0.36f, state.vad_threshold);
                         if (vp >= vs_start_th) {
                             if (!vs_capturing) {
                                 ++vs_pre_blip_chunks;
@@ -9740,10 +9886,19 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             }
                         }
                     }
-                    if (vpos > 0) vs_vad_buf.erase(vs_vad_buf.begin(), vs_vad_buf.begin() + static_cast<std::ptrdiff_t>(vpos));
+                    if (vpos > 0) {
+                        vs_vad_buf.erase(vs_vad_buf.begin(), vs_vad_buf.begin() + static_cast<std::ptrdiff_t>(vpos));
+                        if (!vs_vad_raw_buf.empty()) {
+                            const size_t r_er = std::min(vpos, vs_vad_raw_buf.size());
+                            vs_vad_raw_buf.erase(vs_vad_raw_buf.begin(), vs_vad_raw_buf.begin() + static_cast<std::ptrdiff_t>(r_er));
+                            if (vs_vad_raw_buf.size() > vs_vad_buf.size() + 4096) {
+                                vs_vad_raw_buf.erase(vs_vad_raw_buf.begin(), vs_vad_raw_buf.end() - static_cast<std::ptrdiff_t>(vs_vad_buf.size()));
+                            }
+                        }
+                    }
 
                     const bool vs_ready = vs_capturing &&
-                        ((vs_speech_chunks >= 36) || (vs_speech_chunks >= 8 && vs_sil_chunks >= 6));
+                        ((vs_speech_chunks >= 36) || (vs_speech_chunks >= 6 && vs_sil_chunks >= 6));
                     if (vs_ready && vs_speech_clean.size() >= 4800) {
                         const std::string vs_model = !wake_primary_name.empty()
                             ? wake_primary_name
@@ -10194,6 +10349,7 @@ int main(int argc, char ** argv) {
     std::string dac_path;
     std::string omnivoice_path;
     bool        omnivoice_lazy = true; // default lazy (0 MiB idle RAM/VRAM)
+    bool        omnivoice_prefer_fr = true; // route French to OmniVoice (Metropolitan France French) when loaded
     std::string kale_path;
     std::string kokoro_path;
     bool        kokoro_lazy = false;
@@ -10413,6 +10569,7 @@ int main(int argc, char ** argv) {
         else if (a == "--omnivoice" && i + 1 < argc) omnivoice_path = argv[++i];
         else if (a == "--lazy-omnivoice") omnivoice_lazy = true;
         else if (a == "--hot-omnivoice") omnivoice_lazy = false;
+        else if (a == "--reverb-french") omnivoice_prefer_fr = false;
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
         else if (a == "--lazy-kokoro") kokoro_lazy = true;
@@ -10621,8 +10778,9 @@ int main(int argc, char ** argv) {
     ServerState state;
     state.reverb_path    = reverb_path;
     state.dac_path       = dac_path;
-    state.omnivoice_path = omnivoice_path;
-    state.omnivoice_lazy = omnivoice_lazy;
+    state.omnivoice_path      = omnivoice_path;
+    state.omnivoice_lazy      = omnivoice_lazy;
+    state.omnivoice_prefer_fr = omnivoice_prefer_fr;
     state.clone_encoder_path = want_reverb ? clone_encoder_path : "";
     state.voices_dir     = voices_dir;
     state.cues_dir       = cues_dir;
