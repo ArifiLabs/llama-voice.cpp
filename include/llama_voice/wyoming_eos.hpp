@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <string>
 
 namespace llama_voice {
 
@@ -75,6 +77,11 @@ public:
         finished_                  = false;
         decision_                  = WyomingEosDecision::kContinue;
         total_chunks_              = 0;
+        live_chunks_               = 0;
+        live_speech_chunks_        = 0;
+        preroll_chunks_remaining_  = 0;
+        has_preroll_command_       = false;
+        armed_only_by_preroll_     = false;
         pre_speech_chunks_         = 0;
         pre_reset_sil_             = 0;
         cmd_chunks_                = 0;
@@ -84,13 +91,33 @@ public:
         active_eos_silence_chunks_ = eos_silence_chunks_;
     }
 
+    // Inform the tracker when a wake-handoff pre-roll is prepended to the first Wyoming ASR chunk:
+    // - preroll_chunks: number of hop_ms (32 ms) VAD frames belonging to the prepended pre-roll.
+    // - has_preroll_command: true only when the pre-roll already contains a verified/long one-breath
+    //   command (>= 900 ms or VAD-SPOTTER transcript); false for short wake-tail handoff pre-rolls
+    //   (e.g. 510 ms) so wake-tail speech never triggers premature smart-eos / eos before live speech.
+    void set_wake_preroll_info(int preroll_chunks, bool has_preroll_command) {
+        preroll_chunks_remaining_ = std::max(0, preroll_chunks);
+        has_preroll_command_      = has_preroll_command;
+        armed_only_by_preroll_    = false;
+        live_chunks_              = 0;
+        live_speech_chunks_       = 0;
+    }
+
     WyomingEosDecision feed_prob(float prob) {
         if (finished_) return decision_;
+        const bool is_preroll = (preroll_chunks_remaining_ > 0);
+        if (is_preroll) {
+            --preroll_chunks_remaining_;
+        } else {
+            ++live_chunks_;
+        }
         ++total_chunks_;
 
         if (!in_command_) {
             if (prob >= cfg_.start_threshold) {
                 ++pre_speech_chunks_;
+                if (!is_preroll) ++live_speech_chunks_;
                 pre_reset_sil_ = 0;
                 if (pre_speech_chunks_ >= min_speech_chunks_) {
                     in_command_                = true;
@@ -99,12 +126,14 @@ public:
                     rearm_speech_chunks_       = 0;
                     smart_peek_done_for_pause_ = false;
                     active_eos_silence_chunks_ = eos_silence_chunks_;
+                    armed_only_by_preroll_     = (live_speech_chunks_ < 3);
                 }
             } else if (pre_speech_chunks_ > 0) {
                 ++pre_reset_sil_;
                 if (pre_reset_sil_ >= pre_reset_chunks_) {
-                    pre_speech_chunks_ = 0;
-                    pre_reset_sil_     = 0;
+                    pre_speech_chunks_  = 0;
+                    pre_reset_sil_      = 0;
+                    live_speech_chunks_ = 0;
                 }
             }
 
@@ -119,6 +148,12 @@ public:
         // Inside an active voice command
         ++cmd_chunks_;
         if (prob >= cfg_.continue_threshold) {
+            if (!is_preroll) {
+                ++live_speech_chunks_;
+                if (live_speech_chunks_ >= 3) {
+                    armed_only_by_preroll_ = false;
+                }
+            }
             ++rearm_speech_chunks_;
             // Reset trailing silence on either a strong speech frame (>= start_threshold)
             // or two consecutive soft speech frames (>= continue_threshold, 64 ms),
@@ -131,7 +166,26 @@ public:
         } else {
             rearm_speech_chunks_ = 0;
             ++trailing_sil_chunks_;
-            if (trailing_sil_chunks_ >= active_eos_silence_chunks_ && cmd_chunks_ >= min_command_chunks_) {
+            if (armed_only_by_preroll_ && !has_preroll_command_) {
+                // Speech came only from a short wake-tail pre-roll and the user paused for a breath
+                // or chime without speaking yet: disarm back to patient listening instead of cutting
+                // off ASR prematurely with wake-tail noise ("Yes.")!
+                if (!is_preroll && trailing_sil_chunks_ >= pre_reset_chunks_) {
+                    in_command_                = false;
+                    armed_only_by_preroll_     = false;
+                    pre_speech_chunks_         = 0;
+                    pre_reset_sil_             = 0;
+                    live_speech_chunks_        = 0;
+                    cmd_chunks_                = 0;
+                    trailing_sil_chunks_       = 0;
+                    rearm_speech_chunks_       = 0;
+                    smart_peek_done_for_pause_ = false;
+                    active_eos_silence_chunks_ = eos_silence_chunks_;
+                }
+                return WyomingEosDecision::kContinue;
+            }
+            const bool live_sil_ok = !armed_only_by_preroll_ || (live_chunks_ >= smart_peek_chunks_);
+            if (live_sil_ok && trailing_sil_chunks_ >= active_eos_silence_chunks_ && cmd_chunks_ >= min_command_chunks_) {
                 finished_ = true;
                 decision_ = WyomingEosDecision::kSpeechEnded;
                 return decision_;
@@ -148,11 +202,14 @@ public:
 
     // True once per silence pause when Adaptive Smart-EOS should run a single incremental STT peek.
     bool ready_for_smart_peek() const {
-        return cfg_.smart_eos_enabled &&
-               !finished_ &&
-               in_command_ &&
-               !smart_peek_done_for_pause_ &&
-               trailing_sil_chunks_ >= smart_peek_chunks_ &&
+        if (!cfg_.smart_eos_enabled || finished_ || !in_command_ || smart_peek_done_for_pause_) {
+            return false;
+        }
+        if (armed_only_by_preroll_) {
+            if (!has_preroll_command_) return false;
+            if (live_chunks_ < smart_peek_chunks_) return false;
+        }
+        return trailing_sil_chunks_ >= smart_peek_chunks_ &&
                cmd_chunks_ >= smart_min_cmd_chunks_;
     }
 
@@ -174,8 +231,38 @@ public:
     bool               finished() const   { return finished_; }
     WyomingEosDecision decision() const   { return decision_; }
     int                total_ms() const   { return total_chunks_ * cfg_.hop_ms; }
+    int                live_ms() const    { return live_chunks_ * cfg_.hop_ms; }
+    int                live_speech_ms() const { return live_speech_chunks_ * cfg_.hop_ms; }
     int                command_ms() const { return cmd_chunks_ * cfg_.hop_ms; }
     int                active_eos_silence_ms() const { return active_eos_silence_chunks_ * cfg_.hop_ms; }
+
+    // True for empty strings or single-word wake-tail / filler artifacts ("Yes.", "Okay.", "Uh.")
+    // that must never allow smart-eos to prematurely terminate listening right after a wake pre-roll.
+    static bool is_wake_preroll_filler_text(const std::string & text) {
+        std::string cleaned;
+        cleaned.reserve(text.size());
+        bool prev_sp = true;
+        for (unsigned char c : text) {
+            if (std::isalnum(c)) {
+                cleaned.push_back(static_cast<char>(std::tolower(c)));
+                prev_sp = false;
+            } else if (!prev_sp && (std::isspace(c) || c == '-' || c == '\'')) {
+                cleaned.push_back(' ');
+                prev_sp = true;
+            }
+        }
+        while (!cleaned.empty() && cleaned.back() == ' ') cleaned.pop_back();
+        if (cleaned.empty()) return true;
+        if (cleaned.find(' ') != std::string::npos) return false;
+        static const char * const kFillers[] = {
+            "yes", "yeah", "yep", "yup", "ok", "okay", "hey", "hi", "huh",
+            "uh", "um", "hm", "hmm", "vis", "is", "this", "its", nullptr
+        };
+        for (size_t i = 0; kFillers[i]; ++i) {
+            if (cleaned == kFillers[i]) return true;
+        }
+        return false;
+    }
 
     static const char * decision_name(WyomingEosDecision d) {
         switch (d) {
@@ -204,6 +291,11 @@ private:
     bool               finished_                  = false;
     WyomingEosDecision decision_                  = WyomingEosDecision::kContinue;
     int                total_chunks_              = 0;
+    int                live_chunks_               = 0;
+    int                live_speech_chunks_        = 0;
+    int                preroll_chunks_remaining_  = 0;
+    bool               has_preroll_command_       = false;
+    bool               armed_only_by_preroll_     = false;
     int                pre_speech_chunks_         = 0;
     int                pre_reset_sil_             = 0;
     int                cmd_chunks_                = 0;

@@ -242,6 +242,105 @@ int main() {
                     sil * 32, WyomingEosTracker::decision_name(d));
     }
 
-    std::printf("ALL 10 test_wyoming_eos CHECKS PASSED!\n");
+    // 11. Regression (L-068 / 11:30:28 bug): 510 ms short wake-tail pre-roll with speech inside it
+    //     followed by a breath/chime pause must NEVER fire premature smart-eos or fallback eos!
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 420;
+        scfg.smart_eos_dangling_ms = 1100;
+        WyomingEosTracker t(scfg);
+        t.set_wake_preroll_info(/*preroll_chunks=*/16, /*has_preroll_command=*/false); // 512 ms short wake-tail
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        // 16 pre-roll frames: 10 frames of wake-word tail speech + 6 frames of silence
+        for (int i = 0; i < 10; ++i) d = t.feed_prob(0.92f);
+        for (int i = 0; i < 6; ++i)  d = t.feed_prob(0.02f);
+        CHECK(!t.ready_for_smart_peek() && d == WyomingEosDecision::kContinue,
+              "short wake-tail pre-roll must never trigger smart-eos");
+        // 50 live frames (1.60 s) of breath/chime silence before user says their real command
+        for (int i = 0; i < 50; ++i) {
+            d = t.feed_prob(0.02f);
+            CHECK(d == WyomingEosDecision::kContinue, "breath/chime pause after short wake pre-roll must never cut off ASR");
+            CHECK(!t.ready_for_smart_peek(), "smart-eos must stay blocked while zero live speech has arrived");
+        }
+        CHECK(!t.in_command(), "false pre-roll in_command must disarm cleanly back to patient listening");
+        // Now user speaks real command ("Turn on the kitchen.", 40 live frames) + 448 ms silence
+        for (int i = 0; i < 40; ++i) {
+            d = t.feed_prob(0.92f);
+            CHECK(d == WyomingEosDecision::kContinue, "must keep listening during real command");
+        }
+        int sil = 0;
+        while (d == WyomingEosDecision::kContinue && sil < 30) {
+            d = t.feed_prob(0.01f);
+            ++sil;
+            if (t.ready_for_smart_peek()) {
+                d = t.on_smart_peek_result(/*semantically_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSmartSpeechEnded && sil == 14,
+              "real command after wake-tail pause must close cleanly via smart-eos at 448 ms");
+        std::printf("[PASS] 11. Short 512ms wake-tail pre-roll + 1.60s pause survived, then real command -> %s in %d ms\n",
+                    WyomingEosTracker::decision_name(d), sil * 32);
+    }
+
+    // 12. Continuous one-breath command across short pre-roll + live speech keeps zero-latency smart-eos
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 420;
+        scfg.smart_eos_dangling_ms = 1100;
+        WyomingEosTracker t(scfg);
+        t.set_wake_preroll_info(/*preroll_chunks=*/16, /*has_preroll_command=*/false);
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 16; ++i) d = t.feed_prob(0.90f); // "Jarvis, turn" in pre-roll
+        for (int i = 0; i < 20; ++i) d = t.feed_prob(0.90f); // "on the kitchen" live
+        int sil = 0;
+        while (d == WyomingEosDecision::kContinue && sil < 30) {
+            d = t.feed_prob(0.01f);
+            ++sil;
+            if (t.ready_for_smart_peek()) {
+                d = t.on_smart_peek_result(/*semantically_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSmartSpeechEnded && sil == 14,
+              "continuous one-breath command across pre-roll must still close at 448 ms");
+        std::printf("[PASS] 12. Continuous one-breath pre-roll + live speech -> %s in %d ms (zero latency regression)\n",
+                    WyomingEosTracker::decision_name(d), sil * 32);
+    }
+
+    // 13. Completed one-breath command inside long pre-roll + wake-preroll filler text guard
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 420;
+        scfg.smart_eos_dangling_ms = 1100;
+        WyomingEosTracker t(scfg);
+        t.set_wake_preroll_info(/*preroll_chunks=*/38, /*has_preroll_command=*/true); // 1.2s verified one-breath cmd
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 32; ++i) d = t.feed_prob(0.92f);
+        for (int i = 0; i < 6; ++i)  d = t.feed_prob(0.02f);
+        CHECK(!t.ready_for_smart_peek(), "completed pre-roll command must still wait for live silence confirmation");
+        int live_sil = 0;
+        while (d == WyomingEosDecision::kContinue && live_sil < 30) {
+            d = t.feed_prob(0.01f);
+            ++live_sil;
+            if (t.ready_for_smart_peek()) {
+                d = t.on_smart_peek_result(/*semantically_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSmartSpeechEnded && live_sil == 14,
+              "completed one-breath pre-roll command must close after 448 ms live silence");
+
+        CHECK(WyomingEosTracker::is_wake_preroll_filler_text(""), "empty text is filler");
+        CHECK(WyomingEosTracker::is_wake_preroll_filler_text("Yes."), "'Yes.' is wake-preroll filler");
+        CHECK(WyomingEosTracker::is_wake_preroll_filler_text("Okay!"), "'Okay!' is wake-preroll filler");
+        CHECK(WyomingEosTracker::is_wake_preroll_filler_text("Yeah"), "'Yeah' is wake-preroll filler");
+        CHECK(!WyomingEosTracker::is_wake_preroll_filler_text("Stop."), "'Stop.' is a real command, not filler");
+        CHECK(!WyomingEosTracker::is_wake_preroll_filler_text("Turn on the kitchen."), "multi-word command is not filler");
+        std::printf("[PASS] 13. Long verified pre-roll cmd closes after %d ms live silence + filler guards PASS\n",
+                    live_sil * 32);
+    }
+
+    std::printf("ALL 13 test_wyoming_eos CHECKS PASSED!\n");
     return 0;
 }

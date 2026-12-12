@@ -382,6 +382,15 @@ int main() {
         CHECK(VoiceDirectives::detect_tts_language("Guten Tag, die Lichter in der K\xc3\xbc" "che sind eingeschaltet.") == "de", "German stays de");
         CHECK(VoiceDirectives::detect_tts_language("Bom dia, as luzes da cozinha est\xc3\xa3o acesas.") == "pt", "Portuguese stays pt");
         CHECK(VoiceDirectives::detect_tts_language("Set the chandelier to 100 percent and turn off the heat.") == "en", "English stays en");
+        // Regression (L-068): English Noir reply with repeated "to"/"do" must NEVER misfire as Croatian (hr) or Romanian (ro)!
+        CHECK(VoiceDirectives::detect_tts_language("\"Yes\" don't tell a soul what to do. Give me a name, a room, an order, and I'll get to work.") == "en",
+              "English Noir reply with 'to do' and 'to work' must stay en, not hr");
+        CHECK(VoiceDirectives::detect_tts_language("Go to bed, nothing to do, time to go to work.") == "en",
+              "Repeated English 'to'/'do' must stay en");
+        CHECK(VoiceDirectives::detect_tts_language("Take care, I don't care what they do.") == "en",
+              "Repeated English 'care' must stay en, not ro");
+        CHECK(VoiceDirectives::detect_tts_language("To je sve u redu, hvala lijepo.") == "hr",
+              "Genuine BCS starting with 'To je' must still detect as hr");
     }
 
     // 12. OmniVoice Voice Design attribute validation + native inline non-verbal tag detection

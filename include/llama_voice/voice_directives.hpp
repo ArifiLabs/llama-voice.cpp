@@ -526,7 +526,7 @@ public:
 
         // 2. Romanian Latin-script stopword scoring (handles both diacritic and ASCII-typed Romanian)
         static const char * const kRoStrong[] = {
-            "este","sunt","pentru","care","daca","cand","unde","acest","aceasta","aceste","acesti",
+            "este","sunt","pentru","daca","cand","unde","acest","aceasta","aceste","acesti",
             "fost","foarte","multumesc","buna","ziua","seara","noapte","romana","romania","bine",
             "dinozaurii","pamantul","pamant","milioane","timp","ani","sau","dar","doar","acum",
             "aici","acolo","mereu","niciodata","toate","toti","putin","mult","multi","multe",
@@ -535,13 +535,22 @@ public:
             "noastra","nostru","voastra","vostru","sunteti","suntem","erau","eram","avea","avem", nullptr
         };
         static const char * const kRoLight[] = {
-            "si","in","cu","din","la","pe","de","un","o","nu","da","ca","ce","se","sa","te","rog","va","ne","ma", nullptr
+            "care","si","in","cu","din","la","pe","de","un","o","nu","da","ca","ce","se","sa","te","rog","va","ne","ma", nullptr
         };
+        // Unmistakably English words & contraction stems (strictly excludes BCS/Romanian homographs like i/a/in/on/do/to/no/me)
         static const char * const kEnGuard[] = {
-            "the","is","are","was","were","have","has","that","this","with","from","for",
-            "you","your","will","would","can","could","should","not","but","what","when",
-            "where","how","turn","lights","timer","weather","alarm","please","hello","thanks",
-            "jarvis","joker","today","tomorrow","minutes","degrees","kitchen","bedroom", nullptr
+            "the","and","an","of","is","are","was","were","been","being","have","has","had",
+            "that","this","these","those","there","here","with","from","for","about","into","over",
+            "under","after","before","through","out","off","down","you","your","they","them","their",
+            "she","her","him","his","our","its","my","will","would","can","could","should","shall",
+            "must","might","not","but","what","when","where","which","who","why","how","yes","yeah",
+            "okay","just","now","get","got","give","tell","told","work","name","room","order","soul",
+            "make","made","take","took","know","think","want","need","like","good","great","right",
+            "well","very","more","most","some","every","any","only","also","back","even","still",
+            "already","never","always","turn","lights","light","timer","weather","alarm","please",
+            "hello","thanks","thank","sorry","jarvis","joker","sir","today","tomorrow","minutes",
+            "degrees","kitchen","bedroom","house","home","don","doesn","didn","won","isn","aren",
+            "wasn","weren","haven","hasn","couldn","wouldn","shouldn", nullptr
         };
         float en_guard_score = 0.0f;
         for (const auto & w : latin_words) {
@@ -584,15 +593,15 @@ public:
                 "covjek","covek","ljudi","dijete","dete","rijec","rec","mlijeko","mleko",
                 "hljeb","hleb","kruh","voz","vlak","tjedan","sedmica","nedelja","nedjelja",
                 "tisuca","hiljada","sto","sta","tko","koji","koja","koje","ovaj","ova","ovo",
-                "taj","ta","to","moj","moja","moje","tvoj","tvoja","nas","nasa","vas","vasa",
+                "taj","moj","moja","moje","tvoj","tvoja","nas","nasa","vas","vasa",
                 "samo","vec","jos","ali","ili","ako","dok","jer","nego","prema","izmedu",
-                "poslije","posle","prije","pre","sada","ovako","tako","vrlo","jako","malo",
+                "poslije","posle","prije","sada","ovako","tako","vrlo","jako","malo",
                 "mnogo","puno","lijepo","lepo","dobrodosli","laku","noc","jutro","vece","vecer",
                 "dovidjenja","dovidenja","dnevnom","dnevnoj","boravku","bok","cao","selam","merhaba",
                 "kahva","kava","kafa","stanje","ured","redu","molimo","izvoli","izvolite", nullptr
             };
             static const char * const kBcsLight[] = {
-                "je","su","sam","si","se","da","ne","na","za","od","do","iz","sa","po","uz",
+                "to","ta","pre","je","su","sam","si","se","da","ne","na","za","od","do","iz","sa","po","uz",
                 "bi","ce","cu","ces","cemo","cete","mi","ti","vi","on","ona","ono","oni",
                 "mu","ga","joj","ih","nam","vam","kod","bez","kao","u","i", nullptr
             };
@@ -821,12 +830,21 @@ public:
         };
 
         static const char * const kEnStrong[] = {
-            "the","is","are","was","were","have","has","had","that","this","with","from","for",
-            "you","your","they","them","their","will","would","can","could","should","not","but",
-            "what","when","where","how","why","which","who","there","here","about","into","through",
-            "turn","lights","light","timer","weather","alarm","set","off","please","hello","thanks",
-            "thank","jarvis","joker","ready","done","good","morning","evening","night","today","tomorrow",
-            "minutes","seconds","degrees","percent","temperature","kitchen","bedroom","living","office", nullptr
+            "the","and","an","of","is","are","was","were","been","being","have","has","had",
+            "that","this","these","those","there","here","with","from","for","about","into",
+            "over","under","after","before","through","out","off","down","you","your","they",
+            "them","their","she","her","him","his","our","its","my","will","would","can","could",
+            "should","shall","must","might","not","but","what","when","where","how","why","which",
+            "who","yes","yeah","okay","just","now","go","going","bed","nothing","something",
+            "everything","anything","time","work","get","got","give","tell","told","make","made",
+            "take","took","know","think","want","need","like","great","right","well","very","more",
+            "most","some","every","any","only","also","back","even","still","already","never",
+            "always","room","name","order","soul","house","home","sir","sorry","turn","lights",
+            "light","timer","weather","alarm","set","please","hello","thanks","thank","jarvis",
+            "joker","ready","done","good","morning","evening","night","today","tomorrow","minutes",
+            "seconds","degrees","percent","temperature","kitchen","bedroom","living","office",
+            "don","doesn","didn","won","isn","aren","wasn","weren","haven","hasn","couldn",
+            "wouldn","shouldn", nullptr
         };
         static const char * const kFrStrong[] = {
             "les","des","une","est","sont","dans","pour","avec","sur","pas","plus","mais","nous",
@@ -887,19 +905,20 @@ public:
         };
         static const char * const kPtLight[] = {"os","as","um","uma","de","do","da","em","no","na","por","que","ou","se","eu","ao", nullptr};
 
+        int strong_hits[kN] = {0, 0, 0, 0, 0, 0, 0};
         for (const auto & w : words) {
-            if (in_list(w, kEnStrong)) score[kEn] += 2.2f;
-            if (in_list(w, kFrStrong)) score[kFr] += 2.2f;
+            if (in_list(w, kEnStrong)) { score[kEn] += 2.2f; ++strong_hits[kEn]; }
+            if (in_list(w, kFrStrong)) { score[kFr] += 2.2f; ++strong_hits[kFr]; }
             else if (in_list(w, kFrLight)) score[kFr] += 0.8f;
-            if (in_list(w, kEsStrong)) score[kEs] += 2.2f;
+            if (in_list(w, kEsStrong)) { score[kEs] += 2.2f; ++strong_hits[kEs]; }
             else if (in_list(w, kEsLight)) score[kEs] += 0.8f;
-            if (in_list(w, kItStrong)) score[kIt] += 2.2f;
+            if (in_list(w, kItStrong)) { score[kIt] += 2.2f; ++strong_hits[kIt]; }
             else if (in_list(w, kItLight)) score[kIt] += 0.8f;
-            if (in_list(w, kDeStrong)) score[kDe] += 2.2f;
+            if (in_list(w, kDeStrong)) { score[kDe] += 2.2f; ++strong_hits[kDe]; }
             else if (in_list(w, kDeLight)) score[kDe] += 0.7f;
-            if (in_list(w, kPlStrong)) score[kPl] += 2.4f;
+            if (in_list(w, kPlStrong)) { score[kPl] += 2.4f; ++strong_hits[kPl]; }
             else if (in_list(w, kPlLight)) score[kPl] += 0.7f;
-            if (in_list(w, kPtStrong)) score[kPt] += 2.2f;
+            if (in_list(w, kPtStrong)) { score[kPt] += 2.2f; ++strong_hits[kPt]; }
             else if (in_list(w, kPtLight)) score[kPt] += 0.8f;
         }
 
@@ -931,9 +950,11 @@ public:
             }
         }
 
-        // Strict margin over English so English sentences never false-trigger
+        // Strict margin over English + require at least 1 strong word or unique diacritic/elision
+        // so repeated English homographs in light lists ("to", "do", "no") never false-trigger Polish/Romance.
         if (best_idx != kEn &&
             best_non_en >= 3.2f &&
+            (strong_hits[best_idx] >= 1 || has_unique_non_en_char || (best_idx == kFr && fr_elisions >= 2)) &&
             best_non_en > score[kEn] * 1.45f + 1.5f &&
             (best_non_en >= second_non_en + 0.4f || has_unique_non_en_char)) {
             return kCodes[best_idx];

@@ -968,7 +968,11 @@ struct ServerState {
     }
 
     ~ServerState() {
-        // Release all GPU model borrowers BEFORE freeing the shared GPU backend
+        // Release ALL GPU model borrowers BEFORE freeing the shared GPU allocator & backend
+        restorer.unload();
+        srota_turn.unload();
+        diarizer.unload();
+        qwen3_tts.unload();
         speaker_id.unload();
         voice_isolator.unload();
         dpdfnet_stream_state.reset();
@@ -1174,12 +1178,23 @@ struct ServerState {
         if (!fresh) return;
         void * old = gpu_allocr;
         gpu_allocr = fresh;
-        pipeline.set_shared_allocr(fresh);
-        omnivoice.set_shared_allocr(fresh);
-        kokoro.set_shared_allocr(fresh);
-        cohere_stt.set_shared_allocr(fresh);
-        stt.set_shared_allocr(fresh);
-        speaker_id.set_shared_allocr(fresh);
+        auto rebind_gpu_allocr = [&](auto & m) {
+            if (m.is_loaded() && m.raw_backend() == gpu_backend) {
+                m.set_shared_allocr(fresh);
+            }
+        };
+        if (pipeline.is_loaded() && pipeline.acoustic_model().raw_backend() == gpu_backend) {
+            pipeline.set_shared_allocr(fresh);
+        }
+        rebind_gpu_allocr(omnivoice);
+        rebind_gpu_allocr(kokoro);
+        rebind_gpu_allocr(qwen3_tts);
+        rebind_gpu_allocr(cohere_stt);
+        rebind_gpu_allocr(stt);
+        rebind_gpu_allocr(speaker_id);
+        rebind_gpu_allocr(restorer);
+        rebind_gpu_allocr(srota_turn);
+        rebind_gpu_allocr(diarizer);
         llama_voice::free_shared_gpu_allocr(old);
         llama_voice::platform::trim_heap();
         std::fprintf(stderr, "[Server] Shrank shared GPU scratch %.1f MB -> 0.0 MB (re-allocates lean pool on next turn)\n", cur_mb);
@@ -4905,13 +4920,21 @@ struct ServerState {
             if (use_gpu_for_qwen3_tts()) {
                 qwen3_tts.unload();
             }
-            if (gpu_allocr) {
-                llama_voice::free_shared_gpu_allocr(gpu_allocr);
-                gpu_allocr = nullptr;
-            }
-            if (gpu_backend) {
-                llama_voice::free_shared_gpu_backend(gpu_backend);
-                gpu_backend = nullptr;
+            const bool aux_gpu_pinned =
+                (use_gpu_for_restorer() && restorer.is_loaded()) ||
+                (use_gpu_for_srota_turn() && srota_turn.is_loaded()) ||
+                (use_gpu_for_diarizer() && diarizer.is_loaded());
+            if (!aux_gpu_pinned) {
+                if (gpu_allocr) {
+                    llama_voice::free_shared_gpu_allocr(gpu_allocr);
+                    gpu_allocr = nullptr;
+                }
+                if (gpu_backend) {
+                    llama_voice::free_shared_gpu_backend(gpu_backend);
+                    gpu_backend = nullptr;
+                }
+            } else {
+                maybe_shrink_gpu_scratch_locked(0.0);
             }
             llama_voice::platform::trim_heap();
             std::fprintf(stderr, "[Server] Idle for %ds -> released GPU weights & backend (idle-sleep; rss=%.1fMB; CPU wake/kale/sidechat/vad/dpdfnet remain hot)\n",
@@ -10007,14 +10030,26 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         }
         auto pres = state.stt_stream_peek_locked(32);
         const std::string pnorm = state.transcript_rules.normalize(pres.text);
-        const bool complete = !pnorm.empty() && llama_voice::StreamChunker::is_utterance_complete(pnorm);
+        std::string cmd_norm = pnorm;
+        if (!cmd_norm.empty() && asr_had_wake_preroll) {
+            const std::string wmodel = state.get_recent_wake_model(15.0);
+            if (!wmodel.empty()) {
+                cmd_norm = llama_voice::strip_leading_wake_phrase(cmd_norm, wmodel, state.wake_custom_phrases);
+            }
+        }
+        const bool early_preroll_filler = asr_had_wake_preroll &&
+            asr_eos.live_ms() < 1200 &&
+            llama_voice::WyomingEosTracker::is_wake_preroll_filler_text(cmd_norm);
+        const bool complete = !early_preroll_filler && !cmd_norm.empty() &&
+            llama_voice::StreamChunker::is_utterance_complete(cmd_norm);
         const auto sdec = asr_eos.on_smart_peek_result(complete);
         if (sdec == llama_voice::WyomingEosDecision::kSmartSpeechEnded) {
             smart_peek_res     = std::move(pres);
             has_smart_peek_res = true;
         } else {
-            std::fprintf(stderr, "[Wyoming ASR] smart-eos dangling (\"%s\", %.1f ms) -> extending patience to %d ms\n",
-                         pnorm.c_str(), pres.total_ms, asr_eos.active_eos_silence_ms());
+            std::fprintf(stderr, "[Wyoming ASR] smart-eos %s (\"%s\", live=%dms, %.1f ms) -> extending patience to %d ms\n",
+                         early_preroll_filler ? "preroll-filler-hold" : "dangling",
+                         pnorm.c_str(), asr_eos.live_ms(), pres.total_ms, asr_eos.active_eos_silence_ms());
         }
     };
 
@@ -11188,8 +11223,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         pending_wake_preroll.clear();
                         if (!stitched.empty()) {
                             asr_had_wake_preroll = true;
-                            std::fprintf(stderr, "[Wyoming ASR] Prepended %.0f ms one-breath wake handoff pre-roll\n",
-                                         static_cast<double>(stitched.size()) / 16.0);
+                            const int preroll_vad_frames = static_cast<int>(stitched.size() / llama_voice::SileroVadModel::kWindowSamples);
+                            const bool has_preroll_cmd   = !pending_wake_handoff_text.empty() || (stitched.size() >= 14400u);
+                            asr_eos.set_wake_preroll_info(preroll_vad_frames, has_preroll_cmd);
+                            std::fprintf(stderr, "[Wyoming ASR] Prepended %.0f ms one-breath wake handoff pre-roll (vad_frames=%d, has_cmd=%d)\n",
+                                         static_cast<double>(stitched.size()) / 16.0, preroll_vad_frames, has_preroll_cmd ? 1 : 0);
                             stitched.insert(stitched.end(), chunk_mono.begin(), chunk_mono.end());
                             chunk_mono = std::move(stitched);
                         }

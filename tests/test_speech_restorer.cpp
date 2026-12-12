@@ -1,4 +1,5 @@
 #include "llama_voice/speech_restorer.hpp"
+#include "llama_voice/reverb_tts.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -129,6 +130,50 @@ int main() {
     CHECK(run_eval(q8_path,  true,  "Q8_0-GPU", 0.9950), "Q8_0 GPU parity failed");
     CHECK(run_eval(q8_path,  false, "Q8_0-CPU", 0.9950), "Q8_0 CPU parity failed");
 
-    std::printf("PASS: test_speech_restorer (Engine #15 LavaSR v2 exact Vocos + FastLRMerge GPU/CPU parity passed)\n");
+    // Regression test (L-068): shared GPU scratch shrink (create fresh -> rebind -> free old -> restore)
+    // must never dereference a freed ggml_gallocr_t and must preserve exact restored output.
+    const std::string shrink_model_path = !q8_path.empty() ? q8_path : f16_path;
+    if (!shrink_model_path.empty()) {
+        std::string bname;
+        void * shared_be = llama_voice::create_shared_gpu_backend(true, 0, 4, &bname);
+        CHECK(shared_be != nullptr, "create_shared_gpu_backend failed");
+        void * old_allocr = llama_voice::create_shared_gpu_allocr(shared_be);
+        CHECK(old_allocr != nullptr, "create_shared_gpu_allocr(old) failed");
+
+        llama_voice::SpeechRestorerModel rm;
+        llama_voice::SpeechRestorerLoadOptions ropts;
+        ropts.use_vulkan     = true;
+        ropts.shared_backend = shared_be;
+        std::string rerr;
+        CHECK(rm.load(shrink_model_path, ropts, &rerr), "shared-backend restorer load failed");
+        rm.set_shared_allocr(old_allocr);
+
+        std::vector<float> probe(24000, 0.0f);
+        for (size_t i = 0; i < probe.size(); ++i) {
+            probe[i] = 0.20f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 24000.0f);
+        }
+        llama_voice::SpeechRestoreOptions opts85;
+        opts85.lr_cutoff_hz = 8500.0f;
+        auto before = rm.restore(probe, 24000, opts85);
+        CHECK(before.audio_48k.size() == 48000, "pre-shrink restore length mismatch");
+
+        void * fresh_allocr = llama_voice::create_shared_gpu_allocr(shared_be);
+        CHECK(fresh_allocr != nullptr, "create_shared_gpu_allocr(fresh) failed");
+        rm.set_shared_allocr(fresh_allocr);
+        llama_voice::free_shared_gpu_allocr(old_allocr);
+
+        auto after = rm.restore(probe, 24000, opts85);
+        CHECK(after.audio_48k.size() == before.audio_48k.size(), "post-shrink restore length mismatch");
+        const double shrink_corr = pearson_corr(before.audio_48k, after.audio_48k);
+        CHECK(shrink_corr > 0.999999, "post-shrink restore waveform diverged");
+        std::printf("  [Shrink-Rebind %s] shared_allocr shrink -> restore corr=%.6f (PASS)\n",
+                    bname.c_str(), shrink_corr);
+
+        rm.unload();
+        llama_voice::free_shared_gpu_allocr(fresh_allocr);
+        llama_voice::free_shared_gpu_backend(shared_be);
+    }
+
+    std::printf("PASS: test_speech_restorer (Engine #15 LavaSR v2 exact Vocos + FastLRMerge GPU/CPU + shrink-rebind parity passed)\n");
     return EXIT_SUCCESS;
 }
