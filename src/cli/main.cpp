@@ -22,6 +22,7 @@
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/srota_turn.hpp"
+#include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/model_hub.hpp"
 
 #include <algorithm>
@@ -29,8 +30,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <thread>
 #include <string>
@@ -52,6 +55,7 @@ void print_usage(const char * prog) {
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
+        "  Diarizer:   %s --diarizer <nemotron-3-diarization.gguf> --in <meeting.wav> [--diarizer-preset offline|streaming|low_latency] [--out <out.rttm|.srt|.json>] [--speaker-id <wespeaker.gguf> --speaker name=ref.wav]\n"
         "  Models Hub: %s --download <preset|smart-home-pack|smart-home-cpu-pack|dictation-pack|dictation-lite-pack|starter-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
         "  --download <preset>      Download pre-converted MIT/Apache-2.0 GGUF or pack (smart-home-pack, smart-home-cpu-pack, dictation-pack, dictation-lite-pack, starter-pack)\n"
@@ -95,6 +99,9 @@ void print_usage(const char * prog) {
         "  --speaker-id <gguf>      Native C++20/ggml Wespeaker ResNet34-LM speaker embedding & diarization\n"
         "  --speaker <name=audio>   Enroll reference speaker clip (repeatable) for identification/diarization\n"
         "  --diarize                Enable per-segment speaker diarization on STT output\n"
+        "  --diarizer <gguf>        Engine #18 Nemotron-3-Diarization 8-speaker 10 ms overlapping diarizer GGUF\n"
+        "  --diarizer-preset <mode> Nemotron diarizer mode: offline (default), streaming (1.04s), or low_latency (0.32s)\n"
+        "  --rttm                   Emit RTTM format in --diarizer mode\n"
         "  --word <name>            Wake word model to scan (default: all models in bundle)\n"
         "  --threshold <float>      Wake-word detection threshold (default: 0.50)\n"
         "  --room-filter            Enable RoomNoiseFilter dual-path for wake-word scanning\n"
@@ -113,7 +120,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -158,6 +165,9 @@ int main(int argc, char ** argv) {
     float       restore_cutoff_hz = 4000.0f;
     std::string srota_turn_path;
     std::string agent_wav_path;
+    std::string diarizer_path;
+    std::string diarizer_preset  = "offline";
+    bool        out_rttm         = false;
     std::vector<std::pair<std::string, std::string>> speaker_refs;
     bool        diarize          = false;
     std::string in_wav_path;
@@ -225,6 +235,9 @@ int main(int argc, char ** argv) {
         else if ((a == "--restore-cutoff" || a == "--restore-cutoff-hz") && i + 1 < argc) restore_cutoff_hz = std::strtof(argv[++i], nullptr);
         else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
         else if (a == "--agent-in" && i + 1 < argc) agent_wav_path = argv[++i];
+        else if (a == "--diarizer" && i + 1 < argc) diarizer_path = argv[++i];
+        else if (a == "--diarizer-preset" && i + 1 < argc) diarizer_preset = argv[++i];
+        else if (a == "--rttm") out_rttm = true;
         else if (a == "--denoise-floor-db" && i + 1 < argc) {
             denoise_natural.enabled = true;
             denoise_natural.comfort_floor_db = std::strtof(argv[++i], nullptr);
@@ -290,6 +303,107 @@ int main(int argc, char ** argv) {
 
     if (list_models) {
         llama_voice::hub::print_presets();
+        return EXIT_SUCCESS;
+    }
+
+    // Engine #18: Native Nemotron-3-Diarization (Sortformer v3, 8 overlapping speakers at 10 ms)
+    if (!diarizer_path.empty()) {
+        if (in_wav_path.empty()) {
+            std::fprintf(stderr, "Error: --diarizer requires --in <audio.wav>\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr) || audio.empty()) {
+            std::fprintf(stderr, "Error reading audio file: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        if (sr != 16000 && sr > 0) {
+            audio = llama_voice::dsp::resample_sinc(audio, sr, 16000);
+        }
+        llama_voice::NemotronDiarizerModel diar;
+        llama_voice::NemotronDiarLoadOptions dopts;
+        dopts.use_vulkan  = lopts.use_vulkan;
+        dopts.gpu_device  = lopts.gpu_device;
+        dopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!diar.load(diarizer_path, dopts, &err)) {
+            std::fprintf(stderr, "Error loading Nemotron-3-Diarization: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::NemotronDiarResult dr;
+        if (diarizer_preset == "offline") {
+            dr = diar.diarize_offline(audio);
+        } else {
+            dr = diar.diarize_streaming(audio, llama_voice::NemotronDiarGeometry::from_preset(diarizer_preset));
+        }
+
+        // Optional WeSpeaker identity bridging onto enrolled speakers
+        if (!speaker_id_path.empty() && !speaker_refs.empty()) {
+            llama_voice::SpeakerIdModel spkid;
+            llama_voice::SpeakerIdLoadOptions sopts_id;
+            sopts_id.use_vulkan  = lopts.use_vulkan;
+            sopts_id.gpu_device  = lopts.gpu_device;
+            sopts_id.cpu_threads = lopts.cpu_threads;
+            if (spkid.load(speaker_id_path, sopts_id, &err)) {
+                for (const auto & kv : speaker_refs) {
+                    std::vector<float> ra;
+                    uint32_t rsr = 0;
+                    if (llama_voice::io::read_audio_file(kv.second, ra, rsr)) {
+                        auto er = spkid.embed(ra, rsr);
+                        spkid.enroll(kv.first, er.embedding);
+                    }
+                }
+                if (spkid.gallery_size() > 0) {
+                    std::map<int, std::string> id_to_name;
+                    for (int sid = 0; sid < dr.num_speakers; ++sid) {
+                        std::vector<float> spk_pcm;
+                        for (const auto & seg : dr.segments) {
+                            if (seg.speaker_id != sid) continue;
+                            const size_t s0 = static_cast<size_t>(std::max(0.0, seg.start_s) * 16000.0);
+                            const size_t s1 = std::min(audio.size(), static_cast<size_t>(std::max(0.0, seg.end_s) * 16000.0));
+                            if (s1 > s0 && spk_pcm.size() < 16000u * 8u) {
+                                const size_t take = std::min(s1 - s0, 16000u * 8u - spk_pcm.size());
+                                spk_pcm.insert(spk_pcm.end(), audio.begin() + static_cast<ptrdiff_t>(s0),
+                                               audio.begin() + static_cast<ptrdiff_t>(s0 + take));
+                            }
+                        }
+                        if (spk_pcm.size() >= 16000u) {
+                            auto er = spkid.embed(spk_pcm, 16000);
+                            auto m  = spkid.identify(er.embedding, 0.38f, 0.06f);
+                            if (m.name != "unknown") id_to_name[sid] = m.name;
+                        }
+                    }
+                    for (auto & seg : dr.segments) {
+                        auto it = id_to_name.find(seg.speaker_id);
+                        if (it != id_to_name.end()) seg.label = it->second;
+                    }
+                }
+            }
+        }
+
+        const std::string file_id = std::filesystem::path(in_wav_path).stem().string();
+        std::string payload;
+        const bool want_rttm = out_rttm || (out_path.size() >= 5 && out_path.ends_with(".rttm"));
+        const bool want_srt  = (response_fmt == "srt") || (out_path.size() >= 4 && out_path.ends_with(".srt"));
+        if (want_rttm)      payload = dr.to_rttm(file_id);
+        else if (want_srt)  payload = dr.to_srt();
+        else                payload = dr.to_json() + "\n";
+
+        if (!out_path.empty()) {
+            std::ofstream ofs(out_path);
+            ofs << payload;
+        }
+        if (json_stats || want_rttm || want_srt || out_path.empty()) {
+            std::fwrite(payload.data(), 1, payload.size(), stdout);
+        }
+        std::fprintf(stderr, "[Nemotron-3-Diarization %s/%s] %.1f MiB | audio=%.2fs in %.1f ms (%.1fx RT) | spk=%d max_conc=%d segs=%zu overlap=%.1f%%\n",
+                     diar.backend_name().c_str(), diarizer_preset.c_str(),
+                     static_cast<double>(diar.weight_bytes()) / (1024.0 * 1024.0),
+                     dr.audio_duration_s, dr.total_ms,
+                     (dr.audio_duration_s * 1000.0) / std::max(1e-3, dr.total_ms),
+                     dr.detected_speakers, dr.max_concurrent_speakers, dr.segments.size(),
+                     dr.overlap_ratio * 100.0);
         return EXIT_SUCCESS;
     }
 

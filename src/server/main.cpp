@@ -31,6 +31,7 @@
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/voice_directives.hpp"
 #include "llama_voice/srota_turn.hpp"
+#include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/streaming_stt_stabilizer.hpp"
 #include "llama_voice/prosody_analyzer.hpp"
@@ -736,6 +737,12 @@ struct ServerState {
     std::string                                     srota_turn_path;
     bool                                            srota_turn_force_cpu = false;
     bool                                            srota_turn_va_hint   = true;
+    llama_voice::NemotronDiarizerModel              diarizer;
+    std::string                                     diarizer_path;
+    bool                                            diarizer_force_cpu   = false;
+    std::string                                     diarizer_preset      = "offline";
+    std::atomic<int>                                last_diar_active_speakers{0};
+    std::atomic<float>                              last_diar_overlap_ratio{0.0f};
     llama_voice::NpuSidecarBackend                  npu;
     llama_voice::NpuOffloadPolicy                   npu_policy;
     bool                                            llm_bridge_ack       = true;
@@ -1000,8 +1007,10 @@ struct ServerState {
     bool has_any_audio_filter() const noexcept { return has_isolator() || audio_filter != nullptr; }
     bool has_restorer() const noexcept         { return !restorer_path.empty() && restorer.is_loaded(); }
     bool has_srota_turn() const noexcept       { return !srota_turn_path.empty() && srota_turn.is_loaded(); }
+    bool has_diarizer() const noexcept         { return !diarizer_path.empty() && diarizer.is_loaded(); }
     bool use_gpu_for_restorer() const noexcept { return load_opts.use_vulkan && !restorer_force_cpu; }
     bool use_gpu_for_srota_turn() const noexcept { return load_opts.use_vulkan && !srota_turn_force_cpu; }
+    bool use_gpu_for_diarizer() const noexcept { return load_opts.use_vulkan && !diarizer_force_cpu; }
     bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
 
     bool enqueue_proactive(const std::string & text, const std::string & voice, const std::string & urgency, int cooldown_s) {
@@ -1037,7 +1046,8 @@ struct ServerState {
                voice_isolator.is_loaded() || omni.is_loaded() ||
                (use_gpu_for_speaker_id() && speaker_id.is_loaded()) ||
                (use_gpu_for_restorer() && restorer.is_loaded()) ||
-               (use_gpu_for_srota_turn() && srota_turn.is_loaded());
+               (use_gpu_for_srota_turn() && srota_turn.is_loaded()) ||
+               (use_gpu_for_diarizer() && diarizer.is_loaded());
     }
 
     void register_voice_profile_unlocked(const std::string & base_name, llama_voice::VoiceProfile vp) {
@@ -6276,6 +6286,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"delegated_tasks_spoken\":" << state.delegated_tasks_spoken.load()
            << ",\"srota_turn_enabled\":" << (state.has_srota_turn() ? "true" : "false")
            << ",\"srota_turn_backend\":\"" << (state.has_srota_turn() ? state.srota_turn.backend_name() : "none") << "\""
+           << ",\"diarizer_enabled\":" << (state.has_diarizer() ? "true" : "false")
+           << ",\"diarizer_backend\":\"" << (state.has_diarizer() ? state.diarizer.backend_name() : "none") << "\""
+           << ",\"diarizer_last_active_speakers\":" << state.last_diar_active_speakers.load()
+           << ",\"diarizer_last_overlap_ratio\":" << state.last_diar_overlap_ratio.load()
            << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
            << ",\"npu\":" << state.npu.health_json()
@@ -6321,6 +6335,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.vad.is_loaded()) add_le("silero_vad");
             if (state.restorer.is_loaded()) add_le("restorer");
             if (state.srota_turn.is_loaded()) add_le("srota_turn");
+            if (state.diarizer.is_loaded()) add_le("nemotron_diarizer");
         }
         bool first = true;
         {
@@ -7101,6 +7116,97 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                       "{\"complete\":%s,\"probability\":%.4f,\"elapsed_ms\":%.2f,\"engine\":\"%s\"}",
                       (prob >= thr) ? "true" : "false", static_cast<double>(prob), elapsed_ms, eng);
         send_http_response(fd, 200, "OK", "application/json", out, std::strlen(out));
+        close_socket(fd);
+        return;
+    }
+
+    // Engine #18 (Nemotron-3-Diarization): POST /v1/audio/diarize
+    // Accepts WAV/FLAC/MP3/Opus or raw s16le PCM (?sample_rate=16000&mode=offline|streaming|low_latency&format=json|rttm|srt).
+    // Automatically bridges detected speaker clusters onto enrolled WeSpeaker Person Cards when speaker_id gallery is loaded.
+    if (method == "POST" && path == "/v1/audio/diarize") {
+        if (!state.has_diarizer()) {
+            const std::string e = "{\"error\":\"diarizer not loaded (pass --diarizer <nemotron-3-diarization.gguf>)\"}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
+        std::string mode_q = get_query_param("mode");
+        if (mode_q.empty()) mode_q = state.diarizer_preset;
+        std::string fmt_q = get_query_param("format");
+        if (fmt_q.empty()) fmt_q = "json";
+
+        std::vector<float> samples;
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr) || samples.empty()) {
+            const std::string e = "{\"error\":\"invalid or empty audio payload\"}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> pcm_16k;
+        std::span<const float> in_16k = samples;
+        if (sr != 16000 && sr > 0) {
+            pcm_16k = llama_voice::dsp::resample_sinc(samples, sr, 16000);
+            in_16k = pcm_16k;
+        }
+        llama_voice::NemotronDiarResult dr;
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            if (mode_q == "streaming" || mode_q == "low_latency" || mode_q == "v3-streaming") {
+                dr = state.diarizer.diarize_streaming(in_16k, llama_voice::NemotronDiarGeometry::from_preset(mode_q));
+            } else {
+                dr = state.diarizer.diarize_offline(in_16k);
+            }
+            // Bridge clusters onto enrolled WeSpeaker Person Cards if available
+            std::string spk_err;
+            if (state.has_speaker_id() && state.ensure_speaker_id_loaded_locked(&spk_err) &&
+                state.speaker_id.gallery_size() > 0) {
+                std::map<int, std::string> id_to_name;
+                for (int sid = 0; sid < dr.num_speakers; ++sid) {
+                    std::vector<float> spk_pcm;
+                    for (const auto & seg : dr.segments) {
+                        if (seg.speaker_id != sid) continue;
+                        const size_t s0 = static_cast<size_t>(std::max(0.0, seg.start_s) * 16000.0);
+                        const size_t s1 = std::min(in_16k.size(), static_cast<size_t>(std::max(0.0, seg.end_s) * 16000.0));
+                        if (s1 > s0 && spk_pcm.size() < 16000u * 8u) {
+                            const size_t take = std::min(s1 - s0, 16000u * 8u - spk_pcm.size());
+                            spk_pcm.insert(spk_pcm.end(), in_16k.begin() + static_cast<ptrdiff_t>(s0),
+                                           in_16k.begin() + static_cast<ptrdiff_t>(s0 + take));
+                        }
+                    }
+                    if (spk_pcm.size() >= 16000u) {
+                        auto er = state.speaker_id.embed(spk_pcm, 16000);
+                        auto m  = state.speaker_id.identify(er.embedding, 0.38f, 0.06f);
+                        if (m.name != "unknown") id_to_name[sid] = m.name;
+                    }
+                }
+                for (auto & seg : dr.segments) {
+                    auto it = id_to_name.find(seg.speaker_id);
+                    if (it != id_to_name.end()) seg.label = it->second;
+                }
+            }
+        }
+        state.last_diar_active_speakers.store(dr.max_concurrent_speakers);
+        state.last_diar_overlap_ratio.store(static_cast<float>(dr.overlap_ratio));
+
+        if (fmt_q == "rttm") {
+            const std::string body_out = dr.to_rttm("audio");
+            send_http_response(fd, 200, "OK", "text/plain; charset=utf-8", body_out.data(), body_out.size());
+        } else if (fmt_q == "srt") {
+            const std::string body_out = dr.to_srt();
+            send_http_response(fd, 200, "OK", "text/plain; charset=utf-8", body_out.data(), body_out.size());
+        } else {
+            const std::string body_out = dr.to_json();
+            send_http_response(fd, 200, "OK", "application/json", body_out.data(), body_out.size());
+        }
         close_socket(fd);
         return;
     }
@@ -10634,6 +10740,9 @@ void print_usage(const char * prog) {
         "  --srota-turn <gguf>        Engine #16 Srota-Turn causal stereo full-duplex turn/barge-in GGUF\n"
         "  --srota-turn-cpu           Pin Engine #16 Srota-Turn strictly to CPU (0 MiB VRAM)\n"
         "  --srota-turn-stereo        Evaluate full stereo user+assistant audio (default: fast va-hint mode)\n"
+        "  --diarizer <gguf>          Engine #18 Nemotron-3-Diarization 8-speaker overlapping diarizer GGUF\n"
+        "  --diarizer-cpu             Pin Engine #18 Nemotron-3-Diarization strictly to CPU (0 MiB VRAM)\n"
+        "  --diarizer-preset <mode>   Default /v1/audio/diarize mode: offline|streaming|low_latency (default: offline)\n"
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
         "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|on|off|server (default: auto)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
@@ -10805,6 +10914,9 @@ int main(int argc, char ** argv) {
     std::string                    srota_turn_path;
     bool                           srota_turn_force_cpu = false;
     bool                           srota_turn_va_hint   = true;
+    std::string                    diarizer_path;
+    bool                           diarizer_force_cpu   = false;
+    std::string                    diarizer_preset      = "offline";
     bool                           npu_sidecar_enable   = false;
     bool                           llm_bridge_ack       = true;
     bool                           speculative_prefill  = true;
@@ -11085,6 +11197,9 @@ int main(int argc, char ** argv) {
             else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
             else if (a == "--srota-turn-cpu") srota_turn_force_cpu = true;
             else if (a == "--srota-turn-stereo") srota_turn_va_hint = false;
+            else if (a == "--diarizer" && i + 1 < argc) diarizer_path = argv[++i];
+            else if (a == "--diarizer-cpu") diarizer_force_cpu = true;
+            else if (a == "--diarizer-preset" && i + 1 < argc) diarizer_preset = argv[++i];
             else if (a == "--npu-sidecar") npu_sidecar_enable = true;
             else if (a == "--llm-reasoning-mode" && i + 1 < argc) llm_cfg.reasoning_mode = argv[++i];
             else if (a == "--no-llm-bridge-ack") llm_bridge_ack = false;
@@ -11107,7 +11222,8 @@ int main(int argc, char ** argv) {
     const bool want_wake   = !wake_path.empty();
     const bool want_rest   = !restorer_path.empty();
     const bool want_srota  = !srota_turn_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && audio_filter_model.empty()) {
+    const bool want_diar   = !diarizer_path.empty();
+    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -11164,6 +11280,9 @@ int main(int argc, char ** argv) {
     state.srota_turn_path     = srota_turn_path;
     state.srota_turn_force_cpu = srota_turn_force_cpu;
     state.srota_turn_va_hint  = srota_turn_va_hint;
+    state.diarizer_path       = diarizer_path;
+    state.diarizer_force_cpu  = diarizer_force_cpu;
+    state.diarizer_preset     = diarizer_preset;
     state.llm_bridge_ack      = llm_bridge_ack;
     state.speculative_prefill = speculative_prefill;
     state.npu_policy.enabled  = npu_sidecar_enable;
@@ -11684,6 +11803,24 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "[Server] Loaded Engine #16 Srota-Turn (%s, %.1f MiB, mode=%s)\n",
                      state.srota_turn.backend_name().c_str(), state.srota_turn.weight_bytes() / (1024.0 * 1024.0),
                      srota_turn_va_hint ? "va_hint" : "stereo");
+    }
+    if (want_diar) {
+        const bool dr_gpu = state.use_gpu_for_diarizer();
+        llama_voice::NemotronDiarLoadOptions dopts;
+        dopts.use_vulkan     = dr_gpu;
+        dopts.gpu_device     = lopts.gpu_device;
+        dopts.cpu_threads    = lopts.cpu_threads;
+        dopts.shared_backend = dr_gpu ? state.shared_gpu_backend() : nullptr;
+        if (!state.diarizer.load(diarizer_path, dopts, &err)) {
+            std::fprintf(stderr, "Failed to load Nemotron-3-Diarization (Engine #18): %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        if (dr_gpu) state.diarizer.set_shared_allocr(state.shared_gpu_allocr());
+        std::vector<float> z(16000, 0.0f);
+        (void) state.diarizer.diarize_offline(z);
+        std::fprintf(stderr, "[Server] Loaded Engine #18 Nemotron-3-Diarization (%s, %.1f MiB, preset=%s)\n",
+                     state.diarizer.backend_name().c_str(), state.diarizer.weight_bytes() / (1024.0 * 1024.0),
+                     diarizer_preset.c_str());
     }
     const auto t_ready = std::chrono::steady_clock::now();
     // Release freed glibc brk() shader-compile and GGUF staging arenas immediately back to the OS!
