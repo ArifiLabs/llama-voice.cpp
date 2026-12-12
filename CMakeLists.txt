@@ -171,6 +171,7 @@ add_library(llama_voice_models STATIC
     src/models/speech_restorer.cpp
     src/models/nemotron_diarizer.cpp
     src/models/voxlock.cpp
+    src/models/qwen3_tts.cpp
     src/models/gguf_quantize.cpp
     src/core/npu_backend.cpp
 )
@@ -510,4 +511,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_voxlock COMMAND test_voxlock WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_qwen3_tts tests/test_qwen3_tts.cpp)
+    target_link_libraries(test_qwen3_tts PRIVATE llama_voice_models)
+    target_compile_options(test_qwen3_tts PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_qwen3_tts COMMAND test_qwen3_tts WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

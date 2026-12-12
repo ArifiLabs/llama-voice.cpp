@@ -100,12 +100,18 @@ ggml_type resolve_tensor_quant_type(
     const bool is_embd = contains_ci(name, "token_embd") ||
                          contains_ci(name, "audio_embd") ||
                          contains_ci(name, "text_embd") ||
+                         contains_ci(name, "text_embedding") ||
+                         contains_ci(name, "codec_embedding") ||
+                         contains_ci(name, "text_proj") ||
+                         contains_ci(name, "mtp_proj") ||
                          contains_ci(name, "word_emb") ||
                          contains_ci(name, "dec.emb") ||
                          contains_ci(name, "embedder.linear");
     if (is_embd && !opts.quantize_embeddings) return GGML_TYPE_COUNT;
 
-    const bool is_head = contains_ci(name, "lm_head") || contains_ci(name, "output.weight");
+    const bool is_head = contains_ci(name, "lm_head") ||
+                         contains_ci(name, "codec_head") ||
+                         contains_ci(name, "output.weight");
     if (is_head && !opts.quantize_lm_head) return GGML_TYPE_COUNT;
 
     // Only quantize if target actually shrinks or changes dtype from F32/F16/Q8_0

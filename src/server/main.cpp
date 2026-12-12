@@ -33,6 +33,7 @@
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
+#include "llama_voice/qwen3_tts.hpp"
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/streaming_stt_stabilizer.hpp"
 #include "llama_voice/prosody_analyzer.hpp"
@@ -701,6 +702,7 @@ struct ServerState {
     llama_voice::ReverbTtsModel        omnivoice;
     llama_voice::KaleTtsModel          kale;
     llama_voice::KokoroTtsModel        kokoro;
+    llama_voice::Qwen3TtsModel         qwen3_tts;
     llama_voice::MoonshineSttModel                  stt;
     llama_voice::WhisperSttModel                    whisper_stt;
     llama_voice::WhisperSttModel                    lazy_whisper_stt;
@@ -795,6 +797,12 @@ struct ServerState {
     bool                               kokoro_lazy              = false;
     int                                lazy_idle_s              = 300;
     std::atomic<int64_t>               kokoro_last_used_ms{0};
+    std::string                        qwen3_tts_path;
+    std::string                        qwen3_dec_path;
+    bool                               qwen3_tts_lazy           = true;
+    bool                               qwen3_tts_force_cpu      = false;
+    std::atomic<int64_t>               qwen3_tts_last_used_ms{0};
+    std::vector<std::string>           qwen3_tts_speakers_cache;
     std::string                        stt_path;
     std::string                        lazy_whisper_stt_path;
     std::atomic<int64_t>               lazy_whisper_last_used_ms{0};
@@ -988,7 +996,9 @@ struct ServerState {
     bool has_clone() const noexcept        { return !clone_encoder_path.empty() && !reverb_path.empty() && !dac_path.empty(); }
     bool has_kale() const noexcept     { return !kale_path.empty(); }
     bool has_kokoro() const noexcept   { return !kokoro_path.empty(); }
-    bool has_tts() const noexcept      { return has_reverb() || has_kale() || has_kokoro(); }
+    bool has_qwen3_tts() const noexcept { return !qwen3_tts_path.empty() && !qwen3_dec_path.empty(); }
+    bool use_gpu_for_qwen3_tts() const noexcept { return use_gpu_for_tts() && !qwen3_tts_force_cpu; }
+    bool has_tts() const noexcept      { return has_reverb() || has_kale() || has_kokoro() || has_qwen3_tts(); }
     bool has_stt() const noexcept      { return !stt_path.empty(); }
     bool stt_is_moonshine() const noexcept { return has_stt() && !stt_is_whisper && !stt_is_cohere; }
     bool stt_has_llr()      const noexcept { return stt_is_moonshine() || stt_is_cohere; }
@@ -1048,6 +1058,7 @@ struct ServerState {
 
     bool any_gpu_loaded() const noexcept {
         return (use_gpu_for_tts() && (pipeline.is_loaded() || kokoro.is_loaded() || omnivoice.is_loaded())) ||
+               (use_gpu_for_qwen3_tts() && qwen3_tts.is_loaded()) ||
                (use_gpu_for_stt() && (stt.is_loaded() || whisper_stt.is_loaded() || lazy_whisper_stt.is_loaded() || cohere_stt.is_loaded())) ||
                voice_isolator.is_loaded() || omni.is_loaded() ||
                (use_gpu_for_speaker_id() && speaker_id.is_loaded()) ||
@@ -2794,8 +2805,38 @@ struct ServerState {
         return voices.find(voice_name) != voices.end();
     }
 
+    bool has_qwen3_speaker_cached(const std::string & voice_name) const {
+        if (voice_name.empty()) return false;
+        std::string v = voice_name;
+        for (char & c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.rfind("qwen:", 0) == 0)  v = v.substr(5);
+        else if (v.rfind("qwen3:", 0) == 0) v = v.substr(6);
+        for (const auto & spk : qwen3_tts_speakers_cache) {
+            if (spk == v) return true;
+        }
+        return false;
+    }
+
+    bool use_qwen3_tts_for(const std::string & voice_name, const std::string & model_name = "") const {
+        if (!has_qwen3_tts()) return false;
+        if (!has_reverb() && !has_kokoro() && !has_kale()) return true;
+        if (!voice_name.empty()) {
+            std::string vl = voice_name;
+            for (char & c : vl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (vl.rfind("qwen:", 0) == 0 || vl.rfind("qwen3:", 0) == 0) return true;
+            if (!has_reverb_voice(voice_name) && has_qwen3_speaker_cached(vl)) return true;
+        }
+        if (!model_name.empty()) {
+            std::string ml = model_name;
+            for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ml.find("qwen") != std::string::npos) return true;
+        }
+        return false;
+    }
+
     bool use_kokoro_for(const std::string & voice_name, const std::string & model_name = "") const {
         if (!has_kokoro()) return false;
+        if (use_qwen3_tts_for(voice_name, model_name)) return false;
         if (!has_reverb() && !has_kale()) return true;
         // Exact Kokoro voice ID always wins over a generic/stale model hint (e.g. model="reverb-tts" from HA Wyoming)
         if (!voice_name.empty() && !has_reverb_voice(voice_name) && has_kokoro_voice_cached(voice_name)) {
@@ -2914,6 +2955,26 @@ struct ServerState {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[Server] Lazy-woke Reverb+HiggsDAC (%s) in %.0f ms\n",
                      ropts.use_vulkan ? "GPU" : "CPU", ms);
+        return true;
+    }
+
+    bool ensure_qwen3_tts_loaded_locked(std::string * err = nullptr) {
+        if (!has_qwen3_tts()) return false;
+        if (qwen3_tts.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_voice::Qwen3TtsLoadOptions qopts;
+        qopts.use_vulkan     = use_gpu_for_qwen3_tts();
+        qopts.gpu_device     = load_opts.gpu_device;
+        qopts.cpu_threads    = load_opts.cpu_threads;
+        qopts.shared_backend = qopts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
+        qopts.shared_allocr  = qopts.use_vulkan ? shared_gpu_allocr() : nullptr;
+        if (!qwen3_tts.load(qwen3_tts_path, qwen3_dec_path, qopts, err)) return false;
+        if (qwen3_tts_speakers_cache.empty()) qwen3_tts_speakers_cache = qwen3_tts.list_speakers();
+        qwen3_tts_last_used_ms.store(now_ms());
+        llama_voice::platform::trim_heap();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke Qwen3-TTS-12Hz (%s, quant=%s) in %.0f ms\n",
+                     qwen3_tts.backend_name().c_str(), qwen3_tts.config().quant.c_str(), ms);
         return true;
     }
 
@@ -3608,6 +3669,43 @@ struct ServerState {
         // Kale-TTS is 100% CPU (0 VRAM): never wakes GPU models or resets GPU idle-sleep timer!
         refresh_pronunciations_locked(false);
         return kale.synthesize(clean, opts);
+    }
+
+    llama_voice::Qwen3TtsResult synthesize_qwen3_tts_locked(
+        const std::string & text,
+        const llama_voice::Qwen3TtsSynthOptions & opts) {
+        auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", opts.language, opts.instruct);
+        const std::string clean = llama_voice::VoiceDirectives::strip_directives(text);
+        if (clean.empty()) return {};
+        llama_voice::Qwen3TtsSynthOptions eff = opts;
+        // Strip optional "qwen:" / "qwen3:" prefix from voice name
+        {
+            std::string sl = eff.speaker;
+            for (char & c : sl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (sl.rfind("qwen:", 0) == 0) eff.speaker = sl.substr(5);
+            else if (sl.rfind("qwen3:", 0) == 0) eff.speaker = sl.substr(6);
+            else eff.speaker = sl;
+            if (eff.speaker.empty()) eff.speaker = "ryan";
+        }
+        if ((eff.language.empty() || eff.language == "auto") && !parsed.final_language.empty()) {
+            eff.language = parsed.final_language;
+        }
+        if (eff.instruct.empty() && !parsed.final_instruct.empty()) {
+            eff.instruct = parsed.final_instruct;
+        } else if (eff.instruct.empty() && !parsed.final_mood.empty()) {
+            eff.instruct = "Speak with a " + parsed.final_mood + " tone.";
+        }
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_qwen3_tts_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to load Qwen3-TTS-12Hz: " + err);
+        }
+        auto res = qwen3_tts.synthesize(clean, eff);
+        maybe_shrink_gpu_scratch_locked();
+        const int64_t tnow = now_ms();
+        qwen3_tts_last_used_ms.store(tnow);
+        last_activity_ms.store(tnow);
+        return res;
     }
 
     llama_voice::KokoroSynthResult synthesize_kokoro_locked(
@@ -4588,6 +4686,19 @@ struct ServerState {
                 }
             }
         }
+        if (qwen3_tts_lazy && lazy_idle_s > 0 && qwen3_tts.is_loaded()) {
+            const int64_t q_idle = now_ms() - qwen3_tts_last_used_ms.load();
+            if (q_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                if (qwen3_tts.is_loaded() &&
+                    (now_ms() - qwen3_tts_last_used_ms.load()) >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                    qwen3_tts.unload();
+                    llama_voice::platform::trim_heap();
+                    std::fprintf(stderr, "[Server] Lazy engine Qwen3-TTS-12Hz idle for %ds -> unloaded (rss=%.1fMB)\n",
+                                 lazy_idle_s, cur_rss_mb());
+                }
+            }
+        }
         if (has_lazy_whisper() && lazy_idle_s > 0 && lazy_whisper_stt.is_loaded()) {
             const int64_t w_idle = now_ms() - lazy_whisper_last_used_ms.load();
             if (w_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
@@ -4624,6 +4735,9 @@ struct ServerState {
                 kokoro.unload();
                 omnivoice.unload();
                 pipeline.unload();
+            }
+            if (use_gpu_for_qwen3_tts()) {
+                qwen3_tts.unload();
             }
             if (gpu_allocr) {
                 llama_voice::free_shared_gpu_allocr(gpu_allocr);
@@ -6309,6 +6423,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"peak_rss_mb\":" << max_rss_mb()
            << ",\"gpu_scratch_mb\":" << state.shared_gpu_scratch_mb()
            << ",\"kokoro_lazy\":" << (state.kokoro_lazy ? "true" : "false")
+           << ",\"qwen3_tts_enabled\":" << (state.has_qwen3_tts() ? "true" : "false")
+           << ",\"qwen3_tts_loaded\":" << (state.qwen3_tts.is_loaded() ? "true" : "false")
+           << ",\"qwen3_tts_lazy\":" << (state.qwen3_tts_lazy ? "true" : "false")
+           << ",\"qwen3_tts_backend\":\"" << (state.qwen3_tts.is_loaded() ? state.qwen3_tts.backend_name() : (state.has_qwen3_tts() ? "lazy" : "none")) << "\""
            << ",\"pronunciation_rules\":" << llama_voice::PronunciationLexicon::global().size()
            << ",\"enrolled_speakers\":[";
         {
@@ -6332,6 +6450,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.pipeline.is_loaded()) add_le("reverb");
             if (state.kale.is_loaded()) add_le("kale");
             if (state.kokoro.is_loaded()) add_le("kokoro");
+            if (state.qwen3_tts.is_loaded()) add_le("qwen3_tts");
             if (state.stt.is_loaded()) add_le("moonshine");
             if (state.whisper_stt.is_loaded()) add_le("whisper");
             if (state.cohere_stt.is_loaded()) add_le("cohere_asr_v2");
@@ -6377,6 +6496,13 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 js << "{\"name\":\"" << json_escape(kv.id) << "\",\"engine\":\"kokoro-82m\",\"language\":\"" << json_escape(kv.language) << "\"}";
             }
         }
+        if (state.has_qwen3_tts() && !state.qwen3_tts_speakers_cache.empty()) {
+            for (const auto & spk : state.qwen3_tts_speakers_cache) {
+                if (!first) js << ",";
+                first = false;
+                js << "{\"name\":\"qwen:" << json_escape(spk) << "\",\"engine\":\"qwen3-tts-12hz\",\"language\":\"multilingual\"}";
+            }
+        }
         js << "]}";
         const std::string s = js.str();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
@@ -6402,6 +6528,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             bool tf = true;
             auto add_t = [&](const char * nm) { if (!tf) js << ","; tf = false; js << "\"" << nm << "\""; };
             if (state.has_kokoro())    add_t("kokoro-82m");
+            if (state.has_qwen3_tts()) add_t("qwen3-tts-12hz");
             if (state.has_reverb())    add_t("reverb-tts");
             if (state.has_omnivoice()) add_t("omnivoice");
             if (state.has_kale())      add_t("kale-nano");
@@ -6427,6 +6554,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             };
             if (state.has_kokoro()) {
                 for (const auto & kv : state.kokoro_voices_cache) add_v(kv.id);
+            }
+            if (state.has_qwen3_tts()) {
+                for (const auto & spk : state.qwen3_tts_speakers_cache) add_v("qwen:" + spk);
             }
             {
                 std::lock_guard<std::mutex> lk(state.synth_mu);
@@ -6457,7 +6587,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         };
         if (state.has_reverb()) add_m("reverb-tts");
         if (state.has_kale())   add_m("kale-nano");
-        if (state.has_kokoro()) add_m("kokoro-82m");
+        if (state.has_kokoro())    add_m("kokoro-82m");
+        if (state.has_qwen3_tts()) add_m("qwen3-tts-12hz");
         if (state.has_stt())    add_m(state.stt_is_cohere ? "cohere-transcribe-2.0" : (state.stt_is_whisper ? "whisper-stt" : "moonshine-stt"));
         if (state.has_omni())       add_m("lfm3-omni-audio");
         if (state.has_speaker_id()) add_m("wespeaker-resnet34");
@@ -8896,6 +9027,73 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             (void) send_all(fd, "0\r\n\r\n", 5);
         };
 
+        if (state.use_qwen3_tts_for(voice_name, model_name)) {
+            llama_voice::Qwen3TtsSynthOptions qopts;
+            qopts.speaker   = voice_name.empty() ? "ryan" : voice_name;
+            qopts.language  = "auto";
+            qopts.studio_fx = state.default_reverb_opts.studio_fx;
+            std::string sval;
+            double dval = 0.0;
+            bool bval = false;
+            if (json_get_string(body, "instructions", sval) && !sval.empty()) qopts.instruct = sval;
+            else if (json_get_string(body, "instruct", sval) && !sval.empty()) qopts.instruct = sval;
+            if (json_get_string(body, "language", sval) && !sval.empty()) qopts.language = sval;
+            if (json_get_number(body, "seed", dval)) qopts.seed = static_cast<uint32_t>(dval);
+            if (json_get_bool(body, "studio_fx", bval)) qopts.studio_fx = bval;
+
+            if (want_stream && resp_fmt == "pcm") {
+                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
+                if (send_chunked_pcm_header("qwen3-tts-12hz")) {
+                    const std::vector<int16_t> gap(2400, 0);
+                    double total_ms = 0.0, total_s = 0.0;
+                    for (size_t ci = 0; ci < clauses.size(); ++ci) {
+                        auto qres = state.synthesize_qwen3_tts_locked(clauses[ci], qopts);
+                        std::vector<int16_t> pcm;
+                        llama_voice::dsp::StudioFxChain::float_to_pcm16(qres.audio, pcm);
+                        total_ms += qres.total_ms;
+                        total_s  += static_cast<double>(qres.audio.size()) / qres.sample_rate;
+                        state.tap_playback_ref_pcm16(pcm, qres.sample_rate);
+                        if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
+                        if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) break;
+                    }
+                    end_http_chunks();
+                    state.record_agent_turn(input_text);
+                    std::fprintf(stderr, "[HTTP] /v1/audio/speech (qwen3-tts-12hz stream) voice=%s audio=%.2fs in %.1f ms\n",
+                                 qopts.speaker.c_str(), total_s, total_ms);
+                }
+                close_socket(fd);
+                return;
+            }
+            auto qres = state.synthesize_qwen3_tts_locked(input_text, qopts);
+            state.tap_playback_ref_f32(qres.audio, qres.sample_rate);
+            state.record_agent_turn(input_text);
+            std::vector<int16_t> pcm;
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(qres.audio, pcm);
+            const double audio_s = static_cast<double>(qres.audio.size()) / qres.sample_rate;
+            const double rtf     = (qres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+            char xhdr[320];
+            std::snprintf(xhdr, sizeof(xhdr),
+                          "X-Engine: qwen3-tts-12hz\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          qres.sample_rate, qres.total_ms, qres.total_ms, qres.total_ms, audio_s, rtf);
+            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
+            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
+            std::vector<uint8_t> encoded;
+            std::string enc_err;
+            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, qres.sample_rate, encoded, &enc_err)) {
+                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            } else {
+                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
+                    ? ("audio/pcm; rate=" + std::to_string(qres.sample_rate) + "; channels=1")
+                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
+                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
+            }
+            std::fprintf(stderr, "[HTTP] /v1/audio/speech (qwen3-tts-12hz) voice=%s lang=%s fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         qres.speaker.c_str(), qres.language.c_str(), resp_fmt.c_str(), audio_s, qres.total_ms, rtf);
+            close_socket(fd);
+            return;
+        }
+
         if (state.use_kokoro_for(voice_name, model_name)) {
             llama_voice::KokoroSynthOptions kopts;
             kopts.voice     = voice_name.empty() ? "af_heart" : voice_name;
@@ -10736,6 +10934,11 @@ void print_usage(const char * prog) {
         "[--kale <kale-nano.gguf>] [--stt <moonshine.gguf>] [--omni <mmproj-lfm3.gguf>] [--wake <openwakeword.gguf>] [options]\n"
         "Options:\n"
         "  --kale <kale-nano.gguf>    Enable Kale-TTS Nano CPU fast-path (10 built-in voices)\n"
+        "  --qwen3-tts <talker.gguf>  Enable Engine #20 Qwen3-TTS-12Hz expressive TTS (OpenAI /v1/audio/speech instructions)\n"
+        "  --qwen3-dec <decoder.gguf> Qwen3-TTS 12 Hz speech decoder GGUF (auto-detected in same dir if omitted)\n"
+        "  --lazy-qwen3-tts           Lazy-load Qwen3-TTS on first request (default: true, 0 MB idle RAM/VRAM)\n"
+        "  --hot-qwen3-tts            Keep Qwen3-TTS resident at boot\n"
+        "  --qwen3-tts-cpu            Pin Qwen3-TTS to CPU backend (0 MiB VRAM)\n"
         "  --stt <gguf>               Enable OpenAI /v1/audio/transcriptions + Wyoming ASR (Cohere Transcribe 2.0, Moonshine, or Whisper GGUF)\n"
         "  --stt-lang <code>          Default language ISO code for Cohere/Whisper multilingual STT (default: en; 'auto' for Cohere)\n"
         "  --stt-clean                Enable Cohere Transcribe 2.0 clean dictation mode by default (strips fillers/stutters)\n"
@@ -10912,6 +11115,10 @@ int main(int argc, char ** argv) {
     std::string kale_path;
     std::string kokoro_path;
     bool        kokoro_lazy = false;
+    std::string qwen3_tts_path;
+    std::string qwen3_dec_path;
+    bool        qwen3_tts_lazy      = true;
+    bool        qwen3_tts_force_cpu = false;
     int         lazy_idle_s = 300;
     std::string stt_path;
     std::string lazy_whisper_stt_path;
@@ -11139,6 +11346,11 @@ int main(int argc, char ** argv) {
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
         else if (a == "--lazy-kokoro") kokoro_lazy = true;
+        else if (a == "--qwen3-tts" && i + 1 < argc) qwen3_tts_path = argv[++i];
+        else if (a == "--qwen3-dec" && i + 1 < argc) qwen3_dec_path = argv[++i];
+        else if (a == "--lazy-qwen3-tts") qwen3_tts_lazy = true;
+        else if (a == "--hot-qwen3-tts") qwen3_tts_lazy = false;
+        else if (a == "--qwen3-tts-cpu") qwen3_tts_force_cpu = true;
         else if (a == "--lazy-idle-s" && i + 1 < argc) lazy_idle_s = std::max(0, std::atoi(argv[++i]));
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
         else if (a == "--lazy-whisper-stt" && i + 1 < argc) lazy_whisper_stt_path = argv[++i];
@@ -11343,6 +11555,14 @@ int main(int argc, char ** argv) {
                              (!voice_specs.empty() || !voices_dir.empty() || !clone_encoder_path.empty());
     const bool want_kale   = !kale_path.empty();
     const bool want_kokoro = !kokoro_path.empty();
+    if (!qwen3_tts_path.empty() && qwen3_dec_path.empty()) {
+        const auto parent = std::filesystem::path(qwen3_tts_path).parent_path();
+        for (const char * cand : {"qwen3-tts-decoder-12hz-f16.gguf", "qwen3-tts-decoder-12hz-q8_0.gguf", "qwen3-tts-decoder-12hz-f32.gguf"}) {
+            const auto p = parent / cand;
+            if (std::filesystem::exists(p)) { qwen3_dec_path = p.string(); break; }
+        }
+    }
+    const bool want_qwen3  = !qwen3_tts_path.empty() && !qwen3_dec_path.empty();
     const bool want_stt    = !stt_path.empty();
     const bool want_omni   = !omni_path.empty();
     const bool want_spkid  = !speaker_id_path.empty();
@@ -11351,7 +11571,7 @@ int main(int argc, char ** argv) {
     const bool want_srota  = !srota_turn_path.empty();
     const bool want_diar   = !diarizer_path.empty();
     const bool want_vox    = !voxlock_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
+    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -11378,6 +11598,10 @@ int main(int argc, char ** argv) {
     state.kale_path      = kale_path;
     state.kokoro_path    = kokoro_path;
     state.kokoro_lazy    = kokoro_lazy;
+    state.qwen3_tts_path      = qwen3_tts_path;
+    state.qwen3_dec_path      = qwen3_dec_path;
+    state.qwen3_tts_lazy      = qwen3_tts_lazy;
+    state.qwen3_tts_force_cpu = qwen3_tts_force_cpu;
     state.lazy_idle_s    = lazy_idle_s;
     state.stt_path              = stt_path;
     state.lazy_whisper_stt_path = lazy_whisper_stt_path;
@@ -11590,6 +11814,31 @@ int main(int argc, char ** argv) {
             }
             state.kokoro_voices_cache = state.kokoro.voices();
             state.kokoro_last_used_ms.store(ServerState::now_ms());
+            llama_voice::platform::trim_heap();
+        }
+    }
+    if (want_qwen3) {
+        if (state.qwen3_tts_lazy) {
+            state.qwen3_tts_speakers_cache = llama_voice::Qwen3TtsModel::peek_speakers(qwen3_tts_path);
+            if (state.qwen3_tts_speakers_cache.empty()) {
+                std::fprintf(stderr, "Failed to read Qwen3-TTS metadata from: %s\n", qwen3_tts_path.c_str());
+                return EXIT_FAILURE;
+            }
+            std::fprintf(stderr, "[Server] Qwen3-TTS-12Hz lazy mode enabled (%zu speakers indexed, 0 MB RAM/VRAM until first request, idle_evict=%ds)\n",
+                         state.qwen3_tts_speakers_cache.size(), state.lazy_idle_s);
+        } else {
+            llama_voice::Qwen3TtsLoadOptions qopts;
+            qopts.use_vulkan     = state.use_gpu_for_qwen3_tts();
+            qopts.gpu_device     = lopts.gpu_device;
+            qopts.cpu_threads    = lopts.cpu_threads;
+            qopts.shared_backend = qopts.use_vulkan ? state.shared_gpu_backend() : nullptr;
+            qopts.shared_allocr  = qopts.use_vulkan ? state.shared_gpu_allocr() : nullptr;
+            if (!state.qwen3_tts.load(qwen3_tts_path, qwen3_dec_path, qopts, &err)) {
+                std::fprintf(stderr, "Failed to load Qwen3-TTS-12Hz: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            state.qwen3_tts_speakers_cache = state.qwen3_tts.list_speakers();
+            state.qwen3_tts_last_used_ms.store(ServerState::now_ms());
             llama_voice::platform::trim_heap();
         }
     }
@@ -12061,7 +12310,7 @@ int main(int argc, char ** argv) {
             }
         });
     }
-    if (idle_sleep_s > 0 || (state.kokoro_lazy && state.lazy_idle_s > 0)) {
+    if (idle_sleep_s > 0 || (state.kokoro_lazy && state.lazy_idle_s > 0) || (state.qwen3_tts_lazy && state.lazy_idle_s > 0)) {
         listeners.emplace_back([&]() {
             while (!g_stop.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));

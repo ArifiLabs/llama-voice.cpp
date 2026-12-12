@@ -1,0 +1,235 @@
+#include "llama_voice/qwen3_tts.hpp"
+#include "llama_voice/wav_io.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace llama_voice;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const std::string & msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_fail;
+    }
+}
+
+void write_wav_pcm16_file(const std::string & path, const std::vector<float> & x, uint32_t sr) {
+    std::vector<int16_t> pcm(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(x[i], -1.0f, 1.0f) * 32767.0f));
+    }
+    auto bytes = io::encode_wav_pcm16(pcm, sr);
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+struct AudioStats {
+    bool   finite = true;
+    float  peak   = 0.0f;
+    float  rms    = 0.0f;
+    double dur_s  = 0.0;
+};
+
+AudioStats analyze_audio(const std::vector<float> & x, uint32_t sr) {
+    AudioStats st;
+    if (x.empty() || sr == 0) return st;
+    st.dur_s = static_cast<double>(x.size()) / static_cast<double>(sr);
+    double sum2 = 0.0;
+    for (float v : x) {
+        if (!std::isfinite(v)) {
+            st.finite = false;
+            continue;
+        }
+        st.peak = std::max(st.peak, std::fabs(v));
+        sum2 += static_cast<double>(v) * static_cast<double>(v);
+    }
+    st.rms = static_cast<float>(std::sqrt(sum2 / static_cast<double>(x.size())));
+    return st;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    bool do_audition = false;
+    bool use_cpu     = false;
+    std::string custom_talker;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--audition") == 0) {
+            do_audition = true;
+        } else if (std::strcmp(argv[i], "--cpu") == 0) {
+            use_cpu = true;
+        } else if (std::strcmp(argv[i], "--talker") == 0 && i + 1 < argc) {
+            custom_talker = argv[++i];
+        }
+    }
+
+    // 1. Unit tests (always run, no weights required)
+    check(Qwen3TtsModel::normalize_language("en") == "english", "normalize en -> english");
+    check(Qwen3TtsModel::normalize_language("en-US") == "english", "normalize en-US -> english");
+    check(Qwen3TtsModel::normalize_language("fr-FR") == "french", "normalize fr-FR -> french");
+    check(Qwen3TtsModel::normalize_language("de") == "german", "normalize de -> german");
+    check(Qwen3TtsModel::normalize_language("es") == "spanish", "normalize es -> spanish");
+    check(Qwen3TtsModel::normalize_language("it") == "italian", "normalize it -> italian");
+    check(Qwen3TtsModel::normalize_language("pt-BR") == "portuguese", "normalize pt-BR -> portuguese");
+    check(Qwen3TtsModel::normalize_language("zh") == "chinese", "normalize zh -> chinese");
+    check(Qwen3TtsModel::normalize_language("ja") == "japanese", "normalize ja -> japanese");
+    check(Qwen3TtsModel::normalize_language("ko") == "korean", "normalize ko -> korean");
+    check(Qwen3TtsModel::normalize_language("ru") == "russian", "normalize ru -> russian");
+    check(Qwen3TtsModel::normalize_language("auto") == "auto", "normalize auto -> auto");
+    check(Qwen3TtsModel::normalize_language("") == "auto", "normalize empty -> auto");
+    check(!Qwen3TtsModel::is_qwen3_tts_gguf("/nonexistent/file.gguf"), "missing gguf returns false");
+
+    const std::string cache_dir   = "/home/ahmed/ArifiLabs/cache/qwen3-tts";
+    const std::string q4_path     = cache_dir + "/qwen3-tts-1b7-customvoice-q4_k.gguf";
+    const std::string q8_path     = cache_dir + "/qwen3-tts-1b7-customvoice-q8_0.gguf";
+    const std::string talker_path = !custom_talker.empty()
+                                        ? custom_talker
+                                        : (fs::exists(q4_path) ? q4_path : q8_path);
+    const std::string dec_path    = cache_dir + "/qwen3-tts-decoder-12hz-f16.gguf";
+
+    if (!fs::exists(talker_path) || !fs::exists(dec_path)) {
+        std::cout << "[SKIP] Qwen3-TTS weights not cached at " << cache_dir
+                  << " (unit checks passed)\n";
+        return g_fail == 0 ? 0 : 1;
+    }
+
+    // 2. Metadata & speaker peek
+    check(Qwen3TtsModel::is_qwen3_tts_gguf(talker_path), "is_qwen3_tts_gguf detects talker");
+    check(!Qwen3TtsModel::is_qwen3_tts_gguf(dec_path), "is_qwen3_tts_gguf rejects decoder");
+    auto peeked = Qwen3TtsModel::peek_speakers(talker_path);
+    std::cout << "[INFO] Peeked " << peeked.size() << " speakers:";
+    for (const auto & s : peeked) std::cout << " " << s;
+    std::cout << "\n";
+    check(peeked.size() == 9, "expected 9 CustomVoice speakers");
+
+    // 3. Load Talker + 12 Hz Decoder
+    Qwen3TtsModel model;
+    Qwen3TtsLoadOptions lopts;
+    lopts.use_vulkan  = !use_cpu;
+    lopts.gpu_device  = 0;
+    lopts.cpu_threads = 6;
+    std::string err;
+    const bool loaded = model.load(talker_path, dec_path, lopts, &err);
+    if (!loaded) {
+        std::cerr << "[FAIL] model.load failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "[INFO] Loaded Qwen3-TTS (" << model.config().model_size << " "
+              << model.config().model_type << ", quant=" << model.config().quant
+              << ") on " << model.backend_name()
+              << " (" << (model.weight_bytes() / (1024.0 * 1024.0)) << " MiB weights)\n";
+
+    const std::string out_dir = cache_dir + "/audition";
+    fs::create_directories(out_dir);
+
+    struct Case {
+        const char * filename;
+        const char * speaker;
+        const char * language;
+        const char * instruct;
+        const char * text;
+        uint32_t     seed;
+    };
+
+    const std::vector<Case> smoke_cases = {
+        {
+            "01_ryan_calm.wav",
+            "ryan",
+            "english",
+            "Speak warmly, calmly, and naturally like a helpful assistant.",
+            "Good morning. All lights in the living room are now on, and the temperature is set to twenty-one degrees.",
+            42
+        }
+    };
+
+    const std::vector<Case> audition_cases = {
+        {
+            "01_ryan_calm.wav",
+            "ryan",
+            "english",
+            "Speak warmly, calmly, and naturally like a helpful assistant.",
+            "Good morning. All lights in the living room are now on, and the temperature is set to twenty-one degrees.",
+            42
+        },
+        {
+            "02_ryan_whisper.wav",
+            "ryan",
+            "english",
+            "Speak in a very soft, hushed, secretive whisper.",
+            "Keep your voice down, everyone else in the house is still asleep.",
+            43
+        },
+        {
+            "03_serena_laugh.wav",
+            "serena",
+            "english",
+            "Speak with genuine amusement, warmth, and a light natural laugh.",
+            "Oh, I cannot believe that actually worked on the very first try!",
+            44
+        },
+        {
+            "04_ryan_excited.wav",
+            "ryan",
+            "english",
+            "Speak with high energy, urgency, and genuine excitement.",
+            "We just broke our speed record! Every single test passed with zero errors!",
+            45
+        },
+        {
+            "05_serena_french.wav",
+            "serena",
+            "french",
+            "Speak warmly and naturally with an authentic Parisian French accent.",
+            "Bonjour ! Les lumières du salon sont allumées et la température est réglée sur vingt et un degrés.",
+            46
+        }
+    };
+
+    const auto & cases = do_audition ? audition_cases : smoke_cases;
+    for (const auto & c : cases) {
+        Qwen3TtsSynthOptions sopts;
+        sopts.speaker        = c.speaker;
+        sopts.language       = c.language;
+        sopts.instruct       = c.instruct;
+        sopts.seed           = c.seed;
+        sopts.max_new_tokens = 250; // up to 20 s
+
+        auto res = model.synthesize(c.text, sopts);
+        auto st  = analyze_audio(res.audio, res.sample_rate);
+        const double rtf = (res.total_ms > 0.0) ? (st.dur_s * 1000.0 / res.total_ms) : 0.0;
+        std::printf("[CASE] %-22s frames=%3d dur=%.2fs peak=%.3f rms=%.3f "
+                    "prefill=%.1fms talker=%.1fms cp=%.1fms dec=%.1fms total=%.1fms (%.2fx RT)\n",
+                    c.filename, res.n_frames, st.dur_s, st.peak, st.rms,
+                    res.prefill_ms, res.talker_ms, res.cp_ms, res.decode_ms, res.total_ms, rtf);
+        std::fflush(stdout);
+
+        check(st.finite, std::string(c.filename) + ": all samples finite");
+        check(res.n_frames >= 8, std::string(c.filename) + ": generated >= 8 frames");
+        check(st.dur_s >= 0.6 && st.dur_s <= 20.5, std::string(c.filename) + ": duration in bounds");
+        check(st.peak > 0.05f && st.peak <= 1.0f, std::string(c.filename) + ": peak in (0.05, 1.0]");
+        check(st.rms > 0.005f, std::string(c.filename) + ": rms > 0.005");
+
+        const std::string out_path = out_dir + "/" + c.filename;
+        write_wav_pcm16_file(out_path, res.audio, res.sample_rate);
+    }
+
+    if (g_fail == 0) {
+        std::cout << "[PASS] test_qwen3_tts passed all checks!\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] test_qwen3_tts had " << g_fail << " failures.\n";
+    return 1;
+}

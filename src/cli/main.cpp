@@ -24,6 +24,7 @@
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
+#include "llama_voice/qwen3_tts.hpp"
 #include "llama_voice/model_hub.hpp"
 
 #include <algorithm>
@@ -48,6 +49,7 @@ void print_usage(const char * prog) {
         "  Clone:      %s --clone-encoder <higgs-enc.gguf> --clone-wav <ref.wav> [--clone-text <str> | --stt <moonshine.gguf>] --out <speaker.voice> [options]\n"
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
+        "  Qwen3 TTS:  %s --qwen3-tts <talker.gguf> [--qwen3-dec <decoder.gguf>] [--voice ryan|serena|...] [--lang en|fr|...] [--instruct \"<style>\"] --text <str|-> --out <out.wav>\n"
         "  STT:        %s --stt <cohere_or_whisper.gguf> --in <audio.wav> [--in <audio2.wav> ...] [--batch-size 4] [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
         "  Restore:    %s --restore <lavasr-v2.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio.wav> --out <48k.wav> [--restore-cutoff-hz 4000]\n"
@@ -73,6 +75,9 @@ void print_usage(const char * prog) {
         "  --lang <code>            Language code for voice cloning (default: en)\n"
         "  --kale <kale-nano.gguf>  Kale-TTS Nano GGUF (pure C++20/ggml-cpu fast-path)\n"
         "  --kokoro <kokoro.gguf>   Kokoro-82M Multilingual TTS GGUF (54 voices, Vulkan/Metal/CPU)\n"
+        "  --qwen3-tts <gguf>       Engine #20 Qwen3-TTS-12Hz Expressive Multilingual TTS Talker GGUF\n"
+        "  --qwen3-dec <gguf>       Qwen3-TTS 12 Hz Speech Decoder GGUF (auto-detected in same dir if omitted)\n"
+        "  --instruct <style>       Natural-language emotion/prosody style instruction (Qwen3-TTS 1.7B)\n"
         "  --ipa                    Treat --text directly as Kokoro IPA phonemes (all 9 languages)\n"
         "  --stt <gguf>             Cohere Transcribe 2.0, Moonshine Streaming, or Whisper GGUF (auto-detected) for STT\n"
         "  --stt-beam-size <int>    Prefix-shared Tree-KV beam size 1..6 for Cohere/Whisper/Moonshine (default: 1 = greedy)\n"
@@ -125,7 +130,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -140,6 +145,9 @@ int main(int argc, char ** argv) {
     std::string dac_path;
     std::string kale_path;
     std::string kokoro_path;
+    std::string qwen3_tts_path;
+    std::string qwen3_dec_path;
+    std::string qwen3_instruct;
     bool        is_ipa = false;
     std::string voice_path;
     std::string stt_path;
@@ -217,6 +225,9 @@ int main(int argc, char ** argv) {
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--kale" && i + 1 < argc) kale_path = argv[++i];
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
+        else if (a == "--qwen3-tts" && i + 1 < argc) qwen3_tts_path = argv[++i];
+        else if (a == "--qwen3-dec" && i + 1 < argc) qwen3_dec_path = argv[++i];
+        else if ((a == "--instruct" || a == "--instructions") && i + 1 < argc) qwen3_instruct = argv[++i];
         else if (a == "--ipa") is_ipa = true;
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
@@ -1373,6 +1384,64 @@ int main(int argc, char ** argv) {
                         "  fe=%.2fms  bert=%.1fms  pred=%.1fms  dec=%.1fms  istft=%.1fms  |  TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
                         out_path.c_str(), audio_s, res.sample_rate, kokoro.backend_name().c_str(), ks.voice.c_str(), res.num_frames,
                         res.frontend_ms, res.bert_ms, res.pred_ms, res.dec_ms, res.istft_ms,
+                        res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    // 3c. Engine #20: Qwen3-TTS-12Hz Expressive Multilingual TTS (--qwen3-tts + --text)
+    if (!qwen3_tts_path.empty()) {
+        if (text.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
+        if (out_path.empty()) out_path = "out.wav";
+        if (qwen3_dec_path.empty()) {
+            const auto parent = std::filesystem::path(qwen3_tts_path).parent_path();
+            for (const char * cand : {"qwen3-tts-decoder-12hz-f16.gguf", "qwen3-tts-decoder-12hz-q8_0.gguf", "qwen3-tts-decoder-12hz-f32.gguf"}) {
+                const auto p = parent / cand;
+                if (std::filesystem::exists(p)) { qwen3_dec_path = p.string(); break; }
+            }
+        }
+        if (qwen3_dec_path.empty()) {
+            std::fprintf(stderr, "Error: --qwen3-tts requires --qwen3-dec <qwen3-tts-decoder-12hz-*.gguf>\n");
+            return EXIT_FAILURE;
+        }
+        llama_voice::Qwen3TtsModel qwen;
+        llama_voice::Qwen3TtsLoadOptions qopts;
+        qopts.use_vulkan  = lopts.use_vulkan;
+        qopts.gpu_device  = lopts.gpu_device;
+        qopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!qwen.load(qwen3_tts_path, qwen3_dec_path, qopts, &err)) {
+            std::fprintf(stderr, "Error loading Qwen3-TTS: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::Qwen3TtsSynthOptions qs;
+        qs.speaker   = voice_path.empty() ? "ryan" : voice_path;
+        qs.language  = lang_set ? lang : "auto";
+        qs.instruct  = qwen3_instruct;
+        qs.seed      = sopts.sampler.seed;
+        qs.studio_fx = sopts.studio_fx;
+        if (warmup) (void) qwen.synthesize("Ready.", qs);
+        auto res = qwen.synthesize(text, qs);
+        std::vector<int16_t> pcm;
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
+        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
+            std::fprintf(stderr, "Error writing audio file: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        const double audio_s = static_cast<double>(res.audio.size()) / res.sample_rate;
+        const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+        if (json_stats) {
+            std::printf("{\"engine\":\"qwen3-tts-12hz\",\"model_size\":\"%s\",\"quant\":\"%s\",\"backend\":\"%s\",\"voice\":\"%s\",\"language\":\"%s\",\"frames\":%d,\"audio_s\":%.4f,\"prefill_ms\":%.2f,\"talker_ms\":%.2f,\"cp_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+                        qwen.config().model_size.c_str(), qwen.config().quant.c_str(),
+                        qwen.backend_name().c_str(), res.speaker.c_str(), res.language.c_str(),
+                        res.n_frames, audio_s, res.prefill_ms, res.talker_ms, res.cp_ms,
+                        res.decode_ms, res.total_ms, rtf, max_rss_mb(), out_path.c_str());
+        } else {
+            std::printf("Synthesized %s (%.2fs @ %uHz, engine=qwen3-tts-12hz, quant=%s, backend=%s, voice=%s, lang=%s, frames=%d)\n"
+                        "  prefill=%.1fms  talker=%.1fms  cp=%.1fms  dec=%.1fms  |  TOTAL=%.1fms (RTF=%.4f, %.2fx RT, peak_rss=%.1fMB)\n",
+                        out_path.c_str(), audio_s, res.sample_rate, qwen.config().quant.c_str(),
+                        qwen.backend_name().c_str(), res.speaker.c_str(), res.language.c_str(), res.n_frames,
+                        res.prefill_ms, res.talker_ms, res.cp_ms, res.decode_ms,
                         res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
         }
         return EXIT_SUCCESS;

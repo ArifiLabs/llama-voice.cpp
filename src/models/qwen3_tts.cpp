@@ -1,0 +1,1822 @@
+#include "llama_voice/qwen3_tts.hpp"
+
+#include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/studio_fx.hpp"
+#include "llama_voice/voice_directives.hpp"
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+#include "gguf.h"
+
+#ifdef LLAMA_VOICE_USE_CUDA
+#include "ggml-cuda.h"
+#endif
+#ifdef LLAMA_VOICE_USE_VULKAN
+#include "ggml-vulkan.h"
+#endif
+#ifdef LLAMA_VOICE_USE_METAL
+#include "ggml-metal.h"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <utility>
+
+namespace llama_voice {
+
+namespace {
+
+uint32_t get_u32_kv(const gguf_context * ctx, const char * key, uint32_t def_val) {
+    const int64_t id = gguf_find_key(ctx, key);
+    if (id < 0) return def_val;
+    switch (gguf_get_kv_type(ctx, id)) {
+        case GGUF_TYPE_UINT32: return gguf_get_val_u32(ctx, id);
+        case GGUF_TYPE_INT32:  return static_cast<uint32_t>(gguf_get_val_i32(ctx, id));
+        case GGUF_TYPE_UINT64: return static_cast<uint32_t>(gguf_get_val_u64(ctx, id));
+        default:               return def_val;
+    }
+}
+
+float get_f32_kv(const gguf_context * ctx, const char * key, float def_val) {
+    const int64_t id = gguf_find_key(ctx, key);
+    if (id < 0) return def_val;
+    if (gguf_get_kv_type(ctx, id) == GGUF_TYPE_FLOAT32) return gguf_get_val_f32(ctx, id);
+    return def_val;
+}
+
+std::string get_str_kv(const gguf_context * ctx, const char * key, const std::string & def_val) {
+    const int64_t id = gguf_find_key(ctx, key);
+    if (id < 0) return def_val;
+    if (gguf_get_kv_type(ctx, id) == GGUF_TYPE_STRING) {
+        const char * s = gguf_get_val_str(ctx, id);
+        return s ? std::string(s) : def_val;
+    }
+    return def_val;
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char & c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// Parse flat JSON object {"key": int, ...}
+std::unordered_map<std::string, int32_t> parse_json_int_map(const std::string & js) {
+    std::unordered_map<std::string, int32_t> out;
+    size_t p = 0;
+    while (p < js.size()) {
+        size_t q1 = js.find('"', p);
+        if (q1 == std::string::npos) break;
+        size_t q2 = js.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string key = js.substr(q1 + 1, q2 - q1 - 1);
+        size_t col = js.find(':', q2 + 1);
+        if (col == std::string::npos) break;
+        size_t v0 = col + 1;
+        while (v0 < js.size() && (js[v0] == ' ' || js[v0] == '\t')) ++v0;
+        char * endp = nullptr;
+        long val = std::strtol(js.c_str() + v0, &endp, 10);
+        if (endp && endp != js.c_str() + v0) {
+            out[to_lower_ascii(key)] = static_cast<int32_t>(val);
+            p = static_cast<size_t>(endp - js.c_str());
+        } else {
+            p = v0 + 1;
+        }
+    }
+    return out;
+}
+
+// Parse flat JSON object {"key": "str" | false, ...}
+std::unordered_map<std::string, std::string> parse_json_str_map(const std::string & js) {
+    std::unordered_map<std::string, std::string> out;
+    size_t p = 0;
+    while (p < js.size()) {
+        size_t q1 = js.find('"', p);
+        if (q1 == std::string::npos) break;
+        size_t q2 = js.find('"', q1 + 1);
+        if (q2 == std::string::npos) break;
+        std::string key = to_lower_ascii(js.substr(q1 + 1, q2 - q1 - 1));
+        size_t col = js.find(':', q2 + 1);
+        if (col == std::string::npos) break;
+        size_t v0 = col + 1;
+        while (v0 < js.size() && (js[v0] == ' ' || js[v0] == '\t')) ++v0;
+        if (v0 < js.size() && js[v0] == '"') {
+            size_t v1 = js.find('"', v0 + 1);
+            if (v1 == std::string::npos) break;
+            out[key] = to_lower_ascii(js.substr(v0 + 1, v1 - v0 - 1));
+            p = v1 + 1;
+        } else {
+            size_t comma = js.find_first_of(",}", v0);
+            p = (comma == std::string::npos) ? js.size() : (comma + 1);
+        }
+    }
+    return out;
+}
+
+ggml_backend_t init_backend(const Qwen3TtsLoadOptions & opts, bool & owns_backend, std::string & bname) {
+    if (opts.shared_backend) {
+        owns_backend = false;
+        ggml_backend_t b = static_cast<ggml_backend_t>(opts.shared_backend);
+        bname = b ? ggml_backend_name(b) : "none";
+        return b;
+    }
+    ggml_backend_t b = nullptr;
+    if (opts.use_vulkan) {
+#ifdef LLAMA_VOICE_USE_CUDA
+        if (!b) b = ggml_backend_cuda_init(opts.gpu_device);
+#endif
+#ifdef LLAMA_VOICE_USE_VULKAN
+        if (!b) b = ggml_backend_vk_init(static_cast<size_t>(opts.gpu_device));
+#endif
+#ifdef LLAMA_VOICE_USE_METAL
+        if (!b) b = ggml_backend_metal_init();
+#endif
+    }
+    if (!b) {
+        b = ggml_backend_cpu_init();
+        ggml_backend_cpu_set_n_threads(b, std::max(1, opts.cpu_threads));
+    }
+    owns_backend = true;
+    bname = b ? ggml_backend_name(b) : "none";
+    return b;
+}
+
+bool backend_is_gpu(ggml_backend_t b) noexcept {
+    if (!b) return false;
+    const char * nm = ggml_backend_name(b);
+    return nm && std::strncmp(nm, "CPU", 3) != 0;
+}
+
+// Read any GGUF tensor (F32, F16, Q8_0) into host float32 vector
+std::vector<float> read_gguf_tensor_f32(std::ifstream & ifs, size_t data_off,
+                                        const gguf_context * gctx, ggml_context * meta_ctx,
+                                        const std::string & name) {
+    const int64_t tid = gguf_find_tensor(gctx, name.c_str());
+    if (tid < 0) throw std::runtime_error("Qwen3TTS: missing tensor " + name);
+    ggml_tensor * t = ggml_get_tensor(meta_ctx, name.c_str());
+    const size_t n_el = static_cast<size_t>(ggml_nelements(t));
+    const size_t off  = data_off + gguf_get_tensor_offset(gctx, tid);
+    const size_t sz   = gguf_get_tensor_size(gctx, tid);
+    std::vector<uint8_t> raw(sz);
+    ifs.seekg(static_cast<std::streamoff>(off));
+    ifs.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(sz));
+    std::vector<float> out(n_el);
+    if (t->type == GGML_TYPE_F32) {
+        std::memcpy(out.data(), raw.data(), n_el * sizeof(float));
+    } else if (t->type == GGML_TYPE_F16) {
+        const ggml_fp16_t * src = reinterpret_cast<const ggml_fp16_t *>(raw.data());
+        for (size_t i = 0; i < n_el; ++i) out[i] = ggml_fp16_to_fp32(src[i]);
+    } else if (t->type == GGML_TYPE_Q8_0) {
+        const size_t nb = n_el / 32u;
+        for (size_t b = 0; b < nb; ++b) {
+            const uint8_t * blk = raw.data() + b * 34u;
+            ggml_fp16_t d16;
+            std::memcpy(&d16, blk, 2);
+            const float d = ggml_fp16_to_fp32(d16);
+            const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2);
+            for (size_t i = 0; i < 32u; ++i) out[b * 32u + i] = static_cast<float>(qs[i]) * d;
+        }
+    } else {
+        throw std::runtime_error("Qwen3TTS: unsupported host tensor type for " + name);
+    }
+    return out;
+}
+
+// Host-side F16 table (saves 50% host RAM vs F32, 0 MiB GPU VRAM)
+struct HostEmbTable {
+    int                      vocab = 0;
+    int                      dim   = 0;
+    std::vector<ggml_fp16_t> data; // [vocab * dim]
+
+    void add_row_to(int32_t id, float * dst) const noexcept {
+        if (id < 0 || id >= vocab) return;
+        const ggml_fp16_t * row = data.data() + static_cast<size_t>(id) * static_cast<size_t>(dim);
+        for (int i = 0; i < dim; ++i) dst[i] += ggml_fp16_to_fp32(row[i]);
+    }
+    void copy_row_to(int32_t id, float * dst) const noexcept {
+        if (id < 0 || id >= vocab) {
+            std::fill_n(dst, dim, 0.0f);
+            return;
+        }
+        const ggml_fp16_t * row = data.data() + static_cast<size_t>(id) * static_cast<size_t>(dim);
+        for (int i = 0; i < dim; ++i) dst[i] = ggml_fp16_to_fp32(row[i]);
+    }
+};
+
+HostEmbTable read_host_emb_f16(std::ifstream & ifs, size_t data_off,
+                               const gguf_context * gctx, ggml_context * meta_ctx,
+                               const std::string & name) {
+    const int64_t tid = gguf_find_tensor(gctx, name.c_str());
+    if (tid < 0) throw std::runtime_error("Qwen3TTS: missing embedding " + name);
+    ggml_tensor * t = ggml_get_tensor(meta_ctx, name.c_str());
+    HostEmbTable tbl;
+    tbl.dim   = static_cast<int>(t->ne[0]);
+    tbl.vocab = static_cast<int>(t->ne[1]);
+    const size_t n_el = static_cast<size_t>(tbl.vocab) * static_cast<size_t>(tbl.dim);
+    tbl.data.resize(n_el);
+    if (t->type == GGML_TYPE_F16) {
+        const size_t off = data_off + gguf_get_tensor_offset(gctx, tid);
+        ifs.seekg(static_cast<std::streamoff>(off));
+        ifs.read(reinterpret_cast<char *>(tbl.data.data()), static_cast<std::streamsize>(n_el * sizeof(ggml_fp16_t)));
+    } else {
+        auto f32 = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, name);
+        ggml_fp32_to_fp16_row(f32.data(), tbl.data.data(), static_cast<int64_t>(n_el));
+    }
+    return tbl;
+}
+
+ggml_tensor * rms_norm_w(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, float eps) {
+    return ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w);
+}
+
+ggml_tensor * linear_opt_b(ggml_context * ctx, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b = nullptr) {
+    ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+    if (b) y = ggml_add(ctx, y, b);
+    return y;
+}
+
+int32_t sample_token(std::vector<float> & logits,
+                     float temperature,
+                     int top_k,
+                     float top_p,
+                     std::mt19937 & rng) {
+    const int V = static_cast<int>(logits.size());
+    if (temperature <= 1e-4f) {
+        return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+    const float inv_t = 1.0f / temperature;
+    for (float & v : logits) {
+        if (std::isfinite(v)) v *= inv_t;
+    }
+
+    std::vector<int32_t> idx(static_cast<size_t>(V));
+    std::iota(idx.begin(), idx.end(), 0);
+    int k = (top_k > 0 && top_k < V) ? top_k : V;
+    std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int32_t a, int32_t b) {
+        return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)];
+    });
+    idx.resize(static_cast<size_t>(k));
+
+    const float max_l = logits[static_cast<size_t>(idx[0])];
+    if (!std::isfinite(max_l)) return 0;
+
+    std::vector<float> probs(static_cast<size_t>(k));
+    double sum = 0.0;
+    for (int i = 0; i < k; ++i) {
+        const float lv = logits[static_cast<size_t>(idx[static_cast<size_t>(i)])];
+        const float p  = std::isfinite(lv) ? std::exp(lv - max_l) : 0.0f;
+        probs[static_cast<size_t>(i)] = p;
+        sum += p;
+    }
+    if (sum <= 0.0) return idx[0];
+    for (float & p : probs) p = static_cast<float>(p / sum);
+
+    if (top_p > 0.0f && top_p < 1.0f) {
+        float cum = 0.0f;
+        int keep = 0;
+        for (int i = 0; i < k; ++i) {
+            cum += probs[static_cast<size_t>(i)];
+            keep = i + 1;
+            if (cum >= top_p) break;
+        }
+        probs.resize(static_cast<size_t>(keep));
+        idx.resize(static_cast<size_t>(keep));
+        double s2 = 0.0;
+        for (float p : probs) s2 += p;
+        for (float & p : probs) p = static_cast<float>(p / s2);
+    }
+
+    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+    float r = dist(rng);
+    float acc = 0.0f;
+    for (size_t i = 0; i < probs.size(); ++i) {
+        acc += probs[i];
+        if (r <= acc) return idx[i];
+    }
+    return idx.back();
+}
+
+} // namespace
+
+// =============================================================================
+// Part 1: Qwen3TtsDecoder12Hz (Shared 12.5 Hz -> 24 kHz RVQ Speech Decoder)
+// =============================================================================
+
+struct Qwen3TtsDecoder12Hz::Impl {
+    ggml_backend_t        backend       = nullptr;
+    bool                  owns_backend  = false;
+    bool                  is_gpu        = false;
+    std::string           bname         = "none";
+    ggml_context *        wctx          = nullptr;
+    ggml_backend_buffer_t wbuf          = nullptr;
+    size_t                wbytes        = 0;
+    mutable ggml_gallocr_t own_allocr    = nullptr;
+    ggml_gallocr_t         shared_allocr = nullptr;
+
+    // Static zero tensor on backend for causal left-padding [64, 1536] F32
+    ggml_context *        zctx          = nullptr;
+    ggml_backend_buffer_t zbuf          = nullptr;
+    ggml_tensor *         zero_pad_pool = nullptr;
+
+    int   sample_rate    = 24000;
+    int   upsample_total = 1920;
+    int   num_quantizers = 16;
+    int   codebook_dim   = 512;
+    int   latent_dim     = 1024;
+    int   decoder_dim    = 1536;
+    int   n_layers       = 8;
+    int   hidden_size    = 512;
+    int   n_heads        = 16;
+    int   n_kv_heads     = 16;
+    int   head_dim       = 64;
+    int   sliding_window = 72;
+    float rms_eps        = 1e-5f;
+    float rope_theta     = 10000.0f;
+
+    std::array<HostEmbTable, 16> rvq_tables; // [2048, 512] F16 on host CPU (0 VRAM)
+
+    ggml_tensor * pre_conv_w = nullptr;
+    ggml_tensor * pre_conv_b = nullptr;
+
+    ggml_tensor * pt_in_w = nullptr, * pt_in_b = nullptr;
+    ggml_tensor * pt_out_w = nullptr, * pt_out_b = nullptr;
+    ggml_tensor * pt_norm_w = nullptr;
+    struct PtLayer {
+        ggml_tensor * ln1_w = nullptr, * ln2_w = nullptr;
+        ggml_tensor * attn_ls = nullptr, * mlp_ls = nullptr;
+        ggml_tensor * q_w = nullptr, * k_w = nullptr, * v_w = nullptr, * o_w = nullptr;
+        ggml_tensor * gate_w = nullptr, * up_w = nullptr, * down_w = nullptr;
+    };
+    std::vector<PtLayer> pt_layers;
+
+    struct UpBlock {
+        ggml_tensor * tc_w_gemm = nullptr, * tc_b = nullptr;
+        ggml_tensor * dw_w = nullptr, * dw_b = nullptr; // [7, 1024]
+        ggml_tensor * ln_w = nullptr, * ln_b = nullptr;
+        ggml_tensor * pw1_w = nullptr, * pw1_b = nullptr;
+        ggml_tensor * pw2_w = nullptr, * pw2_b = nullptr;
+        ggml_tensor * gamma = nullptr;
+    };
+    std::array<UpBlock, 2> ups;
+
+    struct SnakeW {
+        ggml_tensor * a     = nullptr;
+        ggml_tensor * inv_b = nullptr;
+    };
+    struct ResUnitW {
+        SnakeW        act1, act2;
+        ggml_tensor * c1_w = nullptr, * c1_b = nullptr;
+        ggml_tensor * c2_w = nullptr, * c2_b = nullptr; // [OC, OC]
+    };
+    struct DecBlockW {
+        SnakeW                  snake0;
+        ggml_tensor *           tc_w_gemm = nullptr;
+        ggml_tensor *           tc_b      = nullptr;
+        std::array<ResUnitW, 3> res;
+    };
+
+    ggml_tensor *             conv_in_w  = nullptr, * conv_in_b  = nullptr;
+    std::array<DecBlockW, 4>  blocks;
+    SnakeW                    snake_out;
+    ggml_tensor *             conv_out_w = nullptr, * conv_out_b = nullptr;
+
+    mutable std::mutex mu;
+
+    ~Impl() { reset(); }
+
+    void reset() {
+        if (own_allocr) { ggml_gallocr_free(own_allocr); own_allocr = nullptr; }
+        if (zbuf) { ggml_backend_buffer_free(zbuf); zbuf = nullptr; }
+        if (zctx) { ggml_free(zctx); zctx = nullptr; zero_pad_pool = nullptr; }
+        if (wbuf) { ggml_backend_buffer_free(wbuf); wbuf = nullptr; }
+        if (wctx) { ggml_free(wctx); wctx = nullptr; }
+        if (backend && owns_backend) ggml_backend_free(backend);
+        backend = nullptr;
+        owns_backend = false;
+        is_gpu = false;
+        bname = "none";
+        wbytes = 0;
+        pt_layers.clear();
+    }
+
+    ggml_tensor * apply_snake_lc(ggml_context * ctx, ggml_tensor * x_lc, const SnakeW & s) const {
+        // s.a and s.inv_b are pre-shaped [1, C] leaf tensors so ggml-vulkan fuses all 5 ops into SNAKE!
+        ggml_tensor * ax = ggml_mul(ctx, x_lc, s.a);
+        ggml_tensor * s2 = ggml_sqr(ctx, ggml_sin(ctx, ax));
+        return ggml_add(ctx, x_lc, ggml_mul(ctx, s2, s.inv_b));
+    }
+
+    // Causal Conv1d on x_lc [L, IC] -> [L, OC] with exact left-only zero padding (K-1)*dilation!
+    ggml_tensor * causal_conv1d_lc(ggml_context * ctx, ggml_tensor * x_lc,
+                                   ggml_tensor * w, ggml_tensor * b, int dilation) const {
+        const int64_t L  = x_lc->ne[0];
+        const int64_t K  = w->ne[0];
+        const int64_t IC = w->ne[1];
+        const int64_t OC = w->ne[2];
+        const int64_t lpad = (K - 1) * dilation;
+
+        ggml_tensor * x_in = x_lc;
+        if (lpad > 0) {
+            ggml_tensor * zpad = ggml_view_2d(ctx, zero_pad_pool, lpad, IC, zero_pad_pool->nb[1], 0);
+            x_in = ggml_concat(ctx, zpad, x_lc, 0); // [L + lpad, IC]
+        }
+        const ggml_type im_type = (is_gpu && w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        ggml_tensor * x_3d   = ggml_reshape_3d(ctx, x_in, x_in->ne[0], IC, 1);
+        ggml_tensor * im2col = ggml_im2col(ctx, w, x_3d, 1, 0, 0, 0, dilation, 0, false, im_type); // [K*IC, L, 1]
+        ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w, K * IC, OC);
+        ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L);
+
+        if (is_gpu && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) && OC <= 256) {
+            ggml_tensor * y_lc = ggml_mul_mat(ctx, im_2d, w_2d); // [L, OC] directly!
+            return ggml_add(ctx, y_lc, ggml_reshape_2d(ctx, b, 1, OC));
+        }
+        ggml_tensor * y_cl = ggml_mul_mat(ctx, w_2d, im_2d); // [OC, L]
+        y_cl = ggml_add(ctx, y_cl, ggml_reshape_2d(ctx, b, OC, 1));
+        return ggml_cont(ctx, ggml_transpose(ctx, y_cl)); // [L, OC]
+    }
+
+    // Causal ConvTranspose1d via GEMM + ggml_col2im_1d: x_lc [L, IC] -> [L*stride, OC]
+    ggml_tensor * causal_trans_conv_lc(ggml_context * ctx, ggml_tensor * x_lc,
+                                       ggml_tensor * w_gemm, ggml_tensor * b,
+                                       int stride, int right_pad) const {
+        const int64_t L  = x_lc->ne[0];
+        const int64_t OC = b->ne[0];
+        ggml_tensor * xt  = ggml_cont(ctx, ggml_transpose(ctx, x_lc)); // [IC, L]
+        ggml_tensor * col = ggml_mul_mat(ctx, w_gemm, xt);             // [OC*K, L]
+        ggml_tensor * up  = ggml_col2im_1d(ctx, col, stride, static_cast<int>(OC), 0); // [(L-1)*s + K, OC]
+        const int64_t out_L = L * stride;
+        if (right_pad > 0 && up->ne[0] > out_L) {
+            up = ggml_cont(ctx, ggml_view_2d(ctx, up, out_L, OC, up->nb[1], 0));
+        }
+        return ggml_add(ctx, up, ggml_reshape_2d(ctx, b, 1, OC));
+    }
+
+    std::vector<float> decode_chunk_locked(const int32_t * codes, int T) const {
+        if (!wbuf || !backend || T <= 0) return {};
+
+        // 1. Host RVQ lookup & sum -> [512, T] F32 (column-major: each frame's 512 dims contiguous)
+        std::vector<float> rvq_cl(static_cast<size_t>(T) * static_cast<size_t>(codebook_dim), 0.0f);
+        for (int t = 0; t < T; ++t) {
+            float * dst = rvq_cl.data() + static_cast<size_t>(t) * static_cast<size_t>(codebook_dim);
+            const int32_t * fr = codes + static_cast<size_t>(t) * static_cast<size_t>(num_quantizers);
+            for (int q = 0; q < num_quantizers; ++q) {
+                rvq_tables[static_cast<size_t>(q)].add_row_to(fr[q], dst);
+            }
+        }
+        // Transpose host [512, T] -> [T, 512] so pre_conv starts directly in [L, IC]
+        std::vector<float> rvq_lc(static_cast<size_t>(T) * static_cast<size_t>(codebook_dim));
+        for (int c = 0; c < codebook_dim; ++c) {
+            for (int t = 0; t < T; ++t) {
+                rvq_lc[static_cast<size_t>(c) * static_cast<size_t>(T) + static_cast<size_t>(t)] =
+                    rvq_cl[static_cast<size_t>(t) * static_cast<size_t>(codebook_dim) + static_cast<size_t>(c)];
+            }
+        }
+
+        const size_t max_nodes = 4096u;
+        const size_t gmem_sz   = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        ggml_context * gctx = ggml_init({gmem_sz, nullptr, true});
+        if (!gctx) return {};
+
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, max_nodes, false);
+
+        ggml_tensor * t_in   = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, T, codebook_dim); // [T, 512]
+        ggml_tensor * t_pos  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, T);
+        ggml_tensor * t_mask = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, T, T);
+        ggml_set_input(t_in);
+        ggml_set_input(t_pos);
+        ggml_set_input(t_mask);
+
+        // 2. pre_conv: CausalConv1d(512 -> 1024, k=3) -> [T, 1024] -> transpose -> [1024, T]
+        ggml_tensor * h_lc = causal_conv1d_lc(gctx, t_in, pre_conv_w, pre_conv_b, 1);
+        ggml_tensor * h    = ggml_cont(gctx, ggml_transpose(gctx, h_lc)); // [1024, T]
+
+        // 3. pre_transformer: 8-layer sliding-window (72) causal Transformer
+        h = linear_opt_b(gctx, h, pt_in_w, pt_in_b); // [512, T]
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        for (int l = 0; l < n_layers; ++l) {
+            const auto & lw = pt_layers[static_cast<size_t>(l)];
+            ggml_tensor * xn = rms_norm_w(gctx, h, lw.ln1_w, rms_eps);
+            ggml_tensor * q  = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.q_w, xn), head_dim, n_heads, T);
+            ggml_tensor * k  = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.k_w, xn), head_dim, n_kv_heads, T);
+            ggml_tensor * v  = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.v_w, xn), head_dim, n_kv_heads, T);
+
+            q = ggml_rope_ext(gctx, q, t_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX,
+                              8000, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(gctx, k, t_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX,
+                              8000, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor * qp = ggml_permute(gctx, q, 0, 2, 1, 3);
+            ggml_tensor * kp = ggml_cpy(gctx, ggml_permute(gctx, k, 0, 2, 1, 3),
+                                        ggml_new_tensor_3d(gctx, GGML_TYPE_F16, head_dim, T, n_kv_heads));
+            ggml_tensor * vp = ggml_cpy(gctx, ggml_permute(gctx, v, 0, 2, 1, 3),
+                                        ggml_new_tensor_3d(gctx, GGML_TYPE_F16, head_dim, T, n_kv_heads));
+
+            ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, kp, vp, t_mask, attn_scale, 0.0f, 0.0f);
+            ao = ggml_reshape_2d(gctx, ggml_cont(gctx, ao), n_heads * head_dim, T);
+            ggml_tensor * attn_o = ggml_mul(gctx, ggml_mul_mat(gctx, lw.o_w, ao), lw.attn_ls);
+            h = ggml_add(gctx, h, attn_o);
+
+            ggml_tensor * rn = rms_norm_w(gctx, h, lw.ln2_w, rms_eps);
+            ggml_tensor * g  = ggml_silu(gctx, ggml_mul_mat(gctx, lw.gate_w, rn));
+            ggml_tensor * u  = ggml_mul_mat(gctx, lw.up_w, rn);
+            ggml_tensor * ff = ggml_mul(gctx, ggml_mul_mat(gctx, lw.down_w, ggml_mul(gctx, g, u)), lw.mlp_ls);
+            h = ggml_add(gctx, h, ff);
+        }
+        h = rms_norm_w(gctx, h, pt_norm_w, rms_eps);
+        h = linear_opt_b(gctx, h, pt_out_w, pt_out_b); // [1024, T]
+        h_lc = ggml_cont(gctx, ggml_transpose(gctx, h)); // [T, 1024]
+
+        // 4. 2x Upsample blocks (CausalTransConvNet factor=2 + ConvNeXtBlock)
+        for (int u = 0; u < 2; ++u) {
+            const auto & ub = ups[static_cast<size_t>(u)];
+            h_lc = causal_trans_conv_lc(gctx, h_lc, ub.tc_w_gemm, ub.tc_b, 2, 0); // [L*2, 1024]
+            const int64_t Lu = h_lc->ne[0];
+
+            // Causal depthwise Conv1d(1024, k=7, left_pad=6) via 7 shifted slices
+            ggml_tensor * zpad = ggml_view_2d(gctx, zero_pad_pool, 6, latent_dim, zero_pad_pool->nb[1], 0);
+            ggml_tensor * xpad = ggml_concat(gctx, zpad, h_lc, 0); // [Lu + 6, 1024]
+            ggml_tensor * dw_acc = nullptr;
+            for (int k = 0; k < 7; ++k) {
+                ggml_tensor * sl = ggml_view_2d(gctx, xpad, Lu, latent_dim, xpad->nb[1],
+                                                static_cast<size_t>(k) * sizeof(float));
+                // ub.dw_w has shape [7, 1024] (ne[0]=7, ne[1]=1024)
+                ggml_tensor * wk = ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
+                                                                static_cast<size_t>(k) * sizeof(float)));
+                ggml_tensor * term = ggml_mul(gctx, sl, wk);
+                dw_acc = dw_acc ? ggml_add(gctx, dw_acc, term) : term;
+            }
+            dw_acc = ggml_add(gctx, dw_acc, ggml_reshape_2d(gctx, ub.dw_b, 1, latent_dim));
+
+            // ConvNeXt: transpose -> [1024, Lu] -> LayerNorm(1e-6) -> pw1(4096) -> GELU -> pw2(1024) -> *gamma -> transpose -> residual
+            ggml_tensor * cnx = ggml_cont(gctx, ggml_transpose(gctx, dw_acc)); // [1024, Lu]
+            cnx = ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, cnx, 1e-6f), ub.ln_w), ub.ln_b);
+            cnx = ggml_gelu_erf(gctx, linear_opt_b(gctx, cnx, ub.pw1_w, ub.pw1_b));
+            cnx = ggml_mul(gctx, linear_opt_b(gctx, cnx, ub.pw2_w, ub.pw2_b), ub.gamma);
+            h_lc = ggml_add(gctx, h_lc, ggml_cont(gctx, ggml_transpose(gctx, cnx)));
+        }
+
+        // 5. BigVGAN Causal SnakeBeta Decoder ([8, 5, 4, 3])
+        h_lc = causal_conv1d_lc(gctx, h_lc, conv_in_w, conv_in_b, 1); // [4*T, 1536]
+
+        constexpr int kRates[4] = {8, 5, 4, 3};
+        constexpr int kDils[3]  = {1, 3, 9};
+        for (int b = 0; b < 4; ++b) {
+            const auto & blk = blocks[static_cast<size_t>(b)];
+            const int rate = kRates[b];
+            h_lc = apply_snake_lc(gctx, h_lc, blk.snake0);
+            h_lc = causal_trans_conv_lc(gctx, h_lc, blk.tc_w_gemm, blk.tc_b, rate, rate);
+
+            const int64_t cur_L = h_lc->ne[0];
+            const int64_t OC    = h_lc->ne[1];
+            for (int r = 0; r < 3; ++r) {
+                const auto & ru = blk.res[static_cast<size_t>(r)];
+                ggml_tensor * x = apply_snake_lc(gctx, h_lc, ru.act1);
+                x = causal_conv1d_lc(gctx, x, ru.c1_w, ru.c1_b, kDils[r]);
+                x = apply_snake_lc(gctx, x, ru.act2);
+                // Pointwise Conv1d(OC -> OC, k=1)
+                if (is_gpu && ru.c2_w->type == GGML_TYPE_F16 && OC <= 256) {
+                    ggml_tensor * xt_dst = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, OC, cur_L);
+                    ggml_tensor * xt = ggml_cpy(gctx, ggml_transpose(gctx, x), xt_dst);
+                    x = ggml_mul_mat(gctx, xt, ru.c2_w); // [cur_L, OC]
+                    x = ggml_add(gctx, x, ggml_reshape_2d(gctx, ru.c2_b, 1, OC));
+                } else {
+                    ggml_tensor * xt = ggml_cont(gctx, ggml_transpose(gctx, x)); // [OC, cur_L]
+                    ggml_tensor * y  = linear_opt_b(gctx, xt, ru.c2_w, ru.c2_b); // [OC, cur_L]
+                    x = ggml_cont(gctx, ggml_transpose(gctx, y));                // [cur_L, OC]
+                }
+                h_lc = ggml_add(gctx, h_lc, x);
+            }
+        }
+
+        h_lc = apply_snake_lc(gctx, h_lc, snake_out);
+        ggml_tensor * wav = causal_conv1d_lc(gctx, h_lc, conv_out_w, conv_out_b, 1); // [T*1920, 1]
+        wav = ggml_clamp(gctx, wav, -1.0f, 1.0f);
+        ggml_set_output(wav);
+        ggml_build_forward_expand(gf, wav);
+
+        ggml_gallocr_t allocr = shared_allocr;
+        if (!allocr) {
+            if (!own_allocr) {
+                own_allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            }
+            allocr = own_allocr;
+        }
+        if (!allocr || !ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(gctx);
+            return {};
+        }
+
+        ggml_backend_tensor_set(t_in, rvq_lc.data(), 0, rvq_lc.size() * sizeof(float));
+        std::vector<int32_t> pos(static_cast<size_t>(T));
+        std::iota(pos.begin(), pos.end(), 0);
+        ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+
+        std::vector<ggml_fp16_t> mask(static_cast<size_t>(T) * static_cast<size_t>(T));
+        const ggml_fp16_t f16_zero   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t f16_neginf = ggml_fp32_to_fp16(-INFINITY);
+        for (int i = 0; i < T; ++i) {
+            for (int j = 0; j < T; ++j) {
+                const bool ok = (j <= i) && ((i - j) < sliding_window);
+                mask[static_cast<size_t>(i) * static_cast<size_t>(T) + static_cast<size_t>(j)] =
+                    ok ? f16_zero : f16_neginf;
+            }
+        }
+        ggml_backend_tensor_set(t_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_free(gctx);
+            return {};
+        }
+
+        const size_t n_samp = static_cast<size_t>(T) * static_cast<size_t>(upsample_total);
+        std::vector<float> out(n_samp);
+        ggml_backend_tensor_get(wav, out.data(), 0, n_samp * sizeof(float));
+        ggml_free(gctx);
+        return out;
+    }
+};
+
+Qwen3TtsDecoder12Hz::Qwen3TtsDecoder12Hz() : impl_(std::make_unique<Impl>()) {}
+Qwen3TtsDecoder12Hz::~Qwen3TtsDecoder12Hz() = default;
+bool Qwen3TtsDecoder12Hz::is_loaded() const noexcept { return impl_ && impl_->wbuf != nullptr; }
+const std::string & Qwen3TtsDecoder12Hz::backend_name() const noexcept { return impl_->bname; }
+void * Qwen3TtsDecoder12Hz::raw_backend() const noexcept { return impl_ ? impl_->backend : nullptr; }
+size_t Qwen3TtsDecoder12Hz::weight_bytes() const noexcept { return impl_ ? impl_->wbytes : 0; }
+void Qwen3TtsDecoder12Hz::set_shared_allocr(void * shared) noexcept {
+    if (impl_) impl_->shared_allocr = static_cast<ggml_gallocr_t>(shared);
+}
+void Qwen3TtsDecoder12Hz::unload() { if (impl_) impl_->reset(); }
+
+bool Qwen3TtsDecoder12Hz::load(const std::string & gguf_path, Qwen3TtsLoadOptions opts, std::string * err) {
+    impl_->reset();
+    impl_->backend = init_backend(opts, impl_->owns_backend, impl_->bname);
+    impl_->is_gpu  = backend_is_gpu(impl_->backend);
+    if (opts.shared_allocr) impl_->shared_allocr = static_cast<ggml_gallocr_t>(opts.shared_allocr);
+    if (!impl_->backend) {
+        if (err) *err = "Qwen3TtsDecoder12Hz: failed to initialize backend";
+        return false;
+    }
+
+    ggml_context * meta_ctx = nullptr;
+    gguf_init_params gp{/*no_alloc=*/true, &meta_ctx};
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!gctx || !meta_ctx) {
+        if (err) *err = "Qwen3TtsDecoder12Hz: failed to open GGUF: " + gguf_path;
+        if (gctx) gguf_free(gctx);
+        if (meta_ctx) ggml_free(meta_ctx);
+        impl_->reset();
+        return false;
+    }
+
+    impl_->sample_rate    = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.sample_rate", 24000));
+    impl_->upsample_total = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.upsample_total", 1920));
+    impl_->num_quantizers = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.num_quantizers", 16));
+    impl_->codebook_dim   = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.codebook_dim", 512));
+    impl_->latent_dim     = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.latent_dim", 1024));
+    impl_->decoder_dim    = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.decoder_dim", 1536));
+    impl_->n_layers       = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.n_layers", 8));
+    impl_->hidden_size    = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.hidden_size", 512));
+    impl_->n_heads        = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.n_heads", 16));
+    impl_->n_kv_heads     = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.n_kv_heads", 16));
+    impl_->head_dim       = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.head_dim", 64));
+    impl_->sliding_window = static_cast<int>(get_u32_kv(gctx, "qwen3_dec.sliding_window", 72));
+    impl_->rms_eps        = get_f32_kv(gctx, "qwen3_dec.rms_norm_eps", 1e-5f);
+    impl_->rope_theta     = get_f32_kv(gctx, "qwen3_dec.rope_theta", 10000.0f);
+
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
+    impl_->wctx = ggml_init({ggml_tensor_overhead() * (static_cast<size_t>(n_tensors) + 16u), nullptr, true});
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gctx, i);
+        if (std::strncmp(name, "dec.rvq.", 8) == 0) continue; // Keep RVQ codebooks on host CPU (0 VRAM)
+        ggml_tensor * src = ggml_get_tensor(meta_ctx, name);
+        if (!src) continue;
+        ggml_tensor * dst = ggml_dup_tensor(impl_->wctx, src);
+        ggml_set_name(dst, name);
+    }
+    impl_->wbuf = ggml_backend_alloc_ctx_tensors(impl_->wctx, impl_->backend);
+    if (!impl_->wbuf) {
+        if (err) *err = "Qwen3TtsDecoder12Hz: backend weight allocation failed";
+        gguf_free(gctx); ggml_free(meta_ctx); impl_->reset(); return false;
+    }
+    impl_->wbytes = ggml_backend_buffer_get_size(impl_->wbuf);
+
+    // Static zero pad pool [64, 1536] F32 on backend (0.37 MiB)
+    impl_->zctx = ggml_init({ggml_tensor_overhead() * 4u, nullptr, true});
+    impl_->zero_pad_pool = ggml_new_tensor_2d(impl_->zctx, GGML_TYPE_F32, 64, impl_->decoder_dim);
+    impl_->zbuf = ggml_backend_alloc_ctx_tensors(impl_->zctx, impl_->backend);
+    if (!impl_->zbuf) {
+        if (err) *err = "Qwen3TtsDecoder12Hz: zero pad pool allocation failed";
+        gguf_free(gctx); ggml_free(meta_ctx); impl_->reset(); return false;
+    }
+    {
+        std::vector<float> z(static_cast<size_t>(64) * static_cast<size_t>(impl_->decoder_dim), 0.0f);
+        ggml_backend_tensor_set(impl_->zero_pad_pool, z.data(), 0, z.size() * sizeof(float));
+    }
+
+    try {
+        std::ifstream ifs(gguf_path, std::ios::binary);
+        if (!ifs) throw std::runtime_error("cannot reopen decoder GGUF");
+        const size_t data_off = gguf_get_data_offset(gctx);
+
+        for (int q = 0; q < 16; ++q) {
+            impl_->rvq_tables[static_cast<size_t>(q)] =
+                read_host_emb_f16(ifs, data_off, gctx, meta_ctx, "dec.rvq." + std::to_string(q));
+        }
+
+        std::vector<uint8_t> staging;
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * name = gguf_get_tensor_name(gctx, i);
+            ggml_tensor * dst = ggml_get_tensor(impl_->wctx, name);
+            if (!dst) continue;
+            const size_t off = data_off + gguf_get_tensor_offset(gctx, i);
+            const size_t sz  = gguf_get_tensor_size(gctx, i);
+            staging.resize(sz);
+            ifs.seekg(static_cast<std::streamoff>(off));
+            ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
+            ggml_backend_tensor_set(dst, staging.data(), 0, sz);
+        }
+
+        auto req = [&](const std::string & nm) -> ggml_tensor * {
+            ggml_tensor * t = ggml_get_tensor(impl_->wctx, nm.c_str());
+            if (!t) throw std::runtime_error("missing decoder tensor " + nm);
+            return t;
+        };
+        auto make_1xC_leaf = [](ggml_tensor * t) {
+            if (t && t->ne[1] == 1 && t->ne[0] > 1) {
+                const int64_t C = t->ne[0];
+                t->ne[0] = 1;
+                t->ne[1] = C;
+                t->nb[0] = ggml_type_size(t->type);
+                t->nb[1] = t->nb[0];
+                t->nb[2] = t->nb[1] * C;
+                t->nb[3] = t->nb[2];
+            }
+        };
+        auto bind_snake = [&](Impl::SnakeW & s, const std::string & p) {
+            s.a     = req(p + ".a");
+            s.inv_b = req(p + ".inv_b");
+            make_1xC_leaf(s.a);
+            make_1xC_leaf(s.inv_b);
+        };
+
+        impl_->pre_conv_w = req("dec.pre_conv.w");
+        impl_->pre_conv_b = req("dec.pre_conv.b");
+        impl_->pt_in_w    = req("dec.pt.in_proj.w");
+        impl_->pt_in_b    = req("dec.pt.in_proj.b");
+        impl_->pt_out_w   = req("dec.pt.out_proj.w");
+        impl_->pt_out_b   = req("dec.pt.out_proj.b");
+        impl_->pt_norm_w  = req("dec.pt.norm.w");
+
+        impl_->pt_layers.resize(static_cast<size_t>(impl_->n_layers));
+        for (int l = 0; l < impl_->n_layers; ++l) {
+            const std::string p = "dec.pt.l" + std::to_string(l) + ".";
+            auto & lw = impl_->pt_layers[static_cast<size_t>(l)];
+            lw.ln1_w   = req(p + "ln1.w");   lw.ln2_w  = req(p + "ln2.w");
+            lw.attn_ls = req(p + "attn_ls"); lw.mlp_ls = req(p + "mlp_ls");
+            lw.q_w     = req(p + "q.w");     lw.k_w    = req(p + "k.w");
+            lw.v_w     = req(p + "v.w");     lw.o_w    = req(p + "o.w");
+            lw.gate_w  = req(p + "gate.w");  lw.up_w   = req(p + "up.w");
+            lw.down_w  = req(p + "down.w");
+        }
+
+        for (int u = 0; u < 2; ++u) {
+            const std::string p = "dec.up." + std::to_string(u) + ".";
+            auto & ub = impl_->ups[static_cast<size_t>(u)];
+            ub.tc_w_gemm = req(p + "tc.w_gemm"); ub.tc_b = req(p + "tc.b");
+            ub.dw_w      = req(p + "dw.w");      ub.dw_b = req(p + "dw.b");
+            ub.ln_w      = req(p + "ln.w");      ub.ln_b = req(p + "ln.b");
+            ub.pw1_w     = req(p + "pw1.w");     ub.pw1_b = req(p + "pw1.b");
+            ub.pw2_w     = req(p + "pw2.w");     ub.pw2_b = req(p + "pw2.b");
+            ub.gamma     = req(p + "gamma");
+        }
+
+        impl_->conv_in_w = req("dec.conv_in.w");
+        impl_->conv_in_b = req("dec.conv_in.b");
+        for (int b = 0; b < 4; ++b) {
+            const std::string p = "dec.b" + std::to_string(b) + ".";
+            auto & blk = impl_->blocks[static_cast<size_t>(b)];
+            bind_snake(blk.snake0, p + "snake0");
+            blk.tc_w_gemm = req(p + "tc.w_gemm");
+            blk.tc_b      = req(p + "tc.b");
+            for (int r = 0; r < 3; ++r) {
+                const std::string rp = p + "r" + std::to_string(r) + ".";
+                auto & ru = blk.res[static_cast<size_t>(r)];
+                bind_snake(ru.act1, rp + "act1");
+                ru.c1_w = req(rp + "c1.w"); ru.c1_b = req(rp + "c1.b");
+                bind_snake(ru.act2, rp + "act2");
+                ru.c2_w = req(rp + "c2.w"); ru.c2_b = req(rp + "c2.b");
+            }
+        }
+        bind_snake(impl_->snake_out, "dec.snake_out");
+        impl_->conv_out_w = req("dec.conv_out.w");
+        impl_->conv_out_b = req("dec.conv_out.b");
+    } catch (const std::exception & ex) {
+        if (err) *err = ex.what();
+        gguf_free(gctx); ggml_free(meta_ctx); impl_->reset(); return false;
+    }
+
+    gguf_free(gctx);
+    ggml_free(meta_ctx);
+    return true;
+}
+
+std::vector<float> Qwen3TtsDecoder12Hz::decode(const int32_t * codes_frame_major, int n_frames,
+                                               double * decode_ms_out) const {
+    if (!is_loaded() || !codes_frame_major || n_frames <= 0) return {};
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Chunked causal decode for long audio (> 150 frames = 12 s) with 25-frame left context
+    constexpr int kChunk = 150;
+    constexpr int kCtx   = 25;
+    std::vector<float> wav;
+    if (n_frames <= kChunk) {
+        wav = impl_->decode_chunk_locked(codes_frame_major, n_frames);
+    } else {
+        wav.reserve(static_cast<size_t>(n_frames) * static_cast<size_t>(impl_->upsample_total));
+        int pos = 0;
+        while (pos < n_frames) {
+            const int end  = std::min(pos + kChunk, n_frames);
+            const int lctx = std::min(pos, kCtx);
+            const int len  = end - (pos - lctx);
+            auto piece = impl_->decode_chunk_locked(
+                codes_frame_major + static_cast<size_t>(pos - lctx) * static_cast<size_t>(impl_->num_quantizers),
+                len);
+            const size_t skip = static_cast<size_t>(lctx) * static_cast<size_t>(impl_->upsample_total);
+            if (piece.size() > skip) {
+                wav.insert(wav.end(), piece.begin() + static_cast<ptrdiff_t>(skip), piece.end());
+            }
+            pos = end;
+        }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    if (decode_ms_out) *decode_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return wav;
+}
+
+// =============================================================================
+// Part 2: Qwen3TtsModel (Engine #20 Talker + CodePredictor + Shared 12Hz Decoder)
+// =============================================================================
+
+struct Qwen3TtsModel::Impl {
+    Qwen3TtsConfig      cfg;
+    BpeTokenizer        tokenizer;
+    Qwen3TtsDecoder12Hz decoder;
+
+    std::string         talker_gguf_path;
+    size_t              text_emb_file_off = 0;
+    ggml_type           text_emb_type     = GGML_TYPE_Q8_0;
+    size_t              text_emb_row_bytes = 0;
+
+    // Host-side text_projection MLP + codec embeddings (saves ~460 MiB GPU VRAM!)
+    std::vector<float>        tp_fc1_w, tp_fc1_b, tp_fc2_w, tp_fc2_b;
+    HostEmbTable              talker_codec_emb;        // [3072, H]
+    std::vector<HostEmbTable> cp_codec_embs;           // 15 x [2048, H]
+    std::vector<float>        cp_mtp_w, cp_mtp_b;      // Optional [cp_H, H] when cp_H != H
+
+    ggml_backend_t        backend       = nullptr;
+    bool                  owns_backend  = false;
+    std::string           bname         = "none";
+    ggml_context *        wctx          = nullptr;
+    ggml_backend_buffer_t wbuf          = nullptr;
+    size_t                wbytes        = 0;
+    mutable ggml_gallocr_t own_allocr    = nullptr;
+    ggml_gallocr_t         shared_allocr = nullptr;
+
+    // Persistent GPU F16 KV caches for Talker (max_seq=1024) and CodePredictor (max_seq=20)
+    static constexpr int  kMaxTalkerSeq = 1024;
+    static constexpr int  kMaxCpSeq     = 20;
+    ggml_context *        kv_ctx        = nullptr;
+    ggml_backend_buffer_t kv_buf        = nullptr;
+    std::vector<ggml_tensor *> tk_k_cache, tk_v_cache;
+    std::vector<ggml_tensor *> cp_k_cache, cp_v_cache;
+
+    struct QwenLayerW {
+        ggml_tensor * ln1_w = nullptr, * ln2_w = nullptr;
+        ggml_tensor * q_w = nullptr, * k_w = nullptr, * v_w = nullptr, * o_w = nullptr;
+        ggml_tensor * q_norm_w = nullptr, * k_norm_w = nullptr;
+        ggml_tensor * gate_w = nullptr, * up_w = nullptr, * down_w = nullptr;
+    };
+    std::vector<QwenLayerW>    tk_layers;
+    ggml_tensor *              tk_norm_w     = nullptr;
+    ggml_tensor *              tk_codec_head = nullptr;
+
+    std::vector<QwenLayerW>    cp_layers;
+    ggml_tensor *              cp_norm_w     = nullptr;
+    std::vector<ggml_tensor *> cp_lm_heads; // 15 x [2048, cp_H]
+
+    // Pre-built, statically allocated CodePredictor step graphs (15 fixed shapes, zero per-step graph alloc!)
+    ggml_context *        cp_const_ctx  = nullptr;
+    ggml_backend_buffer_t cp_const_buf  = nullptr;
+    struct CpStepGraph {
+        ggml_context * ctx    = nullptr;
+        ggml_cgraph  * gf     = nullptr;
+        ggml_gallocr_t allocr = nullptr;
+        ggml_tensor  * t_emb  = nullptr;
+        ggml_tensor  * logits = nullptr;
+        int            n_tok  = 0;
+    };
+    std::vector<CpStepGraph>   cp_graphs;
+
+    std::mutex mu;
+
+    ~Impl() { reset(); }
+
+    void free_cp_graphs() {
+        for (auto & g : cp_graphs) {
+            if (g.allocr) { ggml_gallocr_free(g.allocr); g.allocr = nullptr; }
+            if (g.ctx) { ggml_free(g.ctx); g.ctx = nullptr; }
+        }
+        cp_graphs.clear();
+        if (cp_const_buf) { ggml_backend_buffer_free(cp_const_buf); cp_const_buf = nullptr; }
+        if (cp_const_ctx) { ggml_free(cp_const_ctx); cp_const_ctx = nullptr; }
+    }
+
+    void reset() {
+        free_cp_graphs();
+        decoder.unload();
+        if (own_allocr) { ggml_gallocr_free(own_allocr); own_allocr = nullptr; }
+        if (kv_buf) { ggml_backend_buffer_free(kv_buf); kv_buf = nullptr; }
+        if (kv_ctx) { ggml_free(kv_ctx); kv_ctx = nullptr; }
+        if (wbuf) { ggml_backend_buffer_free(wbuf); wbuf = nullptr; }
+        if (wctx) { ggml_free(wctx); wctx = nullptr; }
+        if (backend && owns_backend) ggml_backend_free(backend);
+        backend = nullptr;
+        owns_backend = false;
+        bname = "none";
+        wbytes = 0;
+        tk_layers.clear();
+        cp_layers.clear();
+        cp_lm_heads.clear();
+        tk_k_cache.clear(); tk_v_cache.clear();
+        cp_k_cache.clear(); cp_v_cache.clear();
+        cp_codec_embs.clear();
+        tp_fc1_w.clear(); tp_fc1_b.clear(); tp_fc2_w.clear(); tp_fc2_b.clear();
+        cp_mtp_w.clear(); cp_mtp_b.clear();
+    }
+
+    // Lazily seek-read ONE text_embedding row from the GGUF file (0 MiB RAM/VRAM!) and apply text_projection!
+    void lookup_and_project_text(std::ifstream & ifs, int32_t token_id, float * out_h) const {
+        const int th = cfg.hidden_size; // text_hidden_size == 2048 on 1.7B, or 2048 on 0.6B!
+        const int text_h = static_cast<int>(tp_fc1_b.size());
+        std::vector<float> raw(static_cast<size_t>(text_h), 0.0f);
+        if (token_id >= 0 && token_id < cfg.text_vocab) {
+            const size_t pos = text_emb_file_off + static_cast<size_t>(token_id) * text_emb_row_bytes;
+            std::vector<uint8_t> buf(text_emb_row_bytes);
+            ifs.seekg(static_cast<std::streamoff>(pos));
+            ifs.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(text_emb_row_bytes));
+            if (text_emb_type == GGML_TYPE_Q8_0) {
+                const size_t nb = static_cast<size_t>(text_h) / 32u;
+                for (size_t b = 0; b < nb; ++b) {
+                    const uint8_t * blk = buf.data() + b * 34u;
+                    ggml_fp16_t d16;
+                    std::memcpy(&d16, blk, 2);
+                    const float d = ggml_fp16_to_fp32(d16);
+                    const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2);
+                    for (size_t i = 0; i < 32u; ++i) raw[b * 32u + i] = static_cast<float>(qs[i]) * d;
+                }
+            } else if (text_emb_type == GGML_TYPE_F16) {
+                const ggml_fp16_t * src = reinterpret_cast<const ggml_fp16_t *>(buf.data());
+                for (int i = 0; i < text_h; ++i) raw[static_cast<size_t>(i)] = ggml_fp16_to_fp32(src[i]);
+            } else {
+                std::memcpy(raw.data(), buf.data(), static_cast<size_t>(text_h) * sizeof(float));
+            }
+        }
+        // text_projection: fc2(silu(fc1(raw)))
+        std::vector<float> mid(static_cast<size_t>(text_h));
+        for (int r = 0; r < text_h; ++r) {
+            const float * wr = tp_fc1_w.data() + static_cast<size_t>(r) * static_cast<size_t>(text_h);
+            float acc = tp_fc1_b[static_cast<size_t>(r)];
+            for (int c = 0; c < text_h; ++c) acc += wr[c] * raw[static_cast<size_t>(c)];
+            mid[static_cast<size_t>(r)] = acc / (1.0f + std::exp(-acc)); // SiLU
+        }
+        for (int r = 0; r < th; ++r) {
+            const float * wr = tp_fc2_w.data() + static_cast<size_t>(r) * static_cast<size_t>(text_h);
+            float acc = tp_fc2_b[static_cast<size_t>(r)];
+            for (int c = 0; c < text_h; ++c) acc += wr[c] * mid[static_cast<size_t>(c)];
+            out_h[r] = acc;
+        }
+    }
+
+    void project_to_cp(const float * in_h, float * out_cp) const {
+        if (cp_mtp_w.empty()) {
+            std::memcpy(out_cp, in_h, static_cast<size_t>(cfg.cp_hidden) * sizeof(float));
+            return;
+        }
+        const int H  = cfg.hidden_size;
+        const int CH = cfg.cp_hidden;
+        for (int r = 0; r < CH; ++r) {
+            const float * wr = cp_mtp_w.data() + static_cast<size_t>(r) * static_cast<size_t>(H);
+            float acc = cp_mtp_b[static_cast<size_t>(r)];
+            for (int c = 0; c < H; ++c) acc += wr[c] * in_h[c];
+            out_cp[r] = acc;
+        }
+    }
+
+    // Run Talker step (n_tok >= 1 at KV position pos_start) -> last hidden [H] & logits [vocab_size]
+    bool run_talker_step(const float * embeds_h_x_ntok, int n_tok, int pos_start,
+                         std::vector<float> & out_last_hidden,
+                         std::vector<float> & out_logits) {
+        const int n_past = pos_start + n_tok;
+        if (n_past > kMaxTalkerSeq) return false;
+
+        const size_t max_nodes = 1024u + static_cast<size_t>(cfg.n_layers) * 48u;
+        const size_t gmem_sz   = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        ggml_context * gctx = ggml_init({gmem_sz, nullptr, true});
+        if (!gctx) return false;
+
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, max_nodes, false);
+        ggml_tensor * t_emb  = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, cfg.hidden_size, n_tok);
+        ggml_tensor * t_pos  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, n_tok);
+        ggml_tensor * t_mask = (n_tok > 1) ? ggml_new_tensor_2d(gctx, GGML_TYPE_F16, n_past, n_tok) : nullptr;
+        ggml_set_input(t_emb);
+        ggml_set_input(t_pos);
+        if (t_mask) ggml_set_input(t_mask);
+
+        ggml_tensor * x = t_emb;
+        const int hd = cfg.head_dim;
+        const int nh = cfg.n_heads;
+        const int nk = cfg.n_kv_heads;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const auto & lw = tk_layers[static_cast<size_t>(l)];
+            ggml_tensor * xn = rms_norm_w(gctx, x, lw.ln1_w, cfg.rms_eps);
+
+            ggml_tensor * q = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.q_w, xn), hd, nh, n_tok);
+            ggml_tensor * k = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.k_w, xn), hd, nk, n_tok);
+            ggml_tensor * v = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.v_w, xn), hd, nk, n_tok);
+
+            q = rms_norm_w(gctx, q, lw.q_norm_w, cfg.rms_eps);
+            k = rms_norm_w(gctx, k, lw.k_norm_w, cfg.rms_eps);
+
+            q = ggml_rope_ext(gctx, q, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
+                              32768, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(gctx, k, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
+                              32768, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            // In-place KV cache write at pos_start
+            ggml_tensor * kc = tk_k_cache[static_cast<size_t>(l)];
+            ggml_tensor * vc = tk_v_cache[static_cast<size_t>(l)];
+            ggml_tensor * k_slot = ggml_view_3d(gctx, kc, hd, n_tok, nk, kc->nb[1], kc->nb[2],
+                                                static_cast<size_t>(pos_start) * kc->nb[1]);
+            ggml_tensor * v_slot = ggml_view_3d(gctx, vc, hd, n_tok, nk, vc->nb[1], vc->nb[2],
+                                                static_cast<size_t>(pos_start) * vc->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_permute(gctx, k, 0, 2, 1, 3), k_slot));
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_permute(gctx, v, 0, 2, 1, 3), v_slot));
+
+            ggml_tensor * k_all = ggml_view_3d(gctx, kc, hd, n_past, nk, kc->nb[1], kc->nb[2], 0);
+            ggml_tensor * v_all = ggml_view_3d(gctx, vc, hd, n_past, nk, vc->nb[1], vc->nb[2], 0);
+
+            ggml_tensor * qp = ggml_permute(gctx, q, 0, 2, 1, 3);
+            ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
+            ao = ggml_reshape_2d(gctx, ggml_cont(gctx, ao), nh * hd, n_tok);
+            x  = ggml_add(gctx, x, ggml_mul_mat(gctx, lw.o_w, ao));
+
+            ggml_tensor * rn = rms_norm_w(gctx, x, lw.ln2_w, cfg.rms_eps);
+            ggml_tensor * g  = ggml_mul_mat(gctx, lw.gate_w, rn);
+            ggml_tensor * u  = ggml_mul_mat(gctx, lw.up_w, rn);
+            x = ggml_add(gctx, x, ggml_mul_mat(gctx, lw.down_w, ggml_swiglu_split(gctx, g, u)));
+        }
+
+        // Only need final norm + codec_head on the LAST token!
+        ggml_tensor * last_x = (n_tok > 1)
+            ? ggml_view_1d(gctx, x, cfg.hidden_size, static_cast<size_t>(n_tok - 1) * x->nb[1])
+            : ggml_reshape_1d(gctx, x, cfg.hidden_size);
+        ggml_tensor * last_h = rms_norm_w(gctx, last_x, tk_norm_w, cfg.rms_eps);
+        ggml_tensor * logits = ggml_mul_mat(gctx, tk_codec_head, last_h);
+        ggml_set_output(last_h);
+        ggml_set_output(logits);
+        ggml_build_forward_expand(gf, last_h);
+        ggml_build_forward_expand(gf, logits);
+
+        ggml_gallocr_t allocr = shared_allocr ? shared_allocr : own_allocr;
+        if (!allocr || !ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(gctx);
+            return false;
+        }
+
+        ggml_backend_tensor_set(t_emb, embeds_h_x_ntok, 0,
+                                static_cast<size_t>(cfg.hidden_size) * static_cast<size_t>(n_tok) * sizeof(float));
+        std::vector<int32_t> pos(static_cast<size_t>(n_tok));
+        for (int i = 0; i < n_tok; ++i) pos[static_cast<size_t>(i)] = pos_start + i;
+        ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+
+        if (t_mask) {
+            std::vector<ggml_fp16_t> mask(static_cast<size_t>(n_tok) * static_cast<size_t>(n_past));
+            const ggml_fp16_t f16_z = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t f16_n = ggml_fp32_to_fp16(-INFINITY);
+            for (int i = 0; i < n_tok; ++i) {
+                for (int j = 0; j < n_past; ++j) {
+                    mask[static_cast<size_t>(i) * static_cast<size_t>(n_past) + static_cast<size_t>(j)] =
+                        (j <= pos_start + i) ? f16_z : f16_n;
+                }
+            }
+            ggml_backend_tensor_set(t_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+        }
+
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_free(gctx);
+            return false;
+        }
+
+        out_last_hidden.resize(static_cast<size_t>(cfg.hidden_size));
+        out_logits.resize(static_cast<size_t>(cfg.vocab_size));
+        ggml_backend_tensor_get(last_h, out_last_hidden.data(), 0, out_last_hidden.size() * sizeof(float));
+        ggml_backend_tensor_get(logits, out_logits.data(), 0, out_logits.size() * sizeof(float));
+        ggml_free(gctx);
+        return true;
+    }
+
+    // Pre-build and statically allocate all 15 CodePredictor step graphs once at load time.
+    // Constant t_pos / t_mask live in persistent cp_const_buf so ggml_gallocr never aliases them!
+    bool init_cp_graphs() {
+        free_cp_graphs();
+        const int n_heads_cp = cfg.num_code_groups - 1;
+        cp_graphs.resize(static_cast<size_t>(n_heads_cp));
+
+        // Persistent buffer for constant pos + causal mask tensors across all 15 CP steps
+        cp_const_ctx = ggml_init({ggml_tensor_overhead() * static_cast<size_t>(n_heads_cp + 4), nullptr, true});
+        if (!cp_const_ctx) return false;
+        std::vector<ggml_tensor *> c_pos(static_cast<size_t>(n_heads_cp), nullptr);
+        ggml_tensor * c_mask0 = ggml_new_tensor_2d(cp_const_ctx, GGML_TYPE_F16, 2, 2);
+        for (int head_idx = 0; head_idx < n_heads_cp; ++head_idx) {
+            const int n_tok = (head_idx == 0) ? 2 : 1;
+            c_pos[static_cast<size_t>(head_idx)] = ggml_new_tensor_1d(cp_const_ctx, GGML_TYPE_I32, n_tok);
+        }
+        cp_const_buf = ggml_backend_alloc_ctx_tensors(cp_const_ctx, backend);
+        if (!cp_const_buf) { free_cp_graphs(); return false; }
+
+        // Upload constant pos & mask once into persistent GPU buffer
+        for (int head_idx = 0; head_idx < n_heads_cp; ++head_idx) {
+            const int n_tok     = (head_idx == 0) ? 2 : 1;
+            const int pos_start = (head_idx == 0) ? 0 : (head_idx + 1);
+            int32_t pos[2] = {pos_start, pos_start + 1};
+            ggml_backend_tensor_set(c_pos[static_cast<size_t>(head_idx)], pos, 0,
+                                    static_cast<size_t>(n_tok) * sizeof(int32_t));
+        }
+        {
+            const ggml_fp16_t f16_z = ggml_fp32_to_fp16(0.0f);
+            const ggml_fp16_t f16_n = ggml_fp32_to_fp16(-INFINITY);
+            const ggml_fp16_t mask0[4] = {f16_z, f16_n, f16_z, f16_z};
+            ggml_backend_tensor_set(c_mask0, mask0, 0, sizeof(mask0));
+        }
+
+        const int hd = cfg.cp_head_dim;
+        const int nh = cfg.cp_heads;
+        const int nk = cfg.cp_kv_heads;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        for (int head_idx = 0; head_idx < n_heads_cp; ++head_idx) {
+            auto & cg = cp_graphs[static_cast<size_t>(head_idx)];
+            const int n_tok     = (head_idx == 0) ? 2 : 1;
+            const int pos_start = (head_idx == 0) ? 0 : (head_idx + 1);
+            const int n_past    = pos_start + n_tok;
+            cg.n_tok = n_tok;
+
+            const size_t max_nodes = 512u + static_cast<size_t>(cfg.cp_layers) * 48u;
+            const size_t gmem_sz   = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+            cg.ctx = ggml_init({gmem_sz, nullptr, true});
+            if (!cg.ctx) { free_cp_graphs(); return false; }
+
+            cg.gf    = ggml_new_graph_custom(cg.ctx, max_nodes, false);
+            cg.t_emb = ggml_new_tensor_2d(cg.ctx, GGML_TYPE_F32, cfg.cp_hidden, n_tok);
+            ggml_set_input(cg.t_emb);
+            ggml_tensor * t_pos  = c_pos[static_cast<size_t>(head_idx)];
+            ggml_tensor * t_mask = (n_tok > 1) ? c_mask0 : nullptr;
+
+            ggml_tensor * x = cg.t_emb;
+            for (int l = 0; l < cfg.cp_layers; ++l) {
+                const auto & lw = cp_layers[static_cast<size_t>(l)];
+                ggml_tensor * xn = rms_norm_w(cg.ctx, x, lw.ln1_w, cfg.cp_rms_eps);
+                ggml_tensor * q  = ggml_reshape_3d(cg.ctx, ggml_mul_mat(cg.ctx, lw.q_w, xn), hd, nh, n_tok);
+                ggml_tensor * k  = ggml_reshape_3d(cg.ctx, ggml_mul_mat(cg.ctx, lw.k_w, xn), hd, nk, n_tok);
+                ggml_tensor * v  = ggml_reshape_3d(cg.ctx, ggml_mul_mat(cg.ctx, lw.v_w, xn), hd, nk, n_tok);
+
+                q = rms_norm_w(cg.ctx, q, lw.q_norm_w, cfg.cp_rms_eps);
+                k = rms_norm_w(cg.ctx, k, lw.k_norm_w, cfg.cp_rms_eps);
+
+                q = ggml_rope_ext(cg.ctx, q, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
+                                  65536, cfg.cp_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                k = ggml_rope_ext(cg.ctx, k, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
+                                  65536, cfg.cp_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+                ggml_tensor * kc = cp_k_cache[static_cast<size_t>(l)];
+                ggml_tensor * vc = cp_v_cache[static_cast<size_t>(l)];
+                ggml_tensor * k_slot = ggml_view_3d(cg.ctx, kc, hd, n_tok, nk, kc->nb[1], kc->nb[2],
+                                                    static_cast<size_t>(pos_start) * kc->nb[1]);
+                ggml_tensor * v_slot = ggml_view_3d(cg.ctx, vc, hd, n_tok, nk, vc->nb[1], vc->nb[2],
+                                                    static_cast<size_t>(pos_start) * vc->nb[1]);
+                ggml_build_forward_expand(cg.gf, ggml_cpy(cg.ctx, ggml_permute(cg.ctx, k, 0, 2, 1, 3), k_slot));
+                ggml_build_forward_expand(cg.gf, ggml_cpy(cg.ctx, ggml_permute(cg.ctx, v, 0, 2, 1, 3), v_slot));
+
+                ggml_tensor * k_all = ggml_view_3d(cg.ctx, kc, hd, n_past, nk, kc->nb[1], kc->nb[2], 0);
+                ggml_tensor * v_all = ggml_view_3d(cg.ctx, vc, hd, n_past, nk, vc->nb[1], vc->nb[2], 0);
+
+                ggml_tensor * qp = ggml_permute(cg.ctx, q, 0, 2, 1, 3);
+                ggml_tensor * ao = ggml_flash_attn_ext(cg.ctx, qp, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
+                ao = ggml_reshape_2d(cg.ctx, ggml_cont(cg.ctx, ao), nh * hd, n_tok);
+                x  = ggml_add(cg.ctx, x, ggml_mul_mat(cg.ctx, lw.o_w, ao));
+
+                ggml_tensor * rn = rms_norm_w(cg.ctx, x, lw.ln2_w, cfg.cp_rms_eps);
+                ggml_tensor * g  = ggml_mul_mat(cg.ctx, lw.gate_w, rn);
+                ggml_tensor * u  = ggml_mul_mat(cg.ctx, lw.up_w, rn);
+                x = ggml_add(cg.ctx, x, ggml_mul_mat(cg.ctx, lw.down_w, ggml_swiglu_split(cg.ctx, g, u)));
+            }
+
+            ggml_tensor * last_x = (n_tok > 1)
+                ? ggml_view_1d(cg.ctx, x, cfg.cp_hidden, static_cast<size_t>(n_tok - 1) * x->nb[1])
+                : ggml_reshape_1d(cg.ctx, x, cfg.cp_hidden);
+            ggml_tensor * last_h = rms_norm_w(cg.ctx, last_x, cp_norm_w, cfg.cp_rms_eps);
+            cg.logits = ggml_mul_mat(cg.ctx, cp_lm_heads[static_cast<size_t>(head_idx)], last_h);
+            ggml_set_output(cg.logits);
+            ggml_build_forward_expand(cg.gf, cg.logits);
+
+            cg.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            if (!cg.allocr || !ggml_gallocr_alloc_graph(cg.allocr, cg.gf)) {
+                free_cp_graphs();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Run CodePredictor step using statically pre-built & pre-allocated graph (zero per-step alloc!)
+    bool run_cp_step(const float * embeds_ch_x_ntok, int n_tok, int /*pos_start*/, int head_idx,
+                     std::vector<float> & out_logits) {
+        if (head_idx < 0 || static_cast<size_t>(head_idx) >= cp_graphs.size()) return false;
+        auto & cg = cp_graphs[static_cast<size_t>(head_idx)];
+        if (cg.n_tok != n_tok) return false;
+
+        ggml_backend_tensor_set(cg.t_emb, embeds_ch_x_ntok, 0,
+                                static_cast<size_t>(cfg.cp_hidden) * static_cast<size_t>(n_tok) * sizeof(float));
+        if (ggml_backend_graph_compute(backend, cg.gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        out_logits.resize(static_cast<size_t>(cfg.cp_vocab));
+        ggml_backend_tensor_get(cg.logits, out_logits.data(), 0, out_logits.size() * sizeof(float));
+        return true;
+    }
+};
+
+// -----------------------------------------------------------------------------
+// Qwen3TtsModel public methods
+// -----------------------------------------------------------------------------
+
+Qwen3TtsModel::Qwen3TtsModel() : impl_(std::make_unique<Impl>()) {}
+Qwen3TtsModel::~Qwen3TtsModel() = default;
+bool Qwen3TtsModel::is_loaded() const noexcept { return impl_ && impl_->wbuf != nullptr && impl_->decoder.is_loaded(); }
+const Qwen3TtsConfig & Qwen3TtsModel::config() const noexcept { return impl_->cfg; }
+const std::string & Qwen3TtsModel::backend_name() const noexcept { return impl_->bname; }
+void * Qwen3TtsModel::raw_backend() const noexcept { return impl_ ? impl_->backend : nullptr; }
+size_t Qwen3TtsModel::weight_bytes() const noexcept {
+    return impl_ ? (impl_->wbytes + impl_->decoder.weight_bytes()) : 0;
+}
+void Qwen3TtsModel::set_shared_allocr(void * shared) noexcept {
+    if (impl_) {
+        impl_->shared_allocr = static_cast<ggml_gallocr_t>(shared);
+        impl_->decoder.set_shared_allocr(shared);
+    }
+}
+void Qwen3TtsModel::unload() { if (impl_) impl_->reset(); }
+
+bool Qwen3TtsModel::is_qwen3_tts_gguf(const std::string & gguf_path) {
+    gguf_init_params gp{/*no_alloc=*/true, nullptr};
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!gctx) return false;
+    const std::string arch = get_str_kv(gctx, "general.architecture", "");
+    gguf_free(gctx);
+    return arch == "qwen3_tts";
+}
+
+std::vector<std::string> Qwen3TtsModel::peek_speakers(const std::string & gguf_path) {
+    gguf_init_params gp{/*no_alloc=*/true, nullptr};
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), gp);
+    if (!gctx) return {};
+    const auto map = parse_json_int_map(get_str_kv(gctx, "qwen3_tts.speakers_json", "{}"));
+    gguf_free(gctx);
+    std::vector<std::string> out;
+    out.reserve(map.size());
+    for (const auto & kv : map) out.push_back(kv.first);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::vector<std::string> Qwen3TtsModel::list_speakers() const {
+    std::vector<std::string> out;
+    if (!impl_) return out;
+    for (const auto & kv : impl_->cfg.speakers) out.push_back(kv.first);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+std::string Qwen3TtsModel::normalize_language(const std::string & lang) {
+    const std::string l = to_lower_ascii(lang);
+    if (l.empty() || l == "auto") return "auto";
+    if (l == "en" || l == "en-us" || l == "en-gb" || l == "english") return "english";
+    if (l == "fr" || l == "fr-fr" || l == "french")                  return "french";
+    if (l == "de" || l == "de-de" || l == "german")                  return "german";
+    if (l == "es" || l == "es-es" || l == "spanish")                 return "spanish";
+    if (l == "it" || l == "it-it" || l == "italian")                 return "italian";
+    if (l == "pt" || l == "pt-br" || l == "pt-pt" || l == "portuguese") return "portuguese";
+    if (l == "zh" || l == "zh-cn" || l == "chinese" || l == "mandarin") return "chinese";
+    if (l == "ja" || l == "jp" || l == "japanese")                   return "japanese";
+    if (l == "ko" || l == "kr" || l == "korean")                     return "korean";
+    if (l == "ru" || l == "russian")                                 return "russian";
+    return l;
+}
+
+bool Qwen3TtsModel::load(const std::string & talker_gguf,
+                         const std::string & decoder_gguf,
+                         Qwen3TtsLoadOptions opts,
+                         std::string * err) {
+    impl_->reset();
+    impl_->talker_gguf_path = talker_gguf;
+    impl_->backend = init_backend(opts, impl_->owns_backend, impl_->bname);
+    if (!impl_->backend) {
+        if (err) *err = "Qwen3TtsModel: failed to initialize backend";
+        return false;
+    }
+    if (opts.shared_allocr) {
+        impl_->shared_allocr = static_cast<ggml_gallocr_t>(opts.shared_allocr);
+    } else {
+        impl_->own_allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+    }
+
+    ggml_context * meta_ctx = nullptr;
+    gguf_init_params gp{/*no_alloc=*/true, &meta_ctx};
+    gguf_context * gctx = gguf_init_from_file(talker_gguf.c_str(), gp);
+    if (!gctx || !meta_ctx) {
+        if (err) *err = "Qwen3TtsModel: failed to open talker GGUF: " + talker_gguf;
+        if (gctx) gguf_free(gctx);
+        if (meta_ctx) ggml_free(meta_ctx);
+        impl_->reset();
+        return false;
+    }
+
+    if (!impl_->tokenizer.load_from_gguf(gctx, err)) {
+        gguf_free(gctx); ggml_free(meta_ctx); impl_->reset(); return false;
+    }
+
+    auto & c = impl_->cfg;
+    c.model_size      = get_str_kv(gctx, "qwen3_tts.model_size", "1b7");
+    c.model_type      = get_str_kv(gctx, "qwen3_tts.model_type", "custom_voice");
+    c.quant           = get_str_kv(gctx, "qwen3_tts.quant", "q8_0");
+    c.im_start_id     = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.im_start_id", 151644));
+    c.im_end_id       = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.im_end_id", 151645));
+    c.assistant_id    = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.assistant_id", 77091));
+    c.tts_pad_id      = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.tts_pad_id", 151671));
+    c.tts_bos_id      = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.tts_bos_id", 151672));
+    c.tts_eos_id      = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.tts_eos_id", 151673));
+    c.n_layers        = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.n_layers", 28));
+    c.hidden_size     = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.hidden_size", 2048));
+    c.inter_size      = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.intermediate_size", 6144));
+    c.n_heads         = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.n_heads", 16));
+    c.n_kv_heads      = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.n_kv_heads", 8));
+    c.head_dim        = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.head_dim", 128));
+    c.vocab_size      = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.vocab_size", 3072));
+    c.text_vocab      = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.text_vocab_size", 151936));
+    c.num_code_groups = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.talker.num_code_groups", 16));
+    c.rms_eps         = get_f32_kv(gctx, "qwen3_tts.talker.rms_norm_eps", 1e-6f);
+    c.rope_theta      = get_f32_kv(gctx, "qwen3_tts.talker.rope_theta", 1000000.0f);
+    c.codec_pad_id    = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.talker.codec_pad_id", 2148));
+    c.codec_bos_id    = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.talker.codec_bos_id", 2149));
+    c.codec_eos_id    = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.talker.codec_eos_id", 2150));
+    c.codec_think_id  = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.talker.codec_think_id", 2154));
+    c.codec_nothink_id   = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.talker.codec_nothink_id", 2155));
+    c.codec_think_bos_id = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.talker.codec_think_bos_id", 2156));
+    c.codec_think_eos_id = static_cast<int32_t>(get_u32_kv(gctx, "qwen3_tts.talker.codec_think_eos_id", 2157));
+
+    c.cp_layers     = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.cp.n_layers", 5));
+    c.cp_hidden     = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.cp.hidden_size", 1024));
+    c.cp_inter      = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.cp.intermediate_size", 3072));
+    c.cp_heads      = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.cp.n_heads", 16));
+    c.cp_kv_heads   = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.cp.n_kv_heads", 8));
+    c.cp_head_dim   = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.cp.head_dim", 128));
+    c.cp_vocab      = static_cast<int>(get_u32_kv(gctx, "qwen3_tts.cp.vocab_size", 2048));
+    c.cp_rms_eps    = get_f32_kv(gctx, "qwen3_tts.cp.rms_norm_eps", 1e-6f);
+    c.cp_rope_theta = get_f32_kv(gctx, "qwen3_tts.cp.rope_theta", 1000000.0f);
+
+    c.speakers         = parse_json_int_map(get_str_kv(gctx, "qwen3_tts.speakers_json", "{}"));
+    c.speaker_dialects = parse_json_str_map(get_str_kv(gctx, "qwen3_tts.speaker_dialects_json", "{}"));
+    c.languages        = parse_json_int_map(get_str_kv(gctx, "qwen3_tts.languages_json", "{}"));
+
+    auto is_host_only = [](const std::string & nm) -> bool {
+        if (nm == "tk.text_embedding.weight") return true;
+        if (nm == "tk.codec_embedding.weight") return true;
+        if (nm.rfind("tk.text_proj.", 0) == 0) return true;
+        if (nm.rfind("cp.codec_embedding.", 0) == 0) return true;
+        if (nm.rfind("cp.mtp_proj.", 0) == 0) return true;
+        return false;
+    };
+
+    const int64_t n_tensors = gguf_get_n_tensors(gctx);
+    impl_->wctx = ggml_init({ggml_tensor_overhead() * (static_cast<size_t>(n_tensors) + 16u), nullptr, true});
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        const char * name = gguf_get_tensor_name(gctx, i);
+        if (is_host_only(name)) continue;
+        ggml_tensor * src = ggml_get_tensor(meta_ctx, name);
+        if (!src) continue;
+        ggml_tensor * dst = ggml_dup_tensor(impl_->wctx, src);
+        ggml_set_name(dst, name);
+    }
+
+    impl_->wbuf = ggml_backend_alloc_ctx_tensors(impl_->wctx, impl_->backend);
+    if (!impl_->wbuf) {
+        if (err) *err = "Qwen3TtsModel: backend weight allocation failed";
+        gguf_free(gctx); ggml_free(meta_ctx); impl_->reset(); return false;
+    }
+    impl_->wbytes = ggml_backend_buffer_get_size(impl_->wbuf);
+
+    // Allocate persistent F16 KV caches on backend
+    const size_t n_kv_tensors = static_cast<size_t>(c.n_layers + c.cp_layers) * 2u;
+    impl_->kv_ctx = ggml_init({ggml_tensor_overhead() * (n_kv_tensors + 8u), nullptr, true});
+    impl_->tk_k_cache.resize(static_cast<size_t>(c.n_layers));
+    impl_->tk_v_cache.resize(static_cast<size_t>(c.n_layers));
+    for (int l = 0; l < c.n_layers; ++l) {
+        impl_->tk_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.head_dim, Impl::kMaxTalkerSeq, c.n_kv_heads);
+        impl_->tk_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.head_dim, Impl::kMaxTalkerSeq, c.n_kv_heads);
+    }
+    impl_->cp_k_cache.resize(static_cast<size_t>(c.cp_layers));
+    impl_->cp_v_cache.resize(static_cast<size_t>(c.cp_layers));
+    for (int l = 0; l < c.cp_layers; ++l) {
+        impl_->cp_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_head_dim, Impl::kMaxCpSeq, c.cp_kv_heads);
+        impl_->cp_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_head_dim, Impl::kMaxCpSeq, c.cp_kv_heads);
+    }
+    impl_->kv_buf = ggml_backend_alloc_ctx_tensors(impl_->kv_ctx, impl_->backend);
+    if (!impl_->kv_buf) {
+        if (err) *err = "Qwen3TtsModel: KV cache allocation failed";
+        gguf_free(gctx); ggml_free(meta_ctx); impl_->reset(); return false;
+    }
+
+    try {
+        std::ifstream ifs(talker_gguf, std::ios::binary);
+        if (!ifs) throw std::runtime_error("cannot reopen talker GGUF");
+        const size_t data_off = gguf_get_data_offset(gctx);
+
+        // Record file offset for lazy seek-read of text_embedding (0 MiB RAM/VRAM!)
+        const int64_t te_id = gguf_find_tensor(gctx, "tk.text_embedding.weight");
+        if (te_id < 0) throw std::runtime_error("missing tk.text_embedding.weight");
+        ggml_tensor * te_t = ggml_get_tensor(meta_ctx, "tk.text_embedding.weight");
+        impl_->text_emb_file_off  = data_off + gguf_get_tensor_offset(gctx, te_id);
+        impl_->text_emb_type      = te_t->type;
+        impl_->text_emb_row_bytes = ggml_row_size(te_t->type, te_t->ne[0]);
+
+        impl_->tp_fc1_w = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, "tk.text_proj.fc1.weight");
+        impl_->tp_fc1_b = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, "tk.text_proj.fc1.bias");
+        impl_->tp_fc2_w = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, "tk.text_proj.fc2.weight");
+        impl_->tp_fc2_b = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, "tk.text_proj.fc2.bias");
+
+        impl_->talker_codec_emb = read_host_emb_f16(ifs, data_off, gctx, meta_ctx, "tk.codec_embedding.weight");
+        impl_->cp_codec_embs.resize(static_cast<size_t>(c.num_code_groups - 1));
+        for (int g = 0; g < c.num_code_groups - 1; ++g) {
+            impl_->cp_codec_embs[static_cast<size_t>(g)] = read_host_emb_f16(
+                ifs, data_off, gctx, meta_ctx,
+                "cp.codec_embedding." + std::to_string(g) + ".weight");
+        }
+        if (gguf_find_tensor(gctx, "cp.mtp_proj.weight") >= 0) {
+            impl_->cp_mtp_w = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, "cp.mtp_proj.weight");
+            impl_->cp_mtp_b = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, "cp.mtp_proj.bias");
+        }
+
+        // Upload GPU tensors
+        std::vector<uint8_t> staging;
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * name = gguf_get_tensor_name(gctx, i);
+            ggml_tensor * dst = ggml_get_tensor(impl_->wctx, name);
+            if (!dst) continue;
+            const size_t off = data_off + gguf_get_tensor_offset(gctx, i);
+            const size_t sz  = gguf_get_tensor_size(gctx, i);
+            staging.resize(sz);
+            ifs.seekg(static_cast<std::streamoff>(off));
+            ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
+            ggml_backend_tensor_set(dst, staging.data(), 0, sz);
+        }
+
+        auto req = [&](const std::string & nm) -> ggml_tensor * {
+            ggml_tensor * t = ggml_get_tensor(impl_->wctx, nm.c_str());
+            if (!t) throw std::runtime_error("Qwen3TtsModel: missing tensor " + nm);
+            return t;
+        };
+
+        impl_->tk_layers.resize(static_cast<size_t>(c.n_layers));
+        for (int l = 0; l < c.n_layers; ++l) {
+            const std::string p = "tk.layers." + std::to_string(l) + ".";
+            auto & lw = impl_->tk_layers[static_cast<size_t>(l)];
+            lw.ln1_w    = req(p + "in_ln.weight");
+            lw.ln2_w    = req(p + "post_ln.weight");
+            lw.q_w      = req(p + "attn.q_proj.weight");
+            lw.k_w      = req(p + "attn.k_proj.weight");
+            lw.v_w      = req(p + "attn.v_proj.weight");
+            lw.o_w      = req(p + "attn.o_proj.weight");
+            lw.q_norm_w = req(p + "attn.q_norm.weight");
+            lw.k_norm_w = req(p + "attn.k_norm.weight");
+            lw.gate_w   = req(p + "mlp.gate_proj.weight");
+            lw.up_w     = req(p + "mlp.up_proj.weight");
+            lw.down_w   = req(p + "mlp.down_proj.weight");
+        }
+        impl_->tk_norm_w     = req("tk.norm.weight");
+        impl_->tk_codec_head = req("tk.codec_head.weight");
+
+        if (!impl_->tk_layers.empty() && impl_->tk_layers[0].q_w) {
+            c.quant = to_lower_ascii(ggml_type_name(impl_->tk_layers[0].q_w->type));
+        }
+        impl_->cp_layers.resize(static_cast<size_t>(c.cp_layers));
+        for (int l = 0; l < c.cp_layers; ++l) {
+            const std::string p = "cp.layers." + std::to_string(l) + ".";
+            auto & lw = impl_->cp_layers[static_cast<size_t>(l)];
+            lw.ln1_w    = req(p + "in_ln.weight");
+            lw.ln2_w    = req(p + "post_ln.weight");
+            lw.q_w      = req(p + "attn.q_proj.weight");
+            lw.k_w      = req(p + "attn.k_proj.weight");
+            lw.v_w      = req(p + "attn.v_proj.weight");
+            lw.o_w      = req(p + "attn.o_proj.weight");
+            lw.q_norm_w = req(p + "attn.q_norm.weight");
+            lw.k_norm_w = req(p + "attn.k_norm.weight");
+            lw.gate_w   = req(p + "mlp.gate_proj.weight");
+            lw.up_w     = req(p + "mlp.up_proj.weight");
+            lw.down_w   = req(p + "mlp.down_proj.weight");
+        }
+        impl_->cp_norm_w = req("cp.norm.weight");
+        impl_->cp_lm_heads.resize(static_cast<size_t>(c.num_code_groups - 1));
+        for (int g = 0; g < c.num_code_groups - 1; ++g) {
+            impl_->cp_lm_heads[static_cast<size_t>(g)] =
+                req("cp.lm_head." + std::to_string(g) + ".weight");
+        }
+    } catch (const std::exception & ex) {
+        if (err) *err = ex.what();
+        gguf_free(gctx); ggml_free(meta_ctx); impl_->reset(); return false;
+    }
+
+    gguf_free(gctx);
+    ggml_free(meta_ctx);
+
+    if (!impl_->init_cp_graphs()) {
+        if (err) *err = "Qwen3TtsModel: failed to pre-allocate CodePredictor graphs";
+        impl_->reset();
+        return false;
+    }
+
+    // Load shared 12 Hz speech decoder reusing our backend & allocator!
+    Qwen3TtsLoadOptions dopts = opts;
+    dopts.shared_backend = impl_->backend;
+    dopts.shared_allocr  = impl_->shared_allocr ? static_cast<void *>(impl_->shared_allocr)
+                                                : static_cast<void *>(impl_->own_allocr);
+    if (!impl_->decoder.load(decoder_gguf, dopts, err)) {
+        impl_->reset();
+        return false;
+    }
+    return true;
+}
+
+Qwen3TtsResult Qwen3TtsModel::synthesize(const std::string & text, const Qwen3TtsSynthOptions & opts) {
+    Qwen3TtsResult res;
+    if (!is_loaded() || text.empty()) return res;
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto & c = impl_->cfg;
+    const int H = c.hidden_size;
+
+    // Resolve speaker & language
+    std::string spk = to_lower_ascii(opts.speaker);
+    int32_t spk_id = -1;
+    if (!spk.empty()) {
+        auto it = c.speakers.find(spk);
+        if (it != c.speakers.end()) {
+            spk_id = it->second;
+        } else if (!c.speakers.empty()) {
+            spk    = c.speakers.begin()->first;
+            spk_id = c.speakers.begin()->second;
+        }
+    }
+    std::string lang = normalize_language(opts.language);
+    int32_t lang_id = -1;
+    if (lang != "auto") {
+        auto it = c.languages.find(lang);
+        if (it != c.languages.end()) lang_id = it->second;
+    }
+    if ((lang == "chinese" || lang == "auto") && !spk.empty()) {
+        auto dit = c.speaker_dialects.find(spk);
+        if (dit != c.speaker_dialects.end() && !dit->second.empty()) {
+            auto lit = c.languages.find(dit->second);
+            if (lit != c.languages.end()) lang_id = lit->second;
+        }
+    }
+    res.speaker  = spk;
+    res.language = lang;
+
+    // Build prefill input embeddings on host CPU via lazy seek-read of text_embedding!
+    std::ifstream ifs(impl_->talker_gguf_path, std::ios::binary);
+    if (!ifs) return res;
+
+    std::vector<float> tts_pad_e(static_cast<size_t>(H));
+    std::vector<float> tts_bos_e(static_cast<size_t>(H));
+    std::vector<float> tts_eos_e(static_cast<size_t>(H));
+    impl_->lookup_and_project_text(ifs, c.tts_pad_id, tts_pad_e.data());
+    impl_->lookup_and_project_text(ifs, c.tts_bos_id, tts_bos_e.data());
+    impl_->lookup_and_project_text(ifs, c.tts_eos_id, tts_eos_e.data());
+
+    std::vector<float> codec_pad_e(static_cast<size_t>(H));
+    std::vector<float> codec_bos_e(static_cast<size_t>(H));
+    impl_->talker_codec_emb.copy_row_to(c.codec_pad_id, codec_pad_e.data());
+    impl_->talker_codec_emb.copy_row_to(c.codec_bos_id, codec_bos_e.data());
+
+    std::vector<float> prefill_embeds;
+    auto push_vec = [&](const float * v) {
+        prefill_embeds.insert(prefill_embeds.end(), v, v + H);
+    };
+    auto push_sum = [&](const float * a, const float * b) {
+        const size_t base = prefill_embeds.size();
+        prefill_embeds.resize(base + static_cast<size_t>(H));
+        for (int i = 0; i < H; ++i) prefill_embeds[base + static_cast<size_t>(i)] = a[i] + b[i];
+    };
+
+    // 1. Optional natural-language instruct prefix (1.7B models)
+    if (!opts.instruct.empty() && c.model_size != "0b6") {
+        const std::string ins_str = "<|im_start|>user\n" + opts.instruct + "<|im_end|>\n";
+        const auto ins_ids = impl_->tokenizer.encode(ins_str);
+        std::vector<float> tmp(static_cast<size_t>(H));
+        for (int32_t id : ins_ids) {
+            impl_->lookup_and_project_text(ifs, id, tmp.data());
+            push_vec(tmp.data());
+        }
+    }
+
+    // 2. Assistant prompt tokenization
+    const std::string asst_str = "<|im_start|>assistant\n" + text + "<|im_end|>\n<|im_start|>assistant\n";
+    const auto input_ids = impl_->tokenizer.encode(asst_str);
+    if (input_ids.size() < 9) return res;
+
+    // 2a. Role prefix (first 3 tokens: <|im_start|>, assistant, \n)
+    {
+        std::vector<float> tmp(static_cast<size_t>(H));
+        for (size_t i = 0; i < 3; ++i) {
+            impl_->lookup_and_project_text(ifs, input_ids[i], tmp.data());
+            push_vec(tmp.data());
+        }
+    }
+
+    // 2b. Codec tag + speaker + pad prefill (aligned with tts_pad... + tts_bos)
+    std::vector<int32_t> codec_pre;
+    if (lang_id < 0) {
+        codec_pre = {c.codec_nothink_id, c.codec_think_bos_id, c.codec_think_eos_id};
+    } else {
+        codec_pre = {c.codec_think_id, c.codec_think_bos_id, lang_id, c.codec_think_eos_id};
+    }
+    if (spk_id >= 0) codec_pre.push_back(spk_id);
+    codec_pre.push_back(c.codec_pad_id);
+    // Note: last element (codec_bos_id) is added next!
+    {
+        std::vector<float> ce(static_cast<size_t>(H));
+        for (size_t i = 0; i < codec_pre.size(); ++i) {
+            impl_->talker_codec_emb.copy_row_to(codec_pre[i], ce.data());
+            const float * te = (i + 1 == codec_pre.size()) ? tts_bos_e.data() : tts_pad_e.data();
+            push_sum(te, ce.data());
+        }
+    }
+
+    // 2c. Text content tokens: input_ids[3 .. len - 5)
+    const size_t text_end = input_ids.size() - 5u;
+    std::vector<std::vector<float>> trailing_hiddens;
+    if (opts.non_streaming_mode) {
+        std::vector<float> te(static_cast<size_t>(H));
+        for (size_t i = 3; i < text_end; ++i) {
+            impl_->lookup_and_project_text(ifs, input_ids[i], te.data());
+            push_sum(te.data(), codec_pad_e.data());
+        }
+        push_sum(tts_eos_e.data(), codec_pad_e.data());
+        push_sum(tts_pad_e.data(), codec_bos_e.data());
+    } else {
+        std::vector<float> te(static_cast<size_t>(H));
+        impl_->lookup_and_project_text(ifs, input_ids[3], te.data());
+        push_sum(te.data(), codec_bos_e.data());
+        for (size_t i = 4; i < text_end; ++i) {
+            std::vector<float> tvec(static_cast<size_t>(H));
+            impl_->lookup_and_project_text(ifs, input_ids[i], tvec.data());
+            trailing_hiddens.push_back(std::move(tvec));
+        }
+        trailing_hiddens.push_back(tts_eos_e);
+    }
+    ifs.close();
+
+    const int n_prefill = static_cast<int>(prefill_embeds.size()) / H;
+    const int max_steps = std::min(opts.max_new_tokens, Impl::kMaxTalkerSeq - n_prefill - 2);
+    if (max_steps <= 0) return res;
+
+    // 3. Talker Prefill
+    const auto tp0 = std::chrono::steady_clock::now();
+    std::vector<float> past_hidden, logits;
+    if (!impl_->run_talker_step(prefill_embeds.data(), n_prefill, 0, past_hidden, logits)) {
+        return res;
+    }
+    const auto tp1 = std::chrono::steady_clock::now();
+    res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    std::mt19937 rng(opts.seed);
+    std::vector<int32_t> generated_codes; // frame-major [n_frames * 16]
+    std::vector<int32_t> c0_history;
+    generated_codes.reserve(static_cast<size_t>(max_steps) * static_cast<size_t>(c.num_code_groups));
+
+    int cur_pos = n_prefill;
+    std::vector<float> cp_in_2(static_cast<size_t>(c.cp_hidden) * 2u);
+    std::vector<float> cp_in_1(static_cast<size_t>(c.cp_hidden));
+    std::vector<float> c0_emb(static_cast<size_t>(H));
+    std::vector<float> next_emb(static_cast<size_t>(H));
+    std::vector<float> sub_logits;
+
+    for (int step = 0; step < max_steps; ++step) {
+        // Suppress special codec tokens [vocab_size - 1024 .. vocab_size) except codec_eos_id
+        for (int v = c.vocab_size - 1024; v < c.vocab_size; ++v) {
+            if (v != c.codec_eos_id) logits[static_cast<size_t>(v)] = -INFINITY;
+        }
+        if (step < opts.min_new_tokens) {
+            logits[static_cast<size_t>(c.codec_eos_id)] = -INFINITY;
+        }
+        // Repetition penalty on codebook-0 history
+        if (opts.repetition_penalty > 1.0f) {
+            for (int32_t prev : c0_history) {
+                float & lv = logits[static_cast<size_t>(prev)];
+                if (std::isfinite(lv)) {
+                    lv = (lv > 0.0f) ? (lv / opts.repetition_penalty) : (lv * opts.repetition_penalty);
+                }
+            }
+        }
+
+        const int32_t c0 = sample_token(logits, opts.temperature, opts.top_k, opts.top_p, rng);
+        if (c0 == c.codec_eos_id) break;
+        c0_history.push_back(c0);
+
+        // CodePredictor: predict residual codebooks 1..15
+        const auto tcp0 = std::chrono::steady_clock::now();
+        impl_->talker_codec_emb.copy_row_to(c0, c0_emb.data());
+        impl_->project_to_cp(past_hidden.data(), cp_in_2.data());
+        impl_->project_to_cp(c0_emb.data(), cp_in_2.data() + c.cp_hidden);
+
+        std::array<int32_t, 16> frame_codes{};
+        frame_codes[0] = c0;
+        std::memcpy(next_emb.data(), c0_emb.data(), static_cast<size_t>(H) * sizeof(float));
+
+        if (!impl_->run_cp_step(cp_in_2.data(), 2, 0, 0, sub_logits)) break;
+        int32_t cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
+        frame_codes[1] = cg;
+
+        std::vector<float> tmp_g(static_cast<size_t>(H));
+        for (int g = 1; g < c.num_code_groups - 1; ++g) {
+            impl_->cp_codec_embs[static_cast<size_t>(g - 1)].copy_row_to(cg, tmp_g.data());
+            for (int i = 0; i < H; ++i) next_emb[static_cast<size_t>(i)] += tmp_g[static_cast<size_t>(i)];
+
+            impl_->project_to_cp(tmp_g.data(), cp_in_1.data());
+            if (!impl_->run_cp_step(cp_in_1.data(), 1, g + 1, g, sub_logits)) break;
+            cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
+            frame_codes[static_cast<size_t>(g + 1)] = cg;
+        }
+        // Add final codebook 15 embedding into next_emb!
+        impl_->cp_codec_embs[static_cast<size_t>(c.num_code_groups - 2)].add_row_to(
+            frame_codes[static_cast<size_t>(c.num_code_groups - 1)], next_emb.data());
+        const auto tcp1 = std::chrono::steady_clock::now();
+        res.cp_ms += std::chrono::duration<double, std::milli>(tcp1 - tcp0).count();
+
+        generated_codes.insert(generated_codes.end(), frame_codes.begin(), frame_codes.end());
+
+        // Add trailing text embedding (or tts_pad_embed) for next Talker step
+        const float * trail = (static_cast<size_t>(step) < trailing_hiddens.size())
+            ? trailing_hiddens[static_cast<size_t>(step)].data()
+            : tts_pad_e.data();
+        for (int i = 0; i < H; ++i) next_emb[static_cast<size_t>(i)] += trail[i];
+
+        const auto ttk0 = std::chrono::steady_clock::now();
+        if (!impl_->run_talker_step(next_emb.data(), 1, cur_pos, past_hidden, logits)) break;
+        const auto ttk1 = std::chrono::steady_clock::now();
+        res.talker_ms += std::chrono::duration<double, std::milli>(ttk1 - ttk0).count();
+        ++cur_pos;
+    }
+
+    res.n_frames = static_cast<int>(generated_codes.size()) / c.num_code_groups;
+    if (res.n_frames > 0) {
+        res.audio = impl_->decoder.decode(generated_codes.data(), res.n_frames, &res.decode_ms);
+        if (opts.studio_fx && !res.audio.empty()) {
+            dsp::StudioFxChain fx;
+            fx.process_inplace(res.audio);
+        }
+    }
+
+    const auto t_end = std::chrono::steady_clock::now();
+    res.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    return res;
+}
+
+} // namespace llama_voice
