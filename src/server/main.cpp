@@ -32,6 +32,7 @@
 #include "llama_voice/voice_directives.hpp"
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
+#include "llama_voice/voxlock.hpp"
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/streaming_stt_stabilizer.hpp"
 #include "llama_voice/prosody_analyzer.hpp"
@@ -743,6 +744,10 @@ struct ServerState {
     std::string                                     diarizer_preset      = "offline";
     std::atomic<int>                                last_diar_active_speakers{0};
     std::atomic<float>                              last_diar_overlap_ratio{0.0f};
+    llama_voice::VoxLockModel                       voxlock;
+    std::string                                     voxlock_path;
+    std::map<std::string, llama_voice::VoxLockEnrollment> voxlock_enrollments;
+    std::mutex                                      voxlock_mu;
     llama_voice::NpuSidecarBackend                  npu;
     llama_voice::NpuOffloadPolicy                   npu_policy;
     bool                                            llm_bridge_ack       = true;
@@ -1008,6 +1013,7 @@ struct ServerState {
     bool has_restorer() const noexcept         { return !restorer_path.empty() && restorer.is_loaded(); }
     bool has_srota_turn() const noexcept       { return !srota_turn_path.empty() && srota_turn.is_loaded(); }
     bool has_diarizer() const noexcept         { return !diarizer_path.empty() && diarizer.is_loaded(); }
+    bool has_voxlock() const noexcept          { return !voxlock_path.empty() && voxlock.is_loaded(); }
     bool use_gpu_for_restorer() const noexcept { return load_opts.use_vulkan && !restorer_force_cpu; }
     bool use_gpu_for_srota_turn() const noexcept { return load_opts.use_vulkan && !srota_turn_force_cpu; }
     bool use_gpu_for_diarizer() const noexcept { return load_opts.use_vulkan && !diarizer_force_cpu; }
@@ -6290,6 +6296,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"diarizer_backend\":\"" << (state.has_diarizer() ? state.diarizer.backend_name() : "none") << "\""
            << ",\"diarizer_last_active_speakers\":" << state.last_diar_active_speakers.load()
            << ",\"diarizer_last_overlap_ratio\":" << state.last_diar_overlap_ratio.load()
+           << ",\"voxlock_enabled\":" << (state.has_voxlock() ? "true" : "false")
+           << ",\"voxlock_backend\":\"" << (state.has_voxlock() ? state.voxlock.backend_name() : "none") << "\""
+           << ",\"voxlock_enrolled\":" << state.voxlock_enrollments.size()
            << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
            << ",\"npu\":" << state.npu.health_json()
@@ -6336,6 +6345,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.restorer.is_loaded()) add_le("restorer");
             if (state.srota_turn.is_loaded()) add_le("srota_turn");
             if (state.diarizer.is_loaded()) add_le("nemotron_diarizer");
+            if (state.voxlock.is_loaded()) add_le("voxlock");
         }
         bool first = true;
         {
@@ -7207,6 +7217,111 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             const std::string body_out = dr.to_json();
             send_http_response(fd, 200, "OK", "application/json", body_out.data(), body_out.size());
         }
+        close_socket(fd);
+        return;
+    }
+
+    // Engine #19 (VoxLock): POST /v1/audio/isolate/enroll?speaker=<name>
+    if (method == "POST" && path == "/v1/audio/isolate/enroll") {
+        if (!state.has_voxlock()) {
+            const std::string e = "{\"error\":\"voxlock not loaded (pass --voxlock <voxlock.gguf>)\"}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::string spk_name = get_query_param("speaker");
+        if (spk_name.empty()) spk_name = "default";
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
+        std::vector<float> samples;
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr) || samples.empty()) {
+            const std::string e = "{\"error\":\"invalid or empty reference audio\"}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        auto enr = state.voxlock.enroll(samples, static_cast<int>(sr), spk_name);
+        if (!enr.valid()) {
+            const std::string e = "{\"error\":\"voxlock enrollment failed\"}";
+            send_http_response(fd, 500, "Internal Server Error", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const double enr_ms = enr.enroll_ms;
+        const int n_ctx = enr.n_ctx_frames;
+        {
+            std::lock_guard<std::mutex> lk(state.voxlock_mu);
+            state.voxlock_enrollments[spk_name] = std::move(enr);
+        }
+        char out[256];
+        std::snprintf(out, sizeof(out),
+                      "{\"enrolled\":true,\"speaker\":\"%s\",\"ctx_frames\":%d,\"enroll_ms\":%.2f}",
+                      json_escape(spk_name).c_str(), n_ctx, enr_ms);
+        send_http_response(fd, 200, "OK", "application/json", out, std::strlen(out));
+        close_socket(fd);
+        return;
+    }
+
+    // Engine #19 (VoxLock): POST /v1/audio/isolate?speaker=<name>&sample_rate=16000
+    if (method == "POST" && path == "/v1/audio/isolate") {
+        if (!state.has_voxlock()) {
+            const std::string e = "{\"error\":\"voxlock not loaded (pass --voxlock <voxlock.gguf>)\"}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::string spk_name = get_query_param("speaker");
+        llama_voice::VoxLockEnrollment enr_copy;
+        {
+            std::lock_guard<std::mutex> lk(state.voxlock_mu);
+            if (spk_name.empty() && !state.voxlock_enrollments.empty()) {
+                spk_name = state.voxlock_enrollments.begin()->first;
+            }
+            auto it = state.voxlock_enrollments.find(spk_name);
+            if (it == state.voxlock_enrollments.end()) {
+                const std::string e = "{\"error\":\"no target speaker enrolled (POST /v1/audio/isolate/enroll?speaker=name or pass --voxlock-target name=ref.wav)\"}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            enr_copy = it->second;
+        }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
+        std::vector<float> samples;
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr) || samples.empty()) {
+            const std::string e = "{\"error\":\"invalid or empty mixture audio\"}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        llama_voice::VoxLockStats st{};
+        auto iso = state.voxlock.isolate(samples, static_cast<int>(sr), enr_copy, &st, 64);
+        std::vector<int16_t> pcm(iso.size());
+        for (size_t i = 0; i < iso.size(); ++i) {
+            pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(iso[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        auto wav = llama_voice::io::encode_wav_pcm16(pcm, sr);
+        std::ostringstream hdrs;
+        hdrs << "X-Sample-Rate: " << sr << "\r\n"
+             << "X-Target-Speaker: " << spk_name << "\r\n"
+             << "X-Elapsed-Ms: " << std::fixed << std::setprecision(2) << st.total_ms << "\r\n";
+        send_http_response(fd, 200, "OK", "audio/wav",
+                           reinterpret_cast<const char *>(wav.data()), wav.size(), hdrs.str());
         close_socket(fd);
         return;
     }
@@ -10743,6 +10858,8 @@ void print_usage(const char * prog) {
         "  --diarizer <gguf>          Engine #18 Nemotron-3-Diarization 8-speaker overlapping diarizer GGUF\n"
         "  --diarizer-cpu             Pin Engine #18 Nemotron-3-Diarization strictly to CPU (0 MiB VRAM)\n"
         "  --diarizer-preset <mode>   Default /v1/audio/diarize mode: offline|streaming|low_latency (default: offline)\n"
+        "  --voxlock <gguf>           Engine #19 VoxLock target-speaker voice isolation GGUF (24 ms causal, 0 MiB VRAM)\n"
+        "  --voxlock-target <n=wav>   Enroll named target speaker clip for /v1/audio/isolate (repeatable)\n"
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
         "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|on|off|server (default: auto)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
@@ -10917,6 +11034,8 @@ int main(int argc, char ** argv) {
     std::string                    diarizer_path;
     bool                           diarizer_force_cpu   = false;
     std::string                    diarizer_preset      = "offline";
+    std::string                    voxlock_path;
+    std::vector<std::pair<std::string, std::string>> voxlock_targets;
     bool                           npu_sidecar_enable   = false;
     bool                           llm_bridge_ack       = true;
     bool                           speculative_prefill  = true;
@@ -11200,6 +11319,14 @@ int main(int argc, char ** argv) {
             else if (a == "--diarizer" && i + 1 < argc) diarizer_path = argv[++i];
             else if (a == "--diarizer-cpu") diarizer_force_cpu = true;
             else if (a == "--diarizer-preset" && i + 1 < argc) diarizer_preset = argv[++i];
+            else if (a == "--voxlock" && i + 1 < argc) voxlock_path = argv[++i];
+            else if (a == "--voxlock-target" && i + 1 < argc) {
+                std::string kv = argv[++i];
+                auto eq = kv.find('=');
+                if (eq != std::string::npos && eq > 0 && eq + 1 < kv.size()) {
+                    voxlock_targets.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+                }
+            }
             else if (a == "--npu-sidecar") npu_sidecar_enable = true;
             else if (a == "--llm-reasoning-mode" && i + 1 < argc) llm_cfg.reasoning_mode = argv[++i];
             else if (a == "--no-llm-bridge-ack") llm_bridge_ack = false;
@@ -11223,7 +11350,8 @@ int main(int argc, char ** argv) {
     const bool want_rest   = !restorer_path.empty();
     const bool want_srota  = !srota_turn_path.empty();
     const bool want_diar   = !diarizer_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && audio_filter_model.empty()) {
+    const bool want_vox    = !voxlock_path.empty();
+    if (!want_reverb && !want_kale && !want_kokoro && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -11283,6 +11411,7 @@ int main(int argc, char ** argv) {
     state.diarizer_path       = diarizer_path;
     state.diarizer_force_cpu  = diarizer_force_cpu;
     state.diarizer_preset     = diarizer_preset;
+    state.voxlock_path        = voxlock_path;
     state.llm_bridge_ack      = llm_bridge_ack;
     state.speculative_prefill = speculative_prefill;
     state.npu_policy.enabled  = npu_sidecar_enable;
@@ -11821,6 +11950,31 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "[Server] Loaded Engine #18 Nemotron-3-Diarization (%s, %.1f MiB, preset=%s)\n",
                      state.diarizer.backend_name().c_str(), state.diarizer.weight_bytes() / (1024.0 * 1024.0),
                      diarizer_preset.c_str());
+    }
+    if (want_vox) {
+        llama_voice::VoxLockLoadOptions vopts;
+        vopts.cpu_threads = lopts.cpu_threads;
+        if (!state.voxlock.load(voxlock_path, vopts, &err)) {
+            std::fprintf(stderr, "Failed to load VoxLock (Engine #19): %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        for (const auto & kv : voxlock_targets) {
+            std::vector<float> ra;
+            uint32_t rsr = 0;
+            if (llama_voice::io::read_audio_file(kv.second, ra, rsr) && !ra.empty()) {
+                auto enr = state.voxlock.enroll(ra, static_cast<int>(rsr), kv.first);
+                if (enr.valid()) {
+                    std::fprintf(stderr, "[Server] VoxLock enrolled target '%s' from %s (%.1f ms)\n",
+                                 kv.first.c_str(), kv.second.c_str(), enr.enroll_ms);
+                    state.voxlock_enrollments[kv.first] = std::move(enr);
+                }
+            } else {
+                std::fprintf(stderr, "Warning: failed to read --voxlock-target %s (%s)\n", kv.first.c_str(), kv.second.c_str());
+            }
+        }
+        std::fprintf(stderr, "[Server] Loaded Engine #19 VoxLock (%s/%s, %.1f MiB, 0 MiB VRAM, %zu target(s))\n",
+                     state.voxlock.backend_name().c_str(), state.voxlock.config().quant.c_str(),
+                     state.voxlock.weight_bytes() / (1024.0 * 1024.0), state.voxlock_enrollments.size());
     }
     const auto t_ready = std::chrono::steady_clock::now();
     // Release freed glibc brk() shader-compile and GGUF staging arenas immediately back to the OS!

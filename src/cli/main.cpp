@@ -23,6 +23,7 @@
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
+#include "llama_voice/voxlock.hpp"
 #include "llama_voice/model_hub.hpp"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ void print_usage(const char * prog) {
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
         "  Diarizer:   %s --diarizer <nemotron-3-diarization.gguf> --in <meeting.wav> [--diarizer-preset offline|streaming|low_latency] [--out <out.rttm|.srt|.json>] [--speaker-id <wespeaker.gguf> --speaker name=ref.wav]\n"
+        "  Isolate:    %s --voxlock <voxlock.gguf> --target-wav <ref.wav> --in <mix.wav> --out <isolated.wav> [--voxlock-chunk 64]\n"
         "  Models Hub: %s --download <preset|smart-home-pack|smart-home-cpu-pack|dictation-pack|dictation-lite-pack|starter-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
         "  --download <preset>      Download pre-converted MIT/Apache-2.0 GGUF or pack (smart-home-pack, smart-home-cpu-pack, dictation-pack, dictation-lite-pack, starter-pack)\n"
@@ -102,6 +104,9 @@ void print_usage(const char * prog) {
         "  --diarizer <gguf>        Engine #18 Nemotron-3-Diarization 8-speaker 10 ms overlapping diarizer GGUF\n"
         "  --diarizer-preset <mode> Nemotron diarizer mode: offline (default), streaming (1.04s), or low_latency (0.32s)\n"
         "  --rttm                   Emit RTTM format in --diarizer mode\n"
+        "  --voxlock <gguf>         Engine #19 VoxLock target-speaker voice isolator GGUF (24 ms causal, 0 VRAM)\n"
+        "  --target-wav <ref.wav>   Target speaker 2-5 s enrollment clip for --voxlock\n"
+        "  --voxlock-chunk <int>    VoxLock streaming chunk frames (default: 64; 3 = 24 ms live chunk)\n"
         "  --word <name>            Wake word model to scan (default: all models in bundle)\n"
         "  --threshold <float>      Wake-word detection threshold (default: 0.50)\n"
         "  --room-filter            Enable RoomNoiseFilter dual-path for wake-word scanning\n"
@@ -120,7 +125,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -168,6 +173,9 @@ int main(int argc, char ** argv) {
     std::string diarizer_path;
     std::string diarizer_preset  = "offline";
     bool        out_rttm         = false;
+    std::string voxlock_path;
+    std::string voxlock_target_wav;
+    int         voxlock_chunk    = 64;
     std::vector<std::pair<std::string, std::string>> speaker_refs;
     bool        diarize          = false;
     std::string in_wav_path;
@@ -238,6 +246,9 @@ int main(int argc, char ** argv) {
         else if (a == "--diarizer" && i + 1 < argc) diarizer_path = argv[++i];
         else if (a == "--diarizer-preset" && i + 1 < argc) diarizer_preset = argv[++i];
         else if (a == "--rttm") out_rttm = true;
+        else if (a == "--voxlock" && i + 1 < argc) voxlock_path = argv[++i];
+        else if (a == "--target-wav" && i + 1 < argc) voxlock_target_wav = argv[++i];
+        else if (a == "--voxlock-chunk" && i + 1 < argc) voxlock_chunk = std::clamp(std::atoi(argv[++i]), 1, 256);
         else if (a == "--denoise-floor-db" && i + 1 < argc) {
             denoise_natural.enabled = true;
             denoise_natural.comfort_floor_db = std::strtof(argv[++i], nullptr);
@@ -303,6 +314,56 @@ int main(int argc, char ** argv) {
 
     if (list_models) {
         llama_voice::hub::print_presets();
+        return EXIT_SUCCESS;
+    }
+
+    // Engine #19: Native VoxLock target-speaker voice isolation (24 ms causal BSRNN, 0 MiB VRAM)
+    if (!voxlock_path.empty()) {
+        if (voxlock_target_wav.empty() || in_wav_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "Error: --voxlock requires --target-wav <ref.wav> --in <mix.wav> --out <isolated.wav>\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> ref_audio, mix_audio;
+        uint32_t ref_sr = 0, mix_sr = 0;
+        if (!llama_voice::io::read_audio_file(voxlock_target_wav, ref_audio, ref_sr) || ref_audio.empty()) {
+            std::fprintf(stderr, "Error reading target enrollment audio: %s\n", voxlock_target_wav.c_str());
+            return EXIT_FAILURE;
+        }
+        if (!llama_voice::io::read_audio_file(in_wav_path, mix_audio, mix_sr) || mix_audio.empty()) {
+            std::fprintf(stderr, "Error reading mixture audio: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::VoxLockModel vl;
+        llama_voice::VoxLockLoadOptions vopts;
+        vopts.cpu_threads = lopts.cpu_threads;
+        std::string err;
+        if (!vl.load(voxlock_path, vopts, &err)) {
+            std::fprintf(stderr, "Error loading VoxLock: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        auto enr = vl.enroll(ref_audio, static_cast<int>(ref_sr), "target");
+        llama_voice::VoxLockStats st{};
+        auto iso = vl.isolate(mix_audio, static_cast<int>(mix_sr), enr, &st, voxlock_chunk);
+        std::vector<int16_t> pcm(iso.size());
+        for (size_t i = 0; i < iso.size(); ++i) {
+            pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(iso[i], -1.0f, 1.0f) * 32767.0f));
+        }
+        if (!llama_voice::io::write_audio_file(out_path, pcm, mix_sr)) {
+            std::fprintf(stderr, "Error writing isolated audio: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        const double rtf = (st.total_ms / 1000.0) / std::max(1e-6, st.audio_s);
+        if (json_stats) {
+            std::printf("{\"engine\":\"voxlock\",\"backend\":\"%s\",\"quant\":\"%s\",\"weight_mb\":%.2f,\"audio_s\":%.4f,\"enroll_ms\":%.2f,\"infer_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.5f,\"vram_mb\":0,\"peak_rss_mb\":%.1f}\n",
+                        vl.backend_name().c_str(), vl.config().quant.c_str(),
+                        static_cast<double>(vl.weight_bytes()) / (1024.0 * 1024.0),
+                        st.audio_s, st.enroll_ms, st.infer_ms, st.total_ms, rtf, max_rss_mb());
+        } else {
+            std::fprintf(stderr, "[VoxLock %s/%s] %.1f MiB | audio=%.2fs -> %s | enroll=%.1fms total=%.1fms (%.2fx RT, vram=0MB)\n",
+                         vl.backend_name().c_str(), vl.config().quant.c_str(),
+                         static_cast<double>(vl.weight_bytes()) / (1024.0 * 1024.0),
+                         st.audio_s, out_path.c_str(), st.enroll_ms, st.total_ms, 1.0 / std::max(1e-6, rtf));
+        }
         return EXIT_SUCCESS;
     }
 

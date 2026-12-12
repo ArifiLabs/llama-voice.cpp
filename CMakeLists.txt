@@ -170,6 +170,7 @@ add_library(llama_voice_models STATIC
     src/models/srota_turn.cpp
     src/models/speech_restorer.cpp
     src/models/nemotron_diarizer.cpp
+    src/models/voxlock.cpp
     src/models/gguf_quantize.cpp
     src/core/npu_backend.cpp
 )
@@ -501,4 +502,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_nemotron_diarizer COMMAND test_nemotron_diarizer WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_voxlock tests/test_voxlock.cpp)
+    target_link_libraries(test_voxlock PRIVATE llama_voice_models)
+    target_compile_options(test_voxlock PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_voxlock COMMAND test_voxlock WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
