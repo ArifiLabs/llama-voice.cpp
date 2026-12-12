@@ -736,6 +736,9 @@ struct ServerState {
     std::string                                     restorer_path;
     bool                                            restorer_force_cpu  = false;
     float                                           restorer_cutoff_hz  = 4000.0f;
+    bool                                            tts_restore_enabled = false; // --tts-restore (LavaSR v2 studio mastering on TTS)
+    bool                                            omni_voices_all     = false; // --omni-voices all|*
+    std::vector<std::string>                        omni_voices_list;            // --omni-voices jarvis,noir,hal9000,joker
     llama_voice::SrotaTurnModel                     srota_turn;
     std::string                                     srota_turn_path;
     bool                                            srota_turn_force_cpu = false;
@@ -3131,6 +3134,47 @@ struct ServerState {
         return true;
     }
 
+    bool voice_prefers_omnivoice(const std::string & voice_name) const {
+        if (!omni_voices_all && omni_voices_list.empty()) return false;
+        const std::string eff = voice_name.empty() ? default_voice : voice_name;
+        const std::string low = llama_voice::VoiceDirectives::to_lower_ascii(eff);
+        // Always keep explicit *_fast presets on 8-step Reverb-TTS for ultra-low latency
+        if (low.size() > 5 && low.compare(low.size() - 5, 5, "_fast") == 0) return false;
+        if (omni_voices_all) return true;
+        const std::string root = llama_voice::VoiceDirectives::to_lower_ascii(
+            llama_voice::VoiceDirectives::split_voice_name(eff).root_base);
+        for (const auto & v : omni_voices_list) {
+            if (v == root || v == low) return true;
+        }
+        return false;
+    }
+
+    // Apply Engine #15 LavaSR v2 neural studio mastering (~12-28 ms on Vulkan0, 0 MiB extra scratch)
+    // to eliminate 24 kHz RVQ codec grain while preserving actor timbre below restorer_cutoff_hz!
+    void apply_tts_restore_locked(std::vector<float> & audio_f32, uint32_t & sample_rate,
+                                  int restore_override = -1, bool keep_48k = false) {
+        if (audio_f32.empty() || sample_rate == 0 || !has_restorer()) return;
+        bool enable = tts_restore_enabled;
+        if (restore_override == 0) enable = false;
+        else if (restore_override == 1) enable = true;
+        if (const char * ev = std::getenv("GGML_ARIFI_TTS_RESTORE")) {
+            if (ev[0] == '0') enable = false;
+            else if (ev[0] == '1') enable = true;
+        }
+        if (!enable) return;
+        llama_voice::SpeechRestoreOptions ropts;
+        ropts.lr_cutoff_hz = restorer_cutoff_hz;
+        ropts.soft_limit   = true;
+        auto rr = restorer.restore(audio_f32, sample_rate, ropts);
+        if (rr.audio_48k.empty()) return;
+        if (keep_48k || sample_rate == rr.sample_rate) {
+            audio_f32   = std::move(rr.audio_48k);
+            sample_rate = rr.sample_rate;
+        } else {
+            audio_f32 = llama_voice::dsp::resample_sinc(rr.audio_48k, rr.sample_rate, sample_rate);
+        }
+    }
+
     bool should_route_to_omnivoice(
         const std::string & text,
         const std::string & explicit_lang,
@@ -3138,6 +3182,7 @@ struct ServerState {
         const std::string & voice_name = {}) const {
         if (!has_omnivoice()) return false;
         if (is_omnivoice_zero_ref_voice(voice_name)) return true;
+        if (voice_prefers_omnivoice(voice_name)) return true;
         if (!llama_voice::VoiceDirectives::normalize_omnivoice_instruct(instruct).empty()) return true;
         const std::string norm_ov = llama_voice::VoiceDirectives::normalize_tts_language(explicit_lang);
         if (!norm_ov.empty()) {
@@ -3622,6 +3667,11 @@ struct ServerState {
                 last_was_breathy_cue = false;
             }
         }
+        if (!res.audio_f32.empty()) {
+            apply_tts_restore_locked(res.audio_f32, res.sample_rate);
+            llama_voice::dsp::StudioFxChain::level_speech_rms(
+                res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
+        }
         llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
         res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         maybe_shrink_gpu_scratch_locked();
@@ -3686,6 +3736,7 @@ struct ServerState {
             res = pipeline.synthesize(text, entry.profile, opts);
         }
         if (!res.audio_f32.empty()) {
+            apply_tts_restore_locked(res.audio_f32, res.sample_rate);
             llama_voice::dsp::StudioFxChain::level_speech_rms(
                 res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
             llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
@@ -6528,6 +6579,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"voxlock_enrolled\":" << state.voxlock_enrollments.size()
            << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
+           << ",\"tts_restore_enabled\":" << ((state.tts_restore_enabled && state.has_restorer()) ? "true" : "false")
+           << ",\"restorer_cutoff_hz\":" << state.restorer_cutoff_hz
+           << ",\"omni_voices\":" << (state.omni_voices_all ? "\"all\"" : ([&]() {
+                std::string s = "[";
+                for (size_t i = 0; i < state.omni_voices_list.size(); ++i) {
+                    if (i) s += ",";
+                    s += "\"" + json_escape(state.omni_voices_list[i]) + "\"";
+                }
+                s += "]";
+                return s;
+            }()))
            << ",\"npu\":" << state.npu.health_json()
            << ",\"realtime_ws\":true,\"webrtc_signaling\":true,\"batch_transcriptions\":true"
            << ",\"sample_rate\":" << srate
@@ -11397,6 +11459,8 @@ void print_usage(const char * prog) {
         "  --restorer <gguf>          Engine #15 LavaSR v2 48 kHz neural speech restorer GGUF\n"
         "  --restorer-cpu             Pin Engine #15 speech restorer strictly to CPU (0 MiB VRAM)\n"
         "  --restorer-cutoff-hz <Hz>  FastLRMerge Linkwitz-Riley low-band preservation cutoff (default: 4000)\n"
+        "  --tts-restore [gguf]       Apply Engine #15 LavaSR v2 neural studio mastering to TTS output (~12-28 ms, 0 extra scratch)\n"
+        "  --omni-voices <csv|all>    Route listed cloned personas (or 'all') to 613M OmniVoice by default (keeps *_fast on Reverb)\n"
         "  --srota-turn <gguf>        Engine #16 Srota-Turn causal stereo full-duplex turn/barge-in GGUF\n"
         "  --srota-turn-cpu           Pin Engine #16 Srota-Turn strictly to CPU (0 MiB VRAM)\n"
         "  --srota-turn-stereo        Evaluate full stereo user+assistant audio (default: fast va-hint mode)\n"
@@ -11577,6 +11641,8 @@ int main(int argc, char ** argv) {
     std::string                    restorer_path;
     bool                           restorer_force_cpu   = false;
     float                          restorer_cutoff_hz   = 4000.0f;
+    bool                           tts_restore_enabled  = false;
+    std::string                    omni_voices_spec;
     std::string                    srota_turn_path;
     bool                           srota_turn_force_cpu = false;
     bool                           srota_turn_va_hint   = true;
@@ -11867,6 +11933,13 @@ int main(int argc, char ** argv) {
             if (a == "--restorer" && i + 1 < argc) restorer_path = argv[++i];
             else if (a == "--restorer-cpu") restorer_force_cpu = true;
             else if (a == "--restorer-cutoff-hz" && i + 1 < argc) restorer_cutoff_hz = std::strtof(argv[++i], nullptr);
+            else if (a == "--tts-restore") {
+                tts_restore_enabled = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    restorer_path = argv[++i];
+                }
+            }
+            else if (a == "--omni-voices" && i + 1 < argc) omni_voices_spec = argv[++i];
             else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
             else if (a == "--srota-turn-cpu") srota_turn_force_cpu = true;
             else if (a == "--srota-turn-stereo") srota_turn_va_hint = false;
@@ -11971,6 +12044,21 @@ int main(int argc, char ** argv) {
     state.restorer_path       = restorer_path;
     state.restorer_force_cpu  = restorer_force_cpu;
     state.restorer_cutoff_hz  = restorer_cutoff_hz;
+    state.tts_restore_enabled = tts_restore_enabled;
+    if (!omni_voices_spec.empty()) {
+        std::string cur;
+        auto push_ov = [&](std::string tok) {
+            tok = llama_voice::VoiceDirectives::to_lower_ascii(llama_voice::VoiceDirectives::trim(tok));
+            if (tok.empty()) return;
+            if (tok == "all" || tok == "*") state.omni_voices_all = true;
+            else state.omni_voices_list.push_back(std::move(tok));
+        };
+        for (char c : omni_voices_spec) {
+            if (c == ',' || c == ';') { push_ov(cur); cur.clear(); }
+            else cur.push_back(c);
+        }
+        push_ov(cur);
+    }
     state.srota_turn_path     = srota_turn_path;
     state.srota_turn_force_cpu = srota_turn_force_cpu;
     state.srota_turn_va_hint  = srota_turn_va_hint;

@@ -899,16 +899,24 @@ struct Qwen3TtsModel::Impl {
     // Persistent GPU F16 KV caches for Talker (max_seq=1024) and CodePredictor (max_seq=20)
     static constexpr int  kMaxTalkerSeq = 1024;
     static constexpr int  kMaxCpSeq     = 20;
+    bool                  use_fused     = true; // GGML_ARIFI_QWEN3_FUSED=0|1 (QKV + GateUp + flat SET_ROWS KV)
+    bool                  use_cp_chain  = true; // GGML_ARIFI_QWEN3_CP_CHAIN=0|1 (15-step single-submit CP graph)
     ggml_context *        kv_ctx        = nullptr;
     ggml_backend_buffer_t kv_buf        = nullptr;
     std::vector<ggml_tensor *> tk_k_cache, tk_v_cache;
     std::vector<ggml_tensor *> cp_k_cache, cp_v_cache;
+    // Pre-projected CP codec embeddings on GPU ([cp_H, cp_vocab] F16 x 14) for single-graph 15-step CP chain
+    ggml_context *             cp_emb_ctx = nullptr;
+    ggml_backend_buffer_t      cp_emb_buf = nullptr;
+    std::vector<ggml_tensor *> cp_emb_gpu; // 14 x [cp_H, cp_vocab] F16
 
     struct QwenLayerW {
         ggml_tensor * ln1_w = nullptr, * ln2_w = nullptr;
         ggml_tensor * q_w = nullptr, * k_w = nullptr, * v_w = nullptr, * o_w = nullptr;
+        ggml_tensor * qkv_w = nullptr; // optional load-time zero-VRAM fused [in, q+k+v]
         ggml_tensor * q_norm_w = nullptr, * k_norm_w = nullptr;
         ggml_tensor * gate_w = nullptr, * up_w = nullptr, * down_w = nullptr;
+        ggml_tensor * gate_up_w = nullptr; // optional load-time zero-VRAM fused [in, gate+up]
     };
     std::vector<QwenLayerW>    tk_layers;
     ggml_tensor *              tk_norm_w     = nullptr;
@@ -921,6 +929,8 @@ struct Qwen3TtsModel::Impl {
     // Pre-built, statically allocated CodePredictor step graphs (15 fixed shapes, zero per-step graph alloc!)
     ggml_context *        cp_const_ctx  = nullptr;
     ggml_backend_buffer_t cp_const_buf  = nullptr;
+    std::vector<ggml_tensor *> cp_c_pos;
+    ggml_tensor *              cp_c_mask0 = nullptr;
     struct CpStepGraph {
         ggml_context * ctx    = nullptr;
         ggml_cgraph  * gf     = nullptr;
@@ -931,22 +941,51 @@ struct Qwen3TtsModel::Impl {
     };
     std::vector<CpStepGraph>   cp_graphs;
 
+    // Single-submit 15-step chained CodePredictor graph (1 Vulkan submit per frame instead of 15!)
+    struct CpChainGraph {
+        ggml_context * ctx      = nullptr;
+        ggml_cgraph  * gf       = nullptr;
+        ggml_gallocr_t allocr   = nullptr;
+        ggml_tensor  * t_emb0   = nullptr; // [cp_H, 2] F32
+        ggml_tensor  * t_gumbel = nullptr; // [cp_vocab, 15] F32 (T * Gumbel(0,1), or 0 for greedy)
+        ggml_tensor  * out_toks = nullptr; // [15] I32
+        int            top_k    = -1;
+    };
+    CpChainGraph cp_chain;
+    std::vector<float> cp_gumbel_buf; // Reused host Gumbel staging buffer (0 per-frame heap alloc)
+
     std::mutex mu;
 
     ~Impl() { reset(); }
 
+    void free_cp_chain() {
+        if (cp_chain.allocr) { ggml_gallocr_free(cp_chain.allocr); cp_chain.allocr = nullptr; }
+        if (cp_chain.ctx) { ggml_free(cp_chain.ctx); cp_chain.ctx = nullptr; }
+        cp_chain.gf       = nullptr;
+        cp_chain.t_emb0   = nullptr;
+        cp_chain.t_gumbel = nullptr;
+        cp_chain.out_toks = nullptr;
+        cp_chain.top_k    = -1;
+    }
+
     void free_cp_graphs() {
+        free_cp_chain();
         for (auto & g : cp_graphs) {
             if (g.allocr) { ggml_gallocr_free(g.allocr); g.allocr = nullptr; }
             if (g.ctx) { ggml_free(g.ctx); g.ctx = nullptr; }
         }
         cp_graphs.clear();
+        cp_c_pos.clear();
+        cp_c_mask0 = nullptr;
         if (cp_const_buf) { ggml_backend_buffer_free(cp_const_buf); cp_const_buf = nullptr; }
         if (cp_const_ctx) { ggml_free(cp_const_ctx); cp_const_ctx = nullptr; }
     }
 
     void reset() {
         free_cp_graphs();
+        if (cp_emb_buf) { ggml_backend_buffer_free(cp_emb_buf); cp_emb_buf = nullptr; }
+        if (cp_emb_ctx) { ggml_free(cp_emb_ctx); cp_emb_ctx = nullptr; }
+        cp_emb_gpu.clear();
         decoder.unload();
         if (own_allocr) { ggml_gallocr_free(own_allocr); own_allocr = nullptr; }
         if (kv_buf) { ggml_backend_buffer_free(kv_buf); kv_buf = nullptr; }
@@ -1056,9 +1095,31 @@ struct Qwen3TtsModel::Impl {
             const auto & lw = tk_layers[static_cast<size_t>(l)];
             ggml_tensor * xn = rms_norm_w(gctx, x, lw.ln1_w, cfg.rms_eps);
 
-            ggml_tensor * q = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.q_w, xn), hd, nh, n_tok);
-            ggml_tensor * k = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.k_w, xn), hd, nk, n_tok);
-            ggml_tensor * v = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.v_w, xn), hd, nk, n_tok);
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            ggml_tensor * v_flat = nullptr;
+            if (lw.qkv_w) {
+                ggml_tensor * qkv = ggml_mul_mat(gctx, lw.qkv_w, xn); // [(nh+2*nk)*hd, n_tok]
+                q = ggml_view_3d(gctx, qkv, hd, nh, n_tok,
+                                 static_cast<size_t>(hd) * sizeof(float), qkv->nb[1], 0);
+                k = ggml_view_3d(gctx, qkv, hd, nk, n_tok,
+                                 static_cast<size_t>(hd) * sizeof(float), qkv->nb[1],
+                                 static_cast<size_t>(nh * hd) * sizeof(float));
+                v_flat = ggml_view_2d(gctx, qkv, nk * hd, n_tok, qkv->nb[1],
+                                      static_cast<size_t>((nh + nk) * hd) * sizeof(float));
+                if (!use_fused) {
+                    v = ggml_view_3d(gctx, qkv, hd, nk, n_tok,
+                                     static_cast<size_t>(hd) * sizeof(float), qkv->nb[1],
+                                     static_cast<size_t>((nh + nk) * hd) * sizeof(float));
+                }
+            } else {
+                q = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.q_w, xn), hd, nh, n_tok);
+                k = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.k_w, xn), hd, nk, n_tok);
+                ggml_tensor * v_raw = ggml_mul_mat(gctx, lw.v_w, xn);
+                v_flat = v_raw;
+                v = ggml_reshape_3d(gctx, v_raw, hd, nk, n_tok);
+            }
 
             q = rms_norm_w(gctx, q, lw.q_norm_w, cfg.rms_eps);
             k = rms_norm_w(gctx, k, lw.k_norm_w, cfg.rms_eps);
@@ -1068,18 +1129,30 @@ struct Qwen3TtsModel::Impl {
             k = ggml_rope_ext(gctx, k, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
                               32768, cfg.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-            // In-place KV cache write at pos_start
             ggml_tensor * kc = tk_k_cache[static_cast<size_t>(l)];
             ggml_tensor * vc = tk_v_cache[static_cast<size_t>(l)];
-            ggml_tensor * k_slot = ggml_view_3d(gctx, kc, hd, n_tok, nk, kc->nb[1], kc->nb[2],
-                                                static_cast<size_t>(pos_start) * kc->nb[1]);
-            ggml_tensor * v_slot = ggml_view_3d(gctx, vc, hd, n_tok, nk, vc->nb[1], vc->nb[2],
-                                                static_cast<size_t>(pos_start) * vc->nb[1]);
-            ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_permute(gctx, k, 0, 2, 1, 3), k_slot));
-            ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_permute(gctx, v, 0, 2, 1, 3), v_slot));
-
-            ggml_tensor * k_all = ggml_view_3d(gctx, kc, hd, n_past, nk, kc->nb[1], kc->nb[2], 0);
-            ggml_tensor * v_all = ggml_view_3d(gctx, vc, hd, n_past, nk, vc->nb[1], vc->nb[2], 0);
+            ggml_tensor * k_all = nullptr;
+            ggml_tensor * v_all = nullptr;
+            if (use_fused) {
+                // Flat [nk*hd, max_seq] F16 layout unlocks 5-op fused RMS_NORM_MUL_ROPE_VIEW_SET_ROWS (0 CPY!)
+                ggml_build_forward_expand(gf, ggml_set_rows(gctx, kc, ggml_reshape_2d(gctx, k, nk * hd, n_tok), t_pos));
+                ggml_build_forward_expand(gf, ggml_set_rows(gctx, vc, v_flat, t_pos));
+                k_all = ggml_permute(gctx, ggml_view_3d(gctx, kc, hd, nk, n_past,
+                                                        static_cast<size_t>(hd) * sizeof(ggml_fp16_t), kc->nb[1], 0),
+                                     0, 2, 1, 3);
+                v_all = ggml_permute(gctx, ggml_view_3d(gctx, vc, hd, nk, n_past,
+                                                        static_cast<size_t>(hd) * sizeof(ggml_fp16_t), vc->nb[1], 0),
+                                     0, 2, 1, 3);
+            } else {
+                ggml_tensor * k_slot = ggml_view_3d(gctx, kc, hd, n_tok, nk, kc->nb[1], kc->nb[2],
+                                                    static_cast<size_t>(pos_start) * kc->nb[1]);
+                ggml_tensor * v_slot = ggml_view_3d(gctx, vc, hd, n_tok, nk, vc->nb[1], vc->nb[2],
+                                                    static_cast<size_t>(pos_start) * vc->nb[1]);
+                ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_permute(gctx, k, 0, 2, 1, 3), k_slot));
+                ggml_build_forward_expand(gf, ggml_cpy(gctx, ggml_permute(gctx, v, 0, 2, 1, 3), v_slot));
+                k_all = ggml_view_3d(gctx, kc, hd, n_past, nk, kc->nb[1], kc->nb[2], 0);
+                v_all = ggml_view_3d(gctx, vc, hd, n_past, nk, vc->nb[1], vc->nb[2], 0);
+            }
 
             ggml_tensor * qp = ggml_permute(gctx, q, 0, 2, 1, 3);
             ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
@@ -1087,9 +1160,16 @@ struct Qwen3TtsModel::Impl {
             x  = ggml_add(gctx, x, ggml_mul_mat(gctx, lw.o_w, ao));
 
             ggml_tensor * rn = rms_norm_w(gctx, x, lw.ln2_w, cfg.rms_eps);
-            ggml_tensor * g  = ggml_mul_mat(gctx, lw.gate_w, rn);
-            ggml_tensor * u  = ggml_mul_mat(gctx, lw.up_w, rn);
-            x = ggml_add(gctx, x, ggml_mul_mat(gctx, lw.down_w, ggml_swiglu_split(gctx, g, u)));
+            ggml_tensor * ff = nullptr;
+            if (lw.gate_up_w) {
+                ggml_tensor * gu = ggml_mul_mat(gctx, lw.gate_up_w, rn);
+                ff = ggml_swiglu(gctx, gu);
+            } else {
+                ggml_tensor * g = ggml_mul_mat(gctx, lw.gate_w, rn);
+                ggml_tensor * u = ggml_mul_mat(gctx, lw.up_w, rn);
+                ff = ggml_swiglu_split(gctx, g, u);
+            }
+            x = ggml_add(gctx, x, ggml_mul_mat(gctx, lw.down_w, ff));
         }
 
         // Only need final norm + codec_head on the LAST token!
@@ -1141,6 +1221,198 @@ struct Qwen3TtsModel::Impl {
         return true;
     }
 
+    // Shared helper: append one CodePredictor transformer step (head_idx 0..14) onto graph gf
+    ggml_tensor * append_cp_step_ops(ggml_context * ctx, ggml_cgraph * gf,
+                                     ggml_tensor * x_in, int head_idx) const {
+        const int n_tok     = (head_idx == 0) ? 2 : 1;
+        const int pos_start = (head_idx == 0) ? 0 : (head_idx + 1);
+        const int n_past    = pos_start + n_tok;
+        const int hd        = cfg.cp_head_dim;
+        const int nh        = cfg.cp_heads;
+        const int nk        = cfg.cp_kv_heads;
+        const float scale   = 1.0f / std::sqrt(static_cast<float>(hd));
+        ggml_tensor * t_pos  = cp_c_pos[static_cast<size_t>(head_idx)];
+        ggml_tensor * t_mask = (n_tok > 1) ? cp_c_mask0 : nullptr;
+
+        ggml_tensor * x = x_in;
+        for (int l = 0; l < cfg.cp_layers; ++l) {
+            const auto & lw = cp_layers[static_cast<size_t>(l)];
+            ggml_tensor * xn = rms_norm_w(ctx, x, lw.ln1_w, cfg.cp_rms_eps);
+
+            ggml_tensor * q = nullptr;
+            ggml_tensor * k = nullptr;
+            ggml_tensor * v = nullptr;
+            ggml_tensor * v_flat = nullptr;
+            if (lw.qkv_w) {
+                ggml_tensor * qkv = ggml_mul_mat(ctx, lw.qkv_w, xn);
+                q = ggml_view_3d(ctx, qkv, hd, nh, n_tok,
+                                 static_cast<size_t>(hd) * sizeof(float), qkv->nb[1], 0);
+                k = ggml_view_3d(ctx, qkv, hd, nk, n_tok,
+                                 static_cast<size_t>(hd) * sizeof(float), qkv->nb[1],
+                                 static_cast<size_t>(nh * hd) * sizeof(float));
+                v_flat = ggml_view_2d(ctx, qkv, nk * hd, n_tok, qkv->nb[1],
+                                      static_cast<size_t>((nh + nk) * hd) * sizeof(float));
+                if (!use_fused) {
+                    v = ggml_view_3d(ctx, qkv, hd, nk, n_tok,
+                                     static_cast<size_t>(hd) * sizeof(float), qkv->nb[1],
+                                     static_cast<size_t>((nh + nk) * hd) * sizeof(float));
+                }
+            } else {
+                q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.q_w, xn), hd, nh, n_tok);
+                k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, lw.k_w, xn), hd, nk, n_tok);
+                ggml_tensor * v_raw = ggml_mul_mat(ctx, lw.v_w, xn);
+                v_flat = v_raw;
+                v = ggml_reshape_3d(ctx, v_raw, hd, nk, n_tok);
+            }
+
+            q = rms_norm_w(ctx, q, lw.q_norm_w, cfg.cp_rms_eps);
+            k = rms_norm_w(ctx, k, lw.k_norm_w, cfg.cp_rms_eps);
+
+            q = ggml_rope_ext(ctx, q, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
+                              65536, cfg.cp_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(ctx, k, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
+                              65536, cfg.cp_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor * kc = cp_k_cache[static_cast<size_t>(l)];
+            ggml_tensor * vc = cp_v_cache[static_cast<size_t>(l)];
+            ggml_tensor * k_all = nullptr;
+            ggml_tensor * v_all = nullptr;
+            if (use_fused) {
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, kc, ggml_reshape_2d(ctx, k, nk * hd, n_tok), t_pos));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, vc, v_flat, t_pos));
+                k_all = ggml_permute(ctx, ggml_view_3d(ctx, kc, hd, nk, n_past,
+                                                       static_cast<size_t>(hd) * sizeof(ggml_fp16_t), kc->nb[1], 0),
+                                     0, 2, 1, 3);
+                v_all = ggml_permute(ctx, ggml_view_3d(ctx, vc, hd, nk, n_past,
+                                                       static_cast<size_t>(hd) * sizeof(ggml_fp16_t), vc->nb[1], 0),
+                                     0, 2, 1, 3);
+            } else {
+                ggml_tensor * k_slot = ggml_view_3d(ctx, kc, hd, n_tok, nk, kc->nb[1], kc->nb[2],
+                                                    static_cast<size_t>(pos_start) * kc->nb[1]);
+                ggml_tensor * v_slot = ggml_view_3d(ctx, vc, hd, n_tok, nk, vc->nb[1], vc->nb[2],
+                                                    static_cast<size_t>(pos_start) * vc->nb[1]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), k_slot));
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), v_slot));
+                k_all = ggml_view_3d(ctx, kc, hd, n_past, nk, kc->nb[1], kc->nb[2], 0);
+                v_all = ggml_view_3d(ctx, vc, hd, n_past, nk, vc->nb[1], vc->nb[2], 0);
+            }
+
+            ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
+            ggml_tensor * ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
+            ao = ggml_reshape_2d(ctx, ggml_cont(ctx, ao), nh * hd, n_tok);
+            x  = ggml_add(ctx, x, ggml_mul_mat(ctx, lw.o_w, ao));
+
+            ggml_tensor * rn = rms_norm_w(ctx, x, lw.ln2_w, cfg.cp_rms_eps);
+            ggml_tensor * ff = nullptr;
+            if (lw.gate_up_w) {
+                ggml_tensor * gu = ggml_mul_mat(ctx, lw.gate_up_w, rn);
+                ff = ggml_swiglu(ctx, gu);
+            } else {
+                ggml_tensor * g = ggml_mul_mat(ctx, lw.gate_w, rn);
+                ggml_tensor * u = ggml_mul_mat(ctx, lw.up_w, rn);
+                ff = ggml_swiglu_split(ctx, g, u);
+            }
+            x = ggml_add(ctx, x, ggml_mul_mat(ctx, lw.down_w, ff));
+        }
+
+        ggml_tensor * last_x = (n_tok > 1)
+            ? ggml_view_1d(ctx, x, cfg.cp_hidden, static_cast<size_t>(n_tok - 1) * x->nb[1])
+            : ggml_reshape_1d(ctx, x, cfg.cp_hidden);
+        ggml_tensor * last_h = rms_norm_w(ctx, last_x, cp_norm_w, cfg.cp_rms_eps);
+        return ggml_mul_mat(ctx, cp_lm_heads[static_cast<size_t>(head_idx)], last_h);
+    }
+
+    // Build / cache the single-submit 15-step chained CodePredictor graph for top_k!
+    bool init_cp_chain_graph(int top_k) {
+        if (!use_cp_chain || cp_emb_gpu.size() < static_cast<size_t>(cfg.num_code_groups - 2)) return false;
+        const int eff_k = (top_k > 0 && top_k < cfg.cp_vocab) ? top_k : 0;
+        if (cp_chain.gf && cp_chain.top_k == eff_k) return true;
+        free_cp_chain();
+
+        const int n_heads_cp = cfg.num_code_groups - 1;
+        const size_t max_nodes = 1024u + static_cast<size_t>(n_heads_cp) * (64u + static_cast<size_t>(cfg.cp_layers) * 48u);
+        const size_t gmem_sz   = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        cp_chain.ctx = ggml_init({gmem_sz, nullptr, true});
+        if (!cp_chain.ctx) return false;
+
+        cp_chain.gf       = ggml_new_graph_custom(cp_chain.ctx, max_nodes, false);
+        cp_chain.t_emb0   = ggml_new_tensor_2d(cp_chain.ctx, GGML_TYPE_F32, cfg.cp_hidden, 2);
+        cp_chain.t_gumbel = ggml_new_tensor_2d(cp_chain.ctx, GGML_TYPE_F32, cfg.cp_vocab, n_heads_cp);
+        ggml_set_input(cp_chain.t_emb0);
+        ggml_set_input(cp_chain.t_gumbel);
+
+        std::vector<ggml_tensor *> toks(static_cast<size_t>(n_heads_cp), nullptr);
+        ggml_tensor * cur_x = cp_chain.t_emb0;
+        for (int head_idx = 0; head_idx < n_heads_cp; ++head_idx) {
+            ggml_tensor * logits = append_cp_step_ops(cp_chain.ctx, cp_chain.gf, cur_x, head_idx);
+            ggml_tensor * l2d    = ggml_reshape_2d(cp_chain.ctx, logits, cfg.cp_vocab, 1);
+            if (eff_k > 0) {
+                ggml_tensor * tidx = ggml_top_k(cp_chain.ctx, l2d, eff_k);
+                l2d = ggml_top_k_mask(cp_chain.ctx, l2d, tidx, nullptr, nullptr, nullptr);
+            }
+            ggml_tensor * gn = ggml_view_2d(cp_chain.ctx, cp_chain.t_gumbel, cfg.cp_vocab, 1,
+                                            cp_chain.t_gumbel->nb[1],
+                                            static_cast<size_t>(head_idx) * cp_chain.t_gumbel->nb[1]);
+            ggml_tensor * tok = ggml_argmax(cp_chain.ctx, ggml_add(cp_chain.ctx, l2d, gn)); // [1] I32
+            ggml_build_forward_expand(cp_chain.gf, tok);
+            toks[static_cast<size_t>(head_idx)] = tok;
+            if (head_idx < n_heads_cp - 1) {
+                cur_x = ggml_get_rows(cp_chain.ctx, cp_emb_gpu[static_cast<size_t>(head_idx)], tok); // [cp_H, 1] F32
+            }
+        }
+        // Balanced concat of all 15 sampled I32 tokens into one contiguous [15] output (60 bytes readback!)
+        std::vector<ggml_tensor *> cur = toks;
+        while (cur.size() > 1) {
+            std::vector<ggml_tensor *> nxt;
+            nxt.reserve((cur.size() + 1) / 2);
+            for (size_t i = 0; i < cur.size(); i += 2) {
+                if (i + 1 < cur.size()) {
+                    nxt.push_back(ggml_concat(cp_chain.ctx, cur[i], cur[i + 1], 0));
+                } else {
+                    nxt.push_back(cur[i]);
+                }
+            }
+            cur = std::move(nxt);
+        }
+        cp_chain.out_toks = cur[0];
+        ggml_set_output(cp_chain.out_toks);
+        ggml_build_forward_expand(cp_chain.gf, cp_chain.out_toks);
+
+        cp_chain.allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        if (!cp_chain.allocr || !ggml_gallocr_alloc_graph(cp_chain.allocr, cp_chain.gf)) {
+            free_cp_chain();
+            return false;
+        }
+        cp_chain.top_k = eff_k;
+        return true;
+    }
+
+    // Run ALL 15 CodePredictor steps in ONE single Vulkan graph submission (14 fewer fence stalls/frame!)
+    bool run_cp_chain(const float * emb0_2x_ch, float sub_temp, int sub_top_k, std::mt19937 & rng,
+                      int32_t * out_15_codes) {
+        if (!init_cp_chain_graph(sub_top_k)) return false;
+        const int n_heads_cp = cfg.num_code_groups - 1;
+        const size_t gn = static_cast<size_t>(cfg.cp_vocab) * static_cast<size_t>(n_heads_cp);
+        cp_gumbel_buf.resize(gn);
+        if (sub_temp > 1e-6f) {
+            std::uniform_real_distribution<float> dist(1e-6f, 1.0f - 1e-6f);
+            for (size_t i = 0; i < gn; ++i) {
+                cp_gumbel_buf[i] = -sub_temp * std::log(-std::log(dist(rng)));
+            }
+        } else {
+            std::fill(cp_gumbel_buf.begin(), cp_gumbel_buf.end(), 0.0f);
+        }
+        ggml_backend_tensor_set(cp_chain.t_emb0, emb0_2x_ch, 0,
+                                static_cast<size_t>(cfg.cp_hidden) * 2u * sizeof(float));
+        ggml_backend_tensor_set(cp_chain.t_gumbel, cp_gumbel_buf.data(), 0, gn * sizeof(float));
+        if (ggml_backend_graph_compute(backend, cp_chain.gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get(cp_chain.out_toks, out_15_codes, 0,
+                                static_cast<size_t>(n_heads_cp) * sizeof(int32_t));
+        return true;
+    }
+
     // Pre-build and statically allocate all 15 CodePredictor step graphs once at load time.
     // Constant t_pos / t_mask live in persistent cp_const_buf so ggml_gallocr never aliases them!
     bool init_cp_graphs() {
@@ -1151,11 +1423,11 @@ struct Qwen3TtsModel::Impl {
         // Persistent buffer for constant pos + causal mask tensors across all 15 CP steps
         cp_const_ctx = ggml_init({ggml_tensor_overhead() * static_cast<size_t>(n_heads_cp + 4), nullptr, true});
         if (!cp_const_ctx) return false;
-        std::vector<ggml_tensor *> c_pos(static_cast<size_t>(n_heads_cp), nullptr);
-        ggml_tensor * c_mask0 = ggml_new_tensor_2d(cp_const_ctx, GGML_TYPE_F16, 2, 2);
+        cp_c_pos.assign(static_cast<size_t>(n_heads_cp), nullptr);
+        cp_c_mask0 = ggml_new_tensor_2d(cp_const_ctx, GGML_TYPE_F16, 2, 2);
         for (int head_idx = 0; head_idx < n_heads_cp; ++head_idx) {
             const int n_tok = (head_idx == 0) ? 2 : 1;
-            c_pos[static_cast<size_t>(head_idx)] = ggml_new_tensor_1d(cp_const_ctx, GGML_TYPE_I32, n_tok);
+            cp_c_pos[static_cast<size_t>(head_idx)] = ggml_new_tensor_1d(cp_const_ctx, GGML_TYPE_I32, n_tok);
         }
         cp_const_buf = ggml_backend_alloc_ctx_tensors(cp_const_ctx, backend);
         if (!cp_const_buf) { free_cp_graphs(); return false; }
@@ -1165,26 +1437,19 @@ struct Qwen3TtsModel::Impl {
             const int n_tok     = (head_idx == 0) ? 2 : 1;
             const int pos_start = (head_idx == 0) ? 0 : (head_idx + 1);
             int32_t pos[2] = {pos_start, pos_start + 1};
-            ggml_backend_tensor_set(c_pos[static_cast<size_t>(head_idx)], pos, 0,
+            ggml_backend_tensor_set(cp_c_pos[static_cast<size_t>(head_idx)], pos, 0,
                                     static_cast<size_t>(n_tok) * sizeof(int32_t));
         }
         {
             const ggml_fp16_t f16_z = ggml_fp32_to_fp16(0.0f);
             const ggml_fp16_t f16_n = ggml_fp32_to_fp16(-INFINITY);
             const ggml_fp16_t mask0[4] = {f16_z, f16_n, f16_z, f16_z};
-            ggml_backend_tensor_set(c_mask0, mask0, 0, sizeof(mask0));
+            ggml_backend_tensor_set(cp_c_mask0, mask0, 0, sizeof(mask0));
         }
-
-        const int hd = cfg.cp_head_dim;
-        const int nh = cfg.cp_heads;
-        const int nk = cfg.cp_kv_heads;
-        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
         for (int head_idx = 0; head_idx < n_heads_cp; ++head_idx) {
             auto & cg = cp_graphs[static_cast<size_t>(head_idx)];
-            const int n_tok     = (head_idx == 0) ? 2 : 1;
-            const int pos_start = (head_idx == 0) ? 0 : (head_idx + 1);
-            const int n_past    = pos_start + n_tok;
+            const int n_tok = (head_idx == 0) ? 2 : 1;
             cg.n_tok = n_tok;
 
             const size_t max_nodes = 512u + static_cast<size_t>(cfg.cp_layers) * 48u;
@@ -1192,56 +1457,10 @@ struct Qwen3TtsModel::Impl {
             cg.ctx = ggml_init({gmem_sz, nullptr, true});
             if (!cg.ctx) { free_cp_graphs(); return false; }
 
-            cg.gf    = ggml_new_graph_custom(cg.ctx, max_nodes, false);
-            cg.t_emb = ggml_new_tensor_2d(cg.ctx, GGML_TYPE_F32, cfg.cp_hidden, n_tok);
+            cg.gf     = ggml_new_graph_custom(cg.ctx, max_nodes, false);
+            cg.t_emb  = ggml_new_tensor_2d(cg.ctx, GGML_TYPE_F32, cfg.cp_hidden, n_tok);
             ggml_set_input(cg.t_emb);
-            ggml_tensor * t_pos  = c_pos[static_cast<size_t>(head_idx)];
-            ggml_tensor * t_mask = (n_tok > 1) ? c_mask0 : nullptr;
-
-            ggml_tensor * x = cg.t_emb;
-            for (int l = 0; l < cfg.cp_layers; ++l) {
-                const auto & lw = cp_layers[static_cast<size_t>(l)];
-                ggml_tensor * xn = rms_norm_w(cg.ctx, x, lw.ln1_w, cfg.cp_rms_eps);
-                ggml_tensor * q  = ggml_reshape_3d(cg.ctx, ggml_mul_mat(cg.ctx, lw.q_w, xn), hd, nh, n_tok);
-                ggml_tensor * k  = ggml_reshape_3d(cg.ctx, ggml_mul_mat(cg.ctx, lw.k_w, xn), hd, nk, n_tok);
-                ggml_tensor * v  = ggml_reshape_3d(cg.ctx, ggml_mul_mat(cg.ctx, lw.v_w, xn), hd, nk, n_tok);
-
-                q = rms_norm_w(cg.ctx, q, lw.q_norm_w, cfg.cp_rms_eps);
-                k = rms_norm_w(cg.ctx, k, lw.k_norm_w, cfg.cp_rms_eps);
-
-                q = ggml_rope_ext(cg.ctx, q, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
-                                  65536, cfg.cp_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-                k = ggml_rope_ext(cg.ctx, k, t_pos, nullptr, hd, GGML_ROPE_TYPE_NEOX,
-                                  65536, cfg.cp_rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-
-                ggml_tensor * kc = cp_k_cache[static_cast<size_t>(l)];
-                ggml_tensor * vc = cp_v_cache[static_cast<size_t>(l)];
-                ggml_tensor * k_slot = ggml_view_3d(cg.ctx, kc, hd, n_tok, nk, kc->nb[1], kc->nb[2],
-                                                    static_cast<size_t>(pos_start) * kc->nb[1]);
-                ggml_tensor * v_slot = ggml_view_3d(cg.ctx, vc, hd, n_tok, nk, vc->nb[1], vc->nb[2],
-                                                    static_cast<size_t>(pos_start) * vc->nb[1]);
-                ggml_build_forward_expand(cg.gf, ggml_cpy(cg.ctx, ggml_permute(cg.ctx, k, 0, 2, 1, 3), k_slot));
-                ggml_build_forward_expand(cg.gf, ggml_cpy(cg.ctx, ggml_permute(cg.ctx, v, 0, 2, 1, 3), v_slot));
-
-                ggml_tensor * k_all = ggml_view_3d(cg.ctx, kc, hd, n_past, nk, kc->nb[1], kc->nb[2], 0);
-                ggml_tensor * v_all = ggml_view_3d(cg.ctx, vc, hd, n_past, nk, vc->nb[1], vc->nb[2], 0);
-
-                ggml_tensor * qp = ggml_permute(cg.ctx, q, 0, 2, 1, 3);
-                ggml_tensor * ao = ggml_flash_attn_ext(cg.ctx, qp, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
-                ao = ggml_reshape_2d(cg.ctx, ggml_cont(cg.ctx, ao), nh * hd, n_tok);
-                x  = ggml_add(cg.ctx, x, ggml_mul_mat(cg.ctx, lw.o_w, ao));
-
-                ggml_tensor * rn = rms_norm_w(cg.ctx, x, lw.ln2_w, cfg.cp_rms_eps);
-                ggml_tensor * g  = ggml_mul_mat(cg.ctx, lw.gate_w, rn);
-                ggml_tensor * u  = ggml_mul_mat(cg.ctx, lw.up_w, rn);
-                x = ggml_add(cg.ctx, x, ggml_mul_mat(cg.ctx, lw.down_w, ggml_swiglu_split(cg.ctx, g, u)));
-            }
-
-            ggml_tensor * last_x = (n_tok > 1)
-                ? ggml_view_1d(cg.ctx, x, cfg.cp_hidden, static_cast<size_t>(n_tok - 1) * x->nb[1])
-                : ggml_reshape_1d(cg.ctx, x, cfg.cp_hidden);
-            ggml_tensor * last_h = rms_norm_w(cg.ctx, last_x, cp_norm_w, cfg.cp_rms_eps);
-            cg.logits = ggml_mul_mat(cg.ctx, cp_lm_heads[static_cast<size_t>(head_idx)], last_h);
+            cg.logits = append_cp_step_ops(cg.ctx, cg.gf, cg.t_emb, head_idx);
             ggml_set_output(cg.logits);
             ggml_build_forward_expand(cg.gf, cg.logits);
 
@@ -1250,6 +1469,10 @@ struct Qwen3TtsModel::Impl {
                 free_cp_graphs();
                 return false;
             }
+        }
+        // Pre-build default 15-step chained CP graph (top_k=50) on GPU so Turn #1 has 0 build stall!
+        if (use_cp_chain && !cp_emb_gpu.empty()) {
+            (void) init_cp_chain_graph(50);
         }
         return true;
     }
@@ -1423,15 +1646,68 @@ bool Qwen3TtsModel::load(const std::string & talker_gguf,
         return false;
     };
 
+    impl_->use_fused = true;
+    if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_FUSED")) {
+        if (ev[0] == '0') impl_->use_fused = false;
+    }
+    impl_->use_cp_chain = !ggml_backend_is_cpu(impl_->backend);
+    if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_CP_CHAIN")) {
+        if (ev[0] == '0') impl_->use_cp_chain = false;
+        else if (ev[0] == '1') impl_->use_cp_chain = true;
+    }
+
+    // Identify zero-VRAM load-time fused weight groups (QKV & Gate+Up)
+    struct FusedGroup {
+        std::string              fused_name;
+        std::vector<std::string> src_names;
+        ggml_type                type = GGML_TYPE_F32;
+        int64_t                  ne0  = 0;
+        int64_t                  ne1  = 0;
+    };
+    std::vector<FusedGroup> fused_groups;
+    std::unordered_map<std::string, bool> fused_skip;
+    auto try_register_fused = [&](const std::string & fname, const std::vector<std::string> & srcs) {
+        if (!impl_->use_fused) return;
+        ggml_type t0 = GGML_TYPE_COUNT;
+        int64_t ne0 = 0, ne1_sum = 0;
+        for (const auto & s : srcs) {
+            ggml_tensor * t = ggml_get_tensor(meta_ctx, s.c_str());
+            if (!t) return;
+            if (t0 == GGML_TYPE_COUNT) { t0 = t->type; ne0 = t->ne[0]; }
+            else if (t->type != t0 || t->ne[0] != ne0) return;
+            ne1_sum += t->ne[1];
+        }
+        for (const auto & s : srcs) fused_skip[s] = true;
+        fused_groups.push_back({fname, srcs, t0, ne0, ne1_sum});
+    };
+    for (int l = 0; l < c.n_layers; ++l) {
+        const std::string p = "tk.layers." + std::to_string(l) + ".";
+        try_register_fused(p + "attn.qkv_proj.weight",
+                           {p + "attn.q_proj.weight", p + "attn.k_proj.weight", p + "attn.v_proj.weight"});
+        try_register_fused(p + "mlp.gate_up_proj.weight",
+                           {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+    }
+    for (int l = 0; l < c.cp_layers; ++l) {
+        const std::string p = "cp.layers." + std::to_string(l) + ".";
+        try_register_fused(p + "attn.qkv_proj.weight",
+                           {p + "attn.q_proj.weight", p + "attn.k_proj.weight", p + "attn.v_proj.weight"});
+        try_register_fused(p + "mlp.gate_up_proj.weight",
+                           {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+    }
+
     const int64_t n_tensors = gguf_get_n_tensors(gctx);
-    impl_->wctx = ggml_init({ggml_tensor_overhead() * (static_cast<size_t>(n_tensors) + 16u), nullptr, true});
+    impl_->wctx = ggml_init({ggml_tensor_overhead() * (static_cast<size_t>(n_tensors) + fused_groups.size() + 16u), nullptr, true});
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * name = gguf_get_tensor_name(gctx, i);
-        if (is_host_only(name)) continue;
+        if (is_host_only(name) || fused_skip.count(name)) continue;
         ggml_tensor * src = ggml_get_tensor(meta_ctx, name);
         if (!src) continue;
         ggml_tensor * dst = ggml_dup_tensor(impl_->wctx, src);
         ggml_set_name(dst, name);
+    }
+    for (const auto & fg : fused_groups) {
+        ggml_tensor * dst = ggml_new_tensor_2d(impl_->wctx, fg.type, fg.ne0, fg.ne1);
+        ggml_set_name(dst, fg.fused_name.c_str());
     }
 
     impl_->wbuf = ggml_backend_alloc_ctx_tensors(impl_->wctx, impl_->backend);
@@ -1441,20 +1717,30 @@ bool Qwen3TtsModel::load(const std::string & talker_gguf,
     }
     impl_->wbytes = ggml_backend_buffer_get_size(impl_->wbuf);
 
-    // Allocate persistent F16 KV caches on backend
+    // Allocate persistent F16 KV caches on backend (flat [kv_dim, max_seq] when fused for SET_ROWS!)
     const size_t n_kv_tensors = static_cast<size_t>(c.n_layers + c.cp_layers) * 2u;
     impl_->kv_ctx = ggml_init({ggml_tensor_overhead() * (n_kv_tensors + 8u), nullptr, true});
     impl_->tk_k_cache.resize(static_cast<size_t>(c.n_layers));
     impl_->tk_v_cache.resize(static_cast<size_t>(c.n_layers));
     for (int l = 0; l < c.n_layers; ++l) {
-        impl_->tk_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.head_dim, Impl::kMaxTalkerSeq, c.n_kv_heads);
-        impl_->tk_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.head_dim, Impl::kMaxTalkerSeq, c.n_kv_heads);
+        if (impl_->use_fused) {
+            impl_->tk_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_2d(impl_->kv_ctx, GGML_TYPE_F16, c.n_kv_heads * c.head_dim, Impl::kMaxTalkerSeq);
+            impl_->tk_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_2d(impl_->kv_ctx, GGML_TYPE_F16, c.n_kv_heads * c.head_dim, Impl::kMaxTalkerSeq);
+        } else {
+            impl_->tk_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.head_dim, Impl::kMaxTalkerSeq, c.n_kv_heads);
+            impl_->tk_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.head_dim, Impl::kMaxTalkerSeq, c.n_kv_heads);
+        }
     }
     impl_->cp_k_cache.resize(static_cast<size_t>(c.cp_layers));
     impl_->cp_v_cache.resize(static_cast<size_t>(c.cp_layers));
     for (int l = 0; l < c.cp_layers; ++l) {
-        impl_->cp_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_head_dim, Impl::kMaxCpSeq, c.cp_kv_heads);
-        impl_->cp_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_head_dim, Impl::kMaxCpSeq, c.cp_kv_heads);
+        if (impl_->use_fused) {
+            impl_->cp_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_2d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_kv_heads * c.cp_head_dim, Impl::kMaxCpSeq);
+            impl_->cp_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_2d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_kv_heads * c.cp_head_dim, Impl::kMaxCpSeq);
+        } else {
+            impl_->cp_k_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_head_dim, Impl::kMaxCpSeq, c.cp_kv_heads);
+            impl_->cp_v_cache[static_cast<size_t>(l)] = ggml_new_tensor_3d(impl_->kv_ctx, GGML_TYPE_F16, c.cp_head_dim, Impl::kMaxCpSeq, c.cp_kv_heads);
+        }
     }
     impl_->kv_buf = ggml_backend_alloc_ctx_tensors(impl_->kv_ctx, impl_->backend);
     if (!impl_->kv_buf) {
@@ -1492,7 +1778,7 @@ bool Qwen3TtsModel::load(const std::string & talker_gguf,
             impl_->cp_mtp_b = read_gguf_tensor_f32(ifs, data_off, gctx, meta_ctx, "cp.mtp_proj.bias");
         }
 
-        // Upload GPU tensors
+        // Upload GPU tensors (unfused + zero-VRAM raw-byte concatenated fused groups)
         std::vector<uint8_t> staging;
         for (int64_t i = 0; i < n_tensors; ++i) {
             const char * name = gguf_get_tensor_name(gctx, i);
@@ -1505,50 +1791,147 @@ bool Qwen3TtsModel::load(const std::string & talker_gguf,
             ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
             ggml_backend_tensor_set(dst, staging.data(), 0, sz);
         }
+        for (const auto & fg : fused_groups) {
+            ggml_tensor * dst = ggml_get_tensor(impl_->wctx, fg.fused_name.c_str());
+            if (!dst) continue;
+            size_t dst_off = 0;
+            for (const auto & sname : fg.src_names) {
+                const int64_t tid = gguf_find_tensor(gctx, sname.c_str());
+                if (tid < 0) throw std::runtime_error("Qwen3TtsModel: missing fused src " + sname);
+                const size_t off = data_off + gguf_get_tensor_offset(gctx, tid);
+                const size_t sz  = gguf_get_tensor_size(gctx, tid);
+                staging.resize(sz);
+                ifs.seekg(static_cast<std::streamoff>(off));
+                ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
+                ggml_backend_tensor_set(dst, staging.data(), dst_off, sz);
+                dst_off += sz;
+            }
+        }
+
+        // Pre-project cp.codec_embedding[0..13] through cp_mtp_proj onto GPU (F16) for single-submit CP chain!
+        // Runs the 14 x [2048 x 2048 -> 1024] projections right on impl_->backend (~15 ms vs 35 s scalar CPU!).
+        if (impl_->use_cp_chain && c.num_code_groups >= 2) {
+            const int n_emb_gpu = c.num_code_groups - 2; // 14 tables (feeds steps g=1..14)
+            impl_->cp_emb_ctx = ggml_init({ggml_tensor_overhead() * static_cast<size_t>(n_emb_gpu + 4), nullptr, true});
+            impl_->cp_emb_gpu.resize(static_cast<size_t>(n_emb_gpu), nullptr);
+            for (int g = 0; g < n_emb_gpu; ++g) {
+                impl_->cp_emb_gpu[static_cast<size_t>(g)] = ggml_new_tensor_2d(
+                    impl_->cp_emb_ctx, GGML_TYPE_F16, c.cp_hidden, c.cp_vocab);
+            }
+            impl_->cp_emb_buf = ggml_backend_alloc_ctx_tensors(impl_->cp_emb_ctx, impl_->backend);
+            if (impl_->cp_emb_buf) {
+                if (impl_->cp_mtp_w.empty()) {
+                    for (int g = 0; g < n_emb_gpu; ++g) {
+                        const auto & src_emb = impl_->cp_codec_embs[static_cast<size_t>(g)];
+                        ggml_backend_tensor_set(impl_->cp_emb_gpu[static_cast<size_t>(g)],
+                                                src_emb.data.data(), 0,
+                                                src_emb.data.size() * sizeof(ggml_fp16_t));
+                    }
+                } else {
+                    const size_t pnodes = 16u + static_cast<size_t>(n_emb_gpu) * 6u;
+                    ggml_context * pctx = ggml_init({ggml_tensor_overhead() * pnodes + ggml_graph_overhead_custom(pnodes, false), nullptr, true});
+                    ggml_tensor * t_mw = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, c.hidden_size, c.cp_hidden);
+                    ggml_tensor * t_mb = ggml_new_tensor_2d(pctx, GGML_TYPE_F32, c.cp_hidden, 1);
+                    ggml_tensor * t_in = ggml_new_tensor_2d(pctx, GGML_TYPE_F16, c.hidden_size, c.cp_vocab);
+                    ggml_context * wtmp_ctx = ggml_init({ggml_tensor_overhead() * 8u, nullptr, true});
+                    ggml_tensor * dev_mw = ggml_dup_tensor(wtmp_ctx, t_mw);
+                    ggml_tensor * dev_mb = ggml_dup_tensor(wtmp_ctx, t_mb);
+                    ggml_tensor * dev_in = ggml_dup_tensor(wtmp_ctx, t_in);
+                    ggml_backend_buffer_t wtmp_buf = ggml_backend_alloc_ctx_tensors(wtmp_ctx, impl_->backend);
+                    if (wtmp_buf) {
+                        ggml_backend_tensor_set(dev_mw, impl_->cp_mtp_w.data(), 0, impl_->cp_mtp_w.size() * sizeof(float));
+                        ggml_backend_tensor_set(dev_mb, impl_->cp_mtp_b.data(), 0, impl_->cp_mtp_b.size() * sizeof(float));
+                        ggml_gallocr_t pallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->backend));
+                        bool proj_ok = (pallocr != nullptr);
+                        for (int g = 0; g < n_emb_gpu && proj_ok; ++g) {
+                            const auto & src_emb = impl_->cp_codec_embs[static_cast<size_t>(g)];
+                            ggml_backend_tensor_set(dev_in, src_emb.data.data(), 0, src_emb.data.size() * sizeof(ggml_fp16_t));
+                            ggml_context * sctx = ggml_init({ggml_tensor_overhead() * 16u + ggml_graph_overhead_custom(16, false), nullptr, true});
+                            ggml_cgraph * sgf = ggml_new_graph_custom(sctx, 16, false);
+                            ggml_tensor * out_f32 = ggml_add(sctx, ggml_mul_mat(sctx, dev_mw, dev_in), dev_mb);
+                            ggml_build_forward_expand(sgf, ggml_cpy(sctx, out_f32, impl_->cp_emb_gpu[static_cast<size_t>(g)]));
+                            if (!ggml_gallocr_alloc_graph(pallocr, sgf) ||
+                                ggml_backend_graph_compute(impl_->backend, sgf) != GGML_STATUS_SUCCESS) {
+                                proj_ok = false;
+                            }
+                            ggml_free(sctx);
+                        }
+                        if (pallocr) ggml_gallocr_free(pallocr);
+                        ggml_backend_buffer_free(wtmp_buf);
+                        if (!proj_ok) impl_->use_cp_chain = false;
+                    } else {
+                        impl_->use_cp_chain = false;
+                    }
+                    ggml_free(wtmp_ctx);
+                    ggml_free(pctx);
+                }
+            } else {
+                ggml_free(impl_->cp_emb_ctx);
+                impl_->cp_emb_ctx = nullptr;
+                impl_->cp_emb_gpu.clear();
+                impl_->use_cp_chain = false;
+            }
+        }
 
         auto req = [&](const std::string & nm) -> ggml_tensor * {
             ggml_tensor * t = ggml_get_tensor(impl_->wctx, nm.c_str());
             if (!t) throw std::runtime_error("Qwen3TtsModel: missing tensor " + nm);
             return t;
         };
+        auto opt = [&](const std::string & nm) -> ggml_tensor * {
+            return ggml_get_tensor(impl_->wctx, nm.c_str());
+        };
 
         impl_->tk_layers.resize(static_cast<size_t>(c.n_layers));
         for (int l = 0; l < c.n_layers; ++l) {
             const std::string p = "tk.layers." + std::to_string(l) + ".";
             auto & lw = impl_->tk_layers[static_cast<size_t>(l)];
-            lw.ln1_w    = req(p + "in_ln.weight");
-            lw.ln2_w    = req(p + "post_ln.weight");
-            lw.q_w      = req(p + "attn.q_proj.weight");
-            lw.k_w      = req(p + "attn.k_proj.weight");
-            lw.v_w      = req(p + "attn.v_proj.weight");
-            lw.o_w      = req(p + "attn.o_proj.weight");
-            lw.q_norm_w = req(p + "attn.q_norm.weight");
-            lw.k_norm_w = req(p + "attn.k_norm.weight");
-            lw.gate_w   = req(p + "mlp.gate_proj.weight");
-            lw.up_w     = req(p + "mlp.up_proj.weight");
-            lw.down_w   = req(p + "mlp.down_proj.weight");
+            lw.ln1_w     = req(p + "in_ln.weight");
+            lw.ln2_w     = req(p + "post_ln.weight");
+            lw.qkv_w     = opt(p + "attn.qkv_proj.weight");
+            if (!lw.qkv_w) {
+                lw.q_w = req(p + "attn.q_proj.weight");
+                lw.k_w = req(p + "attn.k_proj.weight");
+                lw.v_w = req(p + "attn.v_proj.weight");
+            }
+            lw.o_w       = req(p + "attn.o_proj.weight");
+            lw.q_norm_w  = req(p + "attn.q_norm.weight");
+            lw.k_norm_w  = req(p + "attn.k_norm.weight");
+            lw.gate_up_w = opt(p + "mlp.gate_up_proj.weight");
+            if (!lw.gate_up_w) {
+                lw.gate_w = req(p + "mlp.gate_proj.weight");
+                lw.up_w   = req(p + "mlp.up_proj.weight");
+            }
+            lw.down_w    = req(p + "mlp.down_proj.weight");
         }
         impl_->tk_norm_w     = req("tk.norm.weight");
         impl_->tk_codec_head = req("tk.codec_head.weight");
 
-        if (!impl_->tk_layers.empty() && impl_->tk_layers[0].q_w) {
-            c.quant = to_lower_ascii(ggml_type_name(impl_->tk_layers[0].q_w->type));
+        if (!impl_->tk_layers.empty()) {
+            ggml_tensor * qt = impl_->tk_layers[0].qkv_w ? impl_->tk_layers[0].qkv_w : impl_->tk_layers[0].q_w;
+            if (qt) c.quant = to_lower_ascii(ggml_type_name(qt->type));
         }
         impl_->cp_layers.resize(static_cast<size_t>(c.cp_layers));
         for (int l = 0; l < c.cp_layers; ++l) {
             const std::string p = "cp.layers." + std::to_string(l) + ".";
             auto & lw = impl_->cp_layers[static_cast<size_t>(l)];
-            lw.ln1_w    = req(p + "in_ln.weight");
-            lw.ln2_w    = req(p + "post_ln.weight");
-            lw.q_w      = req(p + "attn.q_proj.weight");
-            lw.k_w      = req(p + "attn.k_proj.weight");
-            lw.v_w      = req(p + "attn.v_proj.weight");
-            lw.o_w      = req(p + "attn.o_proj.weight");
-            lw.q_norm_w = req(p + "attn.q_norm.weight");
-            lw.k_norm_w = req(p + "attn.k_norm.weight");
-            lw.gate_w   = req(p + "mlp.gate_proj.weight");
-            lw.up_w     = req(p + "mlp.up_proj.weight");
-            lw.down_w   = req(p + "mlp.down_proj.weight");
+            lw.ln1_w     = req(p + "in_ln.weight");
+            lw.ln2_w     = req(p + "post_ln.weight");
+            lw.qkv_w     = opt(p + "attn.qkv_proj.weight");
+            if (!lw.qkv_w) {
+                lw.q_w = req(p + "attn.q_proj.weight");
+                lw.k_w = req(p + "attn.k_proj.weight");
+                lw.v_w = req(p + "attn.v_proj.weight");
+            }
+            lw.o_w       = req(p + "attn.o_proj.weight");
+            lw.q_norm_w  = req(p + "attn.q_norm.weight");
+            lw.k_norm_w  = req(p + "attn.k_norm.weight");
+            lw.gate_up_w = opt(p + "mlp.gate_up_proj.weight");
+            if (!lw.gate_up_w) {
+                lw.gate_w = req(p + "mlp.gate_proj.weight");
+                lw.up_w   = req(p + "mlp.up_proj.weight");
+            }
+            lw.down_w    = req(p + "mlp.down_proj.weight");
         }
         impl_->cp_norm_w = req("cp.norm.weight");
         impl_->cp_lm_heads.resize(static_cast<size_t>(c.num_code_groups - 1));
@@ -1770,23 +2153,32 @@ Qwen3TtsResult Qwen3TtsModel::synthesize(const std::string & text, const Qwen3Tt
         frame_codes[0] = c0;
         std::memcpy(next_emb.data(), c0_emb.data(), static_cast<size_t>(H) * sizeof(float));
 
-        if (!impl_->run_cp_step(cp_in_2.data(), 2, 0, 0, sub_logits)) break;
-        int32_t cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
-        frame_codes[1] = cg;
+        const bool can_chain_cp = impl_->use_cp_chain && !impl_->cp_emb_gpu.empty() &&
+            (opts.sub_temperature <= 1e-6f || opts.sub_top_p >= 0.999f);
+        if (can_chain_cp && impl_->run_cp_chain(cp_in_2.data(), opts.sub_temperature, opts.sub_top_k, rng, frame_codes.data() + 1)) {
+            for (int g = 0; g < c.num_code_groups - 1; ++g) {
+                impl_->cp_codec_embs[static_cast<size_t>(g)].add_row_to(
+                    frame_codes[static_cast<size_t>(g + 1)], next_emb.data());
+            }
+        } else {
+            if (!impl_->run_cp_step(cp_in_2.data(), 2, 0, 0, sub_logits)) break;
+            int32_t cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
+            frame_codes[1] = cg;
 
-        std::vector<float> tmp_g(static_cast<size_t>(H));
-        for (int g = 1; g < c.num_code_groups - 1; ++g) {
-            impl_->cp_codec_embs[static_cast<size_t>(g - 1)].copy_row_to(cg, tmp_g.data());
-            for (int i = 0; i < H; ++i) next_emb[static_cast<size_t>(i)] += tmp_g[static_cast<size_t>(i)];
+            std::vector<float> tmp_g(static_cast<size_t>(H));
+            for (int g = 1; g < c.num_code_groups - 1; ++g) {
+                impl_->cp_codec_embs[static_cast<size_t>(g - 1)].copy_row_to(cg, tmp_g.data());
+                for (int i = 0; i < H; ++i) next_emb[static_cast<size_t>(i)] += tmp_g[static_cast<size_t>(i)];
 
-            impl_->project_to_cp(tmp_g.data(), cp_in_1.data());
-            if (!impl_->run_cp_step(cp_in_1.data(), 1, g + 1, g, sub_logits)) break;
-            cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
-            frame_codes[static_cast<size_t>(g + 1)] = cg;
+                impl_->project_to_cp(tmp_g.data(), cp_in_1.data());
+                if (!impl_->run_cp_step(cp_in_1.data(), 1, g + 1, g, sub_logits)) break;
+                cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
+                frame_codes[static_cast<size_t>(g + 1)] = cg;
+            }
+            // Add final codebook 15 embedding into next_emb!
+            impl_->cp_codec_embs[static_cast<size_t>(c.num_code_groups - 2)].add_row_to(
+                frame_codes[static_cast<size_t>(c.num_code_groups - 1)], next_emb.data());
         }
-        // Add final codebook 15 embedding into next_emb!
-        impl_->cp_codec_embs[static_cast<size_t>(c.num_code_groups - 2)].add_row_to(
-            frame_codes[static_cast<size_t>(c.num_code_groups - 1)], next_emb.data());
         const auto tcp1 = std::chrono::steady_clock::now();
         res.cp_ms += std::chrono::duration<double, std::milli>(tcp1 - tcp0).count();
 
