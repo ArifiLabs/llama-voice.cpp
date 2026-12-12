@@ -341,6 +341,113 @@ int main() {
                     live_sil * 32);
     }
 
-    std::printf("ALL 13 test_wyoming_eos CHECKS PASSED!\n");
+    // 14. INC-033: Far-field / off-axis speech (3 peak frames >= 0.45 interleaved with >= 0.27 continuation frames)
+    //     after 140 ms (4-frame) silent wake pre-roll must arm cleanly and close in ~2 s instead of 15 s timeout.
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 420;
+        scfg.smart_eos_dangling_ms = 1100;
+        WyomingEosTracker t(scfg);
+        t.set_wake_preroll_info(/*preroll_chunks=*/4, /*has_preroll_command=*/false); // 140 ms wake pre-roll
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+
+        // 4 pre-roll frames (silent) + 23 live frames (0.74 s) of room noise before user speaks
+        for (int i = 0; i < 27; ++i) d = t.feed_prob(0.05f);
+        CHECK(!t.in_command(), "must not arm during initial room noise");
+
+        // Recorded far-field speech envelope from 0.74..1.73 s ("turn off the closet."):
+        // Only 3 frames >= 0.45 (0.490, 0.650, 0.669) mixed with 11 frames >= 0.27 (0.287..0.360).
+        // Old tracker required 5 frames strictly >= 0.45 and reset mid-sentence!
+        const float farfield_probs[] = {
+            0.29f, 0.34f, 0.490f, 0.352f, 0.318f, 0.287f, 0.360f, 0.210f,
+            0.312f, 0.650f, 0.669f, 0.348f, 0.301f, 0.295f, 0.180f, 0.330f,
+            0.289f, 0.240f, 0.190f, 0.120f
+        };
+        for (float p : farfield_probs) {
+            d = t.feed_prob(p);
+            CHECK(d == WyomingEosDecision::kContinue, "must not finish mid-utterance");
+        }
+        CHECK(t.in_command(), "far-field speech with 3 peaks >= 0.45 + sustained >= 0.27 must arm in_command");
+
+        int sil = 0;
+        while (d == WyomingEosDecision::kContinue && sil < 40) {
+            d = t.feed_prob(0.03f);
+            ++sil;
+            if (t.ready_for_smart_peek()) {
+                d = t.on_smart_peek_result(/*semantically_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSmartSpeechEnded,
+              "far-field command must close cleanly via smart-eos instead of timing out at 15 s");
+        CHECK(t.total_ms() < 3000, "far-field command must finish in < 3 s");
+        std::printf("[PASS] 14. INC-033 far-field speech (3 peaks >= 0.45 + >= 0.27 sustain) -> %s in %d ms total\n",
+                    WyomingEosTracker::decision_name(d), t.total_ms());
+    }
+
+    // 15. INC-033 minimal quiet speech: 1 peak >= 0.45 followed by 5 frames >= 0.27 arms cleanly (L-068 safe)
+    {
+        WyomingEosTracker t(cfg);
+        t.set_wake_preroll_info(/*preroll_chunks=*/4, /*has_preroll_command=*/false);
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 12; ++i) d = t.feed_prob(0.04f);
+        const float quiet_probs[] = { 0.496f, 0.34f, 0.31f, 0.29f, 0.33f, 0.28f, 0.30f, 0.29f };
+        for (float p : quiet_probs) d = t.feed_prob(p);
+        CHECK(t.in_command(), "1 peak >= 0.45 + sustained >= 0.27 must arm in_command");
+        int sil = 0;
+        while (d == WyomingEosDecision::kContinue && sil < 60) {
+            d = t.feed_prob(0.02f);
+            ++sil;
+        }
+        CHECK(d == WyomingEosDecision::kSpeechEnded, "quiet far-field speech must end via kSpeechEnded");
+        std::printf("[PASS] 15. INC-033 minimal quiet speech (1 peak >= 0.45 + sustain) -> %s in %d ms\n",
+                    WyomingEosTracker::decision_name(d), t.total_ms());
+    }
+
+    // 16. Single-click immunity + steady sub-threshold (0.35..0.42) room noise must NEVER false-arm
+    {
+        WyomingEosTracker t(cfg);
+        // Single sharp click (0.85) + pre_reset_ms (10 frames = 320 ms) silence must reset cleanly
+        (void) t.feed_prob(0.85f);
+        for (int i = 0; i < 10; ++i) (void) t.feed_prob(0.02f);
+        CHECK(!t.in_command(), "isolated single click must not arm");
+
+        // Short transient (1 peak + 3 soft = 4 < 5 min_speech_chunks) + 10 frames silence resets cleanly
+        (void) t.feed_prob(0.85f);
+        (void) t.feed_prob(0.35f);
+        (void) t.feed_prob(0.33f);
+        (void) t.feed_prob(0.30f);
+        for (int i = 0; i < 10; ++i) (void) t.feed_prob(0.02f);
+        CHECK(!t.in_command(), "4-frame transient (< 5 min_speech_chunks) must reset without arming");
+
+        // Steady sub-threshold 0.38-0.42 fan/HVAC room noise for full 15 s must NEVER arm
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 500 && d == WyomingEosDecision::kContinue; ++i) {
+            d = t.feed_prob((i % 2 == 0) ? 0.38f : 0.42f);
+            CHECK(!t.in_command(), "steady sub-threshold room noise (0.38-0.42 < 0.45) must never arm");
+        }
+        CHECK(d == WyomingEosDecision::kNoSpeechTimeout, "steady sub-threshold noise must end with kNoSpeechTimeout");
+        std::printf("[PASS] 16. Single-click + 4-frame transient + steady 0.38-0.42 room noise never false-arm\n");
+    }
+
+    // 17. Soft far-field lead-in before peak arms cleanly, while single click inside steady hum never false-arms
+    {
+        // Part A: soft onset frames (0.29..0.38) precede the >= 0.45 peak (matches pad=448/320 far-field onset)
+        WyomingEosTracker t1(cfg);
+        const float leadin_probs[] = { 0.29f, 0.34f, 0.38f, 0.534f, 0.31f, 0.29f };
+        for (float p : leadin_probs) (void) t1.feed_prob(p);
+        CHECK(t1.in_command(), "soft far-field lead-in + peak + continuation must arm in_command");
+
+        // Part B: 5 s of steady sub-threshold 0.38 hum + 1 isolated 0.85 click + silence must NOT arm
+        WyomingEosTracker t2(cfg);
+        for (int i = 0; i < 150; ++i) (void) t2.feed_prob(0.38f);
+        CHECK(!t2.in_command(), "5 s of steady 0.38 hum must not arm");
+        (void) t2.feed_prob(0.85f); // isolated single click
+        for (int i = 0; i < 12; ++i) (void) t2.feed_prob(0.02f);
+        CHECK(!t2.in_command(), "single isolated click after steady 0.38 hum must not false-arm");
+        std::printf("[PASS] 17. Soft far-field lead-in arms cleanly + single click in steady 0.38 hum rejected\n");
+    }
+
+    std::printf("ALL 17 test_wyoming_eos CHECKS PASSED!\n");
     return 0;
 }

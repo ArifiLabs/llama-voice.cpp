@@ -83,6 +83,7 @@ public:
         has_preroll_command_       = false;
         armed_only_by_preroll_     = false;
         pre_speech_chunks_         = 0;
+        pre_saw_start_             = false;
         pre_reset_sil_             = 0;
         cmd_chunks_                = 0;
         trailing_sil_chunks_       = 0;
@@ -115,11 +116,24 @@ public:
         ++total_chunks_;
 
         if (!in_command_) {
-            if (prob >= cfg_.start_threshold) {
-                ++pre_speech_chunks_;
-                if (!is_preroll) ++live_speech_chunks_;
+            // Schmitt-trigger pre-speech hysteresis (INC-033):
+            // - Frames >= continue_threshold accumulate toward min_speech_chunks (including soft
+            //   far-field onset frames before the peak, capped at min_speech_chunks - 2 before
+            //   any >= start_threshold peak so a single click in steady 0.35 hum never false-arms).
+            // - Arming strictly requires BOTH >= 1 frame >= start_threshold (pre_saw_start_) AND
+            //   >= min_speech_chunks sustained frames (zero false-starts on steady 0.30-0.42 noise
+            //   or isolated 1-2 frame room-noise blips).
+            if (prob >= cfg_.continue_threshold) {
+                if (prob >= cfg_.start_threshold) pre_saw_start_ = true;
+                const int pre_cap = pre_saw_start_ ? min_speech_chunks_ : std::max(1, min_speech_chunks_ - 2);
+                if (pre_speech_chunks_ < pre_cap) {
+                    ++pre_speech_chunks_;
+                    if (!is_preroll) ++live_speech_chunks_;
+                } else if (!is_preroll && live_speech_chunks_ < pre_speech_chunks_) {
+                    ++live_speech_chunks_;
+                }
                 pre_reset_sil_ = 0;
-                if (pre_speech_chunks_ >= min_speech_chunks_) {
+                if (pre_saw_start_ && pre_speech_chunks_ >= min_speech_chunks_) {
                     in_command_                = true;
                     cmd_chunks_                = pre_speech_chunks_;
                     trailing_sil_chunks_       = 0;
@@ -128,10 +142,11 @@ public:
                     active_eos_silence_chunks_ = eos_silence_chunks_;
                     armed_only_by_preroll_     = (live_speech_chunks_ < 3);
                 }
-            } else if (pre_speech_chunks_ > 0) {
+            } else if (pre_speech_chunks_ > 0 || pre_saw_start_) {
                 ++pre_reset_sil_;
                 if (pre_reset_sil_ >= pre_reset_chunks_) {
                     pre_speech_chunks_  = 0;
+                    pre_saw_start_      = false;
                     pre_reset_sil_      = 0;
                     live_speech_chunks_ = 0;
                 }
@@ -174,6 +189,7 @@ public:
                     in_command_                = false;
                     armed_only_by_preroll_     = false;
                     pre_speech_chunks_         = 0;
+                    pre_saw_start_             = false;
                     pre_reset_sil_             = 0;
                     live_speech_chunks_        = 0;
                     cmd_chunks_                = 0;
@@ -297,6 +313,7 @@ private:
     bool               has_preroll_command_       = false;
     bool               armed_only_by_preroll_     = false;
     int                pre_speech_chunks_         = 0;
+    bool               pre_saw_start_             = false;
     int                pre_reset_sil_             = 0;
     int                cmd_chunks_                = 0;
     int                trailing_sil_chunks_       = 0;

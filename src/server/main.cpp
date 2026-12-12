@@ -10034,12 +10034,16 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::vector<int16_t> asr_pcm16; // 16 kHz mono PCM16 when streaming audio filter is active
     llama_voice::DpdfNetModel::StatePtr wyo_dpdf_state; // Isolated per-connection CPU DPDFNet state (0 VRAM, lock-free!)
     llama_voice::SileroVadModel::State  asr_vad_state;
+    std::array<llama_voice::SileroVadModel::State, 3> asr_vad_phase_states; // +8/+16/+24 ms 4-phase Silero VAD (0 VRAM, INC-033)
+    std::array<float, 512>              asr_vad_prev_frame{};
+    bool                                asr_vad_has_prev_frame = false;
     llama_voice::WyomingEosTracker      asr_eos;
     std::vector<float>                  asr_vad_buf;
     std::vector<float>                  asr_vad_preroll;
     bool                                asr_vad_in_speech   = false;
     int                                 asr_vad_hangover    = 0;
     int                                 asr_vad_speech_cnt  = 0;
+    int                                 asr_vad_soft_cnt    = 0;
     float                               asr_vad_max_prob    = 0.0f;
     size_t                              asr_stt_pushed      = 0;
     bool                                has_smart_peek_res  = false;
@@ -10186,6 +10190,50 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         }
     };
 
+    // 4-phase (0, +8, +16, +24 ms / +128-sample stride) Silero VAD v5 evaluator with optional bounded
+    // quiet-speech boost (<= 2.5x on post-DPDFNet VAD copy ONLY, never touching STT audio).
+    // Eliminates the 32 ms Silero VAD phase cliff on far-field/off-axis speech (INC-033, 0 VRAM, ~72 us/frame).
+    auto eval_asr_vad_frame = [&](std::span<const float> frame, bool allow_quiet_boost) -> float {
+        static const bool quad_enabled = []() {
+            const char * e = std::getenv("GGML_ARIFI_ASR_VAD_DUAL");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        constexpr size_t kWin  = llama_voice::SileroVadModel::kWindowSamples; // 512 (32 ms)
+        constexpr size_t kStep = kWin / 4;                                    // 128 (8 ms)
+        auto score_win = [&](const float * src, llama_voice::SileroVadModel::State & st) -> float {
+            if (!allow_quiet_boost) {
+                return state.vad.process_chunk(std::span<const float>(src, kWin), st);
+            }
+            double sq = 0.0;
+            for (size_t i = 0; i < kWin; ++i) sq += static_cast<double>(src[i]) * static_cast<double>(src[i]);
+            const float rms = static_cast<float>(std::sqrt(sq / static_cast<double>(kWin)));
+            const float g   = std::clamp(0.10f / std::max(rms, 0.01f), 1.0f, 2.5f);
+            if (g <= 1.02f) {
+                return state.vad.process_chunk(std::span<const float>(src, kWin), st);
+            }
+            std::array<float, kWin> boosted{};
+            for (size_t i = 0; i < kWin; ++i) boosted[i] = std::clamp(src[i] * g, -1.0f, 1.0f);
+            return state.vad.process_chunk(boosted, st);
+        };
+
+        float prob = score_win(frame.data(), asr_vad_state);
+        if (quad_enabled) {
+            if (asr_vad_has_prev_frame) {
+                for (size_t k = 0; k < 3; ++k) {
+                    const size_t off = (k + 1) * kStep; // [off..512) from prev + [0..off) from curr
+                    std::array<float, kWin> shifted{};
+                    std::memcpy(shifted.data(), asr_vad_prev_frame.data() + off, (kWin - off) * sizeof(float));
+                    std::memcpy(shifted.data() + (kWin - off), frame.data(), off * sizeof(float));
+                    const float p_k = score_win(shifted.data(), asr_vad_phase_states[k]);
+                    if (p_k > prob) prob = p_k;
+                }
+            }
+            std::memcpy(asr_vad_prev_frame.data(), frame.data(), kWin * sizeof(float));
+            asr_vad_has_prev_frame = true;
+        }
+        return prob;
+    };
+
     // Feed cleaned 16 kHz audio through real-time Silero VAD v5 (0 VRAM) into incremental Moonshine
     // streaming and server-side End-of-Speech (Wyoming `requires_external_vad: false`):
     // - Buffers 320 ms pre-roll so the first consonant is never clipped.
@@ -10204,13 +10252,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         if (!stt_stream_acq && !state.wyoming_server_vad_active()) return;
         asr_vad_buf.insert(asr_vad_buf.end(), clean_16k.begin(), clean_16k.end());
         constexpr size_t kWin     = llama_voice::SileroVadModel::kWindowSamples; // 512 (32 ms)
-        constexpr size_t kPreRoll = 5120; // 320 ms pre-roll
+        constexpr size_t kPreRoll = 8192; // 512 ms pre-roll (prevents clipping slow far-field consonants)
         const float cont_thresh   = std::max(0.15f, state.vad_threshold * 0.60f);
         size_t pos = 0;
         while (pos + kWin <= asr_vad_buf.size()) {
             std::span<const float> frame(asr_vad_buf.data() + pos, kWin);
-            const float prob = state.vad.process_chunk(frame, asr_vad_state);
+            const float prob = eval_asr_vad_frame(frame, /*allow_quiet_boost=*/true);
             if (prob > asr_vad_max_prob) asr_vad_max_prob = prob;
+            if (prob >= cont_thresh) ++asr_vad_soft_cnt;
             const float push_thresh = asr_vad_in_speech ? cont_thresh : state.vad_threshold;
             if (prob >= push_thresh) {
                 if (!asr_vad_in_speech && !asr_vad_preroll.empty() && stt_stream_acq) {
@@ -10262,8 +10311,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         size_t pos = 0;
         while (pos + kWin <= asr_vad_buf.size()) {
             std::span<const float> frame(asr_vad_buf.data() + pos, kWin);
-            const float prob = state.vad.process_chunk(frame, asr_vad_state);
+            const float prob = eval_asr_vad_frame(frame, /*allow_quiet_boost=*/false);
             if (prob > asr_vad_max_prob) asr_vad_max_prob = prob;
+            if (prob >= std::max(0.15f, state.vad_threshold * 0.60f)) ++asr_vad_soft_cnt;
             if (prob >= state.vad_threshold) ++asr_vad_speech_cnt;
             (void) asr_eos.feed_prob(prob);
             maybe_run_smart_eos_peek();
@@ -10429,7 +10479,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 !recent_wmodel.empty() &&
                 llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases) == res.text;
             if (!vad_no_speech && !raw_asr_backup.empty() &&
-                (res.text.empty() || (!state.stt_is_whisper && res.avg_logprob < -0.20f) || one_breath_lost_wake)) {
+                (res.text.empty() || (!state.stt_is_whisper && res.avg_logprob < -0.14f) || one_breath_lost_wake)) {
                 const float turn_snr = estimate_clip_snr_db(raw_asr_backup);
                 if (turn_snr < 5.0f && (res.text.empty() || res.avg_logprob < -0.50f)) {
                     auto clean12 = state.dpdfnet.denoise(raw_asr_backup, 16000, /*attn_limit_db=*/12.0f);
@@ -10474,6 +10524,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     res.text = pending_wake_handoff_text;
                     res.avg_logprob = pending_wake_handoff_lp;
                 }
+            }
+            if (!vad_no_speech && eos_reason && std::strcmp(eos_reason, "server-vad:timeout") == 0 &&
+                !state.stt_is_whisper && res.avg_logprob < -0.45f) {
+                // 15 s timeout without EOS arming + low-confidence STT ("Thank you." on room noise) -> silence
+                vad_no_speech = true;
             }
             transcript = vad_no_speech ? std::string{} : state.transcript_rules.normalize(res.text);
             // Lossless one-breath wake handoff cleanup: when a wake handoff pre-roll was prepended
@@ -11282,6 +11337,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_clean_samples.clear();
             asr_pcm16.clear();
             asr_vad_state.reset();
+            for (auto & pst : asr_vad_phase_states) pst.reset();
+            asr_vad_prev_frame.fill(0.0f);
+            asr_vad_has_prev_frame = false;
             {
                 llama_voice::WyomingEosConfig ecfg;
                 ecfg.start_threshold       = state.vad_threshold;
@@ -11298,6 +11356,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_vad_in_speech  = false;
             asr_vad_hangover   = 0;
             asr_vad_speech_cnt = 0;
+            asr_vad_soft_cnt   = 0;
             asr_vad_max_prob   = 0.0f;
             asr_stt_pushed     = 0;
             has_smart_peek_res = false;
@@ -11428,7 +11487,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
                 if (state.wyoming_server_vad_active() && asr_eos.finished()) {
                     const auto dec = asr_eos.decision();
-                    const bool no_speech = (dec == llama_voice::WyomingEosDecision::kNoSpeechTimeout);
+                    // INC-033: Never force-skip STT on kNoSpeechTimeout if Silero VAD saw sustained quiet
+                    // speech (>= 5 soft frames or >= 3 speech frames with max_prob >= 0.20), while keeping
+                    // isolated 1-2 frame room-noise blips across 15 s cleanly rejected as vad:no-speech.
+                    const bool no_speech = (dec == llama_voice::WyomingEosDecision::kNoSpeechTimeout) &&
+                                           (asr_vad_max_prob < 0.20f ||
+                                            (asr_vad_speech_cnt < 3 && asr_vad_soft_cnt < 5));
                     if (!finalize_wyoming_asr(llama_voice::WyomingEosTracker::decision_name(dec), no_speech)) break;
                 }
             }
