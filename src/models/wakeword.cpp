@@ -2552,16 +2552,27 @@ WakeWordSession::WakeWordSession(const WakeWordEngine & engine, std::vector<std:
             dpdf_mmse_pre_ = std::make_unique<dsp::MmseLsaDenoiser>(mcfg);
         }
     }
+    if (const char * env_blend = std::getenv("GGML_ARIFI_WAKE_DENOISE_BLEND")) {
+        const float b = std::strtof(env_blend, nullptr);
+        if (std::isfinite(b)) cfg_.dpdfnet_blend = std::clamp(b, 0.0f, 1.0f);
+    }
     dpdf_agc_active_ = cfg_.dpdfnet_agc;
     if (const char * env_agc = std::getenv("GGML_ARIFI_WAKE_AGC")) {
         if (env_agc[0] == '0') dpdf_agc_active_ = false;
         else if (env_agc[0] == '1') dpdf_agc_active_ = true;
     }
+    half_step_active_ = cfg_.half_step_phase;
+    if (const char * env_hs = std::getenv("GGML_ARIFI_WAKE_HALFSTEP")) {
+        if (env_hs[0] == '0') half_step_active_ = false;
+        else if (env_hs[0] == '1') half_step_active_ = true;
+    }
     {
         dsp::AgcConfig acfg;
-        acfg.sample_rate   = 16000;
-        acfg.target_rms_db = cfg_.dpdfnet_agc_target_db;
-        acfg.max_gain_db   = cfg_.dpdfnet_agc_max_gain_db;
+        acfg.sample_rate      = 16000;
+        acfg.target_rms_db    = cfg_.dpdfnet_agc_target_db;
+        acfg.max_gain_db      = cfg_.dpdfnet_agc_max_gain_db;
+        acfg.min_speech_db    = cfg_.dpdfnet_agc_min_speech_db;
+        acfg.speech_margin_db = cfg_.dpdfnet_agc_speech_margin_db;
         dpdf_agc_.set_config(acfg);
     }
     for (const auto & nm : model_names) {
@@ -2569,11 +2580,15 @@ WakeWordSession::WakeWordSession(const WakeWordEngine & engine, std::vector<std:
         DetectorState ds;
         ds.name      = nm;
         ds.embs_raw.assign(kMaxEmb * 96, 0.0f);
+        ds.embs_raw_h.assign(kMaxEmb * 96, 0.0f);
         ds.embs_flt.assign(kMaxEmb * 96, 0.0f);
         ds.embs_dpdf.assign(kMaxEmb * 96, 0.0f);
-        ds.trig_raw  = cfg_.trigger_level;
-        ds.trig_flt  = cfg_.trigger_level;
-        ds.trig_dpdf = cfg_.trigger_level;
+        ds.embs_dpdf_h.assign(kMaxEmb * 96, 0.0f);
+        ds.trig_raw    = cfg_.trigger_level;
+        ds.trig_raw_h  = cfg_.trigger_level;
+        ds.trig_flt    = cfg_.trigger_level;
+        ds.trig_dpdf   = cfg_.trigger_level;
+        ds.trig_dpdf_h = cfg_.trigger_level;
         detectors_.push_back(std::move(ds));
     }
     reset();
@@ -2582,8 +2597,19 @@ WakeWordSession::WakeWordSession(const WakeWordEngine & engine, std::vector<std:
 void WakeWordSession::reset() {
     constexpr size_t kMaxEmb = 16;
     pipe_raw_.reset(engine_);
+    pipe_raw_half_.reset(engine_);
     pipe_flt_.reset(engine_);
     pipe_dpdf_.reset(engine_);
+    pipe_dpdf_half_.reset(engine_);
+    if (half_step_active_) {
+        static const std::array<int16_t, 640> kZeroHalfPcm{};
+        static const std::array<float, 640>   kZeroHalfF32{};
+        std::vector<std::array<float, 96>> dummy;
+        pipe_raw_half_.push(engine_, kZeroHalfPcm, dummy);
+        if (dpdf_state_) {
+            pipe_dpdf_half_.push_f32(engine_, kZeroHalfF32, dummy);
+        }
+    }
     room_filter_.reset();
     if (dpdf_state_ && cfg_.dpdfnet_model) {
         cfg_.dpdfnet_model->stream_reset(*dpdf_state_, 16000);
@@ -2592,6 +2618,12 @@ void WakeWordSession::reset() {
         dpdf_mmse_pre_->reset();
     }
     dpdf_agc_.reset();
+    if (dpdf_state_) {
+        dpdf_clean_ring_.assign(FeaturePipe::kMaxSamples, 0.0f);
+    } else {
+        dpdf_clean_ring_.clear();
+    }
+    dpdf_clean_pos_     = 0;
     audio_ms_           = 0;
     total_samples_      = 0;
     total_dpdf_samples_ = 0;
@@ -2599,16 +2631,22 @@ void WakeWordSession::reset() {
     for (auto & d : detectors_) {
         for (size_t i = 0; i < kMaxEmb; ++i) {
             std::memcpy(d.embs_raw.data() + i * 96, zemb, 96 * sizeof(float));
+            std::memcpy(d.embs_raw_h.data() + i * 96, zemb, 96 * sizeof(float));
             std::memcpy(d.embs_flt.data() + i * 96, zemb, 96 * sizeof(float));
             std::memcpy(d.embs_dpdf.data() + i * 96, zemb, 96 * sizeof(float));
+            std::memcpy(d.embs_dpdf_h.data() + i * 96, zemb, 96 * sizeof(float));
         }
         // 15 pre-warmed silence embeddings so the very first real embedding evaluates window [15 zeros + 1 real]!
         d.new_raw      = 15;
+        d.new_raw_h    = 15;
         d.new_flt      = 15;
         d.new_dpdf     = 15;
+        d.new_dpdf_h   = 15;
         d.trig_raw     = cfg_.trigger_level;
+        d.trig_raw_h   = cfg_.trigger_level;
         d.trig_flt     = cfg_.trigger_level;
         d.trig_dpdf    = cfg_.trigger_level;
+        d.trig_dpdf_h  = cfg_.trigger_level;
         d.last_trig_ms          = -1000000;
         d.last_nm_ms            = -1000000;
         d.peak                  = 0.0f;
@@ -2669,7 +2707,7 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     const int64_t refrac_ms  = static_cast<int64_t>(cfg_.refractory_seconds * 1000.0f);
     const int64_t nm_cd_ms   = static_cast<int64_t>(std::max(0.2f, cfg_.nearmiss_cooldown_s) * 1000.0f);
 
-    enum class Branch { Raw, RoomFlt, DpdfNet };
+    enum class Branch { Raw, RawHalf, RoomFlt, DpdfNet, DpdfNetHalf };
 
     struct ChunkBest {
         bool    triggered    = false;
@@ -2687,20 +2725,34 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     std::vector<ChunkBest> best(detectors_.size());
 
     auto eval_embs = [&](const std::vector<std::array<float, 96>> & embs, Branch branch) {
-        const float base_thresh = (branch == Branch::Raw)
+        const bool is_raw  = (branch == Branch::Raw || branch == Branch::RawHalf);
+        const bool is_dpdf = (branch == Branch::DpdfNet || branch == Branch::DpdfNetHalf);
+        const float base_thresh = is_raw
             ? cfg_.threshold
-            : ((branch == Branch::DpdfNet) ? cfg_.dpdfnet_threshold : cfg_.filtered_threshold);
+            : (is_dpdf ? cfg_.dpdfnet_threshold : cfg_.filtered_threshold);
         const float eff_thresh = std::max(base_thresh, dynamic_threshold_floor);
         const float nm_thresh  = (cfg_.nearmiss_threshold > 0.0f)
             ? std::max(cfg_.nearmiss_threshold, dynamic_threshold_floor * 0.65f)
             : 2.0f;
-        const int64_t lag_ms   = (branch == Branch::Raw) ? 0 : ((branch == Branch::DpdfNet) ? 50 : 20);
+        const int64_t lag_ms = (branch == Branch::Raw) ? 0
+            : (branch == Branch::RawHalf) ? 40
+            : (branch == Branch::DpdfNet) ? 50
+            : (branch == Branch::DpdfNetHalf) ? 90 : 20;
         for (const auto & e : embs) {
             for (size_t di = 0; di < detectors_.size(); ++di) {
-                auto & d      = detectors_[di];
-                auto & buf    = (branch == Branch::Raw) ? d.embs_raw  : ((branch == Branch::DpdfNet) ? d.embs_dpdf : d.embs_flt);
-                auto & n_new  = (branch == Branch::Raw) ? d.new_raw   : ((branch == Branch::DpdfNet) ? d.new_dpdf  : d.new_flt);
-                auto & t_left = (branch == Branch::Raw) ? d.trig_raw  : ((branch == Branch::DpdfNet) ? d.trig_dpdf : d.trig_flt);
+                auto & d = detectors_[di];
+                auto & buf = (branch == Branch::Raw) ? d.embs_raw
+                    : (branch == Branch::RawHalf) ? d.embs_raw_h
+                    : (branch == Branch::DpdfNet) ? d.embs_dpdf
+                    : (branch == Branch::DpdfNetHalf) ? d.embs_dpdf_h : d.embs_flt;
+                auto & n_new = (branch == Branch::Raw) ? d.new_raw
+                    : (branch == Branch::RawHalf) ? d.new_raw_h
+                    : (branch == Branch::DpdfNet) ? d.new_dpdf
+                    : (branch == Branch::DpdfNetHalf) ? d.new_dpdf_h : d.new_flt;
+                auto & t_left = (branch == Branch::Raw) ? d.trig_raw
+                    : (branch == Branch::RawHalf) ? d.trig_raw_h
+                    : (branch == Branch::DpdfNet) ? d.trig_dpdf
+                    : (branch == Branch::DpdfNetHalf) ? d.trig_dpdf_h : d.trig_flt;
 
                 std::memmove(buf.data(), buf.data() + 96, (kMaxEmb - 1) * 96 * sizeof(float));
                 std::memcpy(buf.data() + (kMaxEmb - 1) * 96, e.data(), 96 * sizeof(float));
@@ -2722,8 +2774,8 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                                 best[di].triggered = true;
                                 best[di].prob      = prob;
                                 best[di].ts_ms     = std::max<int64_t>(0, audio_ms_ - lag_ms);
-                                best[di].from_flt  = (branch != Branch::Raw);
-                                best[di].from_dpdf = (branch == Branch::DpdfNet);
+                                best[di].from_flt  = !is_raw;
+                                best[di].from_dpdf = is_dpdf;
                             }
                         }
                     } else if (!in_refrac && cfg_.nearmiss_threshold > 0.0f &&
@@ -2733,8 +2785,8 @@ std::vector<WakeWordDetection> WakeWordSession::process(
                             best[di].nm_triggered = true;
                             best[di].nm_prob      = prob;
                             best[di].nm_ts_ms     = std::max<int64_t>(0, audio_ms_ - lag_ms);
-                            best[di].nm_from_flt  = (branch != Branch::Raw);
-                            best[di].nm_from_dpdf = (branch == Branch::DpdfNet);
+                            best[di].nm_from_flt  = !is_raw;
+                            best[di].nm_from_dpdf = is_dpdf;
                         }
                     }
                 }
@@ -2746,6 +2798,12 @@ std::vector<WakeWordDetection> WakeWordSession::process(
     embs_raw.reserve(2);
     pipe_raw_.push(engine_, pcm16, embs_raw);
     eval_embs(embs_raw, Branch::Raw);
+    if (half_step_active_) {
+        std::vector<std::array<float, 96>> embs_raw_h;
+        embs_raw_h.reserve(2);
+        pipe_raw_half_.push(engine_, pcm16, embs_raw_h);
+        eval_embs(embs_raw_h, Branch::RawHalf);
+    }
 
     if (dpdf_state_ && cfg_.dpdfnet_model) {
         std::vector<int16_t> mmse_pcm16;
@@ -2758,6 +2816,20 @@ std::vector<WakeWordDetection> WakeWordSession::process(
             ? std::vector<float>{}
             : cfg_.dpdfnet_model->stream_push_and_pop_f32(dpdf_in, *dpdf_state_, cfg_.dpdfnet_blend);
         if (!clean_f32.empty()) {
+            // Preserve linear pre-AGC DPDFNet audio in dpdf_clean_ring_ for Stage-2 STT / WeSpeaker / VAD-SPOTTER
+            // (Cohere Conformer uses per-utterance CMVN and suffers onset pumping if fed dynamic-AGC audio).
+            if (!dpdf_clean_ring_.empty()) {
+                const size_t cap = dpdf_clean_ring_.size();
+                size_t rem = clean_f32.size();
+                const float * src = clean_f32.data();
+                while (rem > 0) {
+                    const size_t n = std::min(rem, cap - dpdf_clean_pos_);
+                    std::memcpy(dpdf_clean_ring_.data() + dpdf_clean_pos_, src, n * sizeof(float));
+                    dpdf_clean_pos_ = (dpdf_clean_pos_ + n) % cap;
+                    src += n;
+                    rem -= n;
+                }
+            }
             if (dpdf_agc_active_) {
                 dpdf_agc_.process_inplace(clean_f32);
             }
@@ -2766,6 +2838,12 @@ std::vector<WakeWordDetection> WakeWordSession::process(
             embs_dpdf.reserve(2);
             pipe_dpdf_.push_f32(engine_, clean_f32, embs_dpdf);
             eval_embs(embs_dpdf, Branch::DpdfNet);
+            if (half_step_active_) {
+                std::vector<std::array<float, 96>> embs_dpdf_h;
+                embs_dpdf_h.reserve(2);
+                pipe_dpdf_half_.push_f32(engine_, clean_f32, embs_dpdf_h);
+                eval_embs(embs_dpdf_h, Branch::DpdfNetHalf);
+            }
         }
     }
 
@@ -2932,19 +3010,16 @@ std::vector<int16_t> WakeWordSession::recent_audio_16k(size_t max_samples) const
 }
 
 std::vector<float> WakeWordSession::recent_dpdfnet_audio_16k(size_t max_samples) const {
-    if (!dpdf_state_ || total_dpdf_samples_ == 0) return {};
-    const size_t cap   = pipe_dpdf_.audio.size();
+    if (!dpdf_state_ || total_dpdf_samples_ == 0 || dpdf_clean_ring_.empty()) return {};
+    const size_t cap   = dpdf_clean_ring_.size();
     const size_t avail = std::min({max_samples, total_dpdf_samples_, cap});
     std::vector<float> out(avail);
     if (avail == 0) return out;
-    const size_t start = (pipe_dpdf_.audio_pos + cap - avail) % cap;
+    const size_t start = (dpdf_clean_pos_ + cap - avail) % cap;
     const size_t first = std::min(avail, cap - start);
-    constexpr float inv = 1.0f / 32768.0f;
-    for (size_t i = 0; i < first; ++i) {
-        out[i] = pipe_dpdf_.audio[start + i] * inv;
-    }
-    for (size_t i = first; i < avail; ++i) {
-        out[i] = pipe_dpdf_.audio[i - first] * inv;
+    std::memcpy(out.data(), dpdf_clean_ring_.data() + start, first * sizeof(float));
+    if (avail > first) {
+        std::memcpy(out.data() + first, dpdf_clean_ring_.data(), (avail - first) * sizeof(float));
     }
     return out;
 }

@@ -1670,9 +1670,9 @@ struct ServerState {
                 if (precomputed_clean_16k.size() >= 6400) {
                     strong_clip.assign(precomputed_clean_16k.begin(), precomputed_clean_16k.end());
                 } else if (dpdfnet.is_loaded()) {
-                    strong_clip = dpdfnet.denoise(audio_f32, 16000);
+                    strong_clip = dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
                 } else if (wake_dpdfnet.is_loaded()) {
-                    strong_clip = wake_dpdfnet.denoise(audio_f32, 16000);
+                    strong_clip = wake_dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
                 } else {
                     strong_clip = audio_f32;
                     strong_is_raw = true;
@@ -1756,9 +1756,9 @@ struct ServerState {
         if (precomputed_clean_16k.size() >= 6400) {
             clean_wake_f32.assign(precomputed_clean_16k.begin(), precomputed_clean_16k.end());
         } else if (dpdfnet.is_loaded() && audio_f32.size() >= 6400) {
-            clean_wake_f32 = dpdfnet.denoise(audio_f32, 16000);
+            clean_wake_f32 = dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
         } else if (wake_dpdfnet.is_loaded() && audio_f32.size() >= 6400) {
-            clean_wake_f32 = wake_dpdfnet.denoise(audio_f32, 16000);
+            clean_wake_f32 = wake_dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
         }
         if (clean_wake_f32.size() >= 6400) {
             if (has_enrolled_speakers()) {
@@ -2310,9 +2310,9 @@ struct ServerState {
             audio_f32.resize(pcm16.size());
             for (size_t i = 0; i < pcm16.size(); ++i) audio_f32[i] = static_cast<float>(pcm16[i]) / 32768.0f;
             if (dpdfnet.is_loaded() && audio_f32.size() >= 4800) {
-                audio_f32 = dpdfnet.denoise(audio_f32, 16000);
+                audio_f32 = dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
             } else if (wake_dpdfnet.is_loaded() && audio_f32.size() >= 4800) {
-                audio_f32 = wake_dpdfnet.denoise(audio_f32, 16000);
+                audio_f32 = wake_dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
             }
         }
         if (audio_f32.size() < 4800 || !has_stt()) {
@@ -2436,9 +2436,9 @@ struct ServerState {
             audio_f32.resize(pcm16.size());
             for (size_t i = 0; i < pcm16.size(); ++i) audio_f32[i] = static_cast<float>(pcm16[i]) / 32768.0f;
             if (dpdfnet.is_loaded() && audio_f32.size() >= 4800) {
-                audio_f32 = dpdfnet.denoise(audio_f32, 16000);
+                audio_f32 = dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
             } else if (wake_dpdfnet.is_loaded() && audio_f32.size() >= 4800) {
-                audio_f32 = wake_dpdfnet.denoise(audio_f32, 16000);
+                audio_f32 = wake_dpdfnet.denoise(audio_f32, 16000, /*attn_limit_db=*/15.0f);
             }
         }
         if (audio_f32.size() < 4800) {
@@ -2507,6 +2507,91 @@ struct ServerState {
                 return ws.ps.avg_logprob >= -3.15f && ws.ps.min_tok_logprob >= -7.50f && ws.ps.avg_margin >= -2.50f &&
                        ws.key_avg_logprob >= -3.70f && ws.key_avg_margin >= -3.00f;
             };
+            // Opening-window rescue for one-breath commands >= 5 words ("Drop is turn off the heat." /
+            // "Garbage, set the kitchen to 100%."): instead of hard-blocking LLR on >= 5 words, isolate
+            // ONLY the opening ~0.85-1.00 s from active speech onset (first 1-2 words, never mid-sentence
+            // TV/meeting homophones like word #6 "jealous") and require strict opening wake STT or LLR!
+            auto try_opening_prefix_rescue = [&](std::span<const float> clip, const std::string & full_stt, const char * tag, std::string & hit_reason) -> bool {
+                if (count_words(full_stt) < 4 || clip.size() < 16000) return false;
+                constexpr size_t kWin = 512;
+                size_t onset_sample = 0;
+                bool found_onset = false;
+                if (has_vad()) {
+                    auto vst = vad.make_state();
+                    for (size_t off = 0; off + kWin <= clip.size(); off += kWin) {
+                        float tmp[kWin];
+                        double s2 = 0.0;
+                        for (size_t k = 0; k < kWin; ++k) {
+                            tmp[k] = clip[off + k];
+                            s2 += static_cast<double>(tmp[k]) * static_cast<double>(tmp[k]);
+                        }
+                        const float rms = static_cast<float>(std::sqrt(s2 / static_cast<double>(kWin)));
+                        if (rms > 1.5e-3f && rms < 0.050f) {
+                            const float g = std::min(5.0f, 0.080f / rms);
+                            for (size_t k = 0; k < kWin; ++k) tmp[k] = std::clamp(tmp[k] * g, -1.0f, 1.0f);
+                        }
+                        if (vad.process_chunk(std::span<const float>(tmp, kWin), vst) >= 0.30f) {
+                            onset_sample = off;
+                            found_onset = true;
+                            break;
+                        }
+                    }
+                }
+                if (!found_onset) {
+                    float peak_rms = 0.0f;
+                    for (size_t off = 0; off + kWin <= clip.size(); off += kWin) {
+                        double s2 = 0.0;
+                        for (size_t k = 0; k < kWin; ++k) s2 += static_cast<double>(clip[off + k]) * static_cast<double>(clip[off + k]);
+                        peak_rms = std::max(peak_rms, static_cast<float>(std::sqrt(s2 / static_cast<double>(kWin))));
+                    }
+                    const float thr = std::max(0.012f, 0.25f * peak_rms);
+                    for (size_t off = 0; off + kWin <= clip.size(); off += kWin) {
+                        double s2 = 0.0;
+                        for (size_t k = 0; k < kWin; ++k) s2 += static_cast<double>(clip[off + k]) * static_cast<double>(clip[off + k]);
+                        if (static_cast<float>(std::sqrt(s2 / static_cast<double>(kWin))) >= thr) {
+                            onset_sample = off;
+                            break;
+                        }
+                    }
+                }
+                const size_t p0 = (onset_sample > 2400) ? (onset_sample - 2400) : 0;
+                const size_t lens[2] = { 16000, 12800 }; // 1.00 s opening prefix, then tighter 0.80 s if >=4 words
+                for (size_t li = 0; li < 2; ++li) {
+                    const size_t p1 = std::min(clip.size(), p0 + lens[li]);
+                    if (p1 < p0 + 4800) continue;
+                    std::span<const float> pref = clip.subspan(p0, p1 - p0);
+                    WakeLlrScore llr_p;
+                    std::string llr_p_ph;
+                    // allow_short_suffix=true on ONLY the tight opening 0.80-1.00 s prefix so bare
+                    // "Jarvis, <cmd>" one-breath utterances ("Drop is turn off the heat.") match cleanly!
+                    auto mp = transcribe_and_score_wake_locked(
+                        pref, 16000, /*max_tokens=*/8, model_name,
+                        wake_llr && stt_has_llr(), &llr_p, &llr_p_ph, /*allow_short_suffix=*/true);
+                    if (wake_llr && stt_has_llr() && llr_p.ps.avg_logprob > -99.0f) {
+                        record_vs_llr(llr_p, llr_p_ph);
+                    }
+                    if (matches_wake_phrase_strict_or_custom(model_name, mp.text, wake_custom_phrases) &&
+                        (stt_is_whisper || mp.avg_logprob >= wake_vad_min_logprob)) {
+                        out.stt_text    = mp.text;
+                        out.stt_logprob = mp.avg_logprob;
+                        hit_reason      = std::string("vad_stt_") + tag;
+                        return true;
+                    }
+                    const int pw = count_words(mp.text);
+                    if (pw <= 3 && wake_llr && stt_has_llr() && stt_is_cohere &&
+                        llr_p.ps.avg_logprob >= -2.95f && llr_p.ps.min_tok_logprob >= -7.00f &&
+                        llr_p.ps.avg_margin >= -2.15f &&
+                        llr_p.key_avg_logprob >= -2.95f && llr_p.key_min_logprob >= -5.60f &&
+                        llr_p.key_avg_margin >= -2.30f) {
+                        out.stt_text    = mp.text;
+                        out.stt_logprob = mp.avg_logprob;
+                        hit_reason      = std::string("vad_llr_") + tag;
+                        return true;
+                    }
+                    if (pw <= 3) break; // No need for tighter 0.80 s retry if already <= 3 words
+                }
+                return false;
+            };
 
             WakeLlrScore llr_sc;
             std::string llr_ph;
@@ -2527,6 +2612,12 @@ struct ServerState {
             }
             if (llr_pass_vad(llr_sc, mres.text)) {
                 return finish(true, "vad_llr_spotter", owner_ok);
+            }
+            {
+                std::string pref_r;
+                if (try_opening_prefix_rescue(audio_f32, mres.text, "prefix", pref_r)) {
+                    return finish(true, std::move(pref_r), owner_ok);
+                }
             }
             // Focused active-speech crop if burst exceeded 1.5 s (e.g. noisy lead-in before wake word)
             if (audio_f32.size() > 24000) {
@@ -2579,6 +2670,12 @@ struct ServerState {
                             out.stt_text    = mraw.text;
                             out.stt_logprob = mraw.avg_logprob;
                             return finish(true, "vad_llr_raw", owner_ok);
+                        }
+                        {
+                            std::string pref_r;
+                            if (try_opening_prefix_rescue(raw_win, mraw.text, "raw_prefix", pref_r)) {
+                                return finish(true, std::move(pref_r), owner_ok);
+                            }
                         }
                         if (mraw.text.empty() || compute_clip_rms(raw_win) < 0.035f) {
                             auto raw_agc = (raw_win.size() > 24000)
@@ -7983,14 +8080,25 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         llama_voice::WakeWordDetection              best_nm;
         std::vector<int16_t>                        nm_window;
         std::vector<float>                          nm_clean_window;
+        std::vector<float>                          clean_stream_all;
+        if (sess.has_dpdfnet_branch()) clean_stream_all.reserve(scan_pcm.size());
+        size_t                                      prev_dpdf_total = 0;
         for (size_t off = 0; off < scan_pcm.size() && !has_accepted_stage1; off += 1280) {
             const size_t n = std::min<size_t>(1280, scan_pcm.size() - off);
             auto h = sess.process(std::span<const int16_t>(scan_pcm.data() + off, n), floor_v);
+            if (sess.has_dpdfnet_branch()) {
+                const size_t cur_dpdf = sess.total_dpdf_samples();
+                if (cur_dpdf > prev_dpdf_total) {
+                    auto chunk_c = sess.recent_dpdfnet_audio_16k(cur_dpdf - prev_dpdf_total);
+                    clean_stream_all.insert(clean_stream_all.end(), chunk_c.begin(), chunk_c.end());
+                    prev_dpdf_total = cur_dpdf;
+                }
+            }
             for (const auto & det : h) {
                 if (!det.is_nearmiss) {
                     auto hw = sess.recent_audio_16k(40000);
                     std::vector<float> hcw;
-                    if (state.wake_cfg.dpdfnet_blend >= 0.98f) {
+                    if (sess.has_dpdfnet_branch() && state.wake_cfg.dpdfnet_blend >= 0.70f) {
                         hcw = sess.recent_dpdfnet_audio_16k(40000);
                     }
                     auto v = state.verify_wake_stage2(
@@ -8013,7 +8121,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                     has_nm  = true;
                     best_nm = det;
                     nm_window = sess.recent_audio_16k(40000);
-                    if (state.wake_cfg.dpdfnet_blend >= 0.98f) {
+                    if (sess.has_dpdfnet_branch() && state.wake_cfg.dpdfnet_blend >= 0.70f) {
                         nm_clean_window = sess.recent_dpdfnet_audio_16k(40000);
                     }
                 }
@@ -8033,47 +8141,117 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         const bool stage1_hit = !hits.empty();
         bool from_vad_spotter = false;
-        // Stage-1B fallback: VAD-gated phonetic wake spotter (rescues accented/noisy/custom wakes where openWakeWord=0.00!)
-        // Scans up to 3 distinct speech bursts so an early noise blip does not hide the real wake phrase later in the clip.
+        // Stage-1B fallback: VAD-gated phonetic wake spotter (exact parity with live handle_wyoming_client:
+        // dual clean+raw Silero VAD with quiet raw-VAD boost, continuous-noise saturation guard,
+        // Schmitt hysteresis 0.36 onset / 0.24 hold, and aligned raw+clean burst slicing).
         if (!ver.accepted && state.wake_vad_spotter && state.has_stt()) {
             const bool self_blocked = (ver.reason.rfind("self_voice", 0) == 0);
             if (!self_blocked) {
-                auto clean_all = sess.has_dpdfnet_branch()
-                    ? sess.recent_dpdfnet_audio_16k(scan_pcm.size())
+                const bool has_dual = sess.has_dpdfnet_branch() && !clean_stream_all.empty();
+                const std::vector<float> clean_all = has_dual
+                    ? clean_stream_all
                     : std::vector<float>(s16k.begin(), s16k.end());
-                std::vector<std::vector<float>> bursts;
-                if (state.has_vad() && clean_all.size() >= 512) {
-                    auto vst = state.vad.make_state();
-                    auto probs = state.vad.process_stream(clean_all, vst);
-                    const float burst_th = std::min(0.32f, state.vad_threshold);
+                const size_t align_n = std::min(clean_all.size(), scan_pcm.size());
+                struct VsBurst {
+                    std::vector<int16_t> raw;
+                    std::vector<float>   clean;
+                };
+                std::vector<VsBurst> bursts;
+                if (state.has_vad() && align_n >= 512) {
+                    constexpr size_t kVWin = llama_voice::SileroVadModel::kWindowSamples;
+                    auto vst_clean = state.vad.make_state();
+                    auto vst_raw   = state.vad.make_state();
+                    const float vs_start_th = std::min(0.36f, state.vad_threshold);
+                    const float vs_cont_th  = std::min(0.24f, vs_start_th);
+
+                    auto score_vad_quiet_boosted = [&](const float * ptr, llama_voice::SileroVadModel::State & st, float max_gain) -> float {
+                        float tmp[kVWin];
+                        double sum2 = 0.0;
+                        for (size_t k = 0; k < kVWin; ++k) {
+                            tmp[k] = ptr[k];
+                            sum2 += static_cast<double>(ptr[k]) * static_cast<double>(ptr[k]);
+                        }
+                        const float rms = static_cast<float>(std::sqrt(sum2 / static_cast<double>(kVWin)));
+                        if (rms > 1.5e-3f && rms < 0.050f) {
+                            const float gain = std::min(max_gain, 0.080f / rms);
+                            for (size_t k = 0; k < kVWin; ++k) {
+                                tmp[k] = std::clamp(tmp[k] * gain, -1.0f, 1.0f);
+                            }
+                        }
+                        return state.vad.process_chunk(std::span<const float>(tmp, kVWin), st);
+                    };
+
+                    const size_t n_frames = align_n / kVWin;
+                    std::vector<float> probs(n_frames, 0.0f);
+                    int raw_cont_sp = 0;
+                    for (size_t fi = 0; fi < n_frames; ++fi) {
+                        const float vp_clean = score_vad_quiet_boosted(
+                            clean_all.data() + fi * kVWin, vst_clean, 6.0f);
+                        float vp = vp_clean;
+                        if (has_dual) {
+                            float rbuf[kVWin];
+                            const int16_t * rp = scan_pcm.data() + fi * kVWin;
+                            for (size_t k = 0; k < kVWin; ++k) rbuf[k] = static_cast<float>(rp[k]) / 32768.0f;
+                            const float vp_raw = score_vad_quiet_boosted(rbuf, vst_raw, 4.0f);
+                            if (vp_raw >= vs_start_th) {
+                                raw_cont_sp = std::min(100, raw_cont_sp + 1);
+                            } else {
+                                raw_cont_sp = 0;
+                            }
+                            if (raw_cont_sp <= 40) {
+                                vp = std::max(vp_clean, vp_raw);
+                            }
+                        }
+                        probs[fi] = vp;
+                    }
+
                     size_t fi = 0;
-                    while (fi < probs.size() && bursts.size() < 3) {
-                        while (fi < probs.size() && probs[fi] < burst_th) ++fi;
-                        if (fi >= probs.size()) break;
+                    while (fi < n_frames && bursts.size() < 6) {
+                        // Arm on 2 consecutive frames >= vs_start_th OR 1 strong peak >= 0.50 + continuation >= vs_cont_th
+                        bool armed = false;
+                        while (fi < n_frames) {
+                            if (probs[fi] >= vs_start_th) {
+                                const bool next_ok = (fi + 1 < n_frames) &&
+                                    ((probs[fi + 1] >= vs_start_th) || (probs[fi] >= 0.50f && probs[fi + 1] >= vs_cont_th));
+                                if (next_ok) { armed = true; break; }
+                            }
+                            ++fi;
+                        }
+                        if (!armed || fi >= n_frames) break;
                         const int first_sp = static_cast<int>(fi);
                         int last_sp = first_sp;
+                        int sp_cnt  = 1;
                         ++fi;
-                        while (fi < probs.size()) {
-                            if (probs[fi] >= burst_th) {
+                        while (fi < n_frames) {
+                            if (probs[fi] >= vs_cont_th) {
                                 last_sp = static_cast<int>(fi);
-                                if (last_sp - first_sp >= 64) { ++fi; break; }
-                            } else if (static_cast<int>(fi) - last_sp >= 10) {
+                                ++sp_cnt;
+                                if (sp_cnt >= 52) { ++fi; break; }
+                            } else if (static_cast<int>(fi) - last_sp >= 8) {
                                 break;
                             }
                             ++fi;
                         }
-                        const size_t b0 = static_cast<size_t>(std::max(0, first_sp * 512 - 5120));
-                        const size_t b1 = std::min(clean_all.size(), static_cast<size_t>((last_sp + 1) * 512 + 4800));
+                        if (sp_cnt < 5) continue;
+                        const size_t b0 = static_cast<size_t>(std::max(0, first_sp * static_cast<int>(kVWin) - 5120));
+                        const size_t b1 = std::min(align_n, static_cast<size_t>((last_sp + 1) * static_cast<int>(kVWin) + 4800));
                         if (b1 > b0 + 4800) {
-                            bursts.emplace_back(clean_all.begin() + static_cast<std::ptrdiff_t>(b0),
-                                                clean_all.begin() + static_cast<std::ptrdiff_t>(b1));
+                            VsBurst vb;
+                            vb.raw.assign(scan_pcm.begin() + static_cast<std::ptrdiff_t>(b0),
+                                          scan_pcm.begin() + static_cast<std::ptrdiff_t>(b1));
+                            vb.clean.assign(clean_all.begin() + static_cast<std::ptrdiff_t>(b0),
+                                            clean_all.begin() + static_cast<std::ptrdiff_t>(b1));
+                            bursts.push_back(std::move(vb));
                         }
                     }
-                } else if (clean_all.size() >= 4800) {
-                    bursts.push_back(clean_all);
+                } else if (align_n >= 4800) {
+                    VsBurst vb;
+                    vb.raw.assign(scan_pcm.begin(), scan_pcm.begin() + static_cast<std::ptrdiff_t>(align_n));
+                    vb.clean.assign(clean_all.begin(), clean_all.begin() + static_cast<std::ptrdiff_t>(align_n));
+                    bursts.push_back(std::move(vb));
                 }
                 for (const auto & burst : bursts) {
-                    auto vs_ver = state.verify_vad_spotter(req_model, pcm16, burst, sim_playback);
+                    auto vs_ver = state.verify_vad_spotter(req_model, burst.raw, burst.clean, sim_playback);
                     if (vs_ver.accepted) {
                         ver = std::move(vs_ver);
                         from_vad_spotter = true;
@@ -9720,6 +9898,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     int                                vs_sil_chunks        = 0;
     int                                vs_raw_cont_speech   = 0; // continuous raw-VAD fan-saturation guard
     int64_t                            vs_cooldown_until_ms = 0;
+    size_t                             vs_prev_dpdf_total   = 0;
+    float                              vs_bg_rms_ema        = 0.0f;
+    const bool                         vs_debug             = (std::getenv("LLAMA_VOICE_WAKE_DEBUG") != nullptr);
     auto reset_vad_spotter = [&](bool keep_armed) {
         vs_vad_buf.clear();
         vs_vad_raw_buf.clear();
@@ -10298,6 +10479,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
                 wake_primary_name = !req_names.empty() ? req_names.front() : std::string("followup");
                 wake_sess = std::make_unique<llama_voice::WakeWordSession>(state.wake, std::move(req_names), state.wake_cfg);
+                vs_prev_dpdf_total = 0;
+                vs_vad_state.reset();
+                vs_vad_raw_state.reset();
+                reset_vad_spotter(true);
             }
         } else if (ev.type == "audio-start" && wake_active) {
             double v = 0.0;
@@ -10308,6 +10493,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             wake_handoff_capture = false;
             if (wake_sess) wake_sess->reset();
             wake_batch_pcm.clear();
+            vs_prev_dpdf_total   = 0;
+            vs_cooldown_until_ms = 0;
+            vs_bg_rms_ema        = 0.0f;
+            vs_vad_state.reset();
+            vs_vad_raw_state.reset();
+            reset_vad_spotter(true);
         } else if (ev.type == "audio-chunk" && wake_active) {
             if (wake_sess && wake_width == 2 && wake_ch >= 1 && !ev.payload.empty()) {
                 const size_t frames = ev.payload.size() / (2u * wake_ch);
@@ -10380,12 +10571,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const auto hits = wake_sess->process(std::span<const int16_t>(wake_batch_pcm.data(), run_n), floor_v);
                 wake_batch_pcm.erase(wake_batch_pcm.begin(), wake_batch_pcm.begin() + static_cast<std::ptrdiff_t>(run_n));
                 bool write_ok = true;
+                bool chunk_detected = false;
                 for (const auto & h : hits) {
                     if (h.is_nearmiss && !state.wake_verify) {
                         continue; // Never fire unverified soft-ear near-misses
                     }
                     auto recent_pcm       = wake_sess->recent_audio_16k(40000); // last 2.5 s @ 16 kHz
-                    auto recent_clean_f32 = (state.wake_cfg.dpdfnet_blend >= 0.98f)
+                    auto recent_clean_f32 = (wake_sess->has_dpdfnet_branch() && state.wake_cfg.dpdfnet_blend >= 0.70f)
                         ? wake_sess->recent_dpdfnet_audio_16k(40000)
                         : std::vector<float>{};
                     const std::string wake_src = std::string(h.from_dpdfnet ? "dpdfnet" : (h.from_filtered ? "room_filter" : "raw")) +
@@ -10419,7 +10611,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         state.log_wake_detection(h, recent_pcm, nullptr);
                         state.record_wake_state(h.probability, false, "unknown", 0.0f, h.model, wake_src);
                     }
-                    wake_detected = true;
+                    wake_detected  = true;
+                    chunk_detected = true;
                     if (state.wake_preroll_ms > 0) {
                         // Lossless one-breath handoff: if Stage-2 STT already heard command words after
                         // the wake phrase ("Jarvis, turn on the..."), preserve the full utterance from
@@ -10558,34 +10751,89 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 // Catches accented, noisy (-3/-6 dB fan), and custom wake phrases while requiring a brief
                 // preceding silence gap + cooldown so continuous TV speech never spams the GPU!
                 const bool fu_window_on = state.is_followup_window_active(fu_now, playback_on);
-                if (!hits.empty()) {
+                auto emit_vad_spotter_detection = [&](const std::string & vs_model, const WakeVerifyResult & vver, int64_t now_ts) -> bool {
+                    state.wake_vad_rescued.fetch_add(1);
+                    wake_sess->mark_triggered(vs_model);
+                    wake_detected = true;
+                    if (state.wake_preroll_ms > 0) {
+                        // If VAD-SPOTTER captured a full one-breath wake+command ("Jarvis, turn on the kitchen."),
+                        // preserve the ENTIRE utterance from speech onset (even after the user paused!)
+                        // and let Wyoming ASR strip the leading wake phrase cleanly instead of timing out!
+                        auto vs_handoff = llama_voice::extract_one_breath_wake_handoff(
+                            vs_speech_raw, vver.stt_text, vs_model, /*settle_delay_ms=*/0,
+                            state.wake_preroll_ms, /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true,
+                            state.wake_custom_phrases);
+                        if (vs_handoff.empty() && vs_sil_chunks < 4 && vs_speech_raw.size() > 16000) {
+                            const size_t tail_samp = std::min<size_t>(
+                                vs_speech_raw.size() - 12000,
+                                static_cast<size_t>(std::min(state.wake_preroll_ms, 380)) * 16u);
+                            vs_handoff.assign(
+                                vs_speech_raw.end() - static_cast<std::ptrdiff_t>(tail_samp),
+                                vs_speech_raw.end());
+                        }
+                        if (vs_handoff.size() > 12000) {
+                            const std::string vs_cmd = llama_voice::strip_leading_wake_phrase(
+                                vver.stt_text, vs_model, state.wake_custom_phrases);
+                            state.seed_wake_handoff_pcm16(vs_handoff, vs_cmd, vver.stt_logprob);
+                        } else {
+                            state.begin_wake_handoff_capture(vs_handoff);
+                        }
+                        wake_handoff_capture = true;
+                    }
+                    state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
+                    llama_voice::WakeWordDetection vdet;
+                    vdet.model         = vs_model;
+                    vdet.probability   = 0.50f;
+                    vdet.from_dpdfnet  = wake_sess->has_dpdfnet_branch();
+                    vdet.from_filtered = vdet.from_dpdfnet;
+                    vdet.is_nearmiss   = true;
+                    state.log_wake_detection(vdet, vs_speech_raw, &vver);
+                    char vjson[256];
+                    std::snprintf(vjson, sizeof(vjson), "{\"name\":\"%s\",\"timestamp\":%lld}",
+                                  json_escape(vs_model).c_str(), static_cast<long long>(now_ts));
+                    std::fprintf(stderr,
+                                 "[Wyoming Wake] VAD-SPOTTER DETECTED %s (spk=%s:%.2f, lp=%.2f, stt=%s, %.1f ms)\n",
+                                 vs_model.c_str(), vver.speaker.c_str(), vver.speaker_cos,
+                                 vver.stt_logprob, vver.stt_text.c_str(), vver.ms);
+                    reset_vad_spotter(false);
+                    vs_cooldown_until_ms = now_ts + static_cast<int64_t>(state.wake_cfg.refractory_seconds * 1000.0f);
+                    state.trigger_wake_prewarm();
+                    return wyoming_write_event(fd, "detection", vjson);
+                };
+
+                if (chunk_detected) {
+                    if (wake_sess->has_dpdfnet_branch()) vs_prev_dpdf_total = wake_sess->total_dpdf_samples();
                     reset_vad_spotter(false);
                 } else if (state.wake_vad_spotter && state.has_vad() && state.has_stt() &&
-                           !fu_window_on && !(playback_on && !state.aec_enabled) &&
-                           fu_now >= vs_cooldown_until_ms) {
-                    const auto clean_tail = wake_sess->has_dpdfnet_branch()
-                        ? wake_sess->recent_dpdfnet_audio_16k(run_n)
-                        : std::vector<float>{};
+                           !fu_window_on && !(playback_on && !state.aec_enabled)) {
+                    std::vector<float> clean_tail;
+                    if (wake_sess->has_dpdfnet_branch()) {
+                        const size_t cur_dpdf = wake_sess->total_dpdf_samples();
+                        if (cur_dpdf > vs_prev_dpdf_total) {
+                            clean_tail = wake_sess->recent_dpdfnet_audio_16k(cur_dpdf - vs_prev_dpdf_total);
+                            vs_prev_dpdf_total = cur_dpdf;
+                        }
+                    }
                     const auto raw_tail = wake_sess->recent_audio_16k(run_n);
-                    const bool vs_has_dual = !clean_tail.empty();
+                    const bool vs_has_dual = wake_sess->has_dpdfnet_branch() && !clean_tail.empty();
                     std::vector<float> cur_clean;
                     if (vs_has_dual) {
-                        cur_clean = clean_tail;
+                        cur_clean = std::move(clean_tail);
                         vs_vad_raw_buf.reserve(vs_vad_raw_buf.size() + raw_tail.size());
                         for (int16_t s : raw_tail) vs_vad_raw_buf.push_back(static_cast<float>(s) / 32768.0f);
-                    } else {
+                    } else if (!wake_sess->has_dpdfnet_branch()) {
                         cur_clean.resize(raw_tail.size());
                         for (size_t i = 0; i < raw_tail.size(); ++i) cur_clean[i] = static_cast<float>(raw_tail[i]) / 32768.0f;
                     }
                     vs_vad_buf.insert(vs_vad_buf.end(), cur_clean.begin(), cur_clean.end());
                     if (!vs_capturing) {
                         vs_preroll_clean.insert(vs_preroll_clean.end(), cur_clean.begin(), cur_clean.end());
-                        if (vs_preroll_clean.size() > 5120) {
-                            vs_preroll_clean.erase(vs_preroll_clean.begin(), vs_preroll_clean.end() - 5120);
+                        if (vs_preroll_clean.size() > 9600) {
+                            vs_preroll_clean.erase(vs_preroll_clean.begin(), vs_preroll_clean.end() - 9600);
                         }
                         vs_preroll_raw.insert(vs_preroll_raw.end(), raw_tail.begin(), raw_tail.end());
-                        if (vs_preroll_raw.size() > 8000) {
-                            vs_preroll_raw.erase(vs_preroll_raw.begin(), vs_preroll_raw.end() - 8000);
+                        if (vs_preroll_raw.size() > 9600) {
+                            vs_preroll_raw.erase(vs_preroll_raw.begin(), vs_preroll_raw.end() - 9600);
                         }
                     } else {
                         vs_speech_clean.insert(vs_speech_clean.end(), cur_clean.begin(), cur_clean.end());
@@ -10594,53 +10842,95 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     constexpr size_t kVWin = llama_voice::SileroVadModel::kWindowSamples;
                     size_t vpos = 0;
                     const float vs_start_th = std::min(0.36f, state.vad_threshold);
+                    const float vs_cont_th  = std::min(0.24f, vs_start_th);
+                    auto score_vad_quiet_boosted = [&](const float * ptr, llama_voice::SileroVadModel::State & st, float max_gain, float * out_rms = nullptr) -> float {
+                        float tmp[kVWin];
+                        double sum2 = 0.0;
+                        for (size_t k = 0; k < kVWin; ++k) {
+                            tmp[k] = ptr[k];
+                            sum2 += static_cast<double>(ptr[k]) * static_cast<double>(ptr[k]);
+                        }
+                        const float rms = static_cast<float>(std::sqrt(sum2 / static_cast<double>(kVWin)));
+                        if (out_rms) *out_rms = rms;
+                        if (rms > 1.5e-3f && rms < 0.050f) {
+                            const float gain = std::min(max_gain, 0.080f / rms);
+                            for (size_t k = 0; k < kVWin; ++k) {
+                                tmp[k] = std::clamp(tmp[k] * gain, -1.0f, 1.0f);
+                            }
+                        }
+                        return state.vad.process_chunk(std::span<const float>(tmp, kVWin), st);
+                    };
                     while (vpos + kVWin <= vs_vad_buf.size()) {
-                        const float vp_clean = state.vad.process_chunk(
-                            std::span<const float>(vs_vad_buf.data() + vpos, kVWin), vs_vad_state);
+                        float clean_rms = 0.0f;
+                        const float vp_clean = score_vad_quiet_boosted(vs_vad_buf.data() + vpos, vs_vad_state, 6.0f, &clean_rms);
                         float vp = vp_clean;
+                        float frame_rms = clean_rms;
                         if (vs_has_dual && vpos + kVWin <= vs_vad_raw_buf.size()) {
-                            const float vp_raw = state.vad.process_chunk(
-                                std::span<const float>(vs_vad_raw_buf.data() + vpos, kVWin), vs_vad_raw_state);
+                            float raw_rms = 0.0f;
+                            const float vp_raw = score_vad_quiet_boosted(vs_vad_raw_buf.data() + vpos, vs_vad_raw_state, 4.0f, &raw_rms);
+                            frame_rms = std::max(clean_rms, raw_rms);
                             if (vp_raw >= vs_start_th) {
                                 vs_raw_cont_speech = std::min(100, vs_raw_cont_speech + 1);
                             } else {
                                 vs_raw_cont_speech = 0;
                             }
-                            // Dual clean+raw Silero VAD: prevents 100%-wet DPDFNet from blinding VAD-SPOTTER
-                            // on quiet far-field kitchen wakes while falling back to vp_clean under roaring fans!
+                            // Dual clean+raw Silero VAD: prevents DPDFNet from blinding VAD-SPOTTER
+                            // on quiet far-field calls while falling back to vp_clean under roaring fans!
                             if (vs_raw_cont_speech <= 40) {
                                 vp = std::max(vp_clean, vp_raw);
                             }
                         }
                         vpos += kVWin;
-                        if (vp >= vs_start_th) {
-                            if (!vs_capturing) {
+                        if (!vs_capturing) {
+                            // Foreground barge-in onset: detect a closer/louder speaker (+4 dB over trailing
+                            // 1.5 s background RMS) even if preceding video/TV dialogue prevented a silence gap!
+                            const bool barge_in_jump = (fu_now >= vs_cooldown_until_ms) &&
+                                (vs_bg_rms_ema > 2.0e-3f) &&
+                                (frame_rms >= vs_bg_rms_ema * 1.60f) &&
+                                (frame_rms >= 0.045f);
+                            if (vs_bg_rms_ema <= 0.0f) vs_bg_rms_ema = frame_rms;
+                            else vs_bg_rms_ema = 0.96f * vs_bg_rms_ema + 0.04f * frame_rms;
+
+                            auto arm_capture = [&]() {
+                                vs_capturing     = true;
+                                vs_speech_clean  = vs_preroll_clean;
+                                vs_speech_raw    = vs_preroll_raw;
+                                vs_preroll_clean.clear();
+                                vs_preroll_raw.clear();
+                                vs_speech_chunks = 2;
+                                vs_sil_chunks    = 0;
+                            };
+                            // Schmitt onset: arm on 2 consecutive >= vs_start_th OR strong peak >= 0.50 + hold >= vs_cont_th
+                            if (vp >= vs_start_th) {
                                 ++vs_pre_blip_chunks;
-                                // Require 2 consecutive speech frames (64 ms) to arm or disarm under fan noise,
-                                // preventing isolated 32 ms fan blips from resetting pre-silence arming!
                                 if (vs_pre_blip_chunks >= 2) {
-                                    if (vs_pre_sil_chunks >= 6) {
-                                        vs_capturing     = true;
-                                        vs_speech_clean  = vs_preroll_clean;
-                                        vs_speech_raw    = vs_preroll_raw;
-                                        vs_preroll_clean.clear();
-                                        vs_preroll_raw.clear();
-                                        vs_speech_chunks = 2;
-                                        vs_sil_chunks    = 0;
+                                    if (vs_pre_sil_chunks >= 3 || barge_in_jump) {
+                                        arm_capture();
+                                    } else {
+                                        vs_pre_sil_chunks = 0;
+                                    }
+                                }
+                            } else if (vs_pre_blip_chunks >= 1 && vp >= vs_cont_th) {
+                                // Continuation frame right after onset >= 0.36 arms capture cleanly on quiet speech
+                                ++vs_pre_blip_chunks;
+                                if (vs_pre_blip_chunks >= 2) {
+                                    if (vs_pre_sil_chunks >= 3 || barge_in_jump) {
+                                        arm_capture();
                                     } else {
                                         vs_pre_sil_chunks = 0;
                                     }
                                 }
                             } else {
-                                ++vs_speech_chunks;
-                                vs_sil_chunks = 0;
+                                vs_pre_blip_chunks = 0;
+                                vs_pre_sil_chunks = std::min(16, vs_pre_sil_chunks + 1);
                             }
                         } else {
-                            vs_pre_blip_chunks = 0;
-                            if (vs_capturing) {
-                                ++vs_sil_chunks;
+                            // Schmitt continuation hold: keep capturing while vp >= vs_cont_th (0.24)
+                            if (vp >= vs_cont_th) {
+                                ++vs_speech_chunks;
+                                vs_sil_chunks = 0;
                             } else {
-                                vs_pre_sil_chunks = std::min(16, vs_pre_sil_chunks + 1);
+                                ++vs_sil_chunks;
                             }
                         }
                     }
@@ -10655,74 +10945,95 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         }
                     }
 
+                    // Allow up to 52 continuous speech frames (~1.66 s + 0.32 s preroll = ~1.98 s)
+                    // so full one-breath far-field commands ("Jarvis, turn on the closet.") are never sliced
+                    // mid-word before Cohere verification; paused wakes ("Jarvis...") still fire immediately at sil>=6.
                     const bool vs_ready = vs_capturing &&
-                        ((vs_speech_chunks >= 36) || (vs_speech_chunks >= 6 && vs_sil_chunks >= 6));
+                        ((vs_speech_chunks >= 52) || (vs_speech_chunks >= 6 && vs_sil_chunks >= 6));
                     if (vs_ready && vs_speech_clean.size() >= 4800) {
-                        const std::string vs_model = !wake_primary_name.empty()
-                            ? wake_primary_name
-                            : (!state.wake.models().empty() ? state.wake.models().front().name : std::string("custom"));
-                        state.wake_vad_checked.fetch_add(1);
-                        auto vver = state.verify_vad_spotter(vs_model, vs_speech_raw, vs_speech_clean, playback_on);
-                        if (vver.accepted) {
-                            state.wake_vad_rescued.fetch_add(1);
-                            wake_sess->mark_triggered(vs_model);
-                            wake_detected = true;
-                            if (state.wake_preroll_ms > 0) {
-                                // If VAD-SPOTTER captured a full one-breath wake+command ("Jarvis, turn on the kitchen."),
-                                // preserve the ENTIRE utterance from speech onset (even after the user paused!)
-                                // and let Wyoming ASR strip the leading wake phrase cleanly instead of timing out!
-                                auto vs_handoff = llama_voice::extract_one_breath_wake_handoff(
-                                    vs_speech_raw, vver.stt_text, vs_model, /*settle_delay_ms=*/0,
-                                    state.wake_preroll_ms, /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true,
-                                    state.wake_custom_phrases);
-                                if (vs_handoff.empty() && vs_sil_chunks < 4 && vs_speech_raw.size() > 16000) {
-                                    const size_t tail_samp = std::min<size_t>(
-                                        vs_speech_raw.size() - 12000,
-                                        static_cast<size_t>(std::min(state.wake_preroll_ms, 380)) * 16u);
-                                    vs_handoff.assign(
-                                        vs_speech_raw.end() - static_cast<std::ptrdiff_t>(tail_samp),
-                                        vs_speech_raw.end());
-                                }
-                                if (vs_handoff.size() > 12000) {
-                                    const std::string vs_cmd = llama_voice::strip_leading_wake_phrase(
-                                        vver.stt_text, vs_model, state.wake_custom_phrases);
-                                    state.seed_wake_handoff_pcm16(vs_handoff, vs_cmd, vver.stt_logprob);
-                                } else {
-                                    state.begin_wake_handoff_capture(vs_handoff);
-                                }
-                                wake_handoff_capture = true;
+                        if (fu_now < vs_cooldown_until_ms) {
+                            if (vs_debug) {
+                                std::fprintf(stderr, "[Wyoming Wake] VAD-SPOTTER COOLDOWN-SKIP (sp=%d sil=%d rem=%lldms)\n",
+                                             vs_speech_chunks, vs_sil_chunks,
+                                             static_cast<long long>(vs_cooldown_until_ms - fu_now));
                             }
-                            state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
-                            llama_voice::WakeWordDetection vdet;
-                            vdet.model         = vs_model;
-                            vdet.probability   = 0.50f;
-                            vdet.from_dpdfnet  = wake_sess->has_dpdfnet_branch();
-                            vdet.from_filtered = vdet.from_dpdfnet;
-                            vdet.is_nearmiss   = true;
-                            state.log_wake_detection(vdet, vs_speech_raw, &vver);
-                            char vjson[256];
-                            std::snprintf(vjson, sizeof(vjson), "{\"name\":\"%s\",\"timestamp\":%lld}",
-                                          json_escape(vs_model).c_str(), static_cast<long long>(fu_now));
-                            std::fprintf(stderr,
-                                         "[Wyoming Wake] VAD-SPOTTER DETECTED %s (spk=%s:%.2f, lp=%.2f, stt=%s, %.1f ms)\n",
-                                         vs_model.c_str(), vver.speaker.c_str(), vver.speaker_cos,
-                                         vver.stt_logprob, vver.stt_text.c_str(), vver.ms);
                             reset_vad_spotter(false);
-                            vs_cooldown_until_ms = fu_now + static_cast<int64_t>(state.wake_cfg.refractory_seconds * 1000.0f);
-                            state.trigger_wake_prewarm();
-                            if (!wyoming_write_event(fd, "detection", vjson)) break;
                         } else {
-                            reset_vad_spotter(false);
-                            vs_cooldown_until_ms = fu_now + static_cast<int64_t>(state.wake_vad_cooldown_s * 1000.0f);
+                            const std::string vs_model = !wake_primary_name.empty()
+                                ? wake_primary_name
+                                : (!state.wake.models().empty() ? state.wake.models().front().name : std::string("custom"));
+                            state.wake_vad_checked.fetch_add(1);
+                            auto vver = state.verify_vad_spotter(vs_model, vs_speech_raw, vs_speech_clean, playback_on);
+                            if (vver.accepted) {
+                                if (!emit_vad_spotter_detection(vs_model, vver, fu_now)) break;
+                            } else {
+                                if (vs_debug) {
+                                    std::fprintf(stderr,
+                                                 "[Wyoming Wake] VAD-SPOTTER DROP (reason=%s, sp=%d, sil=%d, len=%.2fs, spk=%s:%.2f, lp=%.2f, stt=%s, %.1f ms)\n",
+                                                 vver.reason.c_str(), vs_speech_chunks, vs_sil_chunks,
+                                                 static_cast<double>(vs_speech_clean.size()) / 16000.0,
+                                                 vver.speaker.c_str(), vver.speaker_cos, vver.stt_logprob,
+                                                 vver.stt_text.empty() ? "-" : vver.stt_text.c_str(), vver.ms);
+                                }
+                                // Brief non-speech room noise blips (stt="") get a short 400 ms cooldown + stay armed
+                                // so a real far-field utterance 1-2 s later is never blinded; actual speech (TV/meeting)
+                                // keeps the full wake_vad_cooldown_s (2.0 s) and requires a fresh silence pause.
+                                const bool non_speech_blip = vver.stt_text.empty();
+                                reset_vad_spotter(non_speech_blip);
+                                vs_cooldown_until_ms = fu_now + (non_speech_blip
+                                    ? 400
+                                    : static_cast<int64_t>(state.wake_vad_cooldown_s * 1000.0f));
+                            }
                         }
                     } else if (vs_capturing && vs_sil_chunks >= 10 && vs_speech_chunks < 8) {
                         reset_vad_spotter(true); // Short click/noise < 256 ms
                     }
-                } else if (vs_capturing) {
-                    reset_vad_spotter(false);
+                } else {
+                    if (wake_sess->has_dpdfnet_branch()) vs_prev_dpdf_total = wake_sess->total_dpdf_samples();
+                    if (vs_capturing) reset_vad_spotter(false);
                 }
             }
         } else if (ev.type == "audio-stop" && wake_active) {
+            if (!wake_detected && state.wake_vad_spotter && state.has_vad() && state.has_stt() &&
+                vs_capturing && vs_speech_chunks >= 6 && vs_speech_clean.size() >= 4800) {
+                const int64_t stop_now = ServerState::now_ms();
+                const bool playback_on = state.is_playback_active();
+                if (stop_now >= vs_cooldown_until_ms && !(playback_on && !state.aec_enabled)) {
+                    const std::string vs_model = !wake_primary_name.empty()
+                        ? wake_primary_name
+                        : (!state.wake.models().empty() ? state.wake.models().front().name : std::string("custom"));
+                    state.wake_vad_checked.fetch_add(1);
+                    auto vver = state.verify_vad_spotter(vs_model, vs_speech_raw, vs_speech_clean, playback_on);
+                    if (vver.accepted) {
+                        state.wake_vad_rescued.fetch_add(1);
+                        if (wake_sess) wake_sess->mark_triggered(vs_model);
+                        wake_detected = true;
+                        state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
+                        llama_voice::WakeWordDetection vdet;
+                        vdet.model         = vs_model;
+                        vdet.probability   = 0.50f;
+                        vdet.from_dpdfnet  = wake_sess && wake_sess->has_dpdfnet_branch();
+                        vdet.from_filtered = vdet.from_dpdfnet;
+                        vdet.is_nearmiss   = true;
+                        state.log_wake_detection(vdet, vs_speech_raw, &vver);
+                        char vjson[256];
+                        std::snprintf(vjson, sizeof(vjson), "{\"name\":\"%s\",\"timestamp\":%lld}",
+                                      json_escape(vs_model).c_str(), static_cast<long long>(stop_now));
+                        std::fprintf(stderr,
+                                     "[Wyoming Wake] VAD-SPOTTER DETECTED %s (eos-flush, spk=%s:%.2f, lp=%.2f, stt=%s, %.1f ms)\n",
+                                     vs_model.c_str(), vver.speaker.c_str(), vver.speaker_cos,
+                                     vver.stt_logprob, vver.stt_text.c_str(), vver.ms);
+                        reset_vad_spotter(false);
+                        state.trigger_wake_prewarm();
+                        if (!wyoming_write_event(fd, "detection", vjson)) break;
+                    } else if (vs_debug) {
+                        std::fprintf(stderr,
+                                     "[Wyoming Wake] VAD-SPOTTER EOS-DROP (reason=%s, sp=%d, sil=%d, stt=%s)\n",
+                                     vver.reason.c_str(), vs_speech_chunks, vs_sil_chunks,
+                                     vver.stt_text.empty() ? "-" : vver.stt_text.c_str());
+                    }
+                }
+            }
             if (!wake_detected) {
                 if (!wyoming_write_event(fd, "not-detected", "{}")) break;
             }

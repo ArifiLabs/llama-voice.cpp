@@ -91,13 +91,21 @@ struct WakeWordConfig {
     // with the raw audio branch to rescue noisy/far-field wakes without touching the GPU.
     const DpdfNetModel * dpdfnet_model                 = nullptr;
     float                dpdfnet_threshold             = 0.40f;
-    float                dpdfnet_blend                 = 1.00f;
+    // Default 0.82 (~15 dB max attenuation floor): suppresses steady fan/HVAC/room noise
+    // cleanly without crushing quiet far-field bedroom speech (-30..-38 dBFS) to -90 dBFS silence!
+    float                dpdfnet_blend                 = 0.82f;
     bool                 keep_room_filter_with_dpdfnet = false;
     // Post-DPDFNet Speech-Gated AGC (0 VRAM, <0.02 ms/80ms): lifts quiet/far-field denoised
     // voices toward -18 dBFS without amplifying room silence. Override via GGML_ARIFI_WAKE_AGC=0|1.
     bool                 dpdfnet_agc                   = true;
     float                dpdfnet_agc_max_gain_db       = 15.0f;
     float                dpdfnet_agc_target_db         = -18.0f;
+    float                dpdfnet_agc_min_speech_db     = -48.0f;
+    float                dpdfnet_agc_speech_margin_db  = 8.0f;
+    // 40 ms half-step staggered dual-phase scoring (0 extra DPDFNet runs, 0 VRAM, ~0.2 ms CPU/80ms):
+    // eliminates the 80 ms openWakeWord frame-grid phase cliff on short bare "Jarvis" commands!
+    // Kill-switch: GGML_ARIFI_WAKE_HALFSTEP=0|1.
+    bool                 half_step_phase               = true;
     // Optional pure-physics Minimum-Statistics + Ephraim-Malah MMSE-LSA stationary noise pre-stage
     // before DPDFNet (0 VRAM, ~0.15% CPU, opt-in via --wake-mmse-pre or GGML_ARIFI_WAKE_MMSE_PRE=1;
     // off by default since DPDFNet8 achieves higher recall on natural raw spectra).
@@ -145,7 +153,8 @@ public:
     // (returns empty if DPDFNet branch is not active, allowing 0 ms zero-recompute Stage-2 verification!).
     std::vector<float> recent_dpdfnet_audio_16k(size_t max_samples = 40000) const;
 
-    bool has_dpdfnet_branch() const noexcept { return dpdf_state_ != nullptr; }
+    bool   has_dpdfnet_branch() const noexcept { return dpdf_state_ != nullptr; }
+    size_t total_dpdf_samples() const noexcept { return total_dpdf_samples_; }
 
 private:
     struct FeaturePipe {
@@ -181,6 +190,10 @@ private:
         size_t             new_raw = 0;
         int                trig_raw = 1;
 
+        std::vector<float> embs_raw_h;  // [MAX_EMB * 96] (+40 ms half-step phase)
+        size_t             new_raw_h = 0;
+        int                trig_raw_h = 1;
+
         std::vector<float> embs_flt;    // [MAX_EMB * 96]
         size_t             new_flt = 0;
         int                trig_flt = 1;
@@ -188,6 +201,10 @@ private:
         std::vector<float> embs_dpdf;   // [MAX_EMB * 96]
         size_t             new_dpdf = 0;
         int                trig_dpdf = 1;
+
+        std::vector<float> embs_dpdf_h; // [MAX_EMB * 96] (+40 ms half-step phase)
+        size_t             new_dpdf_h = 0;
+        int                trig_dpdf_h = 1;
 
         int64_t            last_trig_ms = -1000000;
         int64_t            last_nm_ms   = -1000000;
@@ -216,13 +233,18 @@ private:
     const WakeWordEngine &     engine_;
     Config                     cfg_;
     FeaturePipe                pipe_raw_;
+    FeaturePipe                pipe_raw_half_;
     FeaturePipe                pipe_flt_;
     FeaturePipe                pipe_dpdf_;
+    FeaturePipe                pipe_dpdf_half_;
+    bool                       half_step_active_ = true;
     dsp::RoomNoiseFilter                    room_filter_;
     DpdfNetModel::StatePtr                  dpdf_state_;
     std::unique_ptr<dsp::MmseLsaDenoiser>   dpdf_mmse_pre_;
     dsp::SpeechGatedAgc                     dpdf_agc_;
     bool                       dpdf_agc_active_ = false;
+    std::vector<float>         dpdf_clean_ring_; // Pre-AGC linear DPDFNet output for Stage-2 STT/WeSpeaker/VAD
+    size_t                     dpdf_clean_pos_  = 0;
     size_t                     total_dpdf_samples_ = 0;
     std::vector<DetectorState> detectors_;
     int64_t                    audio_ms_ = 0;

@@ -55,10 +55,14 @@ int main(int argc, char ** argv) {
             return EXIT_FAILURE;
         }
         llama_voice::WakeWordConfig wcfg;
+        if (std::fabs(wcfg.dpdfnet_blend - 0.82f) > 1e-4f || !wcfg.half_step_phase) {
+            std::fprintf(stderr, "FAIL: expected default dpdfnet_blend=0.82 and half_step_phase=true (got %.3f, %d)\n",
+                         wcfg.dpdfnet_blend, wcfg.half_step_phase ? 1 : 0);
+            return EXIT_FAILURE;
+        }
         wcfg.threshold         = 0.30f;
         wcfg.dpdfnet_model     = &dpdf;
         wcfg.dpdfnet_threshold = 0.35f;
-        wcfg.dpdfnet_blend     = 1.00f;
         wcfg.dpdfnet_agc       = true;
         wcfg.dpdfnet_agc_max_gain_db = 15.0f;
         wcfg.nearmiss_threshold = 0.15f;
@@ -72,6 +76,7 @@ int main(int argc, char ** argv) {
         }
         const auto td0 = std::chrono::steady_clock::now();
         // Feed 2.0s of silence in 80 ms chunks (simulating Wyoming Wake streaming)
+        size_t prev_dpdf_tot = 0;
         for (size_t off = 0; off < 32000; off += 1280) {
             auto hits = sess.process(std::span<const int16_t>(silence.data() + off, 1280));
             if (!hits.empty()) {
@@ -79,17 +84,41 @@ int main(int argc, char ** argv) {
                              hits[0].probability, hits[0].is_nearmiss ? 1 : 0);
                 return EXIT_FAILURE;
             }
+            if (sess.total_dpdf_samples() < prev_dpdf_tot) {
+                std::fprintf(stderr, "FAIL: total_dpdf_samples() decreased!\n");
+                return EXIT_FAILURE;
+            }
+            prev_dpdf_tot = sess.total_dpdf_samples();
         }
         const double dms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
         const auto clean_ring = sess.recent_dpdfnet_audio_16k(32000);
-        if (clean_ring.size() < 24000) {
-            std::fprintf(stderr, "FAIL: recent_dpdfnet_audio_16k returned too few samples (%zu)\n", clean_ring.size());
+        if (clean_ring.size() < 24000 || sess.total_dpdf_samples() < 24000) {
+            std::fprintf(stderr, "FAIL: recent_dpdfnet_audio_16k returned too few samples (%zu, total=%zu)\n",
+                         clean_ring.size(), sess.total_dpdf_samples());
+            return EXIT_FAILURE;
+        }
+        // Verify pre-AGC linear clean ring does not pump quiet -30 dBFS speech/tone by +15 dB
+        std::vector<int16_t> quiet_tone(16000, 0);
+        for (size_t i = 0; i < quiet_tone.size(); ++i) {
+            quiet_tone[i] = static_cast<int16_t>(std::lround(0.03f * 32767.0f * std::sin(2.0 * 3.14159265358979 * 350.0 * static_cast<double>(i) / 16000.0)));
+        }
+        sess.reset();
+        for (size_t off = 0; off < quiet_tone.size(); off += 1280) {
+            const size_t n = std::min<size_t>(1280, quiet_tone.size() - off);
+            (void) sess.process(std::span<const int16_t>(quiet_tone.data() + off, n));
+        }
+        const auto tone_clean = sess.recent_dpdfnet_audio_16k(8000);
+        double sum2 = 0.0;
+        for (float s : tone_clean) sum2 += static_cast<double>(s) * static_cast<double>(s);
+        const float clean_rms = static_cast<float>(std::sqrt(sum2 / std::max<size_t>(1, tone_clean.size())));
+        if (clean_rms < 0.002f || clean_rms > 0.045f) {
+            std::fprintf(stderr, "FAIL: expected linear pre-AGC clean ring rms in [0.002, 0.045], got %.5f\n", clean_rms);
             return EXIT_FAILURE;
         }
         sess.mark_triggered(first_model);
         sess.clear_refractory(first_model);
-        std::printf("[PASS] DPDFNet+AGC+NearMiss wake session (2.0s stream in %.2f ms, %.1fx RT, ring=%zu)\n",
-                    dms, 2000.0 / std::max(dms, 0.01), clean_ring.size());
+        std::printf("[PASS] DPDFNet(blend=0.82)+HalfStep+PreAgcRing wake session (2.0s in %.2f ms, %.1fx RT, ring=%zu, clean_rms=%.4f)\n",
+                    dms, 2000.0 / std::max(dms, 0.01), clean_ring.size(), clean_rms);
     }
 
     // Optional real-clip verification if a 16kHz WAV path is passed as argv[2]
