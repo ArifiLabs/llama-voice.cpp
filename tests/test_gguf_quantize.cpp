@@ -166,6 +166,44 @@ int main() {
         if (!check(cb > 0.99999f && cv > 0.9999f, "bias/voice parity below threshold")) return EXIT_FAILURE;
     }
 
+    // Verify mixed-precision CodePredictor override (e.g., Q5_0 Talker + Q4_K CodePredictor)
+    {
+        const std::string mix_in  = (tmp_dir / "mix_in.gguf").string();
+        const std::string mix_out = (tmp_dir / "mix_out.gguf").string();
+        gguf_context * gctx = gguf_init_empty();
+        gguf_set_val_str(gctx, "general.architecture", "qwen3_tts");
+        ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
+        ggml_tensor * tk = ggml_new_tensor(ctx, GGML_TYPE_F32, 2, ne_u);
+        ggml_set_name(tk, "tk.l0.mlp.up_proj.weight"); tk->data = w_u.data();
+        ggml_tensor * cp = ggml_new_tensor(ctx, GGML_TYPE_F32, 2, ne_u);
+        ggml_set_name(cp, "cp.l0.mlp.up_proj.weight"); cp->data = w_u.data();
+        ggml_tensor * hd = ggml_new_tensor(ctx, GGML_TYPE_F32, 2, ne_u);
+        ggml_set_name(hd, "cp.lm_head.0.weight"); hd->data = w_u.data();
+        gguf_add_tensor(gctx, tk);
+        gguf_add_tensor(gctx, cp);
+        gguf_add_tensor(gctx, hd);
+        if (!check(gguf_write_to_file(gctx, mix_in.c_str(), false), "write mix_in.gguf")) {
+            gguf_free(gctx); ggml_free(ctx); return EXIT_FAILURE;
+        }
+        gguf_free(gctx); ggml_free(ctx);
+
+        llama_voice::GgufQuantizeOptions mopts;
+        mopts.target_type    = "q5_0";
+        mopts.cp_target_type = "q4_k";
+        const auto mres = llama_voice::quantize_gguf_file(mix_in, mix_out, mopts);
+        if (!check(mres.ok && mres.quant_tensors == 3, "mixed-precision quantize must succeed")) return EXIT_FAILURE;
+        ggml_type tk_tp = GGML_TYPE_COUNT, cp_tp = GGML_TYPE_COUNT, hd_tp = GGML_TYPE_COUNT;
+        const auto d_tk = read_tensor_as_f32(mix_out, "tk.l0.mlp.up_proj.weight", &tk_tp);
+        const auto d_cp = read_tensor_as_f32(mix_out, "cp.l0.mlp.up_proj.weight", &cp_tp);
+        const auto d_hd = read_tensor_as_f32(mix_out, "cp.lm_head.0.weight", &hd_tp);
+        if (!check(tk_tp == GGML_TYPE_Q5_0, "Talker tensor must be Q5_0")) return EXIT_FAILURE;
+        if (!check(cp_tp == GGML_TYPE_Q4_K && hd_tp == GGML_TYPE_Q4_K, "CodePredictor tensors must be Q4_K")) return EXIT_FAILURE;
+        if (!check(cosine_sim(w_u, d_tk) >= 0.998f && cosine_sim(w_u, d_cp) >= 0.992f && cosine_sim(w_u, d_hd) >= 0.992f,
+                   "mixed-precision cosine below threshold")) return EXIT_FAILURE;
+        std::printf("[PASS] mixed-precision q5_0 + cp:q4_k -> types=(tk:%s, cp:%s, head:%s)\n",
+                    ggml_type_name(tk_tp), ggml_type_name(cp_tp), ggml_type_name(hd_tp));
+    }
+
     // Verify invalid target returns clean error
     {
         llama_voice::GgufQuantizeOptions bad;

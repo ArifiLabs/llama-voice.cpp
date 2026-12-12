@@ -54,7 +54,7 @@ void print_usage(const char * prog) {
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
         "  Restore:    %s --restore <lavasr-v2.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio.wav> --out <48k.wav> [--restore-cutoff-hz 4000]\n"
         "  AEC:        %s --aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--aec-tail-ms 160] [--aec-delay-ms 0] [--denoise <dpdfnet.gguf>]\n"
-        "  Quantize:   %s --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>\n"
+        "  Quantize:   %s --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16> [--quantize-cp <type>]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
         "  Wake Word:  %s --wake <openwakeword.gguf> --in <audio.wav> [--word <name>] [options]\n"
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
@@ -105,6 +105,7 @@ void print_usage(const char * prog) {
         "  --aec-tail-ms <int>      AEC filter tail length in ms (default: 160)\n"
         "  --aec-delay-ms <int>     Fixed playback-to-mic delay in ms (default: 0 = auto GCC-PHAT lock)\n"
         "  --quantize <in> <out> <t> Zero-Python native GGUF weight quantizer (q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16)\n"
+        "  --quantize-cp <type>     Optional mixed-precision quant override for CodePredictor/depth-decoder tensors (e.g. q4_k)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
         "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
         "  --speaker-id <gguf>      Native C++20/ggml Wespeaker ResNet34-LM speaker embedding & diarization\n"
@@ -172,6 +173,7 @@ int main(int argc, char ** argv) {
     std::string quant_in_path;
     std::string quant_out_path;
     std::string quant_type;
+    std::string quant_cp_type;
     std::string omni_path;
     std::string wake_path;
     std::string wake_word;
@@ -291,6 +293,7 @@ int main(int argc, char ** argv) {
             quant_out_path = argv[++i];
             quant_type     = argv[++i];
         }
+        else if (a == "--quantize-cp" && i + 1 < argc) quant_cp_type = argv[++i];
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
         else if (a == "--speaker-id" && i + 1 < argc) speaker_id_path = argv[++i];
@@ -666,7 +669,9 @@ int main(int argc, char ** argv) {
     // 0a-q. Native Zero-Python GGUF Quantizer (--quantize <in.gguf> <out.gguf> <type>)
     if (!quant_in_path.empty()) {
         llama_voice::GgufQuantizeOptions qopts;
-        qopts.target_type = quant_type;
+        qopts.target_type    = quant_type;
+        qopts.cp_target_type = quant_cp_type;
+        qopts.n_threads      = lopts.cpu_threads;
         auto qres = llama_voice::quantize_gguf_file(quant_in_path, quant_out_path, qopts);
         if (!qres.ok) {
             std::fprintf(stderr, "Error quantizing GGUF: %s\n", qres.error.c_str());
@@ -675,12 +680,13 @@ int main(int argc, char ** argv) {
         const double in_mb  = static_cast<double>(qres.input_bytes) / (1024.0 * 1024.0);
         const double out_mb = static_cast<double>(qres.output_bytes) / (1024.0 * 1024.0);
         const double pct    = (in_mb > 0.0) ? ((1.0 - out_mb / in_mb) * 100.0) : 0.0;
+        const std::string tlabel = quant_cp_type.empty() ? quant_type : (quant_type + "+cp:" + quant_cp_type);
         if (json_stats) {
             std::printf("{\"ok\":true,\"type\":\"%s\",\"total_tensors\":%d,\"quant_tensors\":%d,\"in_mib\":%.2f,\"out_mib\":%.2f,\"reduction_pct\":%.1f,\"elapsed_ms\":%.1f}\n",
-                        quant_type.c_str(), qres.total_tensors, qres.quant_tensors, in_mb, out_mb, pct, qres.elapsed_ms);
+                        tlabel.c_str(), qres.total_tensors, qres.quant_tensors, in_mb, out_mb, pct, qres.elapsed_ms);
         } else {
             std::fprintf(stderr, "[Quantize] %s -> %s (%s): %d/%d tensors quantized | %.2f MiB -> %.2f MiB (-%.1f%%) in %.1f ms\n",
-                         quant_in_path.c_str(), quant_out_path.c_str(), quant_type.c_str(),
+                         quant_in_path.c_str(), quant_out_path.c_str(), tlabel.c_str(),
                          qres.quant_tensors, qres.total_tensors, in_mb, out_mb, pct, qres.elapsed_ms);
         }
         return EXIT_SUCCESS;

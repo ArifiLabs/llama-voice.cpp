@@ -392,6 +392,7 @@ struct Qwen3TtsDecoder12Hz::Impl {
     std::array<DecBlockW, 4>  blocks;
     SnakeW                    snake_out;
     ggml_tensor *             conv_out_w = nullptr, * conv_out_b = nullptr;
+    bool                      use_dec_opt = true; // GGML_ARIFI_QWEN3_DEC_OPT=0|1 (L-071 zero-loss BigVGAN opt)
 
     mutable std::mutex mu;
 
@@ -439,7 +440,8 @@ struct Qwen3TtsDecoder12Hz::Impl {
         ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w, K * IC, OC);
         ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L);
 
-        if (is_gpu && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) && OC <= 256) {
+        const int64_t lc_max_oc = use_dec_opt ? 1536 : 256;
+        if (is_gpu && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) && OC <= lc_max_oc) {
             ggml_tensor * y_lc = ggml_mul_mat(ctx, im_2d, w_2d); // [L, OC] directly!
             return ggml_add(ctx, y_lc, ggml_reshape_2d(ctx, b, 1, OC));
         }
@@ -525,14 +527,15 @@ struct Qwen3TtsDecoder12Hz::Impl {
                                         ggml_new_tensor_3d(gctx, GGML_TYPE_F16, head_dim, T, n_kv_heads));
 
             ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, kp, vp, t_mask, attn_scale, 0.0f, 0.0f);
-            ao = ggml_reshape_2d(gctx, ggml_cont(gctx, ao), n_heads * head_dim, T);
+            ao = ggml_reshape_2d(gctx, (use_dec_opt && ggml_is_contiguous(ao)) ? ao : ggml_cont(gctx, ao), n_heads * head_dim, T);
             ggml_tensor * attn_o = ggml_mul(gctx, ggml_mul_mat(gctx, lw.o_w, ao), lw.attn_ls);
             h = ggml_add(gctx, h, attn_o);
 
             ggml_tensor * rn = rms_norm_w(gctx, h, lw.ln2_w, rms_eps);
-            ggml_tensor * g  = ggml_silu(gctx, ggml_mul_mat(gctx, lw.gate_w, rn));
-            ggml_tensor * u  = ggml_mul_mat(gctx, lw.up_w, rn);
-            ggml_tensor * ff = ggml_mul(gctx, ggml_mul_mat(gctx, lw.down_w, ggml_mul(gctx, g, u)), lw.mlp_ls);
+            ggml_tensor * gu = use_dec_opt
+                ? ggml_swiglu_split(gctx, ggml_mul_mat(gctx, lw.gate_w, rn), ggml_mul_mat(gctx, lw.up_w, rn))
+                : ggml_mul(gctx, ggml_silu(gctx, ggml_mul_mat(gctx, lw.gate_w, rn)), ggml_mul_mat(gctx, lw.up_w, rn));
+            ggml_tensor * ff = ggml_mul(gctx, ggml_mul_mat(gctx, lw.down_w, gu), lw.mlp_ls);
             h = ggml_add(gctx, h, ff);
         }
         h = rms_norm_w(gctx, h, pt_norm_w, rms_eps);
@@ -664,6 +667,10 @@ bool Qwen3TtsDecoder12Hz::load(const std::string & gguf_path, Qwen3TtsLoadOption
     impl_->reset();
     impl_->backend = init_backend(opts, impl_->owns_backend, impl_->bname);
     impl_->is_gpu  = backend_is_gpu(impl_->backend);
+    impl_->use_dec_opt = true;
+    if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_DEC_OPT")) {
+        if (ev[0] == '0') impl_->use_dec_opt = false;
+    }
     if (opts.shared_allocr) impl_->shared_allocr = static_cast<ggml_gallocr_t>(opts.shared_allocr);
     if (!impl_->backend) {
         if (err) *err = "Qwen3TtsDecoder12Hz: failed to initialize backend";
@@ -1156,7 +1163,7 @@ struct Qwen3TtsModel::Impl {
 
             ggml_tensor * qp = ggml_permute(gctx, q, 0, 2, 1, 3);
             ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
-            ao = ggml_reshape_2d(gctx, ggml_cont(gctx, ao), nh * hd, n_tok);
+            ao = ggml_reshape_2d(gctx, (use_fused && ggml_is_contiguous(ao)) ? ao : ggml_cont(gctx, ao), nh * hd, n_tok);
             x  = ggml_add(gctx, x, ggml_mul_mat(gctx, lw.o_w, ao));
 
             ggml_tensor * rn = rms_norm_w(gctx, x, lw.ln2_w, cfg.rms_eps);
@@ -1299,7 +1306,7 @@ struct Qwen3TtsModel::Impl {
 
             ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
             ggml_tensor * ao = ggml_flash_attn_ext(ctx, qp, k_all, v_all, t_mask, scale, 0.0f, 0.0f);
-            ao = ggml_reshape_2d(ctx, ggml_cont(ctx, ao), nh * hd, n_tok);
+            ao = ggml_reshape_2d(ctx, (use_fused && ggml_is_contiguous(ao)) ? ao : ggml_cont(ctx, ao), nh * hd, n_tok);
             x  = ggml_add(ctx, x, ggml_mul_mat(ctx, lw.o_w, ao));
 
             ggml_tensor * rn = rms_norm_w(ctx, x, lw.ln2_w, cfg.cp_rms_eps);

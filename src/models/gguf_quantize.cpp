@@ -4,13 +4,16 @@
 #include "gguf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace llama_voice {
@@ -48,6 +51,7 @@ bool ends_with_ci(const std::string & hay, const char * suffix) {
 ggml_type resolve_tensor_quant_type(
     const ggml_tensor *         t,
     ggml_type                   dst_type,
+    ggml_type                   cp_dst_type,
     const GgufQuantizeOptions & opts) {
     if (!t) return GGML_TYPE_COUNT;
     const std::string name(t->name);
@@ -60,9 +64,12 @@ ggml_type resolve_tensor_quant_type(
     if (t->ne[0] <= 0 || t->ne[1] <= 0) return GGML_TYPE_COUNT;
     if (ggml_nelements(t) < 4096) return GGML_TYPE_COUNT;
 
-    // Graceful block-size fallback (matches llama-quantize): K-quants need ne[0]%256==0;
-    // when ne[0] is a multiple of 32 (e.g. Moonshine d=640), fall back cleanly to Q5_0 / Q4_0!
-    ggml_type eff_type = dst_type;
+    // Optional mixed-precision depth-decoder / CodePredictor override (e.g., Q5_0 Talker + Q4_K CodePredictor)
+    const bool is_cp_tensor =
+        (name.rfind("cp.", 0) == 0) ||
+        (name.rfind("depth_decoder.", 0) == 0) ||
+        contains_ci(name, ".cp.");
+    ggml_type eff_type = (is_cp_tensor && cp_dst_type != GGML_TYPE_COUNT) ? cp_dst_type : dst_type;
     const int64_t blk = ggml_blck_size(eff_type);
     if (blk > 1 && (t->ne[0] % blk) != 0) {
         if ((t->ne[0] % 32) == 0) {
@@ -143,6 +150,11 @@ GgufQuantizeResult quantize_gguf_file(
         res.error = "Unsupported target quant type: " + opts.target_type + " (expected q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16)";
         return res;
     }
+    ggml_type cp_dst_type = GGML_TYPE_COUNT;
+    if (!opts.cp_target_type.empty() && !parse_target_type(opts.cp_target_type, cp_dst_type)) {
+        res.error = "Unsupported cp_target_type: " + opts.cp_target_type + " (expected q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16)";
+        return res;
+    }
 
     std::error_code ec;
     if (std::filesystem::exists(in_path, ec)) {
@@ -178,13 +190,21 @@ GgufQuantizeResult quantize_gguf_file(
     const size_t out_ctx_sz = ggml_tensor_overhead() * static_cast<size_t>(n_tensors + 8);
     ggml_context * ctx_out  = ggml_init({out_ctx_sz, nullptr, true});
 
+    struct QuantJob {
+        int64_t              idx      = 0;
+        const char *         tname    = nullptr;
+        ggml_tensor *        t_in     = nullptr;
+        ggml_type            out_type = GGML_TYPE_COUNT;
+        bool                 do_quant = false;
+        std::vector<uint8_t> raw_in;
+    };
+    std::vector<QuantJob>             jobs(static_cast<size_t>(n_tensors));
     std::vector<std::vector<uint8_t>> owned_buffers(static_cast<size_t>(n_tensors));
-    std::vector<float>                f32_scratch;
 
     for (int64_t i = 0; i < n_tensors; ++i) {
-        const char * tname  = gguf_get_tensor_name(gctx_in, i);
-        const size_t toff   = gguf_get_tensor_offset(gctx_in, i);
-        ggml_tensor * t_in  = ggml_get_tensor(ctx_in, tname);
+        const char * tname = gguf_get_tensor_name(gctx_in, i);
+        const size_t toff  = gguf_get_tensor_offset(gctx_in, i);
+        ggml_tensor * t_in = ggml_get_tensor(ctx_in, tname);
         if (!t_in) {
             res.error = std::string("Missing tensor in input GGUF context: ") + (tname ? tname : "<null>");
             gguf_free(gctx_out);
@@ -207,56 +227,104 @@ GgufQuantizeResult quantize_gguf_file(
             return res;
         }
 
-        const ggml_type resolved = resolve_tensor_quant_type(t_in, dst_type, opts);
+        const ggml_type resolved = resolve_tensor_quant_type(t_in, dst_type, cp_dst_type, opts);
         const bool do_quant      = (resolved != GGML_TYPE_COUNT);
-        const ggml_type out_type = do_quant ? resolved : t_in->type;
-
-        ggml_tensor * t_out = ggml_new_tensor(ctx_out, out_type, ggml_n_dims(t_in), t_in->ne);
-        ggml_set_name(t_out, tname);
-
+        auto & job               = jobs[static_cast<size_t>(i)];
+        job.idx                  = i;
+        job.tname                = tname;
+        job.t_in                 = t_in;
+        job.do_quant             = do_quant;
+        job.out_type             = do_quant ? resolved : t_in->type;
         if (!do_quant) {
             owned_buffers[static_cast<size_t>(i)] = std::move(raw_in);
-            t_out->data = owned_buffers[static_cast<size_t>(i)].data();
         } else {
-            const int64_t ne0   = t_in->ne[0];
-            const int64_t nrows = ggml_nrows(t_in);
+            job.raw_in = std::move(raw_in);
+        }
+    }
+
+    int n_workers = opts.n_threads;
+    if (n_workers <= 0) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        n_workers = std::clamp(static_cast<int>(hw > 0 ? hw : 4u), 1, 8);
+    }
+    n_workers = std::max(1, std::min<int>(n_workers, static_cast<int>(n_tensors)));
+
+    std::atomic<int64_t> next_job{0};
+    std::atomic<int>     quant_count{0};
+    std::mutex           err_mu;
+    std::string          first_err;
+
+    auto worker = [&]() {
+        std::vector<float> f32_scratch;
+        while (true) {
+            const int64_t i = next_job.fetch_add(1, std::memory_order_relaxed);
+            if (i >= n_tensors) break;
+            auto & job = jobs[static_cast<size_t>(i)];
+            if (!job.do_quant) continue;
+            {
+                std::lock_guard<std::mutex> lk(err_mu);
+                if (!first_err.empty()) break;
+            }
+            const int64_t ne0   = job.t_in->ne[0];
+            const int64_t nrows = ggml_nrows(job.t_in);
             const int64_t nelem = ne0 * nrows;
             f32_scratch.resize(static_cast<size_t>(nelem));
 
-            if (t_in->type == GGML_TYPE_F32) {
-                std::memcpy(f32_scratch.data(), raw_in.data(), static_cast<size_t>(nelem) * sizeof(float));
+            if (job.t_in->type == GGML_TYPE_F32) {
+                std::memcpy(f32_scratch.data(), job.raw_in.data(), static_cast<size_t>(nelem) * sizeof(float));
             } else {
-                const auto * traits = ggml_get_type_traits(t_in->type);
+                const auto * traits = ggml_get_type_traits(job.t_in->type);
                 if (!traits || !traits->to_float) {
-                    res.error = std::string("Cannot dequantize source tensor type for ") + tname;
-                    gguf_free(gctx_out);
-                    ggml_free(ctx_out);
-                    gguf_free(gctx_in);
-                    ggml_free(ctx_in);
-                    return res;
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (first_err.empty()) first_err = std::string("Cannot dequantize source tensor type for ") + job.tname;
+                    break;
                 }
-                traits->to_float(raw_in.data(), f32_scratch.data(), nelem);
+                traits->to_float(job.raw_in.data(), f32_scratch.data(), nelem);
             }
+            job.raw_in.clear();
+            job.raw_in.shrink_to_fit();
 
-            const size_t nbytes_out = ggml_nbytes(t_out);
-            auto & dst_buf = owned_buffers[static_cast<size_t>(i)];
+            const size_t nbytes_out = ggml_row_size(job.out_type, ne0) * static_cast<size_t>(nrows);
+            auto & dst_buf          = owned_buffers[static_cast<size_t>(i)];
             dst_buf.resize(nbytes_out);
-            if (out_type == GGML_TYPE_F16) {
+            if (job.out_type == GGML_TYPE_F16) {
                 ggml_fp32_to_fp16_row(f32_scratch.data(), reinterpret_cast<ggml_fp16_t *>(dst_buf.data()), nelem);
             } else {
-                const size_t written = ggml_quantize_chunk(out_type, f32_scratch.data(), dst_buf.data(), 0, nrows, ne0, nullptr);
+                const size_t written = ggml_quantize_chunk(job.out_type, f32_scratch.data(), dst_buf.data(), 0, nrows, ne0, nullptr);
                 if (written != nbytes_out) {
-                    res.error = std::string("Quantized byte size mismatch for ") + tname;
-                    gguf_free(gctx_out);
-                    ggml_free(ctx_out);
-                    gguf_free(gctx_in);
-                    ggml_free(ctx_in);
-                    return res;
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (first_err.empty()) first_err = std::string("Quantized byte size mismatch for ") + job.tname;
+                    break;
                 }
             }
-            t_out->data = dst_buf.data();
-            ++res.quant_tensors;
+            quant_count.fetch_add(1, std::memory_order_relaxed);
         }
+    };
+
+    if (n_workers == 1) {
+        worker();
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(static_cast<size_t>(n_workers));
+        for (int w = 0; w < n_workers; ++w) pool.emplace_back(worker);
+        for (auto & th : pool) th.join();
+    }
+
+    if (!first_err.empty()) {
+        res.error = first_err;
+        gguf_free(gctx_out);
+        ggml_free(ctx_out);
+        gguf_free(gctx_in);
+        ggml_free(ctx_in);
+        return res;
+    }
+
+    res.quant_tensors = quant_count.load(std::memory_order_relaxed);
+    for (int64_t i = 0; i < n_tensors; ++i) {
+        auto & job = jobs[static_cast<size_t>(i)];
+        ggml_tensor * t_out = ggml_new_tensor(ctx_out, job.out_type, ggml_n_dims(job.t_in), job.t_in->ne);
+        ggml_set_name(t_out, job.tname);
+        t_out->data = owned_buffers[static_cast<size_t>(i)].data();
         gguf_add_tensor(gctx_out, t_out);
     }
 

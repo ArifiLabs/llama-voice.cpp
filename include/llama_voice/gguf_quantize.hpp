@@ -6,9 +6,11 @@
 namespace llama_voice {
 
 struct GgufQuantizeOptions {
-    std::string target_type = "q4_k"; // q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16
-    bool        quantize_lm_head   = true;
+    std::string target_type    = "q4_k"; // q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16
+    std::string cp_target_type;          // optional mixed-precision override for cp.*/depth_decoder.* (e.g. "q4_k")
+    bool        quantize_lm_head    = true;
     bool        quantize_embeddings = false; // keep token/audio embeddings >= Q8_0 for quality
+    int         n_threads           = 0;     // 0 = auto (parallel per-tensor quantization)
 };
 
 struct GgufQuantizeResult {
