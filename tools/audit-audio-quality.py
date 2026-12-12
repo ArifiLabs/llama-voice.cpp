@@ -156,6 +156,72 @@ def signal_health(x: np.ndarray, sr: int) -> dict[str, float]:
     }
 
 
+def pause_cadence(
+    x: np.ndarray,
+    sr: int,
+    win_ms: float = 20.0,
+    hop_ms: float = 10.0,
+    rel_db: float = -24.0,
+    abs_db: float = -38.0,
+    min_pause_ms: float = 120.0,
+) -> dict:
+    """Detect internal breath pauses strictly between first and last speech frames."""
+    win = max(1, int(round(sr * win_ms / 1000.0)))
+    hop = max(1, int(round(sr * hop_ms / 1000.0)))
+    if len(x) < win:
+        return {
+            "internal_pause_count": 0,
+            "internal_pauses_ms": [],
+            "max_pause_ms": 0,
+            "max_unbroken_speech_s": round(len(x) / max(sr, 1), 2),
+            "speech_ratio": 1.0,
+        }
+    rms_db = np.array(
+        [20.0 * math.log10(math.sqrt(float(np.mean(x[i : i + win] ** 2))) + 1e-12) for i in range(0, len(x) - win + 1, hop)],
+        dtype=np.float64,
+    )
+    active_db = float(np.percentile(rms_db, 85)) if len(rms_db) else -60.0
+    thr = max(abs_db, active_db + rel_db)
+    is_speech = rms_db > thr
+    idx = np.where(is_speech)[0]
+    if len(idx) < 2:
+        return {
+            "internal_pause_count": 0,
+            "internal_pauses_ms": [],
+            "max_pause_ms": 0,
+            "max_unbroken_speech_s": round(len(x) / max(sr, 1), 2),
+            "speech_ratio": 0.0,
+        }
+    first, last = int(idx[0]), int(idx[-1])
+    pauses: list[int] = []
+    cur = 0
+    unbroken = 0
+    max_unbroken = 0
+    speech_frames = 0
+    for f in range(first, last + 1):
+        if not is_speech[f]:
+            cur += 1
+        else:
+            speech_frames += 1
+            if cur * hop_ms >= min_pause_ms:
+                pauses.append(int(round(cur * hop_ms)))
+                max_unbroken = max(max_unbroken, unbroken)
+                unbroken = 0
+            else:
+                unbroken += cur
+            cur = 0
+            unbroken += 1
+    max_unbroken = max(max_unbroken, unbroken)
+    span = max(1, last - first + 1)
+    return {
+        "internal_pause_count": len(pauses),
+        "internal_pauses_ms": pauses,
+        "max_pause_ms": max(pauses) if pauses else 0,
+        "max_unbroken_speech_s": round(max_unbroken * hop_ms / 1000.0, 2),
+        "speech_ratio": round(speech_frames / span, 3),
+    }
+
+
 def eval_pair(ref: np.ndarray, est: np.ndarray, sr: int, dnsmos: DnsMosScorer) -> dict:
     n = min(len(ref), len(est))
     ref, est = ref[:n], est[:n]
@@ -225,6 +291,9 @@ def main() -> int:
     ap.add_argument("--trim-pad-s", type=float, default=0.45, help="Lead/trail pad seconds to exclude from active speech metrics")
     ap.add_argument("--min-sig", type=float, default=3.15, help="Minimum DNSMOS SIG gate")
     ap.add_argument("--min-ovrl", type=float, default=3.00, help="Minimum DNSMOS OVRL gate")
+    ap.add_argument("--min-pauses", type=int, default=0, help="Minimum internal breath pauses required (for multi-sentence TTS checks)")
+    ap.add_argument("--min-pause-ms", type=float, default=120.0, help="Minimum silence dip duration (ms) counted as an internal breath pause")
+    ap.add_argument("--max-unbroken-s", type=float, default=0.0, help="Max allowed unbroken speech run in seconds without a breath pause (0 = disabled)")
     ap.add_argument("--max-tilt-err-db", type=float, default=1.5, help="Max allowed high-band spectral tilt error (dB)")
     ap.add_argument("--json", action="store_true", help="Emit JSON report")
     ap.add_argument("files", nargs="*", help="WAV files for --mode tts")
@@ -239,7 +308,8 @@ def main() -> int:
             sr, x = load_wav_mono(fpath)
             h = signal_health(x, sr)
             dm = dnsmos.score(x, sr)
-            report[fpath] = {"health": h, "dnsmos": dm}
+            cad = pause_cadence(x, sr, min_pause_ms=args.min_pause_ms)
+            report[fpath] = {"health": h, "dnsmos": dm, "cadence": cad}
             if abs(h["dc_offset"]) > 0.01:
                 failures.append(f"{fpath}: DC offset too high ({h['dc_offset']})")
             if h["peak_dbfs"] > -0.2 or h["clipped_samples"] > 0:
@@ -249,9 +319,20 @@ def main() -> int:
                     failures.append(f"{fpath}: DNSMOS SIG {dm['sig']:.2f} < {args.min_sig:.2f}")
                 if dm["ovrl"] < args.min_ovrl:
                     failures.append(f"{fpath}: DNSMOS OVRL {dm['ovrl']:.2f} < {args.min_ovrl:.2f}")
+            if args.min_pauses > 0 and cad["internal_pause_count"] < args.min_pauses:
+                failures.append(
+                    f"{fpath}: Only {cad['internal_pause_count']} internal pause(s) >= {args.min_pause_ms:.0f}ms "
+                    f"(expected >= {args.min_pauses}, max_unbroken={cad['max_unbroken_speech_s']:.2f}s)"
+                )
+            if args.max_unbroken_s > 0.0 and cad["max_unbroken_speech_s"] > args.max_unbroken_s:
+                failures.append(
+                    f"{fpath}: Unbroken speech run {cad['max_unbroken_speech_s']:.2f}s > {args.max_unbroken_s:.2f}s "
+                    f"(pauses={cad['internal_pauses_ms']})"
+                )
             if not args.json:
                 dm_s = f"DNSMOS(S={dm['sig']:.2f} B={dm['bak']:.2f} O={dm['ovrl']:.2f})" if dm else "DNSMOS=N/A"
-                print(f"[TTS] {Path(fpath).name:32s} sr={sr} rms={h['active_rms_dbfs']:5.1f} peak={h['peak_dbfs']:5.1f} | {dm_s}")
+                p_s = f"pauses={cad['internal_pause_count']}(max={cad['max_pause_ms']}ms, unb={cad['max_unbroken_speech_s']:.2f}s)"
+                print(f"[TTS] {Path(fpath).name:32s} sr={sr} rms={h['active_rms_dbfs']:5.1f} peak={h['peak_dbfs']:5.1f} | {dm_s} | {p_s}")
         if args.json:
             print(json.dumps({"pass": not failures, "failures": failures, "results": report}, indent=2))
         elif failures:

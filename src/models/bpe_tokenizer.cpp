@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <string_view>
 
@@ -88,8 +89,10 @@ bool is_cp_letter(uint32_t cp) {
     if (cp >= 0x0400 && cp <= 0x052F) return true;
     // Armenian & Hebrew
     if (cp >= 0x0530 && cp <= 0x05FF && !is_cp_mark(cp)) return true;
-    // Arabic, Syriac, Arabic Supplement / Extended
-    if (cp >= 0x0600 && cp <= 0x077F && !is_cp_mark(cp) && !(cp >= 0x0660 && cp <= 0x0669) && !(cp >= 0x06F0 && cp <= 0x06F9)) return true;
+    // Arabic, Syriac, Arabic Supplement / Extended (exclude Arabic digits & punctuation ، ؛ ؟)
+    if (cp >= 0x0600 && cp <= 0x077F && !is_cp_mark(cp) &&
+        !(cp >= 0x0660 && cp <= 0x0669) && !(cp >= 0x06F0 && cp <= 0x06F9) &&
+        cp != 0x060C && cp != 0x061B && cp != 0x061F) return true;
     if (cp >= 0x08A0 && cp <= 0x08FF && !is_cp_mark(cp)) return true;
     // Indic, Thai, Lao, Tibetan, Myanmar, Georgian, Ethiopic
     if (cp >= 0x0900 && cp <= 0x137F) return true;
@@ -132,10 +135,10 @@ double char_weight(uint32_t cp) {
     if (is_cp_mark(cp)) return 0.0;
     if (is_cp_space(cp)) return 0.2;
     if (is_cp_digit_any(cp)) return 3.5;
-    // Arabic / Hebrew (abjad, consonant-heavy)
+    // Arabic / Hebrew (abjad: unwritten short vowels need ~10% extra duration over consonant count)
     if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x0600 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF)) {
         if (cp == 0x060C || cp == 0x061B || cp == 0x061F) return 0.5; // Arabic comma/semicolon/question
-        return 1.5;
+        return 1.65;
     }
     // Indic / Khmer / Myanmar / Tibetan (abugida)
     if ((cp >= 0x0900 && cp <= 0x0DFF) || (cp >= 0x0F00 && cp <= 0x109F)) return 1.8;
@@ -154,12 +157,93 @@ double char_weight(uint32_t cp) {
     return 0.5;
 }
 
-double string_weight(const std::string & s) {
+bool is_sentence_pause_cp(uint32_t cp) {
+    return cp == '.' || cp == '!' || cp == '?' ||
+           cp == 0x061F || // Arabic question mark
+           cp == 0x3002 || // CJK full stop
+           cp == 0xFF01 || // Fullwidth exclamation
+           cp == 0xFF1F || // Fullwidth question
+           cp == 0x2026;   // Horizontal ellipsis
+}
+
+bool is_clause_pause_cp(uint32_t cp) {
+    return cp == ',' || cp == ';' || cp == ':' ||
+           cp == 0x060C || // Arabic comma
+           cp == 0x061B || // Arabic semicolon
+           cp == 0x3001 || // CJK enumeration comma
+           cp == 0xFF0C || // Fullwidth comma
+           cp == 0xFF1B || // Fullwidth semicolon
+           cp == 0xFF1A;   // Fullwidth colon
+}
+
+double string_weight(const std::string & s, bool punct_pause = true) {
+    size_t last_spoken = 0;
+    bool has_spoken = false;
+    {
+        bool in_br = false;
+        size_t p = 0;
+        while (p < s.size()) {
+            auto [cp, len] = next_utf8(s, p);
+            if (cp == '[') in_br = true;
+            else if (cp == ']') in_br = false;
+            else if (!in_br && (is_cp_letter(cp) || is_cp_digit_any(cp))) {
+                last_spoken = p;
+                has_spoken = true;
+            }
+            p += len;
+        }
+    }
+
     double w = 0.0;
     size_t i = 0;
+    bool in_br = false;
+    bool prev_digit = false;
+    bool in_punct_run = false;
     while (i < s.size()) {
         auto [cp, len] = next_utf8(s, i);
+        if (cp == '[') {
+            in_br = true;
+            in_punct_run = false;
+            w += char_weight(cp);
+            prev_digit = false;
+            i += len;
+            continue;
+        }
+        if (cp == ']') {
+            in_br = false;
+            in_punct_run = false;
+            w += char_weight(cp);
+            prev_digit = false;
+            i += len;
+            continue;
+        }
+
+        const bool is_internal = punct_pause && !in_br && has_spoken && i < last_spoken;
+        if (is_internal && (is_sentence_pause_cp(cp) || is_clause_pause_cp(cp))) {
+            uint32_t next_cp = 0;
+            if (i + len < s.size()) {
+                next_cp = next_utf8(s, i + len).first;
+            }
+            const bool inside_num = prev_digit && is_cp_digit_any(next_cp);
+            const bool is_abbr = (cp == '.' && StreamChunker::is_abbreviation_dot(s, i));
+            if (!inside_num && !is_abbr) {
+                if (!in_punct_run) {
+                    w += is_sentence_pause_cp(cp) ? 3.0 : 1.5;
+                    in_punct_run = true;
+                } else {
+                    w += 0.25;
+                }
+                prev_digit = false;
+                i += len;
+                continue;
+            }
+        }
+
+        if (!is_cp_space(cp)) {
+            in_punct_run = false;
+        }
         w += char_weight(cp);
+        prev_digit = is_cp_digit_any(cp);
         i += len;
     }
     return w;
@@ -504,8 +588,10 @@ int BpeTokenizer::estimate_frames(
     const std::string & reference_text,
     int reference_frames,
     float speed) {
-    const double ref_w = std::max(string_weight(reference_text), 1e-6);
-    const double txt_w = string_weight(text);
+    const char * env_pp = std::getenv("GGML_ARIFI_PUNCT_PAUSE");
+    const bool punct_pause = !(env_pp && env_pp[0] == '0');
+    const double ref_w = std::max(string_weight(reference_text, punct_pause), 1e-6);
+    const double txt_w = string_weight(text, punct_pause);
     double frames = txt_w / (ref_w / static_cast<double>(std::max(reference_frames, 1)));
     if (frames < 50.0) {
         frames = 50.0 * std::cbrt(frames / 50.0);

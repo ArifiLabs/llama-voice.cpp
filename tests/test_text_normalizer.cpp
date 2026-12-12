@@ -1,3 +1,4 @@
+#include "llama_voice/bpe_tokenizer.hpp"
 #include "llama_voice/diarize_utils.hpp"
 #include "llama_voice/homographs.hpp"
 #include "llama_voice/pronunciation.hpp"
@@ -253,6 +254,73 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_text_normalizer (%zu cases + 13 homograph + pronunciation + diarization utils)\n", cases.size());
+    // Automatic internal-punctuation pause budget in BpeTokenizer::estimate_frames()
+    {
+        using llama_voice::BpeTokenizer;
+        const std::string ref_text = "Nice to meet you.";
+        const int ref_frames = 25;
+
+        auto est_with_env = [&](const std::string & txt, const char * env_val) -> int {
+#ifdef _WIN32
+            _putenv_s("GGML_ARIFI_PUNCT_PAUSE", env_val ? env_val : "");
+#else
+            if (env_val) setenv("GGML_ARIFI_PUNCT_PAUSE", env_val, 1);
+            else unsetenv("GGML_ARIFI_PUNCT_PAUSE");
+#endif
+            return BpeTokenizer::estimate_frames(txt, ref_text, ref_frames, 1.0f);
+        };
+
+        // 1. Single-sentence utterances (trailing punctuation only) must NOT change at all.
+        const int single_off = est_with_env("Turn on the kitchen light.", "0");
+        const int single_on  = est_with_env("Turn on the kitchen light.", "1");
+        if (single_on != single_off) {
+            std::fprintf(stderr, "FAIL: single-sentence frame budget changed (%d -> %d)\n", single_off, single_on);
+            return EXIT_FAILURE;
+        }
+        const int ar_single_off = est_with_env("كيف حالك اليوم؟", "0");
+        const int ar_single_on  = est_with_env("كيف حالك اليوم؟", "1");
+        if (ar_single_on != ar_single_off) {
+            std::fprintf(stderr, "FAIL: Arabic single-sentence frame budget changed (%d -> %d)\n", ar_single_off, ar_single_on);
+            return EXIT_FAILURE;
+        }
+
+        // 2. Multi-sentence & multi-clause utterances (EN + Arabic) must allocate internal breath pauses.
+        const int en_multi_off = est_with_env("Good morning, sir. All systems are online.", "0");
+        const int en_multi_on  = est_with_env("Good morning, sir. All systems are online.", "1");
+        if (en_multi_on < en_multi_off + 5) {
+            std::fprintf(stderr, "FAIL: EN multi-sentence pause budget too small (%d -> %d)\n", en_multi_off, en_multi_on);
+            return EXIT_FAILURE;
+        }
+        const int ar_multi_off = est_with_env("مرحباً! كل شيء يعمل محلياً على جهازك، بسرعة وخصوصية تامة.", "0");
+        const int ar_multi_on  = est_with_env("مرحباً! كل شيء يعمل محلياً على جهازك، بسرعة وخصوصية تامة.", "1");
+        if (ar_multi_on < ar_multi_off + 5) {
+            std::fprintf(stderr, "FAIL: Arabic multi-sentence pause budget too small (%d -> %d)\n", ar_multi_off, ar_multi_on);
+            return EXIT_FAILURE;
+        }
+
+        // 3. Decimals, grouped thousands, clock times, and abbreviations must NOT inflate pauses.
+        const int num_off = est_with_env("Set to 3.14 or 1,000 at 12:30 for Dr. Smith.", "0");
+        const int num_on  = est_with_env("Set to 3.14 or 1,000 at 12:30 for Dr. Smith.", "1");
+        if (num_on != num_off) {
+            std::fprintf(stderr, "FAIL: numbers/abbreviations inflated pause budget (%d -> %d)\n", num_off, num_on);
+            return EXIT_FAILURE;
+        }
+
+        // 4. Consecutive punctuation ("..." / "?!") collapses into one breath pause instead of multiplying.
+        const int single_break = est_with_env("Wait. What happened next.", "1");
+        const int multi_dots   = est_with_env("Wait... What happened next.", "1");
+        if (multi_dots > single_break + 3) {
+            std::fprintf(stderr, "FAIL: ellipsis over-inflated pause budget (single=%d dots=%d)\n", single_break, multi_dots);
+            return EXIT_FAILURE;
+        }
+
+#ifdef _WIN32
+        _putenv_s("GGML_ARIFI_PUNCT_PAUSE", "");
+#else
+        unsetenv("GGML_ARIFI_PUNCT_PAUSE");
+#endif
+    }
+
+    std::printf("PASS: test_text_normalizer (%zu cases + 13 homograph + pronunciation + diarization + punct pause)\n", cases.size());
     return EXIT_SUCCESS;
 }
