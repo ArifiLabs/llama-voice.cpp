@@ -204,3 +204,27 @@ curl -s -X POST "http://127.0.0.1:10208/v1/audio/denoise?mode=restore&natural=1"
 
 - **AMD XDNA 2 NPU Probing (`--npu-sidecar`):** Zero compile-time SDK dependency. Probes `VitisAIExecutionProvider` on Windows 11 and `/dev/accel/accel0` (`amdxdna`) on Linux, reports status under `GET /health` -> `"npu"`, and falls back cleanly to isolated AVX-512 CPU cores when no vendor runtime is loaded. See **[`docs/NPU-XDNA2.md`](./NPU-XDNA2.md)**.
 - **Per-Voice Expressiveness Override (`<voice>.expr.json`):** Place a small JSON file next to any Reverb `.voice` file (for example `jarvis.expr.json` with `{"expressive_pos_temp": 4.85}`) to calibrate a poised voice's `[expr:expressive]` temperature without touching global expressive presets for theatrical voices.
+
+---
+
+## 10. Omarchy Voice Drop-In Backend (`voice-lite` Compatible)
+
+`llama-voice-server` natively implements the full `omacom/omarchy-local-ai` `voice-lite` HTTP contract (`GET /health`, `GET /props`, `GET /v1/models`, `POST /v1/audio/transcriptions`, `POST /v1/audio/speech`, `POST /v1/audio/vad`, `POST /v1/audio/turn`) with constant-time Bearer auth (`--api-key-file` / `VOICE_API_KEY`), `--health-check`, and `woman`/`man` + OpenAI voice preset aliases (`af_heart`, `am_michael`, etc.), using zero Python and zero `espeak-ng`:
+
+```bash
+# Run as a drop-in CPU-only (0 MiB VRAM) or Vulkan-accelerated voice backend on :8086:
+llama-voice-server \
+  --stt models/cohere-transcribe-2.0-nano-q4_k.gguf --stt-no-align \
+  --kokoro models/kokoro-82m-f16.gguf \
+  --vad models/silero-vad-v5.gguf \
+  --srota-turn models/srota-turn-q4_k.gguf \
+  --cpu --host 127.0.0.1 --port 8086 --wyoming-port 0 \
+  --api-key-file /run/secrets/voice_api_key
+
+# Zero-model-load container healthcheck (reads VOICE_API_KEY or --api-key-file, never leaks key in ps argv):
+llama-voice-server --health-check http://127.0.0.1:8086/health --api-key-file /run/secrets/voice_api_key
+```
+
+- **`GET /props`:** Reports `models.stt`, `models.tts`, `models.vad`, `models.turn`, `sample_rate`, `stt_sample_rate`, `voice_presets` (`["woman","man"]`), `voices`, `threads`, and `load_seconds`.
+- **`POST /v1/audio/vad`:** Stateful per-session `Silero VAD v5` (keyed by `X-Voice-Session`, bounded 16-session LRU, supports `?reset=1` and `?threshold=0.5`, raw 16 kHz s16le PCM -> `{"prob", "speech", "pending"}`).
+- **`POST /v1/audio/turn`:** Accepts WAV or raw s16le PCM (`?sample_rate=16000&threshold=0.55`) and runs Engine #16 `Srota-Turn` (#1 open-weight on Sesame `TurnBench v2`, `0.894` AUC) when loaded, or falls back cleanly to `Silero VAD v5` trailing-silence EOT estimation.

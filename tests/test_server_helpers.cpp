@@ -3,6 +3,7 @@
 #include "llama_voice/barge_in_tracker.hpp"
 #include "llama_voice/async_delegator.hpp"
 #include "llama_voice/hotwords.hpp"
+#include "llama_voice/omarchy_compat.hpp"
 #include "llama_voice/stt_pipeline.hpp"
 
 #include <atomic>
@@ -415,6 +416,76 @@ int main() {
             /*settle_delay_ms=*/0, /*wake_preroll_ms=*/350,
             /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/false);
         CHECK(h_2b.empty());
+    }
+
+    // 9. L-063 Omarchy voice-lite compatibility: constant-time Bearer auth, voice aliases, LRU VAD sessions, health URL
+    {
+        // 9a. Constant-time Bearer auth
+        CHECK(llama_voice::constant_time_equals("secret-123", "secret-123"));
+        CHECK(!llama_voice::constant_time_equals("secret-123", "secret-124"));
+        CHECK(!llama_voice::constant_time_equals("secret-123", "secret-1234"));
+        CHECK(llama_voice::verify_bearer_authorization("Bearer topsecret", "topsecret"));
+        CHECK(llama_voice::verify_bearer_authorization("  Bearer topsecret\r\n", "topsecret"));
+        CHECK(!llama_voice::verify_bearer_authorization("Bearer wrong", "topsecret"));
+        CHECK(!llama_voice::verify_bearer_authorization("", "topsecret"));
+        CHECK(llama_voice::verify_bearer_authorization("", "")); // Open loopback when no key set
+
+        // 9b. --api-key-file fails closed on missing/empty file
+        std::string key_out, key_err;
+        CHECK(!llama_voice::load_api_key_secret("/nonexistent/path/voice.key", key_out, "VOICE_API_KEY", &key_err));
+
+        // 9c. Omarchy & OpenAI voice preset aliases
+        CHECK(llama_voice::resolve_voice_preset_alias("woman") == "af_heart");
+        CHECK(llama_voice::resolve_voice_preset_alias("MAN")   == "am_michael");
+        CHECK(llama_voice::resolve_voice_preset_alias("alloy") == "af_heart");
+        CHECK(llama_voice::resolve_voice_preset_alias("onyx")  == "am_michael");
+        CHECK(llama_voice::resolve_voice_preset_alias("jarvis_studio").empty());
+
+        // 9d. Bounded LRU VadSessionStore + sub-frame buffering + reset
+        struct MockVad {
+            llama_voice::SileroVadModel::State make_state() const noexcept { return {}; }
+            float process_chunk(std::span<const float> chunk, llama_voice::SileroVadModel::State &) const {
+                float peak = 0.0f;
+                for (float v : chunk) peak = std::max(peak, std::fabs(v));
+                return peak > 0.2f ? 0.92f : 0.04f;
+            }
+            std::vector<float> process_stream(std::span<const float> audio, llama_voice::SileroVadModel::State & st) const {
+                std::vector<float> out;
+                for (size_t pos = 0; pos + 512 <= audio.size(); pos += 512) {
+                    out.push_back(process_chunk(audio.subspan(pos, 512), st));
+                }
+                return out;
+            }
+        } mvad;
+
+        llama_voice::VadSessionStore store;
+        std::vector<float> half_speech(256, 0.5f);
+        auto r1 = store.score(mvad, half_speech, "sess-A");
+        CHECK(r1.pending && !r1.speech); // Buffered 256 < 512 samples
+        auto r2 = store.score(mvad, half_speech, "sess-A");
+        CHECK(!r2.pending && r2.speech && r2.prob > 0.9f); // 512 samples reached -> speech!
+        store.reset("sess-A");
+        auto r3 = store.score(mvad, {}, "sess-A");
+        CHECK(!r3.pending && !r3.speech && r3.prob == 0.0f);
+
+        // LRU cap at kMaxSessions (16)
+        std::vector<float> quiet(512, 0.0f);
+        for (int s = 0; s < 24; ++s) {
+            (void) store.score(mvad, quiet, "sess-" + std::to_string(s));
+        }
+        CHECK(store.size() == llama_voice::VadSessionStore::kMaxSessions);
+
+        // 9e. Silero-VAD EOT fallback: active tail -> low prob, trailing silence -> high prob
+        std::vector<float> active_tail(512 * 20, 0.5f);
+        CHECK(llama_voice::estimate_silero_turn_eot_prob(mvad, active_tail) < 0.2f);
+        std::vector<float> done_utt(512 * 30, 0.0f);
+        for (size_t i = 0; i < 512 * 10; ++i) done_utt[i] = 0.5f; // 320 ms speech + 640 ms silence
+        CHECK(llama_voice::estimate_silero_turn_eot_prob(mvad, done_utt) > 0.85f);
+
+        // 9f. Health URL parser
+        const auto pu = llama_voice::parse_http_health_url("http://127.0.0.1:18198/health");
+        CHECK(pu.ok && pu.host == "127.0.0.1" && pu.port == 18198 && pu.path == "/health");
+        CHECK(!llama_voice::parse_http_health_url("https://example.com/health").ok);
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

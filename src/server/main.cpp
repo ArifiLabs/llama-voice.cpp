@@ -38,6 +38,7 @@
 #include "llama_voice/webrtc_signaling.hpp"
 #include "llama_voice/barge_in_tracker.hpp"
 #include "llama_voice/async_delegator.hpp"
+#include "llama_voice/omarchy_compat.hpp"
 #include "llama_voice/web_ui.hpp"
 
 #include <atomic>
@@ -754,6 +755,11 @@ struct ServerState {
     std::atomic<uint64_t>                           proactive_turns_spoken{0};
     llama_voice::AsyncTaskDelegator                 task_delegator;
     std::atomic<uint64_t>                           delegated_tasks_spoken{0};
+    llama_voice::VadSessionStore                    vad_sessions;
+    std::string                                     api_key;
+    std::string                                     server_alias = "llama-voice";
+    double                                          load_seconds = 0.0;
+    int                                             server_threads = 0;
     mutable std::mutex                              speaker_cards_mu;
     std::unordered_map<std::string, llama_voice::SpeakerPersonCard> speaker_cards_cache;
     llama_voice::WakeWordEngine                     wake;
@@ -6129,12 +6135,14 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         query = raw_path.substr(qpos + 1);
     }
 
-    // Parse Content-Length, Content-Type, Accept, Upgrade, Sec-WebSocket-Key (allow up to 32 MB for audio uploads)
+    // Parse Content-Length, Content-Type, Accept, Upgrade, Sec-WebSocket-Key, Authorization, X-Voice-Session
     size_t content_length = 0;
     std::string content_type;
     std::string accept_hdr;
     std::string upgrade_hdr;
     std::string ws_key_hdr;
+    std::string auth_hdr;
+    std::string voice_session_hdr;
     {
         std::istringstream hs(header);
         std::string hline;
@@ -6153,8 +6161,21 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 upgrade_hdr = low.substr(8);
             } else if (low.rfind("sec-websocket-key:", 0) == 0) {
                 ws_key_hdr = hline.substr(18);
+            } else if (low.rfind("authorization:", 0) == 0) {
+                auth_hdr = hline.substr(14);
+            } else if (low.rfind("x-voice-session:", 0) == 0) {
+                voice_session_hdr = hline.substr(16);
             }
         }
+    }
+
+    // Optional constant-time Bearer auth (--api-key-file / VOICE_API_KEY)
+    if (!state.api_key.empty() && !llama_voice::verify_bearer_authorization(auth_hdr, state.api_key)) {
+        const std::string e = "{\"error\":\"unauthorized\"}";
+        send_http_response(fd, 401, "Unauthorized", "application/json", e.data(), e.size(),
+                           "WWW-Authenticate: Bearer\r\n");
+        close_socket(fd);
+        return;
     }
 
     // OpenAI Realtime WebSocket upgrade (GET /v1/realtime)
@@ -6332,6 +6353,68 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             }
         }
         js << "]}";
+        const std::string s = js.str();
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    // Omarchy voice-lite drop-in readiness & capability inventory: GET /props
+    if (method == "GET" && path == "/props") {
+        const std::string bname = !state.gpu_backend_name.empty()
+            ? state.gpu_backend_name
+            : ((state.has_kale() || state.has_wake() || state.dpdfnet.is_loaded() || state.has_vad()) ? "CPU" : "none");
+        std::ostringstream js;
+        js << "{\"models\":{\"stt\":[";
+        {
+            bool sf = true;
+            auto add_s = [&](const char * nm) { if (!sf) js << ","; sf = false; js << "\"" << nm << "\""; };
+            if (state.has_stt()) add_s(state.stt_is_cohere ? "cohere-transcribe-2.0" : (state.stt_is_whisper ? "whisper-stt" : "moonshine-stt"));
+            if (state.has_lazy_whisper()) add_s("whisper-large-v3-turbo");
+        }
+        js << "],\"tts\":[";
+        {
+            bool tf = true;
+            auto add_t = [&](const char * nm) { if (!tf) js << ","; tf = false; js << "\"" << nm << "\""; };
+            if (state.has_kokoro())    add_t("kokoro-82m");
+            if (state.has_reverb())    add_t("reverb-tts");
+            if (state.has_omnivoice()) add_t("omnivoice");
+            if (state.has_kale())      add_t("kale-nano");
+        }
+        js << "],\"vad\":[";
+        if (state.has_vad()) js << "\"silero-vad-v5\"";
+        js << "],\"turn\":[";
+        if (state.has_srota_turn()) js << "\"srota-turn\"";
+        else if (state.has_vad())   js << "\"silero-vad-turn\"";
+        js << "]},\"backend\":\"llama-voice.cpp\""
+           << ",\"device\":\"" << json_escape(bname) << "\""
+           << ",\"alias\":\"" << json_escape(state.server_alias) << "\""
+           << ",\"sample_rate\":" << (state.has_tts() ? 24000 : 16000)
+           << ",\"stt_sample_rate\":16000"
+           << ",\"voice_presets\":[\"woman\",\"man\"]"
+           << ",\"voices\":[";
+        {
+            bool vf = true;
+            auto add_v = [&](const std::string & nm) {
+                if (!vf) js << ",";
+                vf = false;
+                js << "\"" << json_escape(nm) << "\"";
+            };
+            if (state.has_kokoro()) {
+                for (const auto & kv : state.kokoro_voices_cache) add_v(kv.id);
+            }
+            {
+                std::lock_guard<std::mutex> lk(state.synth_mu);
+                for (const auto & [k, _] : state.voices) {
+                    if (!llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) add_v(k);
+                }
+            }
+            if (state.has_kale() && state.kale.is_loaded()) {
+                for (const auto & kv : state.kale.voices()) add_v(kv.name);
+            }
+        }
+        js << "],\"threads\":" << state.server_threads
+           << ",\"load_seconds\":" << state.load_seconds << "}";
         const std::string s = js.str();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
         close_socket(fd);
@@ -6866,7 +6949,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return;
     }
 
-    auto extract_audio_payload = [&](std::vector<float> & samples, uint32_t & sr) -> bool {
+    auto extract_audio_payload = [&](std::vector<float> & samples, uint32_t & sr, uint32_t default_sr = 16000) -> bool {
         std::span<const uint8_t> audio_bytes(reinterpret_cast<const uint8_t *>(body.data()), body.size());
         const size_t bpos = content_type.find("boundary=");
         if (bpos != std::string::npos) {
@@ -6892,18 +6975,135 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 p = next_p + 2;
             }
         }
-        sr = 16000;
+        sr = default_sr;
         if (llama_voice::io::decode_audio_bytes(audio_bytes, samples, sr)) return true;
         if (audio_bytes.size() >= 2 && (audio_bytes.size() % 2 == 0)) {
             const size_t n = audio_bytes.size() / 2;
             samples.resize(n);
             const int16_t * p16 = reinterpret_cast<const int16_t *>(audio_bytes.data());
             for (size_t i = 0; i < n; ++i) samples[i] = static_cast<float>(p16[i]) / 32768.0f;
-            sr = 16000;
+            sr = default_sr;
             return true;
         }
         return false;
     };
+
+    // Omarchy voice-lite stateful streaming VAD endpoint: POST /v1/audio/vad
+    // Accepts raw 16 kHz s16le PCM (or empty body with ?reset=1), X-Voice-Session header, optional ?threshold=0.5.
+    if (method == "POST" && path == "/v1/audio/vad") {
+        if (!state.has_vad()) {
+            const std::string e = "{\"error\":\"vad model not loaded\"}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        const std::string reset_q = get_query_param("reset");
+        const bool do_reset = (reset_q == "1" || reset_q == "true" || reset_q == "yes");
+        float thr = 0.5f;
+        const std::string thr_q = get_query_param("threshold");
+        if (!thr_q.empty()) {
+            try {
+                const float v = std::stof(thr_q);
+                if (std::isfinite(v)) thr = std::clamp(v, 0.0f, 1.0f);
+            } catch (...) {}
+        }
+        if (body.empty() && do_reset) {
+            state.vad_sessions.reset(voice_session_hdr);
+            const std::string ok = "{\"prob\":0.0,\"speech\":false,\"pending\":false}";
+            send_http_response(fd, 200, "OK", "application/json", ok.data(), ok.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> pcm;
+        if (!body.empty()) {
+            if ((body.size() % 2) != 0) {
+                const std::string e = "{\"error\":\"odd PCM16 byte count\"}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            const size_t n = body.size() / 2;
+            pcm.resize(n);
+            const auto * s16 = reinterpret_cast<const int16_t *>(body.data());
+            for (size_t i = 0; i < n; ++i) pcm[i] = static_cast<float>(s16[i]) / 32768.0f;
+        }
+        const auto vr = state.vad_sessions.score(state.vad, pcm, voice_session_hdr, do_reset, thr);
+        char out[128];
+        std::snprintf(out, sizeof(out), "{\"prob\":%.4f,\"speech\":%s,\"pending\":%s}",
+                      static_cast<double>(vr.prob), vr.speech ? "true" : "false", vr.pending ? "true" : "false");
+        send_http_response(fd, 200, "OK", "application/json", out, std::strlen(out));
+        close_socket(fd);
+        return;
+    }
+
+    // Omarchy voice-lite turn completion endpoint: POST /v1/audio/turn
+    // Accepts WAV or raw s16le PCM (?sample_rate=16000, ?threshold=0.55); uses Srota-Turn when loaded, else Silero VAD EOT fallback.
+    if (method == "POST" && path == "/v1/audio/turn") {
+        if (!state.has_srota_turn() && !state.has_vad()) {
+            const std::string e = "{\"error\":\"turn model not loaded\"}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        float thr = 0.55f;
+        const std::string thr_q = get_query_param("threshold");
+        if (!thr_q.empty()) {
+            try {
+                const float v = std::stof(thr_q);
+                if (std::isfinite(v)) thr = std::clamp(v, 0.0f, 1.0f);
+            } catch (...) {}
+        }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
+        std::vector<float> samples;
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr) || samples.empty()) {
+            const std::string e = "{\"error\":\"invalid or empty audio payload\"}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> pcm_16k;
+        std::span<const float> in_16k = samples;
+        if (sr != 16000 && sr > 0) {
+            const size_t n16 = std::max<size_t>(1, static_cast<size_t>((static_cast<uint64_t>(samples.size()) * 16000ULL) / sr));
+            pcm_16k.resize(n16);
+            for (size_t i = 0; i < n16; ++i) {
+                const double pos = (static_cast<double>(i) * static_cast<double>(sr)) / 16000.0;
+                const size_t i0 = std::min(samples.size() - 1, static_cast<size_t>(pos));
+                const size_t i1 = std::min(samples.size() - 1, i0 + 1);
+                const double fr = pos - static_cast<double>(i0);
+                pcm_16k[i] = static_cast<float>(samples[i0] * (1.0 - fr) + samples[i1] * fr);
+            }
+            in_16k = pcm_16k;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        float prob = 0.0f;
+        const char * eng = "silero-vad";
+        if (state.has_srota_turn()) {
+            std::vector<float> u_vec(in_16k.begin(), in_16k.end());
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            const auto tr = state.srota_turn.infer_stereo(u_vec, {});
+            prob = tr.latest_user_eot();
+            eng  = "srota-turn";
+        } else {
+            prob = llama_voice::estimate_silero_turn_eot_prob(state.vad, in_16k);
+        }
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        char out[192];
+        std::snprintf(out, sizeof(out),
+                      "{\"complete\":%s,\"probability\":%.4f,\"elapsed_ms\":%.2f,\"engine\":\"%s\"}",
+                      (prob >= thr) ? "true" : "false", static_cast<double>(prob), elapsed_ms, eng);
+        send_http_response(fd, 200, "OK", "application/json", out, std::strlen(out));
+        close_socket(fd);
+        return;
+    }
 
     if (method == "DELETE" && path == "/v1/audio/voices") {
         const std::string raw_name = get_query_param("name");
@@ -7104,9 +7304,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid WAV or PCM16 payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -7160,9 +7368,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         const std::string reset_s = get_query_param("reset");
         const bool reset_existing = (reset_s == "1" || reset_s == "true");
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -7204,9 +7420,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -7250,9 +7474,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -7326,9 +7558,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid WAV or PCM16 payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -7713,9 +7953,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
     }
 
     if (method == "POST" && path == "/v1/audio/mmse") {
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -7764,9 +8012,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -7901,9 +8157,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
         std::vector<float> samples;
-        uint32_t sr = 16000;
-        if (!extract_audio_payload(samples, sr)) {
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
             const std::string e = "{\"error\":{\"message\":\"invalid WAV or PCM16 payload\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -8100,7 +8364,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             send_http_response(fd, 200, "OK", "application/json", s.data(), s.size(), xhdr);
         } else {
             std::ostringstream js;
-            js << "{\"text\":\"" << json_escape(res.text) << "\"";
+            js << "{\"text\":\"" << json_escape(res.text) << "\",\"elapsed_ms\":" << res.total_ms;
             if (!out_words.empty()) {
                 js << ",\"words\":[";
                 for (size_t wi = 0; wi < out_words.size(); ++wi) {
@@ -8378,6 +8642,11 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         (void) json_get_string(body, "voice", voice_name);
         (void) json_get_string(body, "model", model_name);
         (void) json_get_string(body, "response_format", resp_fmt);
+        if (state.has_kokoro() && !voice_name.empty() && !state.has_reverb_voice(voice_name) &&
+            !(state.has_kale() && state.kale.has_voice(voice_name))) {
+            const std::string_view alias = llama_voice::resolve_voice_preset_alias(voice_name);
+            if (!alias.empty()) voice_name = std::string(alias);
+        }
         bool want_stream = false;
         (void) json_get_bool(body, "stream", want_stream);
 
@@ -8454,10 +8723,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
             const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
             const double rtf     = (kres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            char xhdr[256];
+            char xhdr[320];
             std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Engine: kokoro-82m\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          kres.total_ms, kres.total_ms, audio_s, rtf);
+                          "X-Engine: kokoro-82m\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          kres.sample_rate, kres.total_ms, kres.total_ms, kres.total_ms, audio_s, rtf);
             const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
             const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
             std::vector<uint8_t> encoded;
@@ -8466,7 +8735,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
                 send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             } else {
-                send_http_response(fd, 200, "OK", llama_voice::io::audio_format_mime(out_fmt), encoded.data(), encoded.size(), xhdr);
+                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
+                    ? ("audio/pcm; rate=" + std::to_string(kres.sample_rate) + "; channels=1")
+                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
+                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
             }
             std::fprintf(stderr, "[HTTP] /v1/audio/speech (kokoro-82m) voice=%s fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          kopts.voice.c_str(), resp_fmt.c_str(), audio_s, kres.total_ms, rtf);
@@ -8527,10 +8799,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
             const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
             const double rtf     = (kres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            char xhdr[256];
+            char xhdr[320];
             std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Engine: kale-nano\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          kres.total_ms, audio_s, rtf);
+                          "X-Engine: kale-nano\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          kres.sample_rate, kres.total_ms, kres.total_ms, audio_s, rtf);
             const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
             const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
             std::vector<uint8_t> encoded;
@@ -8539,7 +8811,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
                 send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             } else {
-                send_http_response(fd, 200, "OK", llama_voice::io::audio_format_mime(out_fmt), encoded.data(), encoded.size(), xhdr);
+                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
+                    ? ("audio/pcm; rate=" + std::to_string(kres.sample_rate) + "; channels=1")
+                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
+                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
             }
             std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=kale-nano voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          kopts.voice.c_str(), input_text.size(), audio_s, kres.total_ms, rtf);
@@ -8630,10 +8905,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
 
-        char xhdr[256];
+        char xhdr[320];
         std::snprintf(xhdr, sizeof(xhdr),
-                      "X-Engine: reverb-tts\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                      res.total_ms, audio_s, rtf);
+                      "X-Engine: reverb-tts\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                      res.sample_rate, res.total_ms, res.total_ms, audio_s, rtf);
 
         const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
         const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
@@ -8643,7 +8918,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
         } else {
-            send_http_response(fd, 200, "OK", llama_voice::io::audio_format_mime(out_fmt), encoded.data(), encoded.size(), xhdr);
+            const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
+                ? ("audio/pcm; rate=" + std::to_string(res.sample_rate) + "; channels=1")
+                : std::string(llama_voice::io::audio_format_mime(out_fmt));
+            send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
         }
 
         std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=reverb-tts voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
@@ -10298,8 +10576,11 @@ void print_usage(const char * prog) {
         "  --clone-encoder <gguf>     Higgs Codec Encoder GGUF for on-demand POST /v1/audio/voices/clone (0 MB idle VRAM)\n"
         "  --default-voice <name>     Default voice name\n"
         "  --kale-default-voice <nm>  Default voice for kale-only --wyoming-bind ports\n"
-        "  --http-host <ip>           HTTP bind host (default: 127.0.0.1)\n"
-        "  --http-port <port>         OpenAI HTTP port, 0 to disable (default: 18208)\n"
+        "  --http-host <ip>           HTTP bind host (default: 127.0.0.1; alias: --host)\n"
+        "  --http-port <port>         OpenAI HTTP port, 0 to disable (default: 18208; alias: --port)\n"
+        "  --api-key-file <path>      Optional Bearer secret file (or env VOICE_API_KEY; constant-time HTTP auth)\n"
+        "  --health-check [url]       Probe /health with VOICE_API_KEY/--api-key-file and exit 0 on HTTP 200\n"
+        "  --alias <name>             Optional model alias reported on GET /props (default: llama-voice)\n"
         "  --wyoming-host <ip>        Wyoming TCP bind host (default: 127.0.0.1)\n"
         "  --wyoming-port <port>      Wyoming TCP port, 0 to disable (default: 18207)\n"
         "  --wyoming-bind <role=addr> Repeatable role-scoped Wyoming listener (role=all|tts|reverb|kale|stt|wake, addr=host:port)\n"
@@ -10369,6 +10650,28 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Failed to initialize platform sockets\n");
         return EXIT_FAILURE;
     }
+
+    // Fast zero-model-load container health probe: --health-check [url] [--api-key-file <path>]
+    for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--health-check") {
+            std::string hc_url = "http://127.0.0.1:8086/health";
+            std::string hc_key_file;
+            for (int j = 1; j < argc; ++j) {
+                const std::string_view aj(argv[j]);
+                if (aj == "--health-check") {
+                    if (j + 1 < argc && argv[j + 1][0] != '-') hc_url = argv[++j];
+                } else if (aj == "--api-key-file" && j + 1 < argc) {
+                    hc_key_file = argv[++j];
+                }
+            }
+            std::string hc_key, hc_err;
+            if (!llama_voice::load_api_key_secret(hc_key_file, hc_key, "VOICE_API_KEY", &hc_err)) {
+                return EXIT_FAILURE;
+            }
+            return llama_voice::run_http_health_check(hc_url, hc_key);
+        }
+    }
+
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 #ifdef SIGPIPE
@@ -10447,6 +10750,8 @@ int main(int argc, char ** argv) {
     std::string kale_default_voice_arg;
     std::string http_host    = "127.0.0.1";
     int         http_port    = 18208;
+    std::string api_key_file;
+    std::string server_alias = "llama-voice";
     std::string wyoming_host = "127.0.0.1";
     int         wyoming_port = 18207;
     bool        wyoming_port_set = false;
@@ -10693,8 +10998,10 @@ int main(int argc, char ** argv) {
         else if (a == "--clone-encoder" && i + 1 < argc) clone_encoder_path = argv[++i];
         else if (a == "--default-voice" && i + 1 < argc) default_voice_arg = argv[++i];
         else if (a == "--kale-default-voice" && i + 1 < argc) kale_default_voice_arg = argv[++i];
-        else if (a == "--http-host" && i + 1 < argc) http_host = argv[++i];
-        else if (a == "--http-port" && i + 1 < argc) http_port = std::atoi(argv[++i]);
+        else if ((a == "--http-host" || a == "--host") && i + 1 < argc) http_host = argv[++i];
+        else if ((a == "--http-port" || a == "--port") && i + 1 < argc) http_port = std::atoi(argv[++i]);
+        else if (a == "--api-key-file" && i + 1 < argc) api_key_file = argv[++i];
+        else if (a == "--alias" && i + 1 < argc) server_alias = argv[++i];
         else if (a == "--wyoming-host" && i + 1 < argc) wyoming_host = argv[++i];
         else if (a == "--wyoming-port" && i + 1 < argc) { wyoming_port = std::atoi(argv[++i]); wyoming_port_set = true; }
         else if (a == "--wyoming-bind" && i + 1 < argc) {
@@ -10806,6 +11113,15 @@ int main(int argc, char ** argv) {
     }
 
     ServerState state;
+    {
+        std::string key_err;
+        if (!llama_voice::load_api_key_secret(api_key_file, state.api_key, "VOICE_API_KEY", &key_err)) {
+            std::fprintf(stderr, "Error: %s\n", key_err.c_str());
+            return EXIT_FAILURE;
+        }
+        state.server_alias   = server_alias;
+        state.server_threads = lopts.cpu_threads;
+    }
     state.reverb_path    = reverb_path;
     state.dac_path       = dac_path;
     state.omnivoice_path      = omnivoice_path;
@@ -11375,6 +11691,7 @@ int main(int argc, char ** argv) {
 
     const double load_ms = std::chrono::duration<double, std::milli>(t_warm0 - t_load0).count();
     const double warm_ms = std::chrono::duration<double, std::milli>(t_ready - t_warm0).count();
+    state.load_seconds   = std::round(load_ms) / 1000.0;
     const std::string bname = want_reverb ? state.pipeline.acoustic_model().backend_name()
                                           : (want_stt ? (state.stt_is_cohere ? state.cohere_stt.backend_name()
                                                                              : (state.stt_is_whisper ? state.whisper_stt.backend_name() : state.stt.backend_name()))
