@@ -92,9 +92,9 @@ if(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE OR NOT LLAMA_VOICE_GGML_LIB_DIR OR NOT EXI
 else()
     message(STATUS "llama-voice: linking prebuilt ggml from ${LLAMA_VOICE_GGML_LIB_DIR} (headers: ${LLAMA_VOICE_GGML_DIR}/include)")
 
-    find_library(GGML_LIB      NAMES ggml      PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-    find_library(GGML_BASE_LIB NAMES ggml-base PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
-    find_library(GGML_CPU_LIB  NAMES ggml-cpu  PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+    find_library(GGML_LIB      NAMES ggml      PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    find_library(GGML_BASE_LIB NAMES ggml-base PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH NO_CACHE REQUIRED)
+    find_library(GGML_CPU_LIB  NAMES ggml-cpu  PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH NO_CACHE REQUIRED)
 
     target_include_directories(llama_voice_ggml INTERFACE "${LLAMA_VOICE_GGML_DIR}/include")
     target_link_libraries(llama_voice_ggml INTERFACE
@@ -104,7 +104,7 @@ else()
     )
 
     if(LLAMA_VOICE_VULKAN)
-        find_library(GGML_VULKAN_LIB NAMES ggml-vulkan PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH REQUIRED)
+        find_library(GGML_VULKAN_LIB NAMES ggml-vulkan PATHS "${LLAMA_VOICE_GGML_LIB_DIR}" NO_DEFAULT_PATH NO_CACHE REQUIRED)
         target_link_libraries(llama_voice_ggml INTERFACE "${GGML_VULKAN_LIB}")
         target_compile_definitions(llama_voice_ggml INTERFACE LLAMA_VOICE_USE_VULKAN=1)
     endif()
