@@ -25,6 +25,7 @@
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
 #include "llama_voice/qwen3_tts.hpp"
+#include "llama_voice/breeze_tts.hpp"
 #include "llama_voice/model_hub.hpp"
 
 #include <algorithm>
@@ -50,6 +51,7 @@ void print_usage(const char * prog) {
         "  Kale TTS:   %s --kale <kale-nano.gguf> [--voice kenzie|jack|...] --text <str|-> [options]\n"
         "  Kokoro TTS: %s --kokoro <kokoro-82m.gguf> [--voice af_heart|bm_george|...] [--ipa] --text <str|-> [options]\n"
         "  Qwen3 TTS:  %s --qwen3-tts <talker.gguf> [--qwen3-dec <decoder.gguf>] [--voice ryan|serena|...] [--lang en|fr|...] [--instruct \"<style>\"] --text <str|-> --out <out.wav>\n"
+        "  Breeze TTS: %s --breeze-tts <breeze.gguf> [--breeze-dec <dec.gguf>] [--breeze-enc <enc.gguf>] [--instruct \"<style>\"] [--ref-wav <ref.wav> --ref-text \"<txt>\"] [--guidance 2.0 | --guidance-ref 2.0 --guidance-ins 2.0] --text <str|-> --out <out.wav>\n"
         "  STT:        %s --stt <cohere_or_whisper.gguf> --in <audio.wav> [--in <audio2.wav> ...] [--batch-size 4] [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
         "  Restore:    %s --restore <lavasr-v2.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio.wav> --out <48k.wav> [--restore-cutoff-hz 4000]\n"
@@ -77,7 +79,14 @@ void print_usage(const char * prog) {
         "  --kokoro <kokoro.gguf>   Kokoro-82M Multilingual TTS GGUF (54 voices, Vulkan/Metal/CPU)\n"
         "  --qwen3-tts <gguf>       Engine #20 Qwen3-TTS-12Hz Expressive Multilingual TTS Talker GGUF\n"
         "  --qwen3-dec <gguf>       Qwen3-TTS 12 Hz Speech Decoder GGUF (auto-detected in same dir if omitted)\n"
-        "  --instruct <style>       Natural-language emotion/prosody style instruction (Qwen3-TTS 1.7B)\n"
+        "  --breeze-tts <gguf>      Engine #21 Breeze-TTS-2 GGUF (Voice Design, inline (laugh)/(sigh), Voice Clone & Direction)\n"
+        "  --breeze-dec <gguf>      Shared 12 Hz Speech Decoder GGUF for Breeze-TTS-2 (auto-detected if omitted)\n"
+        "  --breeze-enc <gguf>      Mimi 12.5 Hz Speech Encoder GGUF for zero-Python Voice Clone/Direction (auto-detected)\n"
+        "  --ref-wav <wav>          Reference speaker WAV for Breeze-TTS-2 Voice Clone / Voice Direction\n"
+        "  --ref-text <str>         Exact transcript of --ref-wav\n"
+        "  --guidance-ref <float>   Dual CFG reference-speaker guidance scale for Breeze-TTS-2 Voice Direction\n"
+        "  --guidance-ins <float>   Dual CFG instruction guidance scale for Breeze-TTS-2 Voice Direction\n"
+        "  --instruct <style>       Natural-language emotion/prosody style instruction (Qwen3-TTS 1.7B / Breeze-TTS-2 / OmniVoice)\n"
         "  --ipa                    Treat --text directly as Kokoro IPA phonemes (all 9 languages)\n"
         "  --stt <gguf>             Cohere Transcribe 2.0, Moonshine Streaming, or Whisper GGUF (auto-detected) for STT\n"
         "  --stt-beam-size <int>    Prefix-shared Tree-KV beam size 1..6 for Cohere/Whisper/Moonshine (default: 1 = greedy)\n"
@@ -135,7 +144,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -153,6 +162,14 @@ int main(int argc, char ** argv) {
     std::string qwen3_tts_path;
     std::string qwen3_dec_path;
     std::string qwen3_instruct;
+    std::string breeze_tts_path;
+    std::string breeze_dec_path;
+    std::string breeze_enc_path;
+    std::string ref_wav_path;
+    std::string ref_text;
+    float       guidance_ref = 0.0f;
+    float       guidance_ins = 0.0f;
+    bool        guidance_set = false;
     bool        is_ipa = false;
     std::string voice_path;
     std::string stt_path;
@@ -237,7 +254,17 @@ int main(int argc, char ** argv) {
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
         else if (a == "--qwen3-tts" && i + 1 < argc) qwen3_tts_path = argv[++i];
         else if (a == "--qwen3-dec" && i + 1 < argc) qwen3_dec_path = argv[++i];
-        else if ((a == "--instruct" || a == "--instructions") && i + 1 < argc) qwen3_instruct = argv[++i];
+        else if (a == "--breeze-tts" && i + 1 < argc) breeze_tts_path = argv[++i];
+        else if (a == "--breeze-dec" && i + 1 < argc) breeze_dec_path = argv[++i];
+        else if (a == "--breeze-enc" && i + 1 < argc) breeze_enc_path = argv[++i];
+        else if (a == "--ref-wav" && i + 1 < argc) ref_wav_path = argv[++i];
+        else if (a == "--ref-text" && i + 1 < argc) ref_text = argv[++i];
+        else if (a == "--guidance-ref" && i + 1 < argc) guidance_ref = std::strtof(argv[++i], nullptr);
+        else if (a == "--guidance-ins" && i + 1 < argc) guidance_ins = std::strtof(argv[++i], nullptr);
+        else if ((a == "--instruct" || a == "--instructions") && i + 1 < argc) {
+            qwen3_instruct = argv[++i];
+            sopts.sampler.instruct = qwen3_instruct;
+        }
         else if (a == "--ipa") is_ipa = true;
         else if (a == "--voice" && i + 1 < argc) voice_path = argv[++i];
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
@@ -316,7 +343,7 @@ int main(int argc, char ** argv) {
         else if (a == "--save-voice" && i + 1 < argc) save_voice_path = argv[++i];
         else if (a == "--lang" && i + 1 < argc) { lang = argv[++i]; lang_set = true; }
         else if (a == "--instruct" && i + 1 < argc) sopts.sampler.instruct = argv[++i];
-        else if (a == "--guidance" && i + 1 < argc) sopts.sampler.guidance_scale = std::strtof(argv[++i], nullptr);
+        else if (a == "--guidance" && i + 1 < argc) { sopts.sampler.guidance_scale = std::strtof(argv[++i], nullptr); guidance_set = true; }
         else if (a == "--text" && i + 1 < argc) text = argv[++i];
         else if (a == "--out" && i + 1 < argc) out_path = argv[++i];
         else if (a == "--download" && i + 1 < argc) download_preset = argv[++i];
@@ -1541,6 +1568,89 @@ int main(int argc, char ** argv) {
                         qwen.backend_name().c_str(), res.speaker.c_str(), res.language.c_str(), res.n_frames,
                         res.prefill_ms, res.talker_ms, res.cp_ms, res.decode_ms,
                         res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
+        }
+        return EXIT_SUCCESS;
+    }
+
+    // 3d. Engine #21: Breeze-TTS-2 Expressive Voice Design / Clone / Direction (--breeze-tts + --text)
+    if (!breeze_tts_path.empty()) {
+        if (text.empty()) { print_usage(argv[0]); return EXIT_FAILURE; }
+        if (out_path.empty()) out_path = "out.wav";
+        const auto parent = std::filesystem::path(breeze_tts_path).parent_path();
+        if (breeze_dec_path.empty()) {
+            const std::vector<std::filesystem::path> dec_cands = {
+                parent / "qwen3-tts-decoder-12hz-f16.gguf",
+                parent / "breeze-tts-2-decoder-12hz-f16.gguf",
+                parent.parent_path() / "qwen3-tts" / "qwen3-tts-decoder-12hz-f16.gguf",
+                parent / "qwen3-tts-decoder-12hz-q8_0.gguf",
+            };
+            for (const auto & p : dec_cands) {
+                if (std::filesystem::exists(p)) { breeze_dec_path = p.string(); break; }
+            }
+        }
+        if (breeze_dec_path.empty()) {
+            std::fprintf(stderr, "Error: --breeze-tts requires --breeze-dec <qwen3-tts-decoder-12hz-*.gguf>\n");
+            return EXIT_FAILURE;
+        }
+        const std::string eff_ref_wav  = !ref_wav_path.empty() ? ref_wav_path : clone_wav_path;
+        const std::string eff_ref_text = !ref_text.empty() ? ref_text : clone_text;
+        if (breeze_enc_path.empty() && !eff_ref_wav.empty()) {
+            for (const char * cand : {"breeze-tts-2-encoder-12hz-f16.gguf", "qwen3-tts-encoder-12hz-f16.gguf"}) {
+                const auto p = parent / cand;
+                if (std::filesystem::exists(p)) { breeze_enc_path = p.string(); break; }
+            }
+        }
+        llama_voice::BreezeTtsModel breeze;
+        llama_voice::BreezeTtsLoadOptions bopts;
+        bopts.use_vulkan  = lopts.use_vulkan;
+        bopts.gpu_device  = lopts.gpu_device;
+        bopts.cpu_threads = lopts.cpu_threads;
+        std::string berr;
+        if (!breeze.load(breeze_tts_path, breeze_dec_path, breeze_enc_path, bopts, &berr)) {
+            std::fprintf(stderr, "Error loading Breeze-TTS-2: %s\n", berr.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::BreezeTtsSynthOptions bs;
+        bs.speaker            = voice_path.empty() ? "S0" : voice_path;
+        bs.instruct           = qwen3_instruct;
+        bs.ref_wav_path       = eff_ref_wav;
+        bs.ref_text           = eff_ref_text;
+        bs.guidance_scale     = guidance_set ? sopts.sampler.guidance_scale : 2.0f;
+        bs.guidance_scale_ref = guidance_ref;
+        bs.guidance_scale_ins = guidance_ins;
+        bs.seed               = static_cast<uint32_t>(sopts.sampler.seed);
+        bs.studio_fx          = sopts.studio_fx;
+        if (warmup) {
+            llama_voice::BreezeTtsSynthOptions ws = bs;
+            ws.max_new_tokens = 32;
+            (void) breeze.synthesize("Ready.", ws);
+        }
+        auto res = breeze.synthesize(text, bs);
+        if (res.audio.empty()) {
+            std::fprintf(stderr, "Error: Breeze-TTS-2 produced empty audio (mode=%s)\n", res.mode.c_str());
+            return EXIT_FAILURE;
+        }
+        std::vector<int16_t> pcm;
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
+        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
+            std::fprintf(stderr, "Error writing audio file: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        const double audio_s = static_cast<double>(res.audio.size()) / res.sample_rate;
+        const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+        if (json_stats) {
+            std::printf("{\"engine\":\"breeze-tts-2\",\"quant\":\"%s\",\"backend\":\"%s\",\"mode\":\"%s\",\"cfg_branches\":%d,\"frames\":%d,\"audio_s\":%.4f,\"text_enc_ms\":%.2f,\"ref_enc_ms\":%.2f,\"prefill_ms\":%.2f,\"backbone_ms\":%.2f,\"depth_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+                        breeze.config().quant.c_str(), breeze.backend_name().c_str(), res.mode.c_str(),
+                        res.cfg_branches, res.n_frames, audio_s, res.text_enc_ms, res.ref_enc_ms,
+                        res.prefill_ms, res.backbone_ms, res.depth_ms, res.decode_ms, res.total_ms,
+                        rtf, max_rss_mb(), out_path.c_str());
+        } else {
+            std::printf("Synthesized %s (%.2fs @ %uHz, engine=breeze-tts-2, quant=%s, backend=%s, mode=%s, cfg=%dB, frames=%d)\n"
+                        "  te=%.1fms  ref_enc=%.1fms  prefill=%.1fms  bb=%.1fms  dd=%.1fms  dec=%.1fms  |  TOTAL=%.1fms (RTF=%.4f, %.2fx RT, peak_rss=%.1fMB)\n",
+                        out_path.c_str(), audio_s, res.sample_rate, breeze.config().quant.c_str(),
+                        breeze.backend_name().c_str(), res.mode.c_str(), res.cfg_branches, res.n_frames,
+                        res.text_enc_ms, res.ref_enc_ms, res.prefill_ms, res.backbone_ms, res.depth_ms,
+                        res.decode_ms, res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
         }
         return EXIT_SUCCESS;
     }

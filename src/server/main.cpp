@@ -34,6 +34,7 @@
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
 #include "llama_voice/qwen3_tts.hpp"
+#include "llama_voice/breeze_tts.hpp"
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/streaming_stt_stabilizer.hpp"
 #include "llama_voice/prosody_analyzer.hpp"
@@ -703,6 +704,7 @@ struct ServerState {
     llama_voice::KaleTtsModel          kale;
     llama_voice::KokoroTtsModel        kokoro;
     llama_voice::Qwen3TtsModel         qwen3_tts;
+    llama_voice::BreezeTtsModel        breeze_tts;
     llama_voice::MoonshineSttModel                  stt;
     llama_voice::WhisperSttModel                    whisper_stt;
     llama_voice::WhisperSttModel                    lazy_whisper_stt;
@@ -809,6 +811,12 @@ struct ServerState {
     bool                               qwen3_tts_force_cpu      = false;
     std::atomic<int64_t>               qwen3_tts_last_used_ms{0};
     std::vector<std::string>           qwen3_tts_speakers_cache;
+    std::string                        breeze_tts_path;
+    std::string                        breeze_dec_path;
+    std::string                        breeze_enc_path;
+    bool                               breeze_tts_lazy          = true;
+    bool                               breeze_tts_force_cpu     = false;
+    std::atomic<int64_t>               breeze_tts_last_used_ms{0};
     std::string                        stt_path;
     std::string                        lazy_whisper_stt_path;
     std::atomic<int64_t>               lazy_whisper_last_used_ms{0};
@@ -975,6 +983,7 @@ struct ServerState {
         srota_turn.unload();
         diarizer.unload();
         qwen3_tts.unload();
+        breeze_tts.unload();
         speaker_id.unload();
         voice_isolator.unload();
         dpdfnet_stream_state.reset();
@@ -1008,7 +1017,9 @@ struct ServerState {
     bool has_kokoro() const noexcept   { return !kokoro_path.empty(); }
     bool has_qwen3_tts() const noexcept { return !qwen3_tts_path.empty() && !qwen3_dec_path.empty(); }
     bool use_gpu_for_qwen3_tts() const noexcept { return use_gpu_for_tts() && !qwen3_tts_force_cpu; }
-    bool has_tts() const noexcept      { return has_reverb() || has_kale() || has_kokoro() || has_qwen3_tts(); }
+    bool has_breeze_tts() const noexcept { return !breeze_tts_path.empty() && !breeze_dec_path.empty(); }
+    bool use_gpu_for_breeze_tts() const noexcept { return use_gpu_for_tts() && !breeze_tts_force_cpu; }
+    bool has_tts() const noexcept      { return has_reverb() || has_kale() || has_kokoro() || has_qwen3_tts() || has_breeze_tts(); }
     bool has_stt() const noexcept      { return !stt_path.empty(); }
     bool stt_is_moonshine() const noexcept { return has_stt() && !stt_is_whisper && !stt_is_cohere; }
     bool stt_has_llr()      const noexcept { return stt_is_moonshine() || stt_is_cohere; }
@@ -1069,6 +1080,7 @@ struct ServerState {
     bool any_gpu_loaded() const noexcept {
         return (use_gpu_for_tts() && (pipeline.is_loaded() || kokoro.is_loaded() || omnivoice.is_loaded())) ||
                (use_gpu_for_qwen3_tts() && qwen3_tts.is_loaded()) ||
+               (use_gpu_for_breeze_tts() && breeze_tts.is_loaded()) ||
                (use_gpu_for_stt() && (stt.is_loaded() || whisper_stt.is_loaded() || lazy_whisper_stt.is_loaded() || cohere_stt.is_loaded())) ||
                voice_isolator.is_loaded() || omni.is_loaded() ||
                (use_gpu_for_speaker_id() && speaker_id.is_loaded()) ||
@@ -1191,6 +1203,7 @@ struct ServerState {
         rebind_gpu_allocr(omnivoice);
         rebind_gpu_allocr(kokoro);
         rebind_gpu_allocr(qwen3_tts);
+        rebind_gpu_allocr(breeze_tts);
         rebind_gpu_allocr(cohere_stt);
         rebind_gpu_allocr(stt);
         rebind_gpu_allocr(speaker_id);
@@ -2935,8 +2948,25 @@ struct ServerState {
         return false;
     }
 
+    bool use_breeze_tts_for(const std::string & voice_name, const std::string & model_name = "") const {
+        if (!has_breeze_tts()) return false;
+        if (!has_reverb() && !has_kokoro() && !has_kale() && !has_qwen3_tts()) return true;
+        if (!voice_name.empty()) {
+            std::string vl = voice_name;
+            for (char & c : vl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (vl.rfind("breeze:", 0) == 0 || vl == "breeze") return true;
+        }
+        if (!model_name.empty()) {
+            std::string ml = model_name;
+            for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ml.find("breeze") != std::string::npos) return true;
+        }
+        return false;
+    }
+
     bool use_qwen3_tts_for(const std::string & voice_name, const std::string & model_name = "") const {
         if (!has_qwen3_tts()) return false;
+        if (use_breeze_tts_for(voice_name, model_name)) return false;
         if (!has_reverb() && !has_kokoro() && !has_kale()) return true;
         if (!voice_name.empty()) {
             std::string vl = voice_name;
@@ -3073,6 +3103,26 @@ struct ServerState {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::fprintf(stderr, "[Server] Lazy-woke Reverb+HiggsDAC (%s) in %.0f ms\n",
                      ropts.use_vulkan ? "GPU" : "CPU", ms);
+        return true;
+    }
+
+    bool ensure_breeze_tts_loaded_locked(std::string * err = nullptr) {
+        if (!has_breeze_tts()) return false;
+        if (breeze_tts.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_voice::BreezeTtsLoadOptions bopts;
+        bopts.use_vulkan     = use_gpu_for_breeze_tts();
+        bopts.gpu_device     = load_opts.gpu_device;
+        bopts.cpu_threads    = load_opts.cpu_threads;
+        bopts.shared_backend = bopts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
+        bopts.shared_allocr  = bopts.use_vulkan ? shared_gpu_allocr() : nullptr;
+        if (!breeze_tts.load(breeze_tts_path, breeze_dec_path, breeze_enc_path, bopts, err)) return false;
+        breeze_tts_last_used_ms.store(now_ms());
+        llama_voice::platform::trim_heap();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke Breeze-TTS-2 (%s, quant=%s, enc=%s) in %.0f ms\n",
+                     breeze_tts.backend_name().c_str(), breeze_tts.config().quant.c_str(),
+                     breeze_tts.has_encoder() ? "yes" : "no", ms);
         return true;
     }
 
@@ -3836,6 +3886,39 @@ struct ServerState {
         // Kale-TTS is 100% CPU (0 VRAM): never wakes GPU models or resets GPU idle-sleep timer!
         refresh_pronunciations_locked(false);
         return kale.synthesize(clean, opts);
+    }
+
+    llama_voice::BreezeTtsResult synthesize_breeze_tts_locked(
+        const std::string & text,
+        const llama_voice::BreezeTtsSynthOptions & opts) {
+        auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", "", opts.instruct);
+        const std::string clean = llama_voice::VoiceDirectives::strip_directives(text);
+        if (clean.empty()) return {};
+        llama_voice::BreezeTtsSynthOptions eff = opts;
+        {
+            std::string sl = eff.speaker;
+            std::string sl_low = sl;
+            for (char & c : sl_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (sl_low.rfind("breeze:", 0) == 0) eff.speaker = sl.substr(7);
+            else if (sl_low == "breeze") eff.speaker = "S0";
+            if (eff.speaker.empty()) eff.speaker = "S0";
+        }
+        if (eff.instruct.empty() && !parsed.final_instruct.empty()) {
+            eff.instruct = parsed.final_instruct;
+        } else if (eff.instruct.empty() && !parsed.final_mood.empty()) {
+            eff.instruct = "Speak with a " + parsed.final_mood + " tone.";
+        }
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_breeze_tts_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to load Breeze-TTS-2: " + err);
+        }
+        auto res = breeze_tts.synthesize(clean, eff);
+        maybe_shrink_gpu_scratch_locked();
+        const int64_t tnow = now_ms();
+        breeze_tts_last_used_ms.store(tnow);
+        last_activity_ms.store(tnow);
+        return res;
     }
 
     llama_voice::Qwen3TtsResult synthesize_qwen3_tts_locked(
@@ -4905,6 +4988,19 @@ struct ServerState {
                 }
             }
         }
+        if (breeze_tts_lazy && lazy_idle_s > 0 && breeze_tts.is_loaded()) {
+            const int64_t b_idle = now_ms() - breeze_tts_last_used_ms.load();
+            if (b_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                if (breeze_tts.is_loaded() &&
+                    (now_ms() - breeze_tts_last_used_ms.load()) >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                    breeze_tts.unload();
+                    llama_voice::platform::trim_heap();
+                    std::fprintf(stderr, "[Server] Lazy engine Breeze-TTS-2 idle for %ds -> unloaded (rss=%.1fMB)\n",
+                                 lazy_idle_s, cur_rss_mb());
+                }
+            }
+        }
         if (qwen3_tts_lazy && lazy_idle_s > 0 && qwen3_tts.is_loaded()) {
             const int64_t q_idle = now_ms() - qwen3_tts_last_used_ms.load();
             if (q_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
@@ -4957,6 +5053,9 @@ struct ServerState {
             }
             if (use_gpu_for_qwen3_tts()) {
                 qwen3_tts.unload();
+            }
+            if (use_gpu_for_breeze_tts()) {
+                breeze_tts.unload();
             }
             const bool aux_gpu_pinned =
                 (use_gpu_for_restorer() && restorer.is_loaded()) ||
@@ -6761,6 +6860,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"qwen3_tts_loaded\":" << (state.qwen3_tts.is_loaded() ? "true" : "false")
            << ",\"qwen3_tts_lazy\":" << (state.qwen3_tts_lazy ? "true" : "false")
            << ",\"qwen3_tts_backend\":\"" << (state.qwen3_tts.is_loaded() ? state.qwen3_tts.backend_name() : (state.has_qwen3_tts() ? "lazy" : "none")) << "\""
+           << ",\"breeze_tts_enabled\":" << (state.has_breeze_tts() ? "true" : "false")
+           << ",\"breeze_tts_loaded\":" << (state.breeze_tts.is_loaded() ? "true" : "false")
+           << ",\"breeze_tts_lazy\":" << (state.breeze_tts_lazy ? "true" : "false")
+           << ",\"breeze_tts_backend\":\"" << (state.breeze_tts.is_loaded() ? state.breeze_tts.backend_name() : (state.has_breeze_tts() ? "lazy" : "none")) << "\""
            << ",\"pronunciation_rules\":" << llama_voice::PronunciationLexicon::global().size()
            << ",\"enrolled_speakers\":[";
         {
@@ -6785,6 +6888,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.kale.is_loaded()) add_le("kale");
             if (state.kokoro.is_loaded()) add_le("kokoro");
             if (state.qwen3_tts.is_loaded()) add_le("qwen3_tts");
+            if (state.breeze_tts.is_loaded()) add_le("breeze_tts");
             if (state.stt.is_loaded()) add_le("moonshine");
             if (state.whisper_stt.is_loaded()) add_le("whisper");
             if (state.cohere_stt.is_loaded()) add_le("cohere_asr_v2");
@@ -6837,6 +6941,11 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 js << "{\"name\":\"qwen:" << json_escape(spk) << "\",\"engine\":\"qwen3-tts-12hz\",\"language\":\"multilingual\"}";
             }
         }
+        if (state.has_breeze_tts()) {
+            if (!first) js << ",";
+            first = false;
+            js << "{\"name\":\"breeze:S0\",\"engine\":\"breeze-tts-2\",\"language\":\"en\"}";
+        }
         js << "]}";
         const std::string s = js.str();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
@@ -6863,6 +6972,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             auto add_t = [&](const char * nm) { if (!tf) js << ","; tf = false; js << "\"" << nm << "\""; };
             if (state.has_kokoro())    add_t("kokoro-82m");
             if (state.has_qwen3_tts()) add_t("qwen3-tts-12hz");
+            if (state.has_breeze_tts()) add_t("breeze-tts-2");
             if (state.has_reverb())    add_t("reverb-tts");
             if (state.has_omnivoice()) add_t("omnivoice");
             if (state.has_kale())      add_t("kale-nano");
@@ -6892,6 +7002,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.has_qwen3_tts()) {
                 for (const auto & spk : state.qwen3_tts_speakers_cache) add_v("qwen:" + spk);
             }
+            if (state.has_breeze_tts()) add_v("breeze:S0");
             {
                 std::lock_guard<std::mutex> lk(state.synth_mu);
                 for (const auto & [k, _] : state.voices) {
@@ -6923,6 +7034,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         if (state.has_kale())   add_m("kale-nano");
         if (state.has_kokoro())    add_m("kokoro-82m");
         if (state.has_qwen3_tts()) add_m("qwen3-tts-12hz");
+        if (state.has_breeze_tts()) add_m("breeze-tts-2");
         if (state.has_stt())    add_m(state.stt_is_cohere ? "cohere-transcribe-2.0" : (state.stt_is_whisper ? "whisper-stt" : "moonshine-stt"));
         if (state.has_omni())       add_m("lfm3-omni-audio");
         if (state.has_speaker_id()) add_m("wespeaker-resnet34");
@@ -9457,6 +9569,83 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             (void) send_all(fd, "0\r\n\r\n", 5);
         };
 
+        if (state.use_breeze_tts_for(voice_name, model_name)) {
+            llama_voice::BreezeTtsSynthOptions bopts;
+            bopts.speaker   = voice_name.empty() ? "S0" : voice_name;
+            bopts.studio_fx = state.default_reverb_opts.studio_fx;
+            std::string sval;
+            double dval = 0.0;
+            bool bval = false;
+            if (json_get_string(body, "instructions", sval) && !sval.empty()) bopts.instruct = sval;
+            else if (json_get_string(body, "instruct", sval) && !sval.empty()) bopts.instruct = sval;
+            if (json_get_number(body, "guidance_scale", dval)) bopts.guidance_scale = static_cast<float>(dval);
+            if (json_get_number(body, "guidance_scale_ref", dval)) bopts.guidance_scale_ref = static_cast<float>(dval);
+            if (json_get_number(body, "guidance_scale_ins", dval)) bopts.guidance_scale_ins = static_cast<float>(dval);
+            if (json_get_number(body, "seed", dval)) bopts.seed = static_cast<uint32_t>(dval);
+            if (json_get_bool(body, "studio_fx", bval)) bopts.studio_fx = bval;
+            if (json_get_string(body, "ref_voice", sval) && !sval.empty() && !state.voices_dir.empty() &&
+                sval.find('/') == std::string::npos && sval.find('\\') == std::string::npos &&
+                sval.find("..") == std::string::npos) {
+                const auto p1 = std::filesystem::path(state.voices_dir) / (sval + "-ref.wav");
+                const auto p2 = std::filesystem::path(state.voices_dir) / (sval + ".wav");
+                if (std::filesystem::exists(p1)) bopts.ref_wav_path = p1.string();
+                else if (std::filesystem::exists(p2)) bopts.ref_wav_path = p2.string();
+                if (json_get_string(body, "ref_text", sval) && !sval.empty()) bopts.ref_text = sval;
+            }
+
+            if (want_stream && resp_fmt == "pcm") {
+                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
+                if (send_chunked_pcm_header("breeze-tts-2")) {
+                    const std::vector<int16_t> gap(2400, 0);
+                    double total_ms = 0.0, total_s = 0.0;
+                    for (size_t ci = 0; ci < clauses.size(); ++ci) {
+                        auto bres = state.synthesize_breeze_tts_locked(clauses[ci], bopts);
+                        std::vector<int16_t> pcm;
+                        llama_voice::dsp::StudioFxChain::float_to_pcm16(bres.audio, pcm);
+                        total_ms += bres.total_ms;
+                        total_s  += static_cast<double>(bres.audio.size()) / bres.sample_rate;
+                        state.tap_playback_ref_pcm16(pcm, bres.sample_rate);
+                        if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
+                        if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) break;
+                    }
+                    end_http_chunks();
+                    state.record_agent_turn(input_text);
+                    std::fprintf(stderr, "[HTTP] /v1/audio/speech (breeze-tts-2 stream) audio=%.2fs in %.1f ms\n",
+                                 total_s, total_ms);
+                }
+                close_socket(fd);
+                return;
+            }
+            auto bres = state.synthesize_breeze_tts_locked(input_text, bopts);
+            state.tap_playback_ref_f32(bres.audio, bres.sample_rate);
+            state.record_agent_turn(input_text);
+            std::vector<int16_t> pcm;
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(bres.audio, pcm);
+            const double audio_s = static_cast<double>(bres.audio.size()) / bres.sample_rate;
+            const double rtf     = (bres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+            char xhdr[320];
+            std::snprintf(xhdr, sizeof(xhdr),
+                          "X-Engine: breeze-tts-2\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          bres.sample_rate, bres.total_ms, bres.total_ms, bres.total_ms, audio_s, rtf);
+            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
+            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
+            std::vector<uint8_t> encoded;
+            std::string enc_err;
+            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, bres.sample_rate, encoded, &enc_err)) {
+                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            } else {
+                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
+                    ? ("audio/pcm; rate=" + std::to_string(bres.sample_rate) + "; channels=1")
+                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
+                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
+            }
+            std::fprintf(stderr, "[HTTP] /v1/audio/speech (breeze-tts-2) mode=%s cfg=%dB fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         bres.mode.c_str(), bres.cfg_branches, resp_fmt.c_str(), audio_s, bres.total_ms, rtf);
+            close_socket(fd);
+            return;
+        }
+
         if (state.use_qwen3_tts_for(voice_name, model_name)) {
             llama_voice::Qwen3TtsSynthOptions qopts;
             qopts.speaker   = voice_name.empty() ? "ryan" : voice_name;
@@ -11591,6 +11780,12 @@ void print_usage(const char * prog) {
         "  --lazy-qwen3-tts           Lazy-load Qwen3-TTS on first request (default: true, 0 MB idle RAM/VRAM)\n"
         "  --hot-qwen3-tts            Keep Qwen3-TTS resident at boot\n"
         "  --qwen3-tts-cpu            Pin Qwen3-TTS to CPU backend (0 MiB VRAM)\n"
+        "  --breeze-tts <model.gguf>  Enable Engine #21 Breeze-TTS-2 expressive actor TTS (Voice Design, inline (laugh)/(sigh), Voice Clone & Direction)\n"
+        "  --breeze-dec <dec.gguf>    Shared 12 Hz speech decoder GGUF for Breeze-TTS-2 (auto-detected if omitted)\n"
+        "  --breeze-enc <enc.gguf>    Mimi 12.5 Hz speech encoder GGUF for zero-Python Voice Clone/Direction (auto-detected)\n"
+        "  --lazy-breeze-tts          Lazy-load Breeze-TTS-2 on first request (default: true, 0 MB idle RAM/VRAM)\n"
+        "  --hot-breeze-tts           Keep Breeze-TTS-2 resident at boot\n"
+        "  --breeze-tts-cpu           Pin Breeze-TTS-2 to CPU backend (0 MiB VRAM)\n"
         "  --stt <gguf>               Enable OpenAI /v1/audio/transcriptions + Wyoming ASR (Cohere Transcribe 2.0, Moonshine, or Whisper GGUF)\n"
         "  --stt-lang <code>          Default language ISO code for Cohere/Whisper multilingual STT (default: en; 'auto' for Cohere)\n"
         "  --stt-clean                Enable Cohere Transcribe 2.0 clean dictation mode by default (strips fillers/stutters)\n"
@@ -11776,6 +11971,11 @@ int main(int argc, char ** argv) {
     std::string qwen3_dec_path;
     bool        qwen3_tts_lazy      = true;
     bool        qwen3_tts_force_cpu = false;
+    std::string breeze_tts_path;
+    std::string breeze_dec_path;
+    std::string breeze_enc_path;
+    bool        breeze_tts_lazy      = true;
+    bool        breeze_tts_force_cpu = false;
     int         lazy_idle_s = 300;
     std::string stt_path;
     std::string lazy_whisper_stt_path;
@@ -12013,6 +12213,12 @@ int main(int argc, char ** argv) {
         else if (a == "--lazy-qwen3-tts") qwen3_tts_lazy = true;
         else if (a == "--hot-qwen3-tts") qwen3_tts_lazy = false;
         else if (a == "--qwen3-tts-cpu") qwen3_tts_force_cpu = true;
+        else if (a == "--breeze-tts" && i + 1 < argc) breeze_tts_path = argv[++i];
+        else if (a == "--breeze-dec" && i + 1 < argc) breeze_dec_path = argv[++i];
+        else if (a == "--breeze-enc" && i + 1 < argc) breeze_enc_path = argv[++i];
+        else if (a == "--lazy-breeze-tts") breeze_tts_lazy = true;
+        else if (a == "--hot-breeze-tts") breeze_tts_lazy = false;
+        else if (a == "--breeze-tts-cpu") breeze_tts_force_cpu = true;
         else if (a == "--lazy-idle-s" && i + 1 < argc) lazy_idle_s = std::max(0, std::atoi(argv[++i]));
         else if ((a == "--stt" || a == "--whisper") && i + 1 < argc) stt_path = argv[++i];
         else if (a == "--lazy-whisper-stt" && i + 1 < argc) lazy_whisper_stt_path = argv[++i];
@@ -12241,6 +12447,31 @@ int main(int argc, char ** argv) {
         }
     }
     const bool want_qwen3  = !qwen3_tts_path.empty() && !qwen3_dec_path.empty();
+    if (!breeze_tts_path.empty()) {
+        const auto parent = std::filesystem::path(breeze_tts_path).parent_path();
+        if (breeze_dec_path.empty()) {
+            if (!qwen3_dec_path.empty() && std::filesystem::exists(qwen3_dec_path)) {
+                breeze_dec_path = qwen3_dec_path;
+            } else {
+                const std::vector<std::filesystem::path> cands = {
+                    parent / "qwen3-tts-decoder-12hz-f16.gguf",
+                    parent / "breeze-tts-2-decoder-12hz-f16.gguf",
+                    parent.parent_path() / "qwen3-tts" / "qwen3-tts-decoder-12hz-f16.gguf",
+                    parent / "qwen3-tts-decoder-12hz-q8_0.gguf",
+                };
+                for (const auto & p : cands) {
+                    if (std::filesystem::exists(p)) { breeze_dec_path = p.string(); break; }
+                }
+            }
+        }
+        if (breeze_enc_path.empty()) {
+            for (const char * cand : {"breeze-tts-2-encoder-12hz-f16.gguf", "qwen3-tts-encoder-12hz-f16.gguf"}) {
+                const auto p = parent / cand;
+                if (std::filesystem::exists(p)) { breeze_enc_path = p.string(); break; }
+            }
+        }
+    }
+    const bool want_breeze = !breeze_tts_path.empty() && !breeze_dec_path.empty();
     const bool want_stt    = !stt_path.empty();
     const bool want_omni   = !omni_path.empty();
     const bool want_spkid  = !speaker_id_path.empty();
@@ -12249,7 +12480,7 @@ int main(int argc, char ** argv) {
     const bool want_srota  = !srota_turn_path.empty();
     const bool want_diar   = !diarizer_path.empty();
     const bool want_vox    = !voxlock_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
+    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -12280,6 +12511,11 @@ int main(int argc, char ** argv) {
     state.qwen3_dec_path      = qwen3_dec_path;
     state.qwen3_tts_lazy      = qwen3_tts_lazy;
     state.qwen3_tts_force_cpu = qwen3_tts_force_cpu;
+    state.breeze_tts_path      = breeze_tts_path;
+    state.breeze_dec_path      = breeze_dec_path;
+    state.breeze_enc_path      = breeze_enc_path;
+    state.breeze_tts_lazy      = breeze_tts_lazy;
+    state.breeze_tts_force_cpu = breeze_tts_force_cpu;
     state.lazy_idle_s    = lazy_idle_s;
     state.stt_path              = stt_path;
     state.lazy_whisper_stt_path = lazy_whisper_stt_path;
@@ -12536,6 +12772,21 @@ int main(int argc, char ** argv) {
             state.qwen3_tts_speakers_cache = state.qwen3_tts.list_speakers();
             state.qwen3_tts_last_used_ms.store(ServerState::now_ms());
             llama_voice::platform::trim_heap();
+        }
+    }
+    if (want_breeze) {
+        if (state.breeze_tts_lazy) {
+            if (!llama_voice::BreezeTtsModel::is_breeze_tts_gguf(breeze_tts_path)) {
+                std::fprintf(stderr, "Failed to verify Breeze-TTS-2 GGUF metadata from: %s\n", breeze_tts_path.c_str());
+                return EXIT_FAILURE;
+            }
+            std::fprintf(stderr, "[Server] Breeze-TTS-2 lazy mode enabled (0 MB RAM/VRAM until first request, enc=%s, idle_evict=%ds)\n",
+                         breeze_enc_path.empty() ? "none" : "ready", state.lazy_idle_s);
+        } else {
+            if (!state.ensure_breeze_tts_loaded_locked(&err)) {
+                std::fprintf(stderr, "Failed to load Breeze-TTS-2: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
         }
     }
     if (want_stt) {
@@ -13006,7 +13257,7 @@ int main(int argc, char ** argv) {
             }
         });
     }
-    if (idle_sleep_s > 0 || (state.kokoro_lazy && state.lazy_idle_s > 0) || (state.qwen3_tts_lazy && state.lazy_idle_s > 0)) {
+    if (idle_sleep_s > 0 || (state.kokoro_lazy && state.lazy_idle_s > 0) || (state.qwen3_tts_lazy && state.lazy_idle_s > 0) || (state.breeze_tts_lazy && state.lazy_idle_s > 0)) {
         listeners.emplace_back([&]() {
             while (!g_stop.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));

@@ -67,6 +67,7 @@ ggml_type resolve_tensor_quant_type(
     // Optional mixed-precision depth-decoder / CodePredictor override (e.g., Q5_0 Talker + Q4_K CodePredictor)
     const bool is_cp_tensor =
         (name.rfind("cp.", 0) == 0) ||
+        (name.rfind("dd.", 0) == 0) ||
         (name.rfind("depth_decoder.", 0) == 0) ||
         contains_ci(name, ".cp.");
     ggml_type eff_type = (is_cp_tensor && cp_dst_type != GGML_TYPE_COUNT) ? cp_dst_type : dst_type;
@@ -113,6 +114,10 @@ ggml_type resolve_tensor_quant_type(
                          contains_ci(name, "mtp_proj") ||
                          contains_ci(name, "word_emb") ||
                          contains_ci(name, "dec.emb") ||
+                         contains_ci(name, "te.emb") ||
+                         contains_ci(name, "te.proj") ||
+                         contains_ci(name, "dd.emb") ||
+                         contains_ci(name, "dd.in_proj") ||
                          contains_ci(name, "embedder.linear");
     if (is_embd && !opts.quantize_embeddings) return GGML_TYPE_COUNT;
 

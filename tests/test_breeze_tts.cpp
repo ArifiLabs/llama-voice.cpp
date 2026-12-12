@@ -1,0 +1,191 @@
+#include "llama_voice/breeze_tts.hpp"
+#include "llama_voice/wav_io.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace llama_voice;
+
+namespace {
+
+int g_fail = 0;
+
+void check(bool cond, const std::string & msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_fail;
+    }
+}
+
+void write_wav_pcm16_file(const std::string & path, const std::vector<float> & x, uint32_t sr) {
+    std::vector<int16_t> pcm(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(x[i], -1.0f, 1.0f) * 32767.0f));
+    }
+    auto bytes = io::encode_wav_pcm16(pcm, sr);
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+}
+
+struct AudioStats {
+    bool   finite = true;
+    float  peak   = 0.0f;
+    float  rms    = 0.0f;
+    double dur_s  = 0.0;
+};
+
+AudioStats analyze_audio(const std::vector<float> & x, uint32_t sr) {
+    AudioStats st;
+    if (x.empty() || sr == 0) return st;
+    st.dur_s = static_cast<double>(x.size()) / static_cast<double>(sr);
+    double sum2 = 0.0;
+    for (float v : x) {
+        if (!std::isfinite(v)) {
+            st.finite = false;
+            continue;
+        }
+        st.peak = std::max(st.peak, std::fabs(v));
+        sum2 += static_cast<double>(v) * static_cast<double>(v);
+    }
+    st.rms = static_cast<float>(std::sqrt(sum2 / static_cast<double>(x.size())));
+    return st;
+}
+
+} // namespace
+
+int main(int argc, char ** argv) {
+    bool use_cpu = false;
+    std::string custom_model;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--cpu") == 0) {
+            use_cpu = true;
+        } else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
+            custom_model = argv[++i];
+        }
+    }
+
+    // 1. Offline unit tests (always run even without cached weights)
+    {
+        BreezeTtsSynthOptions o1;
+        check(BreezeTtsModel::select_mode(o1) == "tts_plain", "mode tts_plain");
+        o1.instruct = "warm husky voice";
+        check(BreezeTtsModel::select_mode(o1) == "tts_instruction", "mode tts_instruction");
+        o1.ref_wav_path = "ref.wav";
+        o1.ref_text = "hello";
+        check(BreezeTtsModel::select_mode(o1) == "ref_edit_tata", "mode ref_edit_tata");
+        o1.instruct.clear();
+        check(BreezeTtsModel::select_mode(o1) == "ref_clone_tata", "mode ref_clone_tata");
+        check(!BreezeTtsModel::is_breeze_tts_gguf("/nonexistent/file.gguf"), "missing gguf returns false");
+    }
+
+    const std::string cache_dir = "/home/ahmed/ArifiLabs/cache/breeze-tts-2";
+    const std::string q5_cp4_p  = cache_dir + "/breeze-tts-2-q5_0-cp4k.gguf";
+    const std::string q4_path   = cache_dir + "/breeze-tts-2-q4_k.gguf";
+    const std::string q8_path   = cache_dir + "/breeze-tts-2-q8_0.gguf";
+    const std::string model_p   = !custom_model.empty()
+                                      ? custom_model
+                                      : (fs::exists(q4_path) ? q4_path
+                                         : (fs::exists(q5_cp4_p) ? q5_cp4_p : q8_path));
+    const std::string dec_path  = "/home/ahmed/ArifiLabs/cache/qwen3-tts/qwen3-tts-decoder-12hz-f16.gguf";
+    const std::string enc_path  = cache_dir + "/breeze-tts-2-encoder-12hz-f16.gguf";
+
+    if (!fs::exists(model_p) || !fs::exists(dec_path)) {
+        std::cout << "[SKIP] Breeze-TTS-2 weights not cached at " << cache_dir
+                  << " (unit checks passed)\n";
+        return g_fail == 0 ? 0 : 1;
+    }
+
+    check(BreezeTtsModel::is_breeze_tts_gguf(model_p), "is_breeze_tts_gguf detects model");
+    check(!BreezeTtsModel::is_breeze_tts_gguf(dec_path), "is_breeze_tts_gguf rejects decoder");
+
+    // 2. Load Breeze-TTS-2 (+ shared 12 Hz decoder + Mimi encoder if present)
+    BreezeTtsModel model;
+    BreezeTtsLoadOptions lopts;
+    lopts.use_vulkan  = !use_cpu;
+    lopts.gpu_device  = 0;
+    lopts.cpu_threads = 6;
+    std::string err;
+    if (!model.load(model_p, dec_path, fs::exists(enc_path) ? enc_path : "", lopts, &err)) {
+        std::cerr << "[FAIL] model.load failed: " << err << "\n";
+        return 1;
+    }
+    std::cout << "[INFO] Loaded Breeze-TTS-2 (quant=" << model.config().quant
+              << ", enc=" << (model.has_encoder() ? "yes" : "no")
+              << ") on " << model.backend_name()
+              << " (" << (model.weight_bytes() / (1024.0 * 1024.0)) << " MiB weights)\n";
+
+    // 3. Tokenizer special-token & BPE sanity checks
+    {
+        auto ids = model.tokenize("[S0]<ins_bos>Warm voice.<ins_eos>Hello world!", true);
+        check(ids.size() >= 6, "tokenized length >= 6");
+        check(ids[0] == 2, "starts with <bos>=2");
+        check(ids[1] == 262146, "has [S0]=262146");
+        check(ids[2] == 262156, "has <ins_bos>=262156");
+        bool has_ins_eos = std::find(ids.begin(), ids.end(), 262157) != ids.end();
+        check(has_ins_eos, "has <ins_eos>=262157");
+        std::cout << "[INFO] Tokenized sample (" << ids.size() << " tokens):";
+        for (int32_t t : ids) std::cout << " " << t;
+        std::cout << "\n";
+    }
+
+    // 4. Voice Design (tts_instruction + single CFG B=2) smoke synthesis
+    const std::string out_dir = cache_dir + "/audition";
+    fs::create_directories(out_dir);
+    BreezeTtsSynthOptions opts;
+    opts.speaker        = "S0";
+    opts.instruct       = "A warm, articulate British male voice speaking calmly and clearly.";
+    opts.guidance_scale = 2.0f;
+    opts.max_new_tokens = 250;
+    opts.seed           = 42;
+
+    auto res = model.synthesize("Good evening. All lights in the living room are now on.", opts);
+    const auto st = analyze_audio(res.audio, res.sample_rate);
+    const double rtf = (res.total_ms / 1000.0) / std::max(st.dur_s, 1e-6);
+    std::cout << "[BREEZE] mode=" << res.mode << " cfg=" << res.cfg_branches << "B"
+              << " frames=" << res.n_frames << " dur=" << st.dur_s << "s"
+              << " peak=" << st.peak << " rms=" << st.rms
+              << " te=" << res.text_enc_ms << "ms pf=" << res.prefill_ms << "ms"
+              << " bb=" << res.backbone_ms << "ms dd=" << res.depth_ms << "ms"
+              << " dec=" << res.decode_ms << "ms total=" << res.total_ms << "ms"
+              << " (" << (1.0 / std::max(rtf, 1e-9)) << "x RT)\n";
+
+    check(res.mode == "tts_instruction", "mode == tts_instruction");
+    check(res.cfg_branches == 2, "cfg_branches == 2");
+    check(res.n_frames >= 8 && res.n_frames <= 250, "reasonable frame count");
+    check(st.finite && st.peak > 0.05f && st.rms > 0.01f, "finite non-silent audio");
+
+    const std::string smoke_wav = out_dir + "/00_smoke_design.wav";
+    write_wav_pcm16_file(smoke_wav, res.audio, res.sample_rate);
+
+    // 5. Mimi encoder -> decoder roundtrip test (if encoder is loaded)
+    if (model.has_encoder() && !res.audio.empty()) {
+        int enc_frames = 0;
+        double enc_ms = 0.0;
+        auto codes = model.encode_reference_wav(smoke_wav, enc_frames, &enc_ms, &err);
+        std::cout << "[MIMI-ENC] encoded " << smoke_wav << " -> " << enc_frames
+                  << " frames in " << enc_ms << " ms\n";
+        check(enc_frames >= res.n_frames - 2 && enc_frames <= res.n_frames + 2,
+              "Mimi encoder frame count matches 12.5 Hz duration");
+        bool valid_range = !codes.empty();
+        for (int32_t v : codes) {
+            if (v < 0 || v >= 2048) { valid_range = false; break; }
+        }
+        check(valid_range, "all Mimi encoded RVQ codes in [0..2047]");
+    }
+
+    if (g_fail == 0) {
+        std::cout << "[PASS] test_breeze_tts (" << model.backend_name() << ")\n";
+        return 0;
+    }
+    std::cerr << "[FAIL] test_breeze_tts: " << g_fail << " failures\n";
+    return 1;
+}
