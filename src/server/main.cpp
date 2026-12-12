@@ -735,8 +735,9 @@ struct ServerState {
     llama_voice::SpeechRestorerModel                restorer;
     std::string                                     restorer_path;
     bool                                            restorer_force_cpu  = false;
-    float                                           restorer_cutoff_hz  = 4000.0f;
-    bool                                            tts_restore_enabled = false; // --tts-restore (LavaSR v2 studio mastering on TTS)
+    float                                           restorer_cutoff_hz     = 4000.0f;
+    float                                           tts_restorer_cutoff_hz = 8500.0f; // 8.5 kHz preserves 100% of 24 kHz actor timbre (4 kHz is for 8/16 kHz mics!)
+    bool                                            tts_restore_enabled    = false;   // --tts-restore (LavaSR v2 studio mastering on TTS)
     bool                                            omni_voices_all     = false; // --omni-voices all|*
     std::vector<std::string>                        omni_voices_list;            // --omni-voices jarvis,noir,hal9000,joker
     llama_voice::SrotaTurnModel                     srota_turn;
@@ -3163,7 +3164,8 @@ struct ServerState {
         }
         if (!enable) return;
         llama_voice::SpeechRestoreOptions ropts;
-        ropts.lr_cutoff_hz = restorer_cutoff_hz;
+        // Preserve full 0..8.5 kHz actor voice harmonics on >= 22 kHz clean TTS (4 kHz is only for narrowband 8/16 kHz mics!)
+        ropts.lr_cutoff_hz = (sample_rate >= 22050) ? tts_restorer_cutoff_hz : restorer_cutoff_hz;
         ropts.soft_limit   = true;
         auto rr = restorer.restore(audio_f32, sample_rate, ropts);
         if (rr.audio_48k.empty()) return;
@@ -6581,6 +6583,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
            << ",\"tts_restore_enabled\":" << ((state.tts_restore_enabled && state.has_restorer()) ? "true" : "false")
            << ",\"restorer_cutoff_hz\":" << state.restorer_cutoff_hz
+           << ",\"tts_restorer_cutoff_hz\":" << state.tts_restorer_cutoff_hz
            << ",\"omni_voices\":" << (state.omni_voices_all ? "\"all\"" : ([&]() {
                 std::string s = "[";
                 for (size_t i = 0; i < state.omni_voices_list.size(); ++i) {
@@ -11460,6 +11463,7 @@ void print_usage(const char * prog) {
         "  --restorer-cpu             Pin Engine #15 speech restorer strictly to CPU (0 MiB VRAM)\n"
         "  --restorer-cutoff-hz <Hz>  FastLRMerge Linkwitz-Riley low-band preservation cutoff (default: 4000)\n"
         "  --tts-restore [gguf]       Apply Engine #15 LavaSR v2 neural studio mastering to TTS output (~12-28 ms, 0 extra scratch)\n"
+        "  --tts-restore-cutoff-hz <Hz> FastLRMerge cutoff Hz for 24 kHz TTS mastering (default: 8500; preserves 100%% actor identity)\n"
         "  --omni-voices <csv|all>    Route listed cloned personas (or 'all') to 613M OmniVoice by default (keeps *_fast on Reverb)\n"
         "  --srota-turn <gguf>        Engine #16 Srota-Turn causal stereo full-duplex turn/barge-in GGUF\n"
         "  --srota-turn-cpu           Pin Engine #16 Srota-Turn strictly to CPU (0 MiB VRAM)\n"
@@ -11640,8 +11644,9 @@ int main(int argc, char ** argv) {
     bool                           tts_force_cpu        = false;
     std::string                    restorer_path;
     bool                           restorer_force_cpu   = false;
-    float                          restorer_cutoff_hz   = 4000.0f;
-    bool                           tts_restore_enabled  = false;
+    float                          restorer_cutoff_hz     = 4000.0f;
+    float                          tts_restorer_cutoff_hz = 8500.0f;
+    bool                           tts_restore_enabled    = false;
     std::string                    omni_voices_spec;
     std::string                    srota_turn_path;
     bool                           srota_turn_force_cpu = false;
@@ -11939,6 +11944,7 @@ int main(int argc, char ** argv) {
                     restorer_path = argv[++i];
                 }
             }
+            else if (a == "--tts-restore-cutoff-hz" && i + 1 < argc) tts_restorer_cutoff_hz = std::strtof(argv[++i], nullptr);
             else if (a == "--omni-voices" && i + 1 < argc) omni_voices_spec = argv[++i];
             else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
             else if (a == "--srota-turn-cpu") srota_turn_force_cpu = true;
@@ -12043,8 +12049,9 @@ int main(int argc, char ** argv) {
     state.isolator_path       = audio_filter_model;
     state.restorer_path       = restorer_path;
     state.restorer_force_cpu  = restorer_force_cpu;
-    state.restorer_cutoff_hz  = restorer_cutoff_hz;
-    state.tts_restore_enabled = tts_restore_enabled;
+    state.restorer_cutoff_hz     = restorer_cutoff_hz;
+    state.tts_restorer_cutoff_hz = tts_restorer_cutoff_hz;
+    state.tts_restore_enabled    = tts_restore_enabled;
     if (!omni_voices_spec.empty()) {
         std::string cur;
         auto push_ov = [&](std::string tok) {

@@ -1729,7 +1729,7 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
         // OmniVoice 8-codebook masked diffusion with Classifier-Free Guidance (CFG).
         // Kill-switches for ABBA tuning:
         //   GGML_ARIFI_OMNI_STEPS=<int>         override diffusion step count (default: max(scfg.steps, 12))
-        //   GGML_ARIFI_OMNI_CFG_CUTOFF=<0..1>   skip Uncond pass after fraction of steps (default: 0.55; 1.0 = full CFG)
+        //   GGML_ARIFI_OMNI_CFG_CUTOFF=<0..1>   skip Uncond pass after fraction of steps (default: 1.0 = full speaker CFG across CB 2..7)
         //   GGML_ARIFI_OMNI_PACKED_CFG=0|1      1 = single-pass packed [Cond, Uncond] + GPU CFG softmax (default: 1)
         //   GGML_ARIFI_OMNI_PREFIX_FREEZE=<int> delayed prefix KV freeze step (dKV-Cache-Decode; default: 3, 0 = full bidir)
         //   GGML_ARIFI_OMNI_CFG_STRIDE=<int>    Uncond refresh stride after prefix_freeze (1 = every CFG step, 2 = alternate, >=9 = reuse step fz-1)
@@ -1739,7 +1739,7 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
             const int v = std::atoi(ev);
             if (v >= 4 && v <= 64) steps = v;
         }
-        float cfg_cutoff = 0.55f;
+        float cfg_cutoff = 1.0f;
         if (const char * ev = std::getenv("GGML_ARIFI_OMNI_CFG_CUTOFF")) {
             cfg_cutoff = std::clamp(static_cast<float>(std::atof(ev)), 0.0f, 1.0f);
         }
