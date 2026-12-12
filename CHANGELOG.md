@@ -4,7 +4,15 @@ All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
 ## Unreleased (v0.6.1-dev)
 
-**20 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-066`, `38/38` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` `11/11 PASS` at `1.06 GiB` honest `fdinfo`):**
+**20 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-067`, `38/38` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` `11/11 PASS` on `arifi-v126-dev-d6f73bdccb`):**
+
+- **`ArifiLabs/llama.cpp v1.2.6-dev (d6f73bdccb)` Relink & `RMS_NORM_MUL_Q8` ABBA Verification (`L-067`, LIVE on SER7):**
+  - Relinked native (`build/`) and portable (`build-portable/`, `-march=x86-64-v3`) builds against `arifi-v126-dev-d6f73bdccb` (`38/38` native `25.45 s` + `38/38` portable `25.35 s` `ctest` PASS, `0` warnings, `0` AMDGPU resets).
+  - Strict 4-pass Vulkan0 ABBA toggling `GGML_ARIFI_RMS_MUL_Q8=0` vs `2` (default):
+    - **`OmniVoice Q5_0` (28L Qwen3, `n_embd=1024`, live Cinema Voices):** `684` `RMS_NORM_MUL` ops `26.12 -> 17.11 ms` (`-34.5%`), `main_steps_ms` **`1,271.2 -> 1,224.2 ms` (`-3.69%`, `1.038x`)**, total **`1,432.9 -> 1,344.1 ms` (`-6.20%`)**, 4-persona mean WeSpeaker cosine improved `0.7485 -> 0.7734` (`+0.025`), `0.00%` Cohere STT WER, ear-verified identical.
+    - **`Reverb-TTS Q8_0` (24L Qwen3, `n_embd=1024`):** `733` `RMS_NORM_MUL` ops `13.12 -> 9.07 ms` (`-30.9%`), `main_steps_ms` **`595.6 -> 555.7 ms` (`-6.70%`, `1.072x`)** narrator 12-step (`-3.75%` short `60f`, `-5.39%` med `140f` Jarvis), Gate 2 PyTorch FP32 parity improved (`cos 0.999983 -> 0.999985`, `rmse 0.2893 -> 0.2715`, `Q8=1` == `Q8=2` bit-exact).
+    - **`Qwen3-TTS-12Hz Q4_K`:** `2.10x -> 2.15x RT` (`+2.4%`).
+  - Reloaded live `voice-unified.service` (`PID 1955659`) mapped to `arifi-v126-dev-d6f73bdccb/libggml-vulkan.so.1.1.1` with Cinema Voices (`--omni-voices`, `--tts-restore` `8500 Hz`) intact (`check_jarvis_e2e.py` `11/11 PASS`, `0` warnings, `0` resets).
 
 - **Zero-Shift Speaker-Identity Lock for `OmniVoice` & `--tts-restore` (`L-066`):**
   - **Full-Step `OmniVoice` Speaker CFG (`src/models/reverb_tts.cpp`):** Raised default `cfg_cutoff` from `0.55` to `1.0` (keeping `GGML_ARIFI_OMNI_CFG_CUTOFF` kill-switch and `prefix_freeze=3` KV cache) so fine acoustic timbre codebooks (`CB 2..7`) stay speaker-guided all the way through diffusion. Eliminates voice timbre drift across cloned personas (`WeSpeaker` cosine vs original movie refs: Jarvis `0.756 -> 0.829`, Noir `0.808 -> 0.885`, Joker base `0.725 -> 0.807`, Joker manic `0.744 -> 0.773`; isolated Wyoming `jarvis_studio` TTFA `455.4 ms`, `jarvis_fast` `265.7 ms`, `noir_studio` `520.9 ms`).
