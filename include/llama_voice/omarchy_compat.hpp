@@ -19,6 +19,15 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <netdb.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#endif
+
 namespace llama_voice {
 
 inline std::string trim_ascii_copy(std::string_view s) {
@@ -336,6 +345,114 @@ inline int run_http_health_check(std::string_view url, std::string_view api_key)
     const size_t eol = line.find("\r\n");
     if (eol != std::string_view::npos) line = line.substr(0, eol);
     return (line.find(" 200") != std::string_view::npos) ? 0 : 1;
+}
+
+// -----------------------------------------------------------------------------
+// L-063B: Risk-Tiered STT Confidence Gating & Dialogue Exit Phrase Detection
+// -----------------------------------------------------------------------------
+
+enum class RiskTier {
+    Reversible  = 0, // Normal actions (lights, dictation, navigation): threshold 0.85
+    Destructive = 1, // Irreversible / high-impact actions (locks, delete, send): threshold 0.92
+    Screen      = 2, // Visual/on-screen read-only queries: threshold 0.78
+};
+
+inline float risk_tier_threshold(RiskTier tier) noexcept {
+    switch (tier) {
+        case RiskTier::Destructive: return 0.92f;
+        case RiskTier::Screen:      return 0.78f;
+        case RiskTier::Reversible:
+        default:                    return 0.85f;
+    }
+}
+
+inline const char * risk_tier_name(RiskTier tier) noexcept {
+    switch (tier) {
+        case RiskTier::Destructive: return "destructive";
+        case RiskTier::Screen:      return "screen";
+        case RiskTier::Reversible:
+        default:                    return "reversible";
+    }
+}
+
+inline bool parse_risk_tier(std::string_view raw, RiskTier & out) {
+    std::string low = trim_ascii_copy(raw);
+    for (char & c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (low == "reversible" || low == "normal" || low == "standard") {
+        out = RiskTier::Reversible;
+        return true;
+    }
+    if (low == "destructive" || low == "high" || low == "critical") {
+        out = RiskTier::Destructive;
+        return true;
+    }
+    if (low == "screen" || low == "readonly" || low == "low") {
+        out = RiskTier::Screen;
+        return true;
+    }
+    return false;
+}
+
+// Convert mean token log-probability (<= 0.0) into calibrated [0, 1] confidence.
+inline float confidence_from_avg_logprob(float avg_logprob) noexcept {
+    if (!std::isfinite(avg_logprob)) return 0.0f;
+    if (avg_logprob >= 0.0f) return 1.0f;
+    if (avg_logprob <= -20.0f) return 0.0f;
+    return std::clamp(std::exp(avg_logprob), 0.0f, 1.0f);
+}
+
+struct RiskGateDecision {
+    bool         allowed    = false;
+    float        confidence = 0.0f;
+    float        threshold  = 0.85f;
+    RiskTier     tier       = RiskTier::Reversible;
+    const char * reason     = "below_threshold";
+};
+
+inline RiskGateDecision evaluate_risk_gate(
+    float    avg_logprob,
+    RiskTier tier,
+    float    threshold_override = -1.0f) noexcept {
+    RiskGateDecision d;
+    d.tier       = tier;
+    d.threshold  = (threshold_override > 0.0f && threshold_override <= 1.0f)
+                       ? threshold_override
+                       : risk_tier_threshold(tier);
+    d.confidence = confidence_from_avg_logprob(avg_logprob);
+    d.allowed    = d.confidence >= d.threshold;
+    d.reason     = d.allowed ? "pass" : "below_threshold";
+    return d;
+}
+
+// Match clean short exit phrases ("stop", "goodbye", "bye", "exit", "quit", "end dialogue", "cancel")
+// without false-triggering on longer sentences that merely contain those words.
+inline bool is_dialogue_exit_phrase(std::string_view raw) {
+    std::string norm;
+    norm.reserve(raw.size());
+    bool prev_space = true;
+    for (char c : raw) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (std::isalnum(u)) {
+            norm.push_back(static_cast<char>(std::tolower(u)));
+            prev_space = false;
+        } else if (!prev_space) {
+            norm.push_back(' ');
+            prev_space = true;
+        }
+    }
+    while (!norm.empty() && norm.back() == ' ') norm.pop_back();
+    if (norm.empty()) return false;
+    return norm == "stop" ||
+           norm == "stop listening" ||
+           norm == "goodbye" ||
+           norm == "good bye" ||
+           norm == "bye" ||
+           norm == "bye bye" ||
+           norm == "exit" ||
+           norm == "quit" ||
+           norm == "cancel" ||
+           norm == "end dialogue" ||
+           norm == "stop dialogue";
 }
 
 } // namespace llama_voice

@@ -3803,12 +3803,20 @@ struct ServerState {
                 if (spans.size() >= 2) {
                     llama_voice::WhisperResult wr;
                     wr.audio_s = static_cast<double>(audio.size()) / static_cast<double>(sample_rate);
+                    double lp_wsum = 0.0, p_wsum = 0.0;
+                    size_t tok_wsum = 0;
                     for (const auto & [s0, s1] : spans) {
                         auto sub = cohere_stt.transcribe(audio.subspan(s0, s1 - s0), sample_rate, dopts);
                         wr.mel_ms    += sub.mel_ms;
                         wr.encode_ms += sub.encode_ms;
                         wr.decode_ms += sub.decode_ms;
                         wr.total_ms  += sub.total_ms;
+                        if (!sub.tokens.empty()) {
+                            const size_t nt = sub.tokens.size();
+                            lp_wsum  += static_cast<double>(sub.avg_logprob) * static_cast<double>(nt);
+                            p_wsum   += static_cast<double>(sub.avg_prob) * static_cast<double>(nt);
+                            tok_wsum += nt;
+                        }
                         if (!sub.text.empty()) {
                             if (!wr.text.empty()) wr.text.push_back(' ');
                             wr.text += sub.text;
@@ -3818,6 +3826,10 @@ struct ServerState {
                             seg.text    = std::move(sub.text);
                             wr.segments.push_back(std::move(seg));
                         }
+                    }
+                    if (tok_wsum > 0) {
+                        wr.avg_logprob = static_cast<float>(lp_wsum / static_cast<double>(tok_wsum));
+                        wr.avg_prob    = static_cast<float>(p_wsum / static_cast<double>(tok_wsum));
                     }
                     if (restored_hw) refresh_hotwords_locked(true);
                     maybe_shrink_gpu_scratch_locked();
@@ -3837,8 +3849,10 @@ struct ServerState {
             wr.audio_s   = cr.audio_s;
             wr.mel_ms    = cr.mel_ms;
             wr.encode_ms = cr.encode_ms;
-            wr.decode_ms = cr.decode_ms;
-            wr.total_ms  = cr.total_ms;
+            wr.decode_ms   = cr.decode_ms;
+            wr.total_ms    = cr.total_ms;
+            wr.avg_logprob = cr.avg_logprob;
+            wr.avg_prob    = cr.avg_prob;
             auto turns = llama_voice::group_cohere_words_into_turns(cr.words, wr.text, wr.audio_s);
             for (const auto & [s0, s1, txt] : turns) {
                 llama_voice::WhisperSegment seg;
@@ -3875,8 +3889,10 @@ struct ServerState {
         wr.tokens    = std::move(mr.tokens);
         wr.audio_s   = mr.audio_s;
         wr.encode_ms = mr.encode_ms;
-        wr.decode_ms = mr.decode_ms;
-        wr.total_ms  = mr.total_ms;
+        wr.decode_ms   = mr.decode_ms;
+        wr.total_ms    = mr.total_ms;
+        wr.avg_logprob = mr.avg_logprob;
+        wr.avg_prob    = mr.avg_prob;
         if (!wr.text.empty()) {
             llama_voice::WhisperSegment seg;
             seg.start_s = 0.0;
@@ -8633,15 +8649,19 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             spk_ok = state.identify_utterance_speaker_locked(stt_in, sr, spk_match);
         }
         const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
-        char xhdr[448];
+        const float conf = llama_voice::confidence_from_avg_logprob(res.avg_logprob);
+        const std::string req_risk_tier = get_param("risk_tier");
+        llama_voice::RiskTier parsed_risk_tier = llama_voice::RiskTier::Reversible;
+        const bool has_risk_tier = !req_risk_tier.empty() && llama_voice::parse_risk_tier(req_risk_tier, parsed_risk_tier);
+        char xhdr[512];
         if (spk_ok) {
             std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Audio-Filter-Mode: %s\r\nX-Speaker: %s\r\nX-Speaker-Score: %.4f\r\n",
-                          res.total_ms, res.audio_s, rtf, filter_mode, spk_match.name.c_str(), spk_match.score);
+                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Avg-Logprob: %.4f\r\nX-Confidence: %.4f\r\nX-Audio-Filter-Mode: %s\r\nX-Speaker: %s\r\nX-Speaker-Score: %.4f\r\n",
+                          res.total_ms, res.audio_s, rtf, res.avg_logprob, conf, filter_mode, spk_match.name.c_str(), spk_match.score);
         } else {
             std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Audio-Filter-Mode: %s\r\n",
-                          res.total_ms, res.audio_s, rtf, filter_mode);
+                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Avg-Logprob: %.4f\r\nX-Confidence: %.4f\r\nX-Audio-Filter-Mode: %s\r\n",
+                          res.total_ms, res.audio_s, rtf, res.avg_logprob, conf, filter_mode);
         }
         if (want_diar) {
             std::vector<std::tuple<double, double, std::string>> raw_segs;
@@ -8716,7 +8736,18 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             send_http_response(fd, 200, "OK", "application/json", s.data(), s.size(), xhdr);
         } else {
             std::ostringstream js;
-            js << "{\"text\":\"" << json_escape(res.text) << "\",\"elapsed_ms\":" << res.total_ms;
+            js << "{\"text\":\"" << json_escape(res.text)
+               << "\",\"elapsed_ms\":" << res.total_ms
+               << ",\"avg_logprob\":" << res.avg_logprob
+               << ",\"confidence\":" << conf;
+            if (has_risk_tier) {
+                const auto gd = llama_voice::evaluate_risk_gate(res.avg_logprob, parsed_risk_tier);
+                js << ",\"risk_gate\":{\"tier\":\"" << llama_voice::risk_tier_name(gd.tier)
+                   << "\",\"allowed\":" << (gd.allowed ? "true" : "false")
+                   << ",\"confidence\":" << gd.confidence
+                   << ",\"threshold\":" << gd.threshold
+                   << ",\"reason\":\"" << gd.reason << "\"}";
+            }
             if (!out_words.empty()) {
                 js << ",\"words\":[";
                 for (size_t wi = 0; wi < out_words.size(); ++wi) {

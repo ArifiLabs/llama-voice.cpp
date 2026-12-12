@@ -2149,12 +2149,30 @@ WhisperResult WhisperSttModel::transcribe(
             gen = impl_->decode_chunk_tree_beam(prompt, max_gen, opts);
             total_res.tokens.insert(total_res.tokens.end(), gen.begin(), gen.end());
         } else {
+            auto tok_logprob_and_prob = [](const std::vector<float> & lg, int32_t tid) -> std::pair<float, float> {
+                if (tid < 0 || static_cast<size_t>(tid) >= lg.size()) return {0.0f, 1.0f};
+                float mx = -1e30f;
+                for (float v : lg) if (v > mx) mx = v;
+                double sum = 0.0;
+                for (float v : lg) sum += std::exp(static_cast<double>(v - mx));
+                const float lp = static_cast<float>((static_cast<double>(lg[static_cast<size_t>(tid)]) - static_cast<double>(mx)) - std::log(sum + 1e-30));
+                return {lp, std::exp(lp)};
+            };
+            double lp_sum = 0.0, p_sum = 0.0;
+            int    lp_cnt = 0;
+
             // Prefill prompt tokens -> first generated token
             auto logits = impl_->run_decoder_step(prompt, 0);
             int n_past  = static_cast<int>(prompt.size());
             int32_t next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
 
             for (int step = 0; step < max_gen && next_tok != c.eot_id; ++step) {
+                if (next_tok < c.eot_id) {
+                    const auto [lp, pr] = tok_logprob_and_prob(logits, next_tok);
+                    lp_sum += lp;
+                    p_sum  += pr;
+                    ++lp_cnt;
+                }
                 gen.push_back(next_tok);
                 total_res.tokens.push_back(next_tok);
                 if (use_ts && next_tok >= c.ts_begin_id) {
@@ -2173,6 +2191,10 @@ WhisperResult WhisperSttModel::transcribe(
                 logits   = impl_->run_decoder_step({next_tok}, n_past);
                 n_past  += 1;
                 next_tok = use_ts ? pick_best_ts(logits, gen) : pick_best_plain(logits, /*allow_eot=*/true);
+            }
+            if (lp_cnt > 0) {
+                total_res.avg_logprob = static_cast<float>(lp_sum / static_cast<double>(lp_cnt));
+                total_res.avg_prob    = static_cast<float>(p_sum / static_cast<double>(lp_cnt));
             }
         }
         const auto td1 = std::chrono::steady_clock::now();

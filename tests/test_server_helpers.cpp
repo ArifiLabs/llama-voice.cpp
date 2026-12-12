@@ -486,6 +486,37 @@ int main() {
         const auto pu = llama_voice::parse_http_health_url("http://127.0.0.1:18198/health");
         CHECK(pu.ok && pu.host == "127.0.0.1" && pu.port == 18198 && pu.path == "/health");
         CHECK(!llama_voice::parse_http_health_url("https://example.com/health").ok);
+
+        // 9g. L-063B Risk-tiered STT confidence gating
+        CHECK(llama_voice::confidence_from_avg_logprob(0.0f) == 1.0f);
+        CHECK(llama_voice::confidence_from_avg_logprob(-25.0f) == 0.0f);
+        const float c_mid = llama_voice::confidence_from_avg_logprob(-0.12f); // ~0.8869
+        CHECK(c_mid > 0.88f && c_mid < 0.89f);
+
+        llama_voice::RiskTier rt = llama_voice::RiskTier::Reversible;
+        CHECK(llama_voice::parse_risk_tier("reversible", rt) && rt == llama_voice::RiskTier::Reversible);
+        CHECK(llama_voice::parse_risk_tier("DESTRUCTIVE", rt) && rt == llama_voice::RiskTier::Destructive);
+        CHECK(llama_voice::parse_risk_tier("screen", rt) && rt == llama_voice::RiskTier::Screen);
+        CHECK(!llama_voice::parse_risk_tier("unknown_tier", rt));
+
+        const auto g_rev = llama_voice::evaluate_risk_gate(-0.12f, llama_voice::RiskTier::Reversible);
+        const auto g_des = llama_voice::evaluate_risk_gate(-0.12f, llama_voice::RiskTier::Destructive);
+        const auto g_scr = llama_voice::evaluate_risk_gate(-0.22f, llama_voice::RiskTier::Screen);
+        const auto g_scr_fail = llama_voice::evaluate_risk_gate(-0.30f, llama_voice::RiskTier::Screen);
+        CHECK(g_rev.allowed && g_rev.threshold == 0.85f);
+        CHECK(!g_des.allowed && g_des.threshold == 0.92f);
+        CHECK(g_scr.allowed && g_scr.threshold == 0.78f);
+        CHECK(!g_scr_fail.allowed);
+        CHECK(llama_voice::evaluate_risk_gate(-0.05f, llama_voice::RiskTier::Destructive).allowed);
+
+        // 9h. L-063B Dialogue exit phrase detector
+        CHECK(llama_voice::is_dialogue_exit_phrase("stop"));
+        CHECK(llama_voice::is_dialogue_exit_phrase("  Goodbye! "));
+        CHECK(llama_voice::is_dialogue_exit_phrase("End dialogue."));
+        CHECK(llama_voice::is_dialogue_exit_phrase("quit"));
+        CHECK(!llama_voice::is_dialogue_exit_phrase("please stop the kitchen timer"));
+        CHECK(!llama_voice::is_dialogue_exit_phrase("tell me the weather"));
+        CHECK(!llama_voice::is_dialogue_exit_phrase(""));
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

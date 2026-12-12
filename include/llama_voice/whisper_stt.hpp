@@ -67,11 +67,13 @@ struct WhisperResult {
     std::string                 text;
     std::vector<int32_t>        tokens;
     std::vector<WhisperSegment> segments;
-    double                      audio_s   = 0.0;
-    double                      mel_ms    = 0.0;
-    double                      encode_ms = 0.0;
-    double                      decode_ms = 0.0;
-    double                      total_ms  = 0.0;
+    double                      audio_s     = 0.0;
+    double                      mel_ms      = 0.0;
+    double                      encode_ms   = 0.0;
+    double                      decode_ms   = 0.0;
+    double                      total_ms    = 0.0;
+    float                       avg_logprob = 0.0f;
+    float                       avg_prob    = 1.0f;
 };
 
 // Pure C++20/ggml OpenAI Whisper STT engine (tiny / base / small / medium / large-v3 / large-v3-turbo,
