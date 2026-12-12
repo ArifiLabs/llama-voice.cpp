@@ -712,6 +712,8 @@ struct ServerState {
     bool                                            stt_clean_mode      = false;
     bool                                            stt_word_timestamps = false;
     bool                                            stt_load_align      = true;
+    bool                                            cohere_alignatt     = true;
+    llama_voice::CohereAsrStreamLatency             cohere_stream_latency = llama_voice::CohereAsrStreamLatency::Balanced;
     int                                             realtime_lead_ms    = 1200; // audio-paced TTS lead buffer (ms; 0=unpaced)
     std::vector<float>                              cohere_stream_pcm;
     std::string                                     stt_lang            = "en";
@@ -4219,7 +4221,8 @@ struct ServerState {
         uint32_t sample_rate,
         int max_tokens = 0,
         bool use_context = true,
-        const std::string & lang_override = "") {
+        const std::string & lang_override = "",
+        float trailing_pad_s = 0.0f) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_stt_loaded_locked(&err)) {
@@ -4255,11 +4258,12 @@ struct ServerState {
                 std::fprintf(stderr, "[Server] Lazy Whisper fallback failed (%s), using Cohere\n", werr.c_str());
             }
             llama_voice::CohereAsrDecodeOptions dopts;
-            dopts.language      = req_lang;
-            dopts.clean_mode    = stt_clean_mode;
-            dopts.max_tokens    = max_tokens > 0 ? max_tokens : 256;
-            dopts.beam_size     = stt_decode_opts.beam_size;
-            dopts.hotword_boost = stt_decode_opts.hotword_boost;
+            dopts.language       = req_lang;
+            dopts.clean_mode     = stt_clean_mode;
+            dopts.max_tokens     = max_tokens > 0 ? max_tokens : 256;
+            dopts.beam_size      = stt_decode_opts.beam_size;
+            dopts.hotword_boost  = stt_decode_opts.hotword_boost;
+            dopts.trailing_pad_s = trailing_pad_s;
             auto cr = cohere_stt.transcribe(audio, sample_rate, dopts);
             maybe_shrink_gpu_scratch_locked();
             last_activity_ms.store(now_ms());
@@ -4454,11 +4458,12 @@ struct ServerState {
         if (stt_is_cohere) {
             if (!cohere_stt.is_loaded() || cohere_stream_pcm.size() < 320) return {};
             llama_voice::CohereAsrDecodeOptions dopts;
-            dopts.language      = stt_lang;
-            dopts.clean_mode    = stt_clean_mode;
-            dopts.max_tokens    = max_tokens > 0 ? max_tokens : 64;
-            dopts.beam_size     = stt_decode_opts.beam_size;
-            dopts.hotword_boost = stt_decode_opts.hotword_boost;
+            dopts.language       = stt_lang;
+            dopts.clean_mode     = stt_clean_mode;
+            dopts.max_tokens     = max_tokens > 0 ? max_tokens : 64;
+            dopts.beam_size      = stt_decode_opts.beam_size;
+            dopts.hotword_boost  = stt_decode_opts.hotword_boost;
+            dopts.trailing_pad_s = 0.32f; // prevents non-causal Conformer right-edge syllable corruption on partial peeks
             auto cr = cohere_stt.transcribe(cohere_stream_pcm, 16000, dopts);
             last_activity_ms.store(now_ms());
             llama_voice::MoonshineResult res;
@@ -4476,6 +4481,39 @@ struct ServerState {
         if (!stt.is_loaded()) return {};
         auto res = stt.stream_peek(max_tokens);
         last_activity_ms.store(now_ms());
+        return res;
+    }
+
+    std::vector<llama_voice::CohereAsrStreamUpdate> cohere_stream_push_locked(
+        llama_voice::CohereAsrStreamState & st,
+        std::span<const float>              audio,
+        uint32_t                            sample_rate) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!stt_is_cohere || !ensure_stt_loaded_locked(&err) || !cohere_stt.is_loaded()) return {};
+        auto updates = cohere_stt.stream_push(st, audio, sample_rate);
+        if (!updates.empty()) last_activity_ms.store(now_ms());
+        return updates;
+    }
+
+    llama_voice::MoonshineResult cohere_stream_finish_locked(llama_voice::CohereAsrStreamState & st) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        llama_voice::MoonshineResult res;
+        std::string err;
+        if (!stt_is_cohere || !ensure_stt_loaded_locked(&err) || !cohere_stt.is_loaded()) {
+            st.reset();
+            return res;
+        }
+        auto upd = cohere_stt.stream_finish(st);
+        maybe_shrink_gpu_scratch_locked();
+        last_activity_ms.store(now_ms());
+        res.text        = std::move(upd.text);
+        res.audio_s     = upd.audio_time_s;
+        res.encode_ms   = upd.encode_ms;
+        res.decode_ms   = upd.decode_ms;
+        res.total_ms    = upd.total_compute_ms;
+        res.avg_logprob = upd.avg_logprob;
+        res.avg_prob    = upd.avg_prob;
         return res;
     }
 
@@ -5171,6 +5209,10 @@ void handle_realtime_websocket(
     llama_voice::TurnController         turn_ctrl;
     llama_voice::SrotaTurnStream        rt_srota_stream;
     llama_voice::StreamingSttStabilizer rt_stt_stab{3};
+    llama_voice::CohereAsrStreamLatency rt_stream_latency        = state.cohere_stream_latency;
+    llama_voice::CohereAsrStreamState   rt_cohere_stream;
+    bool                                rt_cohere_stream_active  = false;
+    size_t                              rt_cohere_fed_samples    = 0;
     llama_voice::ProsodyFeatures        rt_last_prosody;
     std::string                         rt_last_speaker;
     double                              rt_last_partial_ms       = 0.0;
@@ -5178,6 +5220,29 @@ void handle_realtime_websocket(
     bool                                rt_spec_prefill_fired    = false;
     uint64_t                            rt_bridge_seq            = 0;
     std::vector<float>                  vad_pcm16k_buf;
+
+    auto reset_rt_cohere_stream = [&]() {
+        const std::string rt_lang = (state.stt_lang == "auto" && sess_lang == "en")
+                                        ? std::string("auto")
+                                        : (sess_lang.empty() ? state.stt_lang : sess_lang);
+        llama_voice::CohereAsrStreamOptions sopts;
+        sopts.language      = rt_lang;
+        sopts.clean_mode    = state.stt_clean_mode;
+        sopts.set_latency(rt_stream_latency);
+        sopts.step_s        = 0.50f;
+        sopts.pad_s         = 0.32f;
+        sopts.wait_steps    = 1; // VAD already opened speech
+        sopts.phonetic_snap = true;
+        rt_cohere_stream.reset(sopts);
+        rt_cohere_stream_active = false;
+        rt_cohere_fed_samples   = 0;
+    };
+
+    auto use_rt_cohere_alignatt = [&]() -> bool {
+        if (!state.stt_is_cohere || !state.cohere_alignatt || iso_streaming) return false;
+        const std::string rt_lang = (state.stt_lang == "auto" && sess_lang == "en") ? std::string{} : sess_lang;
+        return !state.should_use_lazy_whisper_for_lang(rt_lang.empty() ? state.stt_lang : rt_lang);
+    };
 
     // Multi-turn chat history (for --llm-url Voice-to-Voice bridge)
     std::mutex chat_mu;
@@ -5688,8 +5753,21 @@ void handle_realtime_websocket(
         llama_voice::MoonshineResult res;
         uint32_t spk_sr = static_cast<uint32_t>(input_sr);
         const std::string rt_stt_lang = (state.stt_lang == "auto" && sess_lang == "en") ? std::string{} : sess_lang;
-        if (pre_res) {
+        if (rt_cohere_stream_active && (!pre_res || !rt_cohere_stream.shown_text.empty() || rt_cohere_stream.window_slides > 0)) {
+            if (input_pcm.size() > rt_cohere_fed_samples) {
+                const auto tail = std::span<const float>(
+                    input_pcm.data() + rt_cohere_fed_samples,
+                    input_pcm.size() - rt_cohere_fed_samples);
+                (void) state.cohere_stream_push_locked(rt_cohere_stream, tail, static_cast<uint32_t>(input_sr));
+                rt_cohere_fed_samples = input_pcm.size();
+            }
+            res = state.cohere_stream_finish_locked(rt_cohere_stream);
+            rt_cohere_stream_active = false;
+            rt_cohere_fed_samples   = 0;
+            release_stt_stream();
+        } else if (pre_res) {
             res = *pre_res;
+            reset_rt_cohere_stream();
             release_stt_stream();
         } else if (iso_streaming) {
             auto denoised = state.iso_stream_finish_locked();
@@ -5721,6 +5799,7 @@ void handle_realtime_websocket(
         }
         rt_last_speaker = spk_identified ? spk_match.name : std::string{};
         rt_stt_stab.reset();
+        reset_rt_cohere_stream();
         rt_spec_prefill_fired = false;
         input_pcm.clear();
         if (rt_dpdf_state) {
@@ -5949,6 +6028,12 @@ void handle_realtime_websocket(
             if (json_get_bool(payload, "chatter_gate", b)) {
                 sess_chatter_gate = b;
             }
+            if (json_get_string(payload, "stt_stream_latency", s) && !s.empty()) {
+                llama_voice::CohereAsrStreamLatency lp = rt_stream_latency;
+                if (llama_voice::parse_cohere_stream_latency(s, lp)) {
+                    rt_stream_latency = lp;
+                }
+            }
             if (!send_event("session.updated", "\"session\":" + make_session_json())) break;
         } else if (ev_type == "input_audio_buffer.append") {
             std::string b64;
@@ -6085,6 +6170,9 @@ void handle_realtime_websocket(
                                 vad_silence_acc_ms = 0.0;
                                 vad_smart_checked  = false;
                                 vad_eff_silence_ms = vad_silence_ms;
+                                rt_stt_stab.reset();
+                                reset_rt_cohere_stream();
+                                rt_spec_prefill_fired = false;
                                 char td_buf[256];
                                 std::snprintf(
                                     td_buf, sizeof(td_buf),
@@ -6111,16 +6199,68 @@ void handle_realtime_websocket(
                             if (!vad_in_speech && vad_speech_ms >= 60.0) {
                                 vad_in_speech = true;
                                 rt_stt_stab.reset();
+                                reset_rt_cohere_stream();
                                 rt_spec_prefill_fired = false;
                                 (void) send_event("input_audio_buffer.speech_started",
                                                   "\"audio_start_ms\":" + std::to_string(static_cast<int64_t>(vad_total_audio_ms)));
                             }
-                            // Streaming Partial STT (Cohere 2.0 / Moonshine LocalAgreement-2) + Speculative LLM KV Prefill!
-                            if (vad_in_speech && state.has_stt() && !state.stt_is_whisper &&
+                            auto maybe_fire_spec_prefill = [&](const std::string & confirmed_txt, bool force_ready) {
+                                if (!state.speculative_prefill || !state.has_llm() || rt_spec_prefill_fired || confirmed_txt.empty()) return;
+                                size_t n_words = 0;
+                                bool in_w = false;
+                                for (unsigned char ch : confirmed_txt) {
+                                    if (std::isspace(ch)) in_w = false;
+                                    else if (!in_w) { in_w = true; ++n_words; }
+                                }
+                                const bool want_pre = force_ready || n_words >= 3 || (has_ntd && ntd.speculative_prefill_ready);
+                                if (!want_pre) return;
+                                rt_spec_prefill_fired = true;
+                                state.speculative_prefills_fired.fetch_add(1, std::memory_order_relaxed);
+                                std::vector<llama_voice::ChatMessage> pmsgs;
+                                if (!sess_instructions.empty()) pmsgs.push_back({"system", sess_instructions});
+                                {
+                                    std::lock_guard<std::mutex> clk(chat_mu);
+                                    for (const auto & m : chat_history) pmsgs.push_back(m);
+                                }
+                                pmsgs.push_back({"user", confirmed_txt});
+                                const auto pcfg = state.llm_cfg;
+                                std::thread([pcfg, pmsgs = std::move(pmsgs)]() {
+                                    (void) llama_voice::prewarm_chat_prefix(pcfg, pmsgs, 2000);
+                                }).detach();
+                            };
+
+                            // Streaming Partial STT: Native Cohere AlignAtt + 0.32 s pad (single-pass, never revised,
+                            // 30 s sliding window) with LocalAgreement-2 fallback for Moonshine / --no-cohere-alignatt!
+                            if (vad_in_speech && use_rt_cohere_alignatt()) {
+                                if (!rt_cohere_stream_active) {
+                                    reset_rt_cohere_stream();
+                                    rt_cohere_stream_active = true;
+                                }
+                                if (input_pcm.size() > rt_cohere_fed_samples) {
+                                    const auto fresh = std::span<const float>(
+                                        input_pcm.data() + rt_cohere_fed_samples,
+                                        input_pcm.size() - rt_cohere_fed_samples);
+                                    rt_cohere_fed_samples = input_pcm.size();
+                                    auto updates = state.cohere_stream_push_locked(
+                                        rt_cohere_stream, fresh, static_cast<uint32_t>(input_sr));
+                                    for (const auto & u : updates) {
+                                        if (!u.new_text.empty()) {
+                                            char mbuf[128];
+                                            std::snprintf(mbuf, sizeof(mbuf), ",\"mode\":\"alignatt\",\"compute_ms\":%.1f,\"window_slides\":%d",
+                                                          u.compute_ms, u.window_slides);
+                                            (void) send_event("conversation.item.input_audio_transcription.delta",
+                                                              "\"confirmed\":\"" + json_escape(u.text) +
+                                                              "\",\"tentative\":\"\",\"delta\":\"" + json_escape(u.new_text) +
+                                                              "\",\"revised\":false,\"prev_tentative\":\"\"" + mbuf);
+                                            maybe_fire_spec_prefill(u.text, false);
+                                        }
+                                    }
+                                }
+                            } else if (vad_in_speech && state.has_stt() && !state.stt_is_whisper &&
                                 !iso_streaming && input_pcm.size() >= static_cast<size_t>(input_sr / 2) &&
                                 (vad_total_audio_ms - rt_last_partial_ms) >= 320.0) {
                                 rt_last_partial_ms = vad_total_audio_ms;
-                                auto part = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
+                                auto part = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr), 0, true, "", 0.32f);
                                 if (!part.text.empty()) {
                                     auto upd = rt_stt_stab.update(part.text);
                                     if (upd.changed) {
@@ -6131,24 +6271,7 @@ void handle_realtime_websocket(
                                                           "\",\"revised\":" + std::string(upd.revised ? "true" : "false") +
                                                           ",\"prev_tentative\":\"" + json_escape(upd.prev_tentative) + "\"");
                                     }
-                                    const bool want_pre = state.speculative_prefill && state.has_llm() &&
-                                                          !rt_spec_prefill_fired &&
-                                                          (upd.ready_for_prefill || (has_ntd && ntd.speculative_prefill_ready && !upd.confirmed_text.empty()));
-                                    if (want_pre) {
-                                        rt_spec_prefill_fired = true;
-                                        state.speculative_prefills_fired.fetch_add(1, std::memory_order_relaxed);
-                                        std::vector<llama_voice::ChatMessage> pmsgs;
-                                        if (!sess_instructions.empty()) pmsgs.push_back({"system", sess_instructions});
-                                        {
-                                            std::lock_guard<std::mutex> clk(chat_mu);
-                                            for (const auto & m : chat_history) pmsgs.push_back(m);
-                                        }
-                                        pmsgs.push_back({"user", upd.confirmed_text});
-                                        const auto pcfg = state.llm_cfg;
-                                        std::thread([pcfg, pmsgs = std::move(pmsgs)]() {
-                                            (void) llama_voice::prewarm_chat_prefix(pcfg, pmsgs, 2000);
-                                        }).detach();
-                                    }
+                                    maybe_fire_spec_prefill(upd.confirmed_text, upd.ready_for_prefill);
                                 }
                             }
                         } else if (vad_in_speech) {
@@ -6159,11 +6282,17 @@ void handle_realtime_websocket(
                                 !iso_streaming && vad_silence_ms >= 450.0 && vad_speech_ms >= 350.0 &&
                                 vad_silence_acc_ms >= std::min(320.0, vad_silence_ms * 0.55) && !input_pcm.empty()) {
                                 vad_smart_checked = true;
-                                smart_peek = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr));
-                                if (llama_voice::StreamChunker::is_utterance_complete(smart_peek.text)) {
-                                    smart_triggered = true;
-                                } else if (!smart_peek.text.empty()) {
-                                    vad_eff_silence_ms = std::min(2200.0, vad_silence_ms + turn_ctrl.config().smart_eos_extend_ms);
+                                if (rt_cohere_stream_active && rt_cohere_stream.window_slides > 0) {
+                                    if (llama_voice::StreamChunker::is_utterance_complete(rt_cohere_stream.shown_text)) {
+                                        smart_triggered = true;
+                                    }
+                                } else {
+                                    smart_peek = state.transcribe_locked(input_pcm, static_cast<uint32_t>(input_sr), 0, true, "", 0.32f);
+                                    if (llama_voice::StreamChunker::is_utterance_complete(smart_peek.text)) {
+                                        smart_triggered = true;
+                                    } else if (!smart_peek.text.empty()) {
+                                        vad_eff_silence_ms = std::min(2200.0, vad_silence_ms + turn_ctrl.config().smart_eos_extend_ms);
+                                    }
                                 }
                             }
                             if (smart_triggered || vad_silence_acc_ms >= vad_eff_silence_ms) {
@@ -6195,6 +6324,7 @@ void handle_realtime_websocket(
                                     }
                                 } else {
                                     input_pcm.clear();
+                                    reset_rt_cohere_stream();
                                     release_stt_stream();
                                 }
                             }
@@ -6259,6 +6389,7 @@ void handle_realtime_websocket(
             vad_silence_acc_ms = 0.0;
             vad_smart_checked = false;
             vad_eff_silence_ms = vad_silence_ms;
+            reset_rt_cohere_stream();
             release_stt_stream();
             if (!send_event("input_audio_buffer.cleared")) break;
         } else if (ev_type == "input_audio_buffer.commit") {
@@ -6588,6 +6719,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"llm_bridge_ack\":" << (state.llm_bridge_ack ? "true" : "false")
            << ",\"speculative_prefill\":" << (state.speculative_prefill ? "true" : "false")
            << ",\"speculative_prefills_fired\":" << state.speculative_prefills_fired.load()
+           << ",\"cohere_alignatt\":" << ((state.stt_is_cohere && state.cohere_alignatt) ? "true" : "false")
+           << ",\"stt_stream_latency\":\"" << llama_voice::cohere_stream_latency_name(state.cohere_stream_latency) << "\""
            << ",\"thinking_bridges_spoken\":" << state.thinking_bridges_spoken.load()
            << ",\"proactive_queue_depth\":" << state.proactive_depth()
            << ",\"proactive_turns_spoken\":" << state.proactive_turns_spoken.load()
@@ -11344,11 +11477,21 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         } else if (ev.type == "synthesize-chunk" && wyo_tts.is_streaming()) {
             std::string chunk;
             if (json_get_string(ev.data_json, "text", chunk)) {
-                const std::string ready = wyo_tts.on_chunk(chunk);
-                if (!ready.empty()) {
-                    if (!speak_clause(ready)) break;
-                    state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(ready));
+                bool wyo_ok = true;
+                std::string ready = wyo_tts.on_chunk(chunk);
+                while (!ready.empty()) {
+                    // Belt-and-suspenders cap: never hand a >max_oneshot_chars clause to OmniVoice/Reverb in one pass
+                    if (llama_voice::StreamChunker::spoken_char_count(ready) > llama_voice::StreamChunkerConfig{}.max_oneshot_chars) {
+                        const auto sub = llama_voice::StreamChunker::split_for_synthesis(ready, {}, false);
+                        if (!speak_clauses_pipelined(sub)) { wyo_ok = false; break; }
+                        for (const auto & sc : sub) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(sc));
+                    } else {
+                        if (!speak_clause(ready)) { wyo_ok = false; break; }
+                        state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(ready));
+                    }
+                    ready = wyo_tts.on_chunk("");
                 }
+                if (!wyo_ok) break;
             }
         } else if (ev.type == "synthesize-stop" && wyo_tts.is_streaming()) {
             const auto rem_clauses = wyo_tts.on_stop();
@@ -11514,7 +11657,9 @@ void print_usage(const char * prog) {
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
         "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|on|off|server (default: auto)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
-        "  --no-speculative-prefill   Disable speculative LLM KV pre-warm from stabilized partial STT\n",
+        "  --no-speculative-prefill   Disable speculative LLM KV pre-warm from stabilized partial STT\n"
+        "  --stt-stream-latency <m>   Cohere AlignAtt streaming latency preset: low (0.32s) | balanced (0.64s) | accurate (1.28s)\n"
+        "  --no-cohere-alignatt       Disable native Cohere AlignAtt streaming on /v1/realtime (fallback to LocalAgreement-2)\n",
         prog);
 }
 
@@ -11697,6 +11842,8 @@ int main(int argc, char ** argv) {
     bool                           npu_sidecar_enable   = false;
     bool                           llm_bridge_ack       = true;
     bool                           speculative_prefill  = true;
+    bool                           cohere_alignatt      = true;
+    llama_voice::CohereAsrStreamLatency stt_stream_latency = llama_voice::CohereAsrStreamLatency::Balanced;
     std::string                    cpu_affinity_spec;
     llama_voice::LlmStreamConfig   llm_cfg;
 
@@ -12002,6 +12149,14 @@ int main(int argc, char ** argv) {
             else if (a == "--llm-reasoning-mode" && i + 1 < argc) llm_cfg.reasoning_mode = argv[++i];
             else if (a == "--no-llm-bridge-ack") llm_bridge_ack = false;
             else if (a == "--no-speculative-prefill") speculative_prefill = false;
+            else if (a == "--no-cohere-alignatt") cohere_alignatt = false;
+            else if (a == "--stt-stream-latency" && i + 1 < argc) {
+                const std::string val = argv[++i];
+                if (!llama_voice::parse_cohere_stream_latency(val, stt_stream_latency)) {
+                    std::fprintf(stderr, "Invalid --stt-stream-latency '%s' (use low|balanced|accurate)\n", val.c_str());
+                    return EXIT_FAILURE;
+                }
+            }
             else {
                 std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
                 print_usage(argv[0]);
@@ -12111,8 +12266,10 @@ int main(int argc, char ** argv) {
     state.diarizer_force_cpu  = diarizer_force_cpu;
     state.diarizer_preset     = diarizer_preset;
     state.voxlock_path        = voxlock_path;
-    state.llm_bridge_ack      = llm_bridge_ack;
-    state.speculative_prefill = speculative_prefill;
+    state.llm_bridge_ack        = llm_bridge_ack;
+    state.speculative_prefill   = speculative_prefill;
+    state.cohere_alignatt       = cohere_alignatt;
+    state.cohere_stream_latency = stt_stream_latency;
     state.npu_policy.enabled  = npu_sidecar_enable;
     {
         std::string npu_msg;

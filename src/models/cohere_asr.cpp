@@ -246,6 +246,15 @@ struct SpBpeVocab {
         while (s1 > s0 && (out[s1 - 1] == ' ' || out[s1 - 1] == '\t' || out[s1 - 1] == '\n' || out[s1 - 1] == '\r')) --s1;
         return out.substr(s0, s1 - s0);
     }
+
+    bool is_word_start(int32_t id) const {
+        if (id < 0 || static_cast<size_t>(id) >= id_to_tok.size()) return false;
+        const std::string & s = id_to_tok[static_cast<size_t>(id)];
+        return s.size() >= 3 &&
+               static_cast<uint8_t>(s[0]) == 0xE2 &&
+               static_cast<uint8_t>(s[1]) == 0x96 &&
+               static_cast<uint8_t>(s[2]) == 0x81;
+    }
 };
 
 struct EncLayerWeights {
@@ -544,25 +553,28 @@ struct CohereAsrModel::Impl {
         ggml_tensor *         t_slot  = nullptr;
         ggml_tensor *         t_smask = nullptr;
         ggml_tensor *         t_cmask = nullptr;
-        ggml_tensor *         t_best  = nullptr;
-        ggml_tensor *         t_prob  = nullptr;
-        ggml_tensor *         t_logit = nullptr;
-        int                   B       = 0;
-        int                   enc_cap = 0;
-        int                   kv_win  = 0;
+        ggml_tensor *         t_best      = nullptr;
+        ggml_tensor *         t_prob      = nullptr;
+        ggml_tensor *         t_logit     = nullptr;
+        ggml_tensor *         t_align_att = nullptr; // [enc_cap] F32 averaged cross-attn probs (AlignAtt B=1)
+        int                   B           = 0;
+        int                   enc_cap     = 0;
+        int                   kv_win      = 0;
         bool                  want_logits = false;
         bool                  last_only   = false;
         int                   stride_out  = 0; // 0 = all B (or 1 if last_only); >0 = every stride_out-th tail row
         int                   last_L3     = -1;
+        std::vector<std::pair<int, int>> align_heads;
 
         void reset() {
             if (ctx) { ggml_free(ctx); ctx = nullptr; }
             if (io_buf) { ggml_backend_buffer_free(io_buf); io_buf = nullptr; }
             if (io_ctx) { ggml_free(io_ctx); io_ctx = nullptr; }
             gf = nullptr;
-            t_tok = t_pos = t_slot = t_smask = t_cmask = t_best = t_prob = t_logit = nullptr;
+            t_tok = t_pos = t_slot = t_smask = t_cmask = t_best = t_prob = t_logit = t_align_att = nullptr;
             B = enc_cap = kv_win = stride_out = 0;
             last_L3 = -1;
+            align_heads.clear();
         }
         void destroy() {
             reset();
@@ -573,6 +585,8 @@ struct CohereAsrModel::Impl {
     CachedDecGraph dec_greedy_cache; // B=1 greedy with GPU argmax + best_p (8B readback!)
     CachedDecGraph dec_prefill_cache; // B=6 prompt prefill
     CachedDecGraph dec_score_cache;   // B=16/32 cached teacher-forced phrase LLR scorer (~2 ms!)
+    CachedDecGraph dec_stream_prefill_cache; // Bucketed AlignAtt forced-prefix prefill (B=8/16/32/64/...)
+    CachedDecGraph dec_align_greedy_cache;   // B=1 AlignAtt greedy + averaged cross-attn probs (1.5 KB readback!)
     std::array<CachedDecGraph, 7> dec_beam_cache; // B=1..6 batched Tree-KV beam graphs!
     CachedDecGraph dec_batch_prefill_cache;        // Batched N*6 prompt prefill (N=2..8)
     std::array<CachedDecGraph, 9> dec_batch_greedy_cache; // Dynamic active-batch greedy graphs (A=1..8)
@@ -633,6 +647,8 @@ struct CohereAsrModel::Impl {
         dec_greedy_cache.destroy();
         dec_prefill_cache.destroy();
         dec_score_cache.destroy();
+        dec_stream_prefill_cache.destroy();
+        dec_align_greedy_cache.destroy();
         for (auto & c : dec_beam_cache) c.destroy();
         dec_batch_prefill_cache.destroy();
         for (auto & c : dec_batch_greedy_cache) c.destroy();
@@ -1318,15 +1334,17 @@ struct CohereAsrModel::Impl {
     // Uses ggml_set_rows for dynamic KV slot writing + bucketed enc_cap (multiple of 32) + bucketed kv_win
     // so ZERO ggml_init / ZERO gallocr / ZERO Vulkan descriptor reallocation happens across tokens or clips!
     void ensure_dec_graph(
-        CachedDecGraph & cg,
-        int              B,
-        int              enc_cap,
-        int              kv_win,
-        bool             want_logits,
-        bool             last_only,
-        int              stride_out = 0) {
+        CachedDecGraph &                         cg,
+        int                                      B,
+        int                                      enc_cap,
+        int                                      kv_win,
+        bool                                     want_logits,
+        bool                                     last_only,
+        int                                      stride_out  = 0,
+        const std::vector<std::pair<int, int>> & align_heads = {}) {
         if (cg.gf && cg.B == B && cg.enc_cap == enc_cap && cg.kv_win == kv_win &&
-            cg.want_logits == want_logits && cg.last_only == last_only && cg.stride_out == stride_out) {
+            cg.want_logits == want_logits && cg.last_only == last_only &&
+            cg.stride_out == stride_out && cg.align_heads == align_heads) {
             return;
         }
         cg.reset();
@@ -1341,7 +1359,7 @@ struct CohereAsrModel::Impl {
         const float   scale = 1.0f / std::sqrt(static_cast<float>(DDh));
         const int     q_pad = std::max(64, ((B + 15) / 16) * 16); // Vulkan FA mask alignment
 
-        const size_t max_nodes = 1024 + static_cast<size_t>(cfg.dec_n_layers) * 64;
+        const size_t max_nodes = 1024 + static_cast<size_t>(cfg.dec_n_layers) * 80;
         const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
         cg.buf.resize(ctx_size);
         ggml_context * ctx = ggml_init({ctx_size, cg.buf.data(), true});
@@ -1369,6 +1387,9 @@ struct CohereAsrModel::Impl {
         const size_t q_off  = 0;
         const size_t k_off  = static_cast<size_t>(DH * DDh) * sizeof(float);
         const size_t v_off  = k_off + static_cast<size_t>(DKV * DDh) * sizeof(float);
+
+        ggml_tensor * t_align_sum = nullptr;
+        int           n_align_h   = 0;
 
         for (uint32_t l = 0; l < cfg.dec_n_layers; ++l) {
             const auto & dl = dec_layers[l];
@@ -1424,6 +1445,27 @@ struct CohereAsrModel::Impl {
                 ggml_tensor * ca = ggml_flash_attn_ext(ctx, cqp, kc, vc, t_cmask, scale, 0.0f, 0.0f);
                 ca = ggml_reshape_2d(ctx, ca, DD, B);
                 x  = ggml_add(ctx, x, ggml_mul_mat(ctx, dl.ca_o_w, ca));
+
+                // Optional AlignAtt side branch (B=1 streaming only): materialize softmax(scale * K_c^T * Q_c)
+                // ONLY for the selected alignment layers/heads while keeping ggml_flash_attn_ext bit-exact!
+                if (B == 1 && !align_heads.empty()) {
+                    std::vector<int> layer_heads;
+                    for (const auto & lh : align_heads) {
+                        if (lh.first == static_cast<int>(l) && lh.second >= 0 && lh.second < static_cast<int>(DH)) {
+                            layer_heads.push_back(lh.second);
+                        }
+                    }
+                    if (!layer_heads.empty()) {
+                        ggml_tensor * ca_scores = ggml_mul_mat(ctx, kc, cqp);                      // [enc_cap, 1, DH] F32
+                        ggml_tensor * ca_probs  = ggml_soft_max_ext(ctx, ca_scores, t_cmask, scale, 0.0f);
+                        for (int h_idx : layer_heads) {
+                            ggml_tensor * hp = ggml_view_1d(
+                                ctx, ca_probs, enc_cap, static_cast<size_t>(h_idx) * ca_probs->nb[2]);
+                            t_align_sum = t_align_sum ? ggml_add(ctx, t_align_sum, hp) : hp;
+                            ++n_align_h;
+                        }
+                    }
+                }
             }
 
             // 3. Fused Gate+Up SwiGLU FFN: on Vulkan MMVQ-supported quants, separate gate/up + swiglu_split
@@ -1475,6 +1517,13 @@ struct CohereAsrModel::Impl {
             ggml_build_forward_expand(gf, t_prob);
         }
 
+        ggml_tensor * t_align_att = nullptr;
+        if (t_align_sum && n_align_h > 0) {
+            t_align_att = ggml_scale(ctx, t_align_sum, 1.0f / static_cast<float>(n_align_h));
+            ggml_set_output(t_align_att);
+            ggml_build_forward_expand(gf, t_align_att);
+        }
+
         if (!ggml_gallocr_alloc_graph(cg.allocr, gf)) {
             ggml_free(ctx);
             throw std::runtime_error("CohereAsrModel: cached decoder gallocr failed");
@@ -1497,6 +1546,7 @@ struct CohereAsrModel::Impl {
         cg.t_best      = t_best;
         cg.t_prob      = t_prob;
         cg.t_logit     = want_logits ? logits : nullptr;
+        cg.t_align_att = t_align_att;
         cg.B           = B;
         cg.enc_cap     = enc_cap;
         cg.kv_win      = kv_win;
@@ -1504,6 +1554,7 @@ struct CohereAsrModel::Impl {
         cg.last_only   = last_only;
         cg.stride_out  = stride_out;
         cg.last_L3     = -1;
+        cg.align_heads = align_heads;
     }
 
     void update_cmask_if_needed(CachedDecGraph & cg, int L3) {
@@ -1787,9 +1838,20 @@ struct CohereAsrModel::Impl {
         if (audio_16k.empty()) return res;
 
         const auto t0 = Clock::now();
+        std::vector<float> padded_buf;
+        std::span<const float> enc_audio = audio_16k;
+        if (opts.trailing_pad_s > 0.0f) {
+            const size_t pad_n = static_cast<size_t>(std::lround(
+                static_cast<double>(opts.trailing_pad_s) * static_cast<double>(cfg.sample_rate)));
+            if (pad_n > 0) {
+                padded_buf.assign(audio_16k.size() + pad_n, 0.0f);
+                std::memcpy(padded_buf.data(), audio_16k.data(), audio_16k.size() * sizeof(float));
+                enc_audio = padded_buf;
+            }
+        }
         std::vector<float> mel;
         int H0 = 0, L0 = 0;
-        extract_mel(audio_16k, mel, H0, L0);
+        extract_mel(enc_audio, mel, H0, L0);
         const auto t1 = Clock::now();
         res.mel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         if (L0 <= 0) return res;
@@ -2497,6 +2559,300 @@ struct CohereAsrModel::Impl {
             r.total_ms = r.mel_ms + r.encode_ms + r.decode_ms + r.align_ms;
         }
         return results;
+    }
+
+    std::vector<std::pair<int, int>> resolve_align_heads(const CohereAsrStreamOptions & opts) const {
+        if (!opts.align_heads.empty()) {
+            std::vector<std::pair<int, int>> valid;
+            for (const auto & lh : opts.align_heads) {
+                if (lh.first >= 0 && lh.first < static_cast<int>(cfg.dec_n_layers) &&
+                    lh.second >= 0 && lh.second < static_cast<int>(cfg.dec_n_heads)) {
+                    valid.push_back(lh);
+                }
+            }
+            if (!valid.empty()) return valid;
+        }
+        return CohereAsrModel::default_align_heads_for_config(cfg.dec_n_layers, cfg.dec_n_heads);
+    }
+
+    std::string stream_join_text(const CohereAsrStreamState & st) const {
+        const std::string tail = CohereAsrModel::trim_incomplete_utf8(vocab.decode(st.committed_toks));
+        std::string out;
+        for (const auto & seg : st.done_segments) {
+            if (seg.empty()) continue;
+            if (!out.empty()) out.push_back(' ');
+            out += seg;
+        }
+        if (!tail.empty()) {
+            if (!out.empty()) out.push_back(' ');
+            out += tail;
+        }
+        return out;
+    }
+
+    void stream_slide_window(CohereAsrStreamState & st) {
+        const double sr_d    = static_cast<double>(cfg.sample_rate);
+        const double frame_s = static_cast<double>(cfg.hop_length * cfg.enc_sub_factor) / sr_d; // 0.08 s
+        const double dur_s   = static_cast<double>(st.audio_16k.size()) / sr_d;
+
+        int last_ws = -1;
+        for (int i = static_cast<int>(st.committed_toks.size()) - 1; i >= 0; --i) {
+            if (vocab.is_word_start(st.committed_toks[static_cast<size_t>(i)])) {
+                last_ws = i;
+                break;
+            }
+        }
+
+        double cut_s = 0.0;
+        std::vector<int32_t> keep_toks;
+        std::vector<int>     keep_frames;
+        if (last_ws > 0) {
+            cut_s = std::max(0.0, static_cast<double>(st.committed_frames[static_cast<size_t>(last_ws)]) * frame_s - 0.32);
+            const std::string done = CohereAsrModel::trim_incomplete_utf8(
+                vocab.decode(std::span<const int32_t>(st.committed_toks.data(), static_cast<size_t>(last_ws))));
+            if (!done.empty()) st.done_segments.push_back(done);
+            keep_toks.assign(st.committed_toks.begin() + last_ws, st.committed_toks.end());
+            keep_frames.assign(st.committed_frames.begin() + last_ws, st.committed_frames.end());
+        } else if (!st.committed_toks.empty()) {
+            cut_s = static_cast<double>(st.committed_frames.back() + 1) * frame_s;
+            const std::string done = CohereAsrModel::trim_incomplete_utf8(vocab.decode(st.committed_toks));
+            if (!done.empty()) st.done_segments.push_back(done);
+        } else {
+            cut_s = std::max(0.0, dur_s - 5.0);
+        }
+
+        // Defensive progress guard: if cut_s failed to free >= 1.0 s on a full window (>32 s),
+        // evict down to the trailing 5 s so we never exceed Cohere's 35 s encoder cap.
+        if (dur_s > 32.0 && cut_s < 1.0) {
+            if (!keep_toks.empty()) {
+                const std::string done = CohereAsrModel::trim_incomplete_utf8(vocab.decode(keep_toks));
+                if (!done.empty()) st.done_segments.push_back(done);
+                keep_toks.clear();
+                keep_frames.clear();
+            }
+            cut_s = std::max(0.0, dur_s - 5.0);
+        }
+
+        const size_t n_drop = std::min(st.audio_16k.size(),
+                                       static_cast<size_t>(std::max(0.0, std::floor(cut_s * sr_d))));
+        if (n_drop > 0) {
+            st.audio_16k.erase(st.audio_16k.begin(), st.audio_16k.begin() + static_cast<ptrdiff_t>(n_drop));
+            st.dropped_samples += static_cast<uint64_t>(n_drop);
+        }
+        const int shift = static_cast<int>(std::lround((static_cast<double>(n_drop) / sr_d) / frame_s));
+        for (int & f : keep_frames) f = std::max(0, f - shift);
+        st.committed_toks   = std::move(keep_toks);
+        st.committed_frames = std::move(keep_frames);
+        ++st.window_slides;
+    }
+
+    CohereAsrStreamUpdate stream_run_step(CohereAsrStreamState & st, bool is_final) {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        const double sr_d    = static_cast<double>(cfg.sample_rate);
+        const double frame_s = static_cast<double>(cfg.hop_length * cfg.enc_sub_factor) / sr_d; // 0.08 s
+        const double dur_s   = static_cast<double>(st.audio_16k.size()) / sr_d;
+
+        CohereAsrStreamUpdate upd;
+        upd.audio_time_s  = static_cast<double>(st.dropped_samples + static_cast<uint64_t>(st.audio_16k.size())) / sr_d;
+        upd.is_final      = is_final;
+        upd.window_slides = st.window_slides;
+
+        if (st.audio_16k.size() < 320u) {
+            upd.text             = st.shown_text;
+            upd.total_compute_ms = st.total_compute_ms;
+            if (st.scored_tokens > 0) {
+                upd.avg_logprob = static_cast<float>(st.sum_logprob / static_cast<double>(st.scored_tokens));
+                upd.avg_prob    = static_cast<float>(st.sum_prob / static_cast<double>(st.scored_tokens));
+            }
+            return upd;
+        }
+
+        // 1. Optional trailing zero-silence padding on non-final steps (eliminates Conformer right-edge corruption)
+        const bool use_pad = (!is_final && st.opts.pad_s > 0.0f);
+        std::vector<float> padded;
+        std::span<const float> enc_audio = st.audio_16k;
+        if (use_pad) {
+            const size_t pad_n = static_cast<size_t>(std::lround(static_cast<double>(st.opts.pad_s) * sr_d));
+            if (pad_n > 0) {
+                padded.assign(st.audio_16k.size() + pad_n, 0.0f);
+                std::memcpy(padded.data(), st.audio_16k.data(), st.audio_16k.size() * sizeof(float));
+                enc_audio = padded;
+            }
+        }
+
+        std::vector<float> mel;
+        int H0 = 0, L0 = 0;
+        extract_mel(enc_audio, mel, H0, L0);
+        if (L0 <= 0) {
+            upd.text             = st.shown_text;
+            upd.total_compute_ms = st.total_compute_ms;
+            return upd;
+        }
+
+        // 2. Build forced prefix feed = prompt + committed_toks and compute generation budget
+        CohereAsrDecodeOptions dopts;
+        dopts.language    = st.opts.language;
+        dopts.clean_mode  = st.opts.clean_mode;
+        dopts.punctuation = st.opts.punctuation;
+        const auto prompt = build_prompt_tokens(dopts);
+
+        std::vector<int32_t> feed;
+        feed.reserve(prompt.size() + st.committed_toks.size());
+        feed.insert(feed.end(), prompt.begin(), prompt.end());
+        feed.insert(feed.end(), st.committed_toks.begin(), st.committed_toks.end());
+
+        const int budget   = std::max(0, static_cast<int>(15.0 * dur_s) + 10 - static_cast<int>(st.committed_toks.size()));
+        const int step_cap = (st.opts.max_toks_per_step > 0)
+                                 ? st.opts.max_toks_per_step
+                                 : std::max(1, static_cast<int>(10.0 * static_cast<double>(std::max(0.1f, st.opts.step_s))));
+        const int max_new  = is_final ? budget : std::min(budget, step_cap);
+
+        const int M     = static_cast<int>(feed.size()); // >= 6
+        const int pre_n = M - 1;                         // >= 5
+        int B_pre = 8;
+        while (B_pre < pre_n) B_pre *= 2;
+        const int need_kv = std::max(B_pre, M + std::max(1, max_new)) + 32;
+
+        // 3. Encode window (populates k_cross / v_cross on GPU/CPU)
+        const auto [H3, L3]  = run_encoder(mel, H0, L0, /*need_align=*/false, need_kv);
+        const int enc_bucket = std::max(64, ((H3 + 31) / 32) * 32);
+        const int kv_win     = kv_max_dec_T;
+        last_enc_L3     = L3;
+        last_enc_bucket = enc_bucket;
+        last_prompt     = prompt;
+        const auto t1 = Clock::now();
+        upd.encode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+        // Stop-rule horizon uses REAL unpadded audio frames (while softmax attends over all L3 padded frames)
+        const int n_real_frames = use_pad
+            ? std::min(L3, static_cast<int>(std::lround(dur_s / frame_s)))
+            : L3;
+        const int thr_frames  = std::max(0, static_cast<int>(std::lround(static_cast<double>(st.opts.threshold_s) / frame_s)));
+        const int sink_frames = std::max(0, static_cast<int>(std::lround(static_cast<double>(st.opts.sink_s) / frame_s)));
+        const auto req_heads  = resolve_align_heads(st.opts);
+
+        const ggml_fp16_t z0   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+
+        std::vector<int32_t> new_toks;
+        std::vector<int>     new_frames;
+
+        if (max_new > 0 && M <= kv_win) {
+            // 4a. Prefill feed[0 .. pre_n - 1] in one static-bucketed graph (pure FlashAttention, zero extra matmul!)
+            ensure_dec_graph(dec_stream_prefill_cache, B_pre, enc_bucket, kv_win,
+                             /*want_logits=*/false, /*last_only=*/true, /*stride_out=*/0, /*align_heads=*/{});
+            update_cmask_if_needed(dec_stream_prefill_cache, L3);
+            {
+                std::vector<int32_t> ptoks(static_cast<size_t>(B_pre), cfg.tok_eos);
+                std::vector<int32_t> ppos(static_cast<size_t>(B_pre), 0);
+                std::vector<int64_t> pslot(static_cast<size_t>(B_pre), 0);
+                for (int i = 0; i < pre_n; ++i) ptoks[static_cast<size_t>(i)] = feed[static_cast<size_t>(i)];
+                for (int i = 0; i < B_pre; ++i) {
+                    ppos[static_cast<size_t>(i)]  = i;
+                    pslot[static_cast<size_t>(i)] = i;
+                }
+                std::vector<ggml_fp16_t> pmask(static_cast<size_t>(kv_win) * static_cast<size_t>(B_pre), ninf);
+                for (int r = 0; r < B_pre; ++r) {
+                    ggml_fp16_t * row = pmask.data() + static_cast<size_t>(r) * static_cast<size_t>(kv_win);
+                    for (int c = 0; c <= r; ++c) row[c] = z0;
+                }
+                ggml_backend_tensor_set(dec_stream_prefill_cache.t_tok,   ptoks.data(), 0, ptoks.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(dec_stream_prefill_cache.t_pos,   ppos.data(),  0, ppos.size() * sizeof(int32_t));
+                ggml_backend_tensor_set(dec_stream_prefill_cache.t_slot,  pslot.data(), 0, pslot.size() * sizeof(int64_t));
+                ggml_backend_tensor_set(dec_stream_prefill_cache.t_smask, pmask.data(), 0, pmask.size() * sizeof(ggml_fp16_t));
+                if (ggml_backend_graph_compute(backend, dec_stream_prefill_cache.gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("CohereAsrModel: streaming prefix prefill failed");
+                }
+            }
+
+            // 4b. Static-shape B=1 AlignAtt greedy continuation starting from feed[M - 1]
+            ensure_dec_graph(dec_align_greedy_cache, 1, enc_bucket, kv_win,
+                             /*want_logits=*/false, /*last_only=*/true, /*stride_out=*/0, req_heads);
+            update_cmask_if_needed(dec_align_greedy_cache, L3);
+            std::vector<ggml_fp16_t> sm(static_cast<size_t>(kv_win), ninf);
+            for (int c = 0; c < pre_n; ++c) sm[static_cast<size_t>(c)] = z0;
+
+            std::vector<float> att_buf(static_cast<size_t>(enc_bucket), 0.0f);
+            int     cur_slot = pre_n;
+            int32_t feed_tok = feed[static_cast<size_t>(M - 1)];
+
+            for (int step = 0; step < max_new && cur_slot < kv_win; ++step) {
+                sm[static_cast<size_t>(cur_slot)] = z0;
+                const int32_t pos_i  = cur_slot;
+                const int64_t slot_i = static_cast<int64_t>(cur_slot);
+                ggml_backend_tensor_set(dec_align_greedy_cache.t_tok,   &feed_tok, 0, sizeof(int32_t));
+                ggml_backend_tensor_set(dec_align_greedy_cache.t_pos,   &pos_i,    0, sizeof(int32_t));
+                ggml_backend_tensor_set(dec_align_greedy_cache.t_slot,  &slot_i,   0, sizeof(int64_t));
+                ggml_backend_tensor_set(dec_align_greedy_cache.t_smask, sm.data(), 0, sm.size() * sizeof(ggml_fp16_t));
+                if (ggml_backend_graph_compute(backend, dec_align_greedy_cache.gf) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("CohereAsrModel: streaming AlignAtt step failed");
+                }
+                int32_t next_tok = cfg.tok_eos;
+                float   prob     = 1.0f;
+                ggml_backend_tensor_get(dec_align_greedy_cache.t_best, &next_tok, 0, sizeof(int32_t));
+                ggml_backend_tensor_get(dec_align_greedy_cache.t_prob, &prob,     0, sizeof(float));
+                if (next_tok == cfg.tok_eos) break;
+
+                int most = 0;
+                if (dec_align_greedy_cache.t_align_att) {
+                    ggml_backend_tensor_get(dec_align_greedy_cache.t_align_att, att_buf.data(), 0,
+                                            static_cast<size_t>(enc_bucket) * sizeof(float));
+                    float att_sum = 0.0f;
+                    for (int k = 0; k < L3; ++k) att_sum += att_buf[static_cast<size_t>(k)];
+                    st.last_att_sum = att_sum;
+                    const int sink = (L3 > sink_frames) ? sink_frames : (L3 / 2);
+                    most = std::clamp(sink, 0, std::max(0, L3 - 1));
+                    float best_a = att_buf[static_cast<size_t>(most)];
+                    for (int k = most + 1; k < L3; ++k) {
+                        if (att_buf[static_cast<size_t>(k)] > best_a) {
+                            best_a = att_buf[static_cast<size_t>(k)];
+                            most = k;
+                        }
+                    }
+                    st.last_att_frame = most;
+                }
+
+                if (!is_final && n_real_frames - (most + 1) < thr_frames) {
+                    break;
+                }
+                new_toks.push_back(next_tok);
+                new_frames.push_back(most);
+                const double p_clamped = std::max(1e-12, static_cast<double>(prob));
+                st.sum_logprob += std::log(p_clamped);
+                st.sum_prob    += p_clamped;
+                ++st.scored_tokens;
+                feed_tok = next_tok;
+                ++cur_slot;
+            }
+        }
+
+        st.committed_toks.insert(st.committed_toks.end(), new_toks.begin(), new_toks.end());
+        st.committed_frames.insert(st.committed_frames.end(), new_frames.begin(), new_frames.end());
+
+        const auto t2 = Clock::now();
+        upd.decode_ms  = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        upd.compute_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
+        st.total_compute_ms += upd.compute_ms;
+        upd.total_compute_ms = st.total_compute_ms;
+        upd.new_tokens       = static_cast<int>(new_toks.size());
+
+        std::string text = stream_join_text(st);
+        if (is_final && st.opts.phonetic_snap && !hotword_phrases.empty() && !text.empty()) {
+            text = apply_phonetic_keyterm_snap(text, hotword_phrases);
+        }
+        if (!is_final && text.rfind(st.shown_text, 0) != 0) {
+            // Byte fallback tokens can transiently adjust before a multi-byte char completes; keep shown monotonic.
+            text = st.shown_text;
+        }
+        upd.new_text = (text.rfind(st.shown_text, 0) == 0) ? text.substr(st.shown_text.size()) : text;
+        st.shown_text = text;
+        upd.text      = std::move(text);
+        if (st.scored_tokens > 0) {
+            upd.avg_logprob = static_cast<float>(st.sum_logprob / static_cast<double>(st.scored_tokens));
+            upd.avg_prob    = static_cast<float>(st.sum_prob / static_cast<double>(st.scored_tokens));
+        }
+        return upd;
     }
 };
 
@@ -3326,6 +3682,179 @@ std::vector<CohereAsrResult> CohereAsrModel::transcribe_batch(
     }
 
     return results;
+}
+
+std::vector<std::pair<int, int>> CohereAsrModel::default_align_heads_for_config(
+    uint32_t dec_n_layers,
+    uint32_t dec_n_heads) {
+    // Cohere Transcribe 2.0 2B (8 dec layers): layer L-2 alone hits only 62%;
+    // these 6 alignment heads hit 97.0% (june-oh/transcribe2-streaming, Apache-2.0).
+    if (dec_n_layers == 8 && dec_n_heads >= 8) {
+        return {{3, 5}, {6, 3}, {5, 5}, {4, 4}, {4, 3}, {7, 0}};
+    }
+    // Cohere Transcribe 2.0 Nano (4 dec layers) and general models: all heads of layer L-2 (95% hit on Nano).
+    const int layer = (dec_n_layers >= 2) ? static_cast<int>(dec_n_layers - 2) : 0;
+    std::vector<std::pair<int, int>> out;
+    out.reserve(dec_n_heads);
+    for (uint32_t h = 0; h < dec_n_heads; ++h) {
+        out.emplace_back(layer, static_cast<int>(h));
+    }
+    return out;
+}
+
+std::vector<std::pair<int, int>> CohereAsrModel::default_align_heads() const {
+    if (!is_loaded()) return {};
+    return default_align_heads_for_config(impl_->cfg.dec_n_layers, impl_->cfg.dec_n_heads);
+}
+
+std::string CohereAsrModel::trim_incomplete_utf8(const std::string & s) {
+    size_t n = s.size();
+    // 1. Strip any incomplete trailing multi-byte UTF-8 sequence (e.g. byte fallback split mid-char)
+    if (n > 0) {
+        size_t cont = 0;
+        while (cont < n && cont < 4 && (static_cast<uint8_t>(s[n - 1 - cont]) & 0xC0u) == 0x80u) {
+            ++cont;
+        }
+        if (cont == n) {
+            // Only stray continuation bytes
+            n = 0;
+        } else {
+            const size_t  lead_idx = n - 1 - cont;
+            const uint8_t lead     = static_cast<uint8_t>(s[lead_idx]);
+            size_t        need     = 1;
+            if ((lead & 0x80u) == 0x00u)      need = 1;
+            else if ((lead & 0xE0u) == 0xC0u) need = 2;
+            else if ((lead & 0xF0u) == 0xE0u) need = 3;
+            else if ((lead & 0xF8u) == 0xF0u) need = 4;
+            else                              need = 99; // invalid lead byte
+
+            if (need == 99) {
+                n = lead_idx;
+            } else if (1 + cont < need) {
+                n = lead_idx;
+            } else if (1 + cont > need) {
+                n = lead_idx + need;
+            }
+        }
+    }
+    // 2. Strip trailing U+FFFD (0xEF 0xBF 0xBD) replacement chars and trailing ASCII whitespace
+    while (n >= 3 &&
+           static_cast<uint8_t>(s[n - 3]) == 0xEFu &&
+           static_cast<uint8_t>(s[n - 2]) == 0xBFu &&
+           static_cast<uint8_t>(s[n - 1]) == 0xBDu) {
+        n -= 3;
+    }
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\n' || s[n - 1] == '\r')) {
+        --n;
+    }
+    size_t s0 = 0;
+    while (s0 < n && (s[s0] == ' ' || s[s0] == '\t' || s[s0] == '\n' || s[s0] == '\r')) ++s0;
+    return s.substr(s0, n - s0);
+}
+
+std::vector<CohereAsrStreamUpdate> CohereAsrModel::stream_push(
+    CohereAsrStreamState & state,
+    std::span<const float> audio,
+    uint32_t               sample_rate) {
+    if (!is_loaded()) throw std::runtime_error("CohereAsrModel::stream_push called before load()");
+    if (audio.empty()) return {};
+
+    std::vector<float> resampled;
+    std::span<const float> a16 = audio;
+    if (sample_rate != impl_->cfg.sample_rate) {
+        resampled = HiggsCodecEncoder::resample_sinc(audio, sample_rate, impl_->cfg.sample_rate);
+        a16       = resampled;
+    }
+
+    const double sr_d      = static_cast<double>(impl_->cfg.sample_rate);
+    const double step_s    = std::clamp(static_cast<double>(state.opts.step_s), 0.10, 5.0);
+    const double max_win_s = std::clamp(static_cast<double>(state.opts.max_window_s), 8.0, 34.0);
+    const int    wait_st   = std::max(1, state.opts.wait_steps);
+    const float  rms_gate  = state.opts.min_speech_rms;
+
+    auto check_speech_opened = [&](std::span<const float> win) -> bool {
+        if (state.speech_opened || rms_gate <= 0.0f) {
+            state.speech_opened = true;
+            return true;
+        }
+        const float thresh2 = rms_gate * rms_gate;
+        constexpr size_t kFrm = 512;
+        for (size_t i = 0; i < win.size(); i += kFrm) {
+            const size_t n = std::min(kFrm, win.size() - i);
+            double sq = 0.0;
+            for (size_t j = 0; j < n; ++j) {
+                const double v = static_cast<double>(win[i + j]);
+                sq += v * v;
+            }
+            if (sq >= static_cast<double>(thresh2) * static_cast<double>(n)) {
+                state.speech_opened = true;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<CohereAsrStreamUpdate> updates;
+    size_t start = 0;
+    while (start < a16.size()) {
+        const uint64_t target_abs = static_cast<uint64_t>(
+            std::llround(static_cast<double>(state.next_step_idx) * step_s * sr_d));
+        const uint64_t cur_abs = state.dropped_samples + static_cast<uint64_t>(state.audio_16k.size());
+        const size_t   need    = (target_abs > cur_abs) ? static_cast<size_t>(target_abs - cur_abs) : 0u;
+        const size_t   take    = std::min(a16.size() - start, need);
+        if (take > 0) {
+            const auto slice = a16.subspan(start, take);
+            (void) check_speech_opened(slice);
+            state.audio_16k.insert(state.audio_16k.end(), slice.begin(), slice.end());
+            start += take;
+        }
+        if (state.dropped_samples + static_cast<uint64_t>(state.audio_16k.size()) < target_abs) {
+            break;
+        }
+        ++state.next_step_idx;
+        if (!state.speech_opened) {
+            // Keep at most 1.0 s of pre-speech digital silence so leading silence never eats window capacity
+            const size_t max_sil = static_cast<size_t>(sr_d);
+            if (state.audio_16k.size() > max_sil) {
+                const size_t drop = state.audio_16k.size() - max_sil;
+                state.audio_16k.erase(state.audio_16k.begin(), state.audio_16k.begin() + static_cast<ptrdiff_t>(drop));
+                state.dropped_samples += static_cast<uint64_t>(drop);
+            }
+            continue;
+        }
+        ++state.active_steps;
+        if (state.active_steps < wait_st) {
+            continue;
+        }
+        if (static_cast<double>(state.audio_16k.size()) / sr_d > max_win_s) {
+            impl_->stream_slide_window(state);
+        }
+        updates.push_back(impl_->stream_run_step(state, /*is_final=*/false));
+    }
+    return updates;
+}
+
+CohereAsrStreamUpdate CohereAsrModel::stream_finish(CohereAsrStreamState & state) {
+    if (!is_loaded()) throw std::runtime_error("CohereAsrModel::stream_finish called before load()");
+    const double sr_d      = static_cast<double>(impl_->cfg.sample_rate);
+    const double max_win_s = std::clamp(static_cast<double>(state.opts.max_window_s), 8.0, 34.0);
+
+    CohereAsrStreamUpdate upd;
+    const bool all_digital_silence = (!state.speech_opened && state.opts.min_speech_rms > 0.0f &&
+                                      state.committed_toks.empty() && state.done_segments.empty());
+    if (all_digital_silence || (state.audio_16k.empty() && state.committed_toks.empty() && state.done_segments.empty())) {
+        upd.audio_time_s     = static_cast<double>(state.dropped_samples + static_cast<uint64_t>(state.audio_16k.size())) / sr_d;
+        upd.is_final         = true;
+        upd.window_slides    = state.window_slides;
+        upd.total_compute_ms = state.total_compute_ms;
+    } else {
+        if (static_cast<double>(state.audio_16k.size()) / sr_d > max_win_s) {
+            impl_->stream_slide_window(state);
+        }
+        upd = impl_->stream_run_step(state, /*is_final=*/true);
+    }
+    state.reset(); // preserve state.opts for next utterance
+    return upd;
 }
 
 std::string CohereAsrModel::format_srt(const CohereAsrResult & res) {

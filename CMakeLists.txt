@@ -464,6 +464,14 @@ if(LLAMA_VOICE_BUILD_TESTS)
     )
     add_test(NAME test_cohere_asr COMMAND test_cohere_asr WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+    add_executable(test_cohere_streaming tests/test_cohere_streaming.cpp)
+    target_link_libraries(test_cohere_streaming PRIVATE llama_voice_models)
+    target_compile_options(test_cohere_streaming PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_cohere_streaming COMMAND test_cohere_streaming WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
     add_executable(test_voice_directives tests/test_voice_directives.cpp)
     target_link_libraries(test_voice_directives PRIVATE llama_voice_models)
     target_compile_options(test_voice_directives PRIVATE

@@ -223,6 +223,74 @@ int main() {
         CHECK(pending.find("He started as a billionaire") == 0, "second sentence must remain intact for next chunk");
     }
 
-    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr & Smart-EOS checks passed)\n");
+    // 12. Regression test (Home Lane OmniVoice streaming follow-on chunk cap):
+    //     260-char single-sentence streaming delta burst must split cleanly at <= 155 spoken chars
+    //     with zero lost words and intact bracketed directives!
+    {
+        WyomingTtsState st;
+        st.on_start();
+        std::vector<std::string> emitted;
+
+        // First normal sentence puts state into follow-on mode (!first_chunk)
+        auto first = st.on_chunk("Here is the latest update on the regional diplomatic talks. ");
+        CHECK(!first.empty() && StreamChunker::spoken_char_count(first) <= 155,
+              "opening sentence should flush cleanly");
+        emitted.push_back(first);
+
+        // Stream a 268-char single sentence across realistic LLM token deltas (plus an inline directive)
+        const std::string long_follow =
+            "Canadian officials confirmed late Thursday that bilateral negotiations remain paused over "
+            "consular access and regional security guarantees, [mood: serious] while trade ministers "
+            "noted that emergency shipping corridors continue operating normally despite ongoing diplomatic pressure.";
+        CHECK(StreamChunker::spoken_char_count(long_follow) >= 255, "test input must exceed 255 spoken chars");
+
+        // Feed in 18-char deltas just like live LLM streaming
+        for (size_t pos = 0; pos < long_follow.size(); pos += 18) {
+            std::string delta = long_follow.substr(pos, 18);
+            std::string ready = st.on_chunk(delta);
+            while (!ready.empty()) {
+                emitted.push_back(ready);
+                ready = st.on_chunk("");
+            }
+        }
+        for (auto & rem : st.on_stop()) emitted.push_back(rem);
+
+        CHECK(emitted.size() >= 3, "268-char follow-on sentence must split into >= 2 clauses after sentence 1");
+        std::string joined_follow;
+        for (size_t i = 1; i < emitted.size(); ++i) {
+            const size_t sc = StreamChunker::spoken_char_count(emitted[i]);
+            CHECK(sc <= 155, "every streaming follow-on clause MUST stay <= 155 spoken chars");
+            CHECK(emitted[i].find("[mood:") == std::string::npos || emitted[i].find(']') != std::string::npos,
+                  "oversized clause split must keep bracketed directives intact");
+            if (!joined_follow.empty()) joined_follow.push_back(' ');
+            joined_follow += emitted[i];
+        }
+        CHECK(joined_follow == long_follow, "streaming follow-on split must preserve every word verbatim");
+
+        // Also verify single-burst arrival of the entire 268-char sentence at once (with terminal period)
+        std::string burst_pending = long_follow;
+        std::vector<std::string> burst_parts;
+        while (!burst_pending.empty()) {
+            auto part = StreamChunker::pop_ready_clause(burst_pending, /*first_chunk=*/false);
+            if (part.empty()) break;
+            CHECK(StreamChunker::spoken_char_count(part) <= 155, "single-burst oversized clause must stay <= 155 spoken chars");
+            burst_parts.push_back(part);
+        }
+        if (!burst_pending.empty()) {
+            for (auto & p : StreamChunker::split_for_synthesis(burst_pending, {}, false)) {
+                CHECK(StreamChunker::spoken_char_count(p) <= 155, "remainder split must stay <= 155 spoken chars");
+                burst_parts.push_back(p);
+            }
+        }
+        std::string burst_joined;
+        for (const auto & p : burst_parts) {
+            if (!burst_joined.empty()) burst_joined.push_back(' ');
+            burst_joined += p;
+        }
+        CHECK(burst_parts.size() >= 2 && burst_joined == long_follow,
+              "single-burst 268-char sentence must split cleanly with zero lost words");
+    }
+
+    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

@@ -87,6 +87,125 @@ struct CohereAsrDecodeOptions {
     float       length_penalty    = 0.6f;   // beam length normalization exponent
     bool        phonetic_snap     = true;   // general phonetic keyterm snap when hotwords are loaded
     int         long_batch_size   = 0;      // >35s chunk batch size (0 = auto [4], 1 = serial, 2..8 = batched)
+    float       trailing_pad_s    = 0.0f;   // optional trailing silence pad (e.g. 0.32s for partial Smart-EOS peeks)
+};
+
+enum class CohereAsrStreamLatency {
+    Low,      // 0.32 s AlignAtt lookahead (4 encoder frames)
+    Balanced, // 0.64 s AlignAtt lookahead (8 encoder frames, default)
+    Accurate, // 1.28 s AlignAtt lookahead (16 encoder frames)
+};
+
+inline float cohere_stream_latency_threshold_s(CohereAsrStreamLatency preset) noexcept {
+    switch (preset) {
+        case CohereAsrStreamLatency::Low:      return 0.32f;
+        case CohereAsrStreamLatency::Balanced: return 0.64f;
+        case CohereAsrStreamLatency::Accurate: return 1.28f;
+    }
+    return 0.64f;
+}
+
+inline bool parse_cohere_stream_latency(const std::string & s, CohereAsrStreamLatency & out) noexcept {
+    if (s == "low" || s == "fast")               { out = CohereAsrStreamLatency::Low;      return true; }
+    if (s == "balanced" || s == "default")       { out = CohereAsrStreamLatency::Balanced; return true; }
+    if (s == "accurate" || s == "high")          { out = CohereAsrStreamLatency::Accurate; return true; }
+    return false;
+}
+
+inline const char * cohere_stream_latency_name(CohereAsrStreamLatency preset) noexcept {
+    switch (preset) {
+        case CohereAsrStreamLatency::Low:      return "low";
+        case CohereAsrStreamLatency::Balanced: return "balanced";
+        case CohereAsrStreamLatency::Accurate: return "accurate";
+    }
+    return "balanced";
+}
+
+// Zero-training AlignAtt + 0.32 s trailing silence padding streaming configuration
+// (inspired by Papi et al. AlignAtt / june-oh transcribe2-streaming, Apache-2.0).
+struct CohereAsrStreamOptions {
+    std::string language          = "en";   // ISO code (14 languages) or "" / "auto" -> <|unklang|>
+    bool        clean_mode        = false;  // false = verbatim, true = clean
+    bool        punctuation       = true;   // true = <|pnc|>, false = <|nopnc|>
+    float       threshold_s       = 0.64f;  // AlignAtt lookahead threshold (0.32 low / 0.64 balanced / 1.28 accurate)
+    float       step_s            = 0.50f;  // Audio step interval between incremental AlignAtt decodes
+    float       pad_s             = 0.32f;  // Trailing zero-silence pad appended before non-final encode
+    float       sink_s            = 0.08f;  // Leading frame-0 attention sink ignored by AlignAtt (1 frame @ 80 ms)
+    float       max_window_s      = 30.0f;  // Word-boundary sliding window cap (clamped <= 34 s)
+    int         wait_steps        = 2;      // Steps to wait before first non-final commit (1 when VAD-gated, 2 ungated)
+    int         max_toks_per_step = 0;      // 0 = auto max(1, int(10 * step_s))
+    float       min_speech_rms    = 1e-4f;  // Causal digital-silence open gate (-80 dBFS; 0 disables)
+    bool        phonetic_snap     = false;  // Optional final-step phonetic hotword snap on stream_finish()
+    // Explicit decoder cross-attention alignment heads {(layer, head)}; empty = auto:
+    //   - Cohere 2.0 2B (8 dec layers): tuned top-6 {(3,5),(6,3),(5,5),(4,4),(4,3),(7,0)} (97% hit)
+    //   - Cohere 2.0 Nano (4 dec layers): all heads of layer L-2 (layer 2, 95% hit)
+    std::vector<std::pair<int, int>> align_heads;
+
+    void set_latency(CohereAsrStreamLatency preset) noexcept {
+        threshold_s = cohere_stream_latency_threshold_s(preset);
+    }
+};
+
+struct CohereAsrStreamUpdate {
+    double      audio_time_s     = 0.0;  // Stream clock position in seconds when this step ran
+    std::string text;                    // All committed text so far (monotonically growing, never revised)
+    std::string new_text;                // Incremental text appended by this step
+    bool        is_final         = false;
+    double      compute_ms       = 0.0;  // Compute time for this step
+    double      encode_ms        = 0.0;
+    double      decode_ms        = 0.0;
+    double      total_compute_ms = 0.0;  // Cumulative compute time across the stream so far
+    int         new_tokens       = 0;    // Tokens newly committed on this step
+    int         window_slides    = 0;    // Word-boundary window slides performed so far
+    float       avg_logprob      = 0.0f; // Mean token logprob across committed stream tokens
+    float       avg_prob         = 1.0f; // Mean token probability across committed stream tokens
+};
+
+// Caller-owned lightweight state for a single AlignAtt live stream (~a few KB CPU RAM;
+// multiple sessions can share one loaded CohereAsrModel with 0 extra VRAM).
+struct CohereAsrStreamState {
+    CohereAsrStreamOptions   opts;
+    std::vector<float>       audio_16k;         // Active encoder window (<= ~30 s @ 16 kHz)
+    uint64_t                 dropped_samples  = 0;
+    uint64_t                 next_step_idx    = 1;
+    int                      active_steps     = 0;
+    bool                     speech_opened    = false;
+    std::vector<int32_t>     committed_toks;    // Committed tokens inside active window
+    std::vector<int>         committed_frames;  // Attended 80 ms encoder frame for each committed token
+    std::vector<std::string> done_segments;     // Finalized text from evicted >30 s windows
+    std::string              shown_text;        // Monotonic UTF-8-safe emitted string so far
+    int                      window_slides    = 0;
+    double                   total_compute_ms = 0.0;
+    double                   sum_logprob      = 0.0;
+    double                   sum_prob         = 0.0;
+    int                      scored_tokens    = 0;
+    // Last step cross-attention diagnostics (for tests/telemetry)
+    float                    last_att_sum     = 0.0f;
+    int                      last_att_frame   = -1;
+
+    void reset() {
+        audio_16k.clear();
+        dropped_samples  = 0;
+        next_step_idx    = 1;
+        active_steps     = 0;
+        speech_opened    = false;
+        committed_toks.clear();
+        committed_frames.clear();
+        done_segments.clear();
+        shown_text.clear();
+        window_slides    = 0;
+        total_compute_ms = 0.0;
+        sum_logprob      = 0.0;
+        sum_prob         = 0.0;
+        scored_tokens    = 0;
+        last_att_sum     = 0.0f;
+        last_att_frame   = -1;
+    }
+
+    void reset(const CohereAsrStreamOptions & new_opts) {
+        opts = new_opts;
+        reset();
+    }
 };
 
 struct CohereAsrBatchItem {
@@ -179,6 +298,25 @@ public:
     // Exact Neyman-Pearson teacher-forced acoustic LLR scoring on the ALREADY-CACHED 24-layer
     // Conformer encoder cross-attention K/V from the most recent transcribe() call (~2 ms, 0 extra VRAM).
     CohereAsrPhraseScore score_phrase_cached(const std::vector<int32_t> & phrase_tokens);
+
+    // Zero-training AlignAtt + 0.32 s silence-padded streaming (never-revised monotonic output,
+    // forced-prefix continuation, and automatic 30 s word-boundary window sliding).
+    // Note: CohereAsrStreamState is caller-owned; calls on the same model instance must be serialized.
+    std::vector<CohereAsrStreamUpdate> stream_push(
+        CohereAsrStreamState & state,
+        std::span<const float> audio,
+        uint32_t               sample_rate = 16000);
+
+    // Finalize remaining audio without AlignAtt stop rule or trailing pad, and reset `state`
+    // (preserving `state.opts` for the next utterance).
+    CohereAsrStreamUpdate stream_finish(CohereAsrStreamState & state);
+
+    // Resolved default AlignAtt cross-attention heads {(layer, head)} for this loaded model depth.
+    std::vector<std::pair<int, int>> default_align_heads() const;
+    static std::vector<std::pair<int, int>> default_align_heads_for_config(uint32_t dec_n_layers, uint32_t dec_n_heads);
+
+    // Strip any incomplete trailing multi-byte UTF-8 sequence or U+FFFD replacement bytes.
+    static std::string trim_incomplete_utf8(const std::string & s);
 
     // Subtitle & OpenAI verbose_json formatters (includes word-level timestamps when available).
     static std::string format_srt(const CohereAsrResult & res);

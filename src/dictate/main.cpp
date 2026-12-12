@@ -63,6 +63,8 @@ void print_usage(const char * argv0) {
         "  --max-seconds <N>       Maximum capture duration per turn in seconds (default 30)\n"
         "  --silence-ms <N>        Auto-stop after N ms of trailing silence once speech starts (default 900; 0=manual)\n"
         "  --language <code>       Language code (default en)\n"
+        "  --stream                Enable live never-revised AlignAtt streaming in standalone Cohere --stt mode\n"
+        "  --stream-latency <mode> AlignAtt lookahead preset for --stream: low (0.32s) | balanced (0.64s) | accurate (1.28s)\n"
         "  --risk-tier <tier>      Optional confidence gate: reversible (0.85), destructive (0.92), screen (0.78)\n"
         "  --copy                  Copy transcript to system clipboard (wl-copy / xclip / pbcopy / clip)\n"
         "  --type                  Auto-type transcript into focused window (wtype / ydotool / xdotool)\n"
@@ -790,6 +792,8 @@ int main(int argc, char ** argv) {
     bool do_copy     = false;
     bool do_type     = false;
     bool quiet       = false;
+    bool stream_mode = false;
+    llama_voice::CohereAsrStreamLatency stream_latency = llama_voice::CohereAsrStreamLatency::Balanced;
 
     // L-063B Full-Duplex --dialogue mode options
     bool        dialogue_mode  = false;
@@ -818,6 +822,14 @@ int main(int argc, char ** argv) {
         else if (a == "--wav")           wav_path       = need("--wav");
         else if (a == "--out-wav")       out_wav_path   = need("--out-wav");
         else if (a == "--language")      language       = need("--language");
+        else if (a == "--stream")        stream_mode    = true;
+        else if (a == "--stream-latency") {
+            const std::string v = need("--stream-latency");
+            if (!llama_voice::parse_cohere_stream_latency(v, stream_latency)) {
+                std::fprintf(stderr, "Invalid --stream-latency '%s' (use low|balanced|accurate)\n", v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--risk-tier")     risk_tier_str  = need("--risk-tier");
         else if (a == "--threads")       threads        = std::atoi(need("--threads").c_str());
         else if (a == "--max-seconds")   max_sec        = std::atoi(need("--max-seconds").c_str());
@@ -1035,6 +1047,132 @@ int main(int argc, char ** argv) {
         ducker.restore();
         return 0;
 #endif
+    }
+
+    // -------------------------------------------------------------------------
+    // Mode B1: Standalone Live AlignAtt Streaming Dictation (--stt cohere.gguf --stream)
+    // -------------------------------------------------------------------------
+    if (stream_mode && !stt_path.empty() && llama_voice::CohereAsrModel::is_cohere_asr_gguf(stt_path)) {
+        llama_voice::CohereAsrModel coh;
+        llama_voice::CohereAsrLoadOptions lo;
+        lo.use_vulkan  = !force_cpu;
+        lo.cpu_threads = threads;
+        lo.load_align  = false;
+        std::string serr;
+        if (!coh.load(stt_path, lo, &serr)) {
+            std::fprintf(stderr, "Cohere load failed: %s\n", serr.c_str());
+            return 1;
+        }
+        llama_voice::CohereAsrStreamOptions sopts;
+        sopts.language   = language;
+        sopts.set_latency(stream_latency);
+        sopts.step_s     = 0.50f;
+        sopts.pad_s      = 0.32f;
+        sopts.wait_steps = 2;
+        llama_voice::CohereAsrStreamState sst;
+        sst.reset(sopts);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        double audio_s = 0.0;
+        std::string transcript;
+        float avg_logprob = 0.0f;
+        bool printed_any = false;
+
+        auto emit_delta = [&](const std::string & delta) {
+            if (delta.empty()) return;
+            std::fwrite(delta.data(), 1, delta.size(), stdout);
+            std::fflush(stdout);
+            printed_any = true;
+        };
+
+        if (!wav_path.empty()) {
+            std::vector<float> wav_pcm;
+            if (!load_wav_16k(wav_path, wav_pcm)) {
+                std::fprintf(stderr, "Failed loading WAV %s\n", wav_path.c_str());
+                return 1;
+            }
+            audio_s = static_cast<double>(wav_pcm.size()) / 16000.0;
+            constexpr size_t kChunk = 1600; // 100 ms
+            for (size_t off = 0; off < wav_pcm.size(); off += kChunk) {
+                const size_t n = std::min(kChunk, wav_pcm.size() - off);
+                auto us = coh.stream_push(sst, std::span<const float>(wav_pcm.data() + off, n), 16000);
+                for (const auto & u : us) emit_delta(u.new_text);
+            }
+            auto fin = coh.stream_finish(sst);
+            emit_delta(fin.new_text);
+            if (printed_any) { std::putchar('\n'); std::fflush(stdout); }
+            transcript  = std::move(fin.text);
+            avg_logprob = fin.avg_logprob;
+        } else {
+#if !defined(_WIN32)
+            const char * cmd = detect_mic_cmd();
+            if (!cmd) {
+                std::fprintf(stderr, "Error: no desktop mic capture tool found (or pass --wav)\n");
+                return 1;
+            }
+            FILE * pipe = ::popen(cmd, "r");
+            if (!pipe) return 1;
+            if (!quiet) {
+                std::fprintf(stderr, "[dictate] Live AlignAtt streaming (%s)... (stop speaking or Ctrl+C)\n",
+                             llama_voice::cohere_stream_latency_name(stream_latency));
+            }
+            constexpr size_t kFrameSamp = 512; // 32 ms @ 16 kHz
+            int16_t frame[kFrameSamp];
+            float fbuf[kFrameSamp];
+            const size_t max_samples = (max_sec > 0) ? (static_cast<size_t>(max_sec) * 16000u) : static_cast<size_t>(-1);
+            size_t total_samp = 0;
+            bool heard_speech = false;
+            double silent_acc_ms = 0.0;
+            while (!g_stop_rec.load(std::memory_order_relaxed) && total_samp < max_samples) {
+                const size_t got = std::fread(frame, sizeof(int16_t), kFrameSamp, pipe);
+                if (got == 0) break;
+                double sum2 = 0.0;
+                for (size_t i = 0; i < got; ++i) {
+                    const float s = static_cast<float>(frame[i]) / 32768.0f;
+                    fbuf[i] = s;
+                    sum2 += static_cast<double>(s) * static_cast<double>(s);
+                }
+                total_samp += got;
+                const float rms = static_cast<float>(std::sqrt(sum2 / static_cast<double>(got)));
+                const double f_ms = static_cast<double>(got) * 1000.0 / 16000.0;
+                if (rms >= 0.016f) {
+                    heard_speech = true;
+                    silent_acc_ms = 0.0;
+                } else if (heard_speech && silence_ms > 0) {
+                    silent_acc_ms += f_ms;
+                }
+                if (heard_speech) {
+                    auto us = coh.stream_push(sst, std::span<const float>(fbuf, got), 16000);
+                    for (const auto & u : us) emit_delta(u.new_text);
+                    if (silence_ms > 0 && silent_acc_ms >= static_cast<double>(silence_ms)) break;
+                }
+            }
+            ::pclose(pipe);
+            audio_s = static_cast<double>(total_samp) / 16000.0;
+            auto fin = coh.stream_finish(sst);
+            emit_delta(fin.new_text);
+            if (printed_any) { std::putchar('\n'); std::fflush(stdout); }
+            transcript  = std::move(fin.text);
+            avg_logprob = fin.avg_logprob;
+#else
+            std::fprintf(stderr, "Windows live mic capture requires --wav <path>.\n");
+            return 1;
+#endif
+        }
+
+        if (!transcript.empty()) {
+#if !defined(_WIN32)
+            if (do_copy) output_clipboard(transcript);
+            if (do_type) output_autotype(transcript);
+#endif
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (!quiet) {
+            std::fprintf(stderr, "[dictate-stream] %.2fs audio -> %zu chars (conf=%.3f) in %.1f ms\n",
+                         audio_s, transcript.size(),
+                         llama_voice::confidence_from_avg_logprob(avg_logprob), ms);
+        }
+        return 0;
     }
 
     // -------------------------------------------------------------------------

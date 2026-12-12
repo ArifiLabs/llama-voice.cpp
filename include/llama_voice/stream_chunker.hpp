@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <string>
@@ -155,6 +156,98 @@ public:
         return depth > 0;
     }
 
+    // Map a target spoken-character count (ignoring '[...]' inline directives) to the
+    // corresponding byte offset in `s`, never landing inside brackets.
+    static size_t byte_offset_for_spoken_chars(const std::string & s, size_t max_spoken) {
+        size_t spoken = 0;
+        int depth = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '[') {
+                ++depth;
+                continue;
+            }
+            if (s[i] == ']' && depth > 0) {
+                --depth;
+                continue;
+            }
+            if (depth == 0) {
+                if (spoken >= max_spoken) return i;
+                ++spoken;
+            }
+        }
+        return s.size();
+    }
+
+    // Find a natural clause boundary (comma/semicolon/colon, conjunction, or space fallback)
+    // outside '[...]' brackets so an oversized single sentence (> max_spoken_chars) splits
+    // cleanly into <= max_spoken_chars chunks without distorting prosody or spiking VRAM.
+    static size_t find_oversized_clause_cut(const std::string & s, size_t max_spoken_chars, bool balanced_half = true) {
+        const size_t total_spoken = spoken_char_count(s);
+        if (total_spoken <= max_spoken_chars || max_spoken_chars < 60) return std::string::npos;
+
+        const size_t hi = byte_offset_for_spoken_chars(s, max_spoken_chars);
+        if (hi <= 1) return std::string::npos;
+        const size_t min_spoken = std::min<size_t>(40, max_spoken_chars / 3);
+        const size_t lo = std::min(hi, byte_offset_for_spoken_chars(s, min_spoken));
+        if (lo >= hi) return std::string::npos;
+
+        const size_t target_spoken = balanced_half
+            ? std::min(total_spoken / 2, max_spoken_chars - 20)
+            : (max_spoken_chars - 15);
+        const size_t target = std::clamp(
+            byte_offset_for_spoken_chars(s, std::max(min_spoken, target_spoken)), lo, hi);
+
+        size_t best = std::string::npos;
+        size_t best_dist = static_cast<size_t>(-1);
+
+        // 1. Prefer comma / semicolon / colon followed by whitespace (outside brackets & numeric lists)
+        for (size_t i = lo; i < hi; ++i) {
+            const char c = s[i];
+            if ((c == ',' || c == ';' || c == ':') && i + 1 < s.size() &&
+                std::isspace(static_cast<unsigned char>(s[i + 1])) &&
+                !is_inside_brackets(s, i)) {
+                if (c == ',' && i > 0 && std::isdigit(static_cast<unsigned char>(s[i - 1])) &&
+                    i + 2 < s.size() && std::isdigit(static_cast<unsigned char>(s[i + 2]))) {
+                    continue;
+                }
+                const size_t cut_pos = i + 1;
+                if (spoken_char_count(s.substr(0, cut_pos)) > max_spoken_chars) continue;
+                const size_t dist = (cut_pos > target) ? (cut_pos - target) : (target - cut_pos);
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best = cut_pos;
+                }
+            }
+        }
+        if (best != std::string::npos) return best;
+
+        // 2. Natural conjunction / subordinating boundary
+        for (const char * conj : {" and ", " but ", " so ", " because ", " while ", " which ", " although ", " however ", " where ", " when "}) {
+            size_t p = s.find(conj, lo);
+            while (p != std::string::npos && p <= hi) {
+                if (!is_inside_brackets(s, p) && spoken_char_count(s.substr(0, p)) <= max_spoken_chars) {
+                    const size_t dist = (p > target) ? (p - target) : (target - p);
+                    if (dist < best_dist) {
+                        best_dist = dist;
+                        best = p;
+                    }
+                }
+                p = s.find(conj, p + 1);
+            }
+        }
+        if (best != std::string::npos) return best;
+
+        // 3. Whitespace fallback outside brackets so even a comma-free run-on sentence stays <= max_spoken_chars
+        for (size_t i = hi; i-- > lo; ) {
+            if (std::isspace(static_cast<unsigned char>(s[i])) && !is_inside_brackets(s, i)) {
+                if (spoken_char_count(s.substr(0, i)) <= max_spoken_chars) {
+                    return i;
+                }
+            }
+        }
+        return std::string::npos;
+    }
+
     // Attempt to extract one ready clause from `pending` (mutating `pending` to keep the remainder).
     // Returns empty string if more text should be buffered.
     static std::string pop_ready_clause(
@@ -231,6 +324,23 @@ public:
         };
 
         size_t cut = find_sentence_cut(min_sent);
+
+        // Hard streaming cap on oversized single sentences (> max_oneshot_chars):
+        // Prevents a single 250+ char follow-on sentence from stalling TTS until its final period
+        // and causing multi-second OmniVoice synthesis / GPU scratch spikes.
+        if (cfg.max_oneshot_chars >= 120) {
+            const bool no_cut_oversized = (cut == std::string::npos &&
+                                           spoken_char_count(pending) > cfg.max_oneshot_chars);
+            const bool cut_oversized    = (cut != std::string::npos &&
+                                           spoken_char_count(pending.substr(0, cut)) > cfg.max_oneshot_chars);
+            if (no_cut_oversized || cut_oversized) {
+                const bool balanced = cut_oversized || (spoken_char_count(pending) > cfg.max_oneshot_chars + 40);
+                const size_t clause_cut = find_oversized_clause_cut(pending, cfg.max_oneshot_chars, balanced);
+                if (clause_cut != std::string::npos) {
+                    cut = clause_cut;
+                }
+            }
+        }
 
         // Optional fast first-burst sub-clause flush (for live LLM->TTS SSE streaming):
         // Flush the first natural comma/semicolon/colon or conjunction boundary once >= first_subclause_min_chars
@@ -330,42 +440,7 @@ public:
             for (auto & raw_s : sents) {
                 std::string cur = std::move(raw_s);
                 while (spoken_char_count(cur) > cfg.max_oneshot_chars) {
-                    const size_t target = std::min(cur.size() / 2, cfg.max_oneshot_chars - 20);
-                    const size_t lo = std::max<size_t>(40, target > 60 ? target - 60 : 40);
-                    const size_t hi = std::min(cur.size() - 24, cfg.max_oneshot_chars);
-                    size_t best = std::string::npos;
-                    size_t best_dist = static_cast<size_t>(-1);
-                    for (size_t i = lo; i < hi; ++i) {
-                        const char c = cur[i];
-                        if ((c == ',' || c == ';' || c == ':') && i + 1 < cur.size() &&
-                            std::isspace(static_cast<unsigned char>(cur[i + 1])) &&
-                            !is_inside_brackets(cur, i)) {
-                            if (c == ',' && i > 0 && std::isdigit(static_cast<unsigned char>(cur[i - 1])) &&
-                                i + 2 < cur.size() && std::isdigit(static_cast<unsigned char>(cur[i + 2]))) {
-                                continue;
-                            }
-                            const size_t dist = (i + 1 > target) ? (i + 1 - target) : (target - (i + 1));
-                            if (dist < best_dist) {
-                                best_dist = dist;
-                                best = i + 1;
-                            }
-                        }
-                    }
-                    if (best == std::string::npos) {
-                        for (const char * conj : {" and ", " but ", " so ", " because ", " while ", " which "}) {
-                            size_t p = cur.find(conj, lo);
-                            while (p != std::string::npos && p < hi) {
-                                if (!is_inside_brackets(cur, p)) {
-                                    const size_t dist = (p > target) ? (p - target) : (target - p);
-                                    if (dist < best_dist) {
-                                        best_dist = dist;
-                                        best = p;
-                                    }
-                                }
-                                p = cur.find(conj, p + 1);
-                            }
-                        }
-                    }
+                    const size_t best = find_oversized_clause_cut(cur, cfg.max_oneshot_chars, /*balanced_half=*/true);
                     if (best == std::string::npos) break;
                     std::string head = trim(cur.substr(0, best));
                     std::string tail = trim(cur.substr(best));

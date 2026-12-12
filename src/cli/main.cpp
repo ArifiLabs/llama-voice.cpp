@@ -87,6 +87,10 @@ void print_usage(const char * prog) {
         "  --clean                  Clean dictation mode for Cohere Transcribe 2.0 (strips fillers/stutters; default: verbatim)\n"
         "  --word-timestamps        10 ms sub-word DP word timestamps (Cohere Transcribe 2.0)\n"
         "  --no-phonetic-snap       Disable post-decode phonetic keyterm snap (shallow-fusion Trie only)\n"
+        "  --stream                 Simulate live AlignAtt + 0.32 s padded streaming in Cohere STT mode (never-revised incremental output)\n"
+        "  --stream-latency <mode>  AlignAtt lookahead preset: low (0.32s) | balanced (0.64s) | accurate (1.28s)\n"
+        "  --stream-step <sec>      AlignAtt streaming step interval in seconds (default: 0.50)\n"
+        "  --stream-pad <sec>       AlignAtt trailing silence pad in seconds (default: 0.32; 0 disables)\n"
         "  --whisper <whisper.gguf> Alias for --stt with OpenAI Whisper GGUF (99 languages)\n"
         "  --translate              Translate speech to English (Whisper multilingual models)\n"
         "  --denoise <gguf>         Speech enhancer GGUF (auto-detects Ceva-IP DPDFNet 8/16/48 kHz CPU or Inworld Voice Isolator)\n"
@@ -194,8 +198,12 @@ int main(int argc, char ** argv) {
     std::string clone_text;
     std::string save_voice_path;
     std::string lang = "en";
-    bool        stt_translate  = false;
-    bool        stt_timestamps = false;
+    bool        stt_translate      = false;
+    bool        stt_timestamps     = false;
+    bool        stt_stream         = false;
+    llama_voice::CohereAsrStreamLatency stt_stream_latency = llama_voice::CohereAsrStreamLatency::Balanced;
+    float       stt_stream_step_s  = 0.50f;
+    float       stt_stream_pad_s   = 0.32f;
     std::string response_fmt   = "text";
     std::string pronunciations_file;
     std::string text;
@@ -241,6 +249,16 @@ int main(int argc, char ** argv) {
         else if (a == "--clean") stt_clean_mode = true;
         else if (a == "--word-timestamps") stt_word_timestamps = true;
         else if (a == "--no-phonetic-snap") stt_phonetic_snap = false;
+        else if (a == "--stream") stt_stream = true;
+        else if (a == "--stream-latency" && i + 1 < argc) {
+            const std::string v = argv[++i];
+            if (!llama_voice::parse_cohere_stream_latency(v, stt_stream_latency)) {
+                std::fprintf(stderr, "Invalid --stream-latency '%s' (use low|balanced|accurate)\n", v.c_str());
+                return EXIT_FAILURE;
+            }
+        }
+        else if (a == "--stream-step" && i + 1 < argc) stt_stream_step_s = std::clamp(std::strtof(argv[++i], nullptr), 0.10f, 5.0f);
+        else if (a == "--stream-pad" && i + 1 < argc) stt_stream_pad_s = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 2.0f);
         else if (a == "--translate") stt_translate = true;
         else if (a == "--timestamps") stt_timestamps = true;
         else if (a == "--response-format" && i + 1 < argc) response_fmt = argv[++i];
@@ -1033,6 +1051,80 @@ int main(int argc, char ** argv) {
                     }
                     std::fprintf(stderr, "Cohere Batch STT (%s, count=%zu, batch=%d): audio=%.2fs in %.1f ms (%.1fx RT)\n",
                                  cohere.backend_name().c_str(), bres.size(), eff_bs, total_audio_s, wall_ms, speed_rt);
+                }
+                return EXIT_SUCCESS;
+            }
+
+            if (stt_stream) {
+                llama_voice::CohereAsrStreamOptions s_opts;
+                s_opts.language      = lang;
+                s_opts.clean_mode    = stt_clean_mode;
+                s_opts.set_latency(stt_stream_latency);
+                s_opts.step_s        = stt_stream_step_s;
+                s_opts.pad_s         = stt_stream_pad_s;
+                s_opts.wait_steps    = 2;
+                s_opts.phonetic_snap = stt_phonetic_snap && !stt_hotwords.empty();
+
+                auto run_stream_once = [&](bool print_live) {
+                    llama_voice::CohereAsrStreamState sst;
+                    sst.reset(s_opts);
+                    const size_t chunk_n = std::max<size_t>(1, static_cast<size_t>(sr) / 10u); // 100 ms chunks
+                    std::vector<llama_voice::CohereAsrStreamUpdate> all_u;
+                    for (size_t off = 0; off < audio.size(); off += chunk_n) {
+                        const size_t n = std::min(chunk_n, audio.size() - off);
+                        auto us = cohere.stream_push(sst, std::span<const float>(audio.data() + off, n), sr);
+                        for (auto & u : us) {
+                            if (print_live && !json_stats && response_fmt != "json" && !u.new_text.empty()) {
+                                std::printf("%5.2fs  [+%.0fms] %s\n", u.audio_time_s, u.compute_ms, u.text.c_str());
+                                std::fflush(stdout);
+                            }
+                            all_u.push_back(std::move(u));
+                        }
+                    }
+                    auto fin = cohere.stream_finish(sst);
+                    if (print_live && !json_stats && response_fmt != "json") {
+                        std::printf("%5.2fs  [FINAL %.0fms] %s\n", fin.audio_time_s, fin.compute_ms, fin.text.c_str());
+                        std::fflush(stdout);
+                    }
+                    all_u.push_back(std::move(fin));
+                    return all_u;
+                };
+
+                if (warmup) (void) run_stream_once(false);
+                auto updates = run_stream_once(true);
+                const auto & fin = updates.back();
+                double max_step_ms = 0.0, sum_step_ms = 0.0;
+                double first_commit_s = -1.0;
+                for (const auto & u : updates) {
+                    max_step_ms = std::max(max_step_ms, u.compute_ms);
+                    sum_step_ms += u.compute_ms;
+                    if (first_commit_s < 0.0 && !u.text.empty()) first_commit_s = u.audio_time_s;
+                }
+                const double mean_step_ms = updates.empty() ? 0.0 : (sum_step_ms / static_cast<double>(updates.size()));
+                const double rtf = (fin.audio_time_s > 1e-6) ? ((fin.total_compute_ms / 1000.0) / fin.audio_time_s) : 0.0;
+
+                if (json_stats || response_fmt == "json") {
+                    std::printf("{\"engine\":\"cohere_asr_v2_alignatt\",\"backend\":\"%s\",\"latency\":\"%s\",\"threshold_s\":%.2f,"
+                                "\"step_s\":%.2f,\"pad_s\":%.2f,\"audio_s\":%.4f,\"steps\":%zu,\"window_slides\":%d,"
+                                "\"first_commit_s\":%.2f,\"mean_step_ms\":%.2f,\"max_step_ms\":%.2f,\"total_compute_ms\":%.2f,"
+                                "\"rtf\":%.4f,\"speed_realtime\":%.2f,\"text\":\"%s\"}\n",
+                                cohere.backend_name().c_str(),
+                                llama_voice::cohere_stream_latency_name(stt_stream_latency),
+                                static_cast<double>(s_opts.threshold_s),
+                                static_cast<double>(s_opts.step_s),
+                                static_cast<double>(s_opts.pad_s),
+                                fin.audio_time_s, updates.size(), fin.window_slides,
+                                first_commit_s, mean_step_ms, max_step_ms, fin.total_compute_ms,
+                                rtf, (rtf > 1e-6) ? (1.0 / rtf) : 0.0, json_esc(fin.text).c_str());
+                } else {
+                    std::fprintf(stderr, "Cohere AlignAtt Stream (%s, %s thr=%.2fs pad=%.2fs): audio=%.2fs steps=%zu slides=%d first=%.2fs mean=%.1fms max=%.1fms total=%.1fms (%.1fx RT)\n",
+                                 cohere.backend_name().c_str(),
+                                 llama_voice::cohere_stream_latency_name(stt_stream_latency),
+                                 static_cast<double>(s_opts.threshold_s),
+                                 static_cast<double>(s_opts.pad_s),
+                                 fin.audio_time_s, updates.size(), fin.window_slides,
+                                 first_commit_s, mean_step_ms, max_step_ms, fin.total_compute_ms,
+                                 (rtf > 1e-6) ? (1.0 / rtf) : 0.0);
                 }
                 return EXIT_SUCCESS;
             }
