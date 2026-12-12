@@ -228,3 +228,38 @@ llama-voice-server --health-check http://127.0.0.1:8086/health --api-key-file /r
 - **`GET /props`:** Reports `models.stt`, `models.tts`, `models.vad`, `models.turn`, `sample_rate`, `stt_sample_rate`, `voice_presets` (`["woman","man"]`), `voices`, `threads`, and `load_seconds`.
 - **`POST /v1/audio/vad`:** Stateful per-session `Silero VAD v5` (keyed by `X-Voice-Session`, bounded 16-session LRU, supports `?reset=1` and `?threshold=0.5`, raw 16 kHz s16le PCM -> `{"prob", "speech", "pending"}`).
 - **`POST /v1/audio/turn`:** Accepts WAV or raw s16le PCM (`?sample_rate=16000&threshold=0.55`) and runs Engine #16 `Srota-Turn` (#1 open-weight on Sesame `TurnBench v2`, `0.894` AUC) when loaded, or falls back cleanly to `Silero VAD v5` trailing-silence EOT estimation.
+- **Full-Duplex Desktop Dialogue (`Super+D`) & Risk-Tiered Confidence Gating (`llama-voice-dictate --dialogue`):**
+  ```bash
+  # Continuous hands-free desktop voice assistant (VAD -> Turn EOT -> STT -> LLM -> TTS + barge-in + PipeWire ducking):
+  llama-voice-dictate --dialogue \
+    --server http://127.0.0.1:8086 --api-key-file /run/secrets/voice_api_key \
+    --llm-url http://127.0.0.1:8080 --voice woman
+
+  # Risk-tiered dictation gating (reversible=0.85, destructive=0.92, screen=0.78):
+  llama-voice-dictate --server http://127.0.0.1:8086 --api-key-file /run/secrets/voice_api_key \
+    --risk-tier destructive --copy --type
+  ```
+
+---
+
+## 11. Engines #18, #19, and #20 (Diarization, Target-Speaker Isolation & Qwen3-TTS Expressive Speech)
+
+```bash
+# Engine #18: Nemotron-3-Diarization (8 overlapping speakers at 10 ms, 360x RT Vulkan / 140x RT CPU):
+llama-voice-cli --diarizer models/Nemotron-3-Diarization.q8_0.gguf \
+  --in meeting.wav --diarizer-preset offline --rttm --out meeting.rttm
+
+# Engine #19: VoxLock target-speaker isolation (24 ms causal, 0 MiB VRAM, +9.3 to +10.8 dB SI-SDR):
+llama-voice-cli --voxlock models/voxlock-q8_0.gguf \
+  --target-wav owner_ref.wav --in noisy_overlap.wav --out isolated_owner.wav
+
+# Engine #20: Qwen3-TTS-12Hz expressive multilingual TTS (natural-language --instruct, 1.35-1.40x RT Q4_K Vulkan):
+llama-voice-cli --qwen3-tts models/qwen3-tts-1b7-customvoice-q4_k.gguf \
+  --voice ryan --lang en --instruct "Speak in a soft, hushed, secretive whisper." \
+  --text "Keep your voice down, everyone else is still asleep." --out whisper.wav
+```
+
+- **Server HTTP Endpoints:**
+  - `POST /v1/audio/diarize?mode=offline|streaming|low_latency&format=json|rttm|srt` (with `--diarizer`, auto-bridged onto enrolled WeSpeaker Person Cards).
+  - `POST /v1/audio/isolate/enroll?name=owner` and `POST /v1/audio/isolate?target=owner` (with `--voxlock`, `0 MiB` VRAM).
+  - `POST /v1/audio/speech` with `{"voice":"qwen:serena","language":"french","instructions":"Speak warmly in Parisian French.","input":"..."}` (with `--qwen3-tts --lazy-qwen3-tts`, `0 MiB` idle RAM/VRAM until first request).

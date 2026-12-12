@@ -2,6 +2,33 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## Unreleased (v0.6.1-dev)
+
+**20 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-063`, `38/38` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` `11/11 PASS` at `1.21 GiB` honest `fdinfo`):**
+
+- **Engine #20: Native `Qwen/Qwen3-TTS-12Hz` Expressive Multilingual TTS (`L-061`, Apache-2.0):**
+  - Zero-PyTorch converter (`tools/convert_qwen3_tts_to_gguf.py`) + native C++20/ggml implementation (`include/llama_voice/qwen3_tts.hpp`, `src/models/qwen3_tts.cpp`, `tests/test_qwen3_tts.cpp`) supporting 9 speakers, 10 languages (EN, FR, DE, ES, IT, PT, ZH, JA, KO, RU), and natural-language emotion/prosody `--instruct` / OpenAI `"instructions"` control on `1.7B-CustomVoice` (plus unified `0.6B` and `VoiceDesign` support).
+  - Lazy disk-seek host `text_embedding` (`0 MiB` VRAM, saving `330 MiB`), host `codec_embedding` tables (`0 MiB` VRAM, saving `126 MiB`), 28L Qwen3 Talker with persistent F16 KV cache + fused `ggml_swiglu_split`, statically pre-built 15-shape 5L `CodePredictor` graphs with persistent `cp_const_buf`, and 12.5 Hz -> 24 kHz BigVGAN decoder hitting fused Vulkan `SNAKE` and `COL2IM_1D` (`18x RT`).
+  - Native `--quantize q4_k` support (protecting host embeddings and `codec_head`/`cp.lm_head` at crisp `Q8_0`): `1,020 MiB` GPU weights (`1.28 GiB` on disk, `360 MiB` CPU RSS), **`1.35x-1.40x RT` on Vulkan0** (`0.89x RT` on pure CPU `0 MiB` VRAM), ear-verified genuine secretive whisper, warm laughter, high-energy excitement, and Parisian French (`0.00%` Cohere STT WER across all 5 clips, DNSMOS `3.69 / 4.17 / 3.47` calm).
+  - Wired into CLI (`--qwen3-tts`, `--qwen3-dec`, `--instruct`) and server (`--qwen3-tts`, `--lazy-qwen3-tts` `0 MiB` idle, `--qwen3-tts-cpu`, `/v1/audio/speech` `"instructions"` + `[instruct:...]`/`[mood:...]`/`[lang:...]`, `/health`, `/props`, `/v1/models`).
+
+- **Engine #19: Native `arbazsiddiqui/voxlock` Target-Speaker Voice Isolation (`L-060`):**
+  - Zero-PyTorch converter (`tools/convert_voxlock_to_gguf.py`, `25.74 MiB` `Q8_0` GGUF) + 4-row-tiled AVX512-VNNI / AVX2 / NEON / scalar pure-CPU engine (`include/llama_voice/voxlock.hpp`, `src/models/voxlock.cpp`, `tests/test_voxlock.cpp`, `0 MiB` VRAM, `82.8 MiB` peak RSS).
+  - Enrollment in `30-38 ms` (`corr = 0.999985` vs ONNX v2), F16 parity `r = 0.999998`, Q8_0 parity `r = 0.999993` at `3.63x-4.13x RT` (`~6.6 ms` per `24 ms` causal chunk), `SI-SDR 0.07 -> 9.41 dB` offline and `10.86 dB` (`+10.79 dB`) on `24 ms` streaming chunks, ear-verified + `0.00%` Cohere STT WER on continuous 2-speaker overlap.
+  - Wired into CLI (`--voxlock`, `--target-wav`, `--voxlock-chunk`) and server (`--voxlock`, `--voxlock-target`, `POST /v1/audio/isolate/enroll`, `POST /v1/audio/isolate`, `/health`).
+
+- **Engine #18: Native `nvidia/Nemotron-3-Diarization` 8-Speaker Overlapping Diarizer (`L-059`):**
+  - Native C++20/ggml port (`include/llama_voice/nemotron_diarizer.hpp`, `src/models/nemotron_diarizer.cpp`, `tests/test_nemotron_diarizer.cpp`) running official `Nemotron-3-Diarization.q8_0.gguf` (`101.9 MiB`) across offline (`360.7x RT` Vulkan0, AMI DER `9.03%`, `0.03%` confusion), streaming AOSC (`28.0x RT` Vulkan0, AMI DER `10.73%`, `0.00%` confusion), and CPU (`139.9x RT`, `0 MiB` VRAM) modes.
+  - Wired into CLI (`--diarizer`, `--diarizer-preset`, `--rttm`, WeSpeaker bridging) and server (`--diarizer`, `--diarizer-cpu`, `--diarizer-preset`, `POST /v1/audio/diarize?mode=offline|streaming|low_latency&format=json|rttm|srt`, WeSpeaker Person Card bridging, `/health`).
+
+- **Omarchy `voice-lite` Drop-In API, Full-Duplex `llama-voice-dictate --dialogue` & Risk-Tiered STT Confidence Gating (`L-063A/B`):**
+  - Drop-in `GET /props`, stateful `POST /v1/audio/vad` (`X-Voice-Session` + `?reset=1`, bounded 16-session LRU), `POST /v1/audio/turn`, raw s16le PCM `?sample_rate` on `/v1/audio/transcriptions`, `woman`/`man` + OpenAI voice preset aliases, constant-time Bearer auth (`--api-key-file` / `VOICE_API_KEY`), `--host`/`--port`/`--alias`, and `--health-check`.
+  - Upgraded `llama-voice-dictate` (`src/dictate/main.cpp`) with `--api-key-file` Bearer auth, `--risk-tier`, and full-duplex `--dialogue` (`Super+D`) desktop voice loop (`VAD -> TURN -> STT -> optional --llm-url -> TTS` with live barge-in playback interruption, RAII PipeWire volume ducking/restore, voice exit phrases, and headless `--wav` + `--out-wav` mode).
+  - Added risk-tiered STT confidence gating (`RiskTier::Reversible` `0.85`, `Destructive` `0.92`, `Screen` `0.78`) in `include/llama_voice/omarchy_compat.hpp`, exposed `"avg_logprob"`, `"confidence"`, and optional `"risk_gate"` on `/v1/audio/transcriptions` across Cohere, Whisper, and Moonshine (verified in `test_server_helpers` and isolated `:18194` E2E).
+
+- **`arifi-v125` CMake Cache Hygiene & Vocoder ABBA Audit (`L-062A`):**
+  - Added `NO_CACHE` to `GGML_*_LIB` `find_library` calls in `CMakeLists.txt` so prebuilt `ggml` upgrades cleanly update `RUNPATH` (`arifi-v125-dev-03557e8be7`), and re-verified `Kokoro-82M` `COL2IM_1D` (`19.0x RT` long, `+10-15%`), `HiggsDAC` (`54.2x RT`), `LavaSR v2` (`310.4x RT`), and `Srota-Turn` (`8.3 ms` tick).
+
 ## v0.6.0 (2026-12-11)
 
 **17 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-043..L-058`, `35/35` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `1.05 GiB` live idle `fdinfo` footprint):**
