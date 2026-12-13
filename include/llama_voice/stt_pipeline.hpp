@@ -116,7 +116,8 @@ inline bool allow_owner_wake_without_phonetic_confirm(
 inline std::string strip_leading_wake_phrase(
     const std::string &              text,
     const std::string &              model_name,
-    const std::vector<std::string> & custom_phrases = {}) {
+    const std::vector<std::string> & custom_phrases = {},
+    bool                             from_wake_preroll = false) {
     if (text.empty()) return text;
 
     auto split_words_spans = [](const std::string & s) {
@@ -173,6 +174,64 @@ inline std::string strip_leading_wake_phrase(
     if (!model_name.empty()) add_phrase_tokens(model_name);
     for (const auto & cp : custom_phrases) add_phrase_tokens(cp);
 
+    auto wake_token_matches = [&](const std::string & word, const std::string & target, bool is_greeting, size_t word_idx) -> bool {
+        if (word == target) return true;
+        if (is_greeting || target.size() < 5 || word.size() < 4) return false;
+        if (target == "jarvis") {
+            static const char * const kJarvisPhonetic[] = {
+                "jervis", "jarves", "jarvas", "jarvus", "charvis", "darvis",
+                "garvis", "arvis", "hrvis", "jarviss", "jarvish", "javis",
+            };
+            for (const char * v : kJarvisPhonetic) {
+                if (word == v) return true;
+            }
+            // Only when ASR audio literally begins with a prepended wake-word pre-roll
+            // (and at least 2 command words follow), strip common distant-mic vocative mishears of "Jarvis".
+            if (from_wake_preroll && word_idx + 2 < words.size()) {
+                static const char * const kJarvisPrerollVocative[] = {
+                    "jerry", "jeremy", "travis",
+                };
+                for (const char * v : kJarvisPrerollVocative) {
+                    if (word == v) return true;
+                }
+            }
+        }
+        // Wake-word-agnostic edit-distance <= 1 guard for phonetic STT variants (e.g. "jervis", "alixa"),
+        // rejecting common English command/room/function words so real commands are never stripped.
+        const size_t wl = word.size();
+        const size_t tl = target.size();
+        if (wl + 1 < tl || wl > tl + 1) return false;
+        static const char * const kCommonNonWake[] = {
+            "turn", "open", "close", "stop", "start", "play", "pause", "check", "please",
+            "thank", "thanks", "where", "what", "when", "which", "there", "their", "about",
+            "could", "would", "should", "light", "lights", "music", "timer", "alarm",
+            "kitchen", "bedroom", "bathroom", "living", "office", "garage", "hallway",
+            "closet", "service", "never", "every", "after", "before", "under", "above",
+            "water", "power", "clean", "house", "smart",
+        };
+        for (const char * cw : kCommonNonWake) {
+            if (word == cw) return false;
+        }
+        // Require matching first letter OR matching 4-char suffix to avoid unrelated 1-edit coincidences.
+        const bool anchor_ok = (word.front() == target.front()) ||
+                               (wl >= 4 && tl >= 4 && word.compare(wl - 4, 4, target, tl - 4, 4) == 0);
+        if (!anchor_ok) return false;
+        // Fast Levenshtein <= 1 check
+        size_t i = 0, j = 0, edits = 0;
+        while (i < wl && j < tl) {
+            if (word[i] == target[j]) {
+                ++i; ++j;
+            } else {
+                if (++edits > 1) return false;
+                if (wl > tl) ++i;
+                else if (tl > wl) ++j;
+                else { ++i; ++j; }
+            }
+        }
+        edits += (wl - i) + (tl - j);
+        return edits <= 1;
+    };
+
     // Match longest leading wake pattern (up to 2 repeated wake prefixes, e.g. "Hey Jarvis, Jarvis, turn on...")
     size_t consumed_words = 0;
     for (int rep = 0; rep < 2; ++rep) {
@@ -181,7 +240,9 @@ inline std::string strip_leading_wake_phrase(
             if (consumed_words + pat.size() > words.size()) continue;
             bool ok = true;
             for (size_t k = 0; k < pat.size(); ++k) {
-                if (words[consumed_words + k].low != pat[k]) { ok = false; break; }
+                const bool is_greet = (k == 0 && pat.size() >= 2 &&
+                    (pat[0] == "hey" || pat[0] == "ok" || pat[0] == "okay" || pat[0] == "hi"));
+                if (!wake_token_matches(words[consumed_words + k].low, pat[k], is_greet, consumed_words + k)) { ok = false; break; }
             }
             if (ok && pat.size() > best_len) best_len = pat.size();
         }
@@ -219,8 +280,29 @@ inline std::vector<int16_t> extract_one_breath_wake_handoff(
     const std::vector<std::string> & custom_phrases = {}) {
     if (full_pcm16.empty() || wake_preroll_ms <= 0) return {};
 
+    auto count_alnum_words = [](const std::string & s) -> int {
+        int n = 0;
+        bool in_w = false;
+        for (unsigned char c : s) {
+            if (std::isalnum(c)) {
+                if (!in_w) { ++n; in_w = true; }
+            } else {
+                in_w = false;
+            }
+        }
+        return n;
+    };
+
     const std::string post_wake_cmd = strip_leading_wake_phrase(wake_stt_text, model_name, custom_phrases);
-    const bool has_post_wake_words = !wake_stt_text.empty() && !post_wake_cmd.empty() && post_wake_cmd != wake_stt_text;
+    const int wake_word_cnt = count_alnum_words(wake_stt_text);
+    // Treat as a one-breath wake+command when either:
+    //  1) Leading wake phrase (exact or phonetic variant like "Jervis") was stripped leaving command words, OR
+    //  2) VAD-SPOTTER accepted via LLR/opening-prefix on a multi-word burst (>= 4 words, or >= 3 words over >= 1.25 s)
+    //     that is NOT a pure wake phrase (pure wake phrases return empty post_wake_cmd).
+    const bool has_post_wake_words =
+        (!wake_stt_text.empty() && !post_wake_cmd.empty() && post_wake_cmd != wake_stt_text) ||
+        (is_vad_spotter && !post_wake_cmd.empty() &&
+         (wake_word_cnt >= 4 || (wake_word_cnt >= 3 && full_pcm16.size() >= 20000u)));
 
     if (has_post_wake_words) {
         // VAD-SPOTTER buffers (`vs_speech_raw`) are ALREADY cropped to speech onset by Silero VAD,

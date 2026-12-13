@@ -384,6 +384,31 @@ int main() {
         // Bare wake phrase without follow-up command returns empty
         CHECK(llama_voice::strip_leading_wake_phrase("Hey Jarvis.", "hey_jarvis").empty());
 
+        // 8a-2. INC-036 regression: Phonetic wake variants ("Jervis", "Jarvas", "Garvis") & wake-word-agnostic 1-edit
+        CHECK(llama_voice::strip_leading_wake_phrase("Jervis, turn off the kitchen.", "hey_jarvis") ==
+              "Turn off the kitchen.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Hey Jervis, turn off the kitchen.", "hey_jarvis") ==
+              "Turn off the kitchen.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Jarvas turn on the bedroom light.", "hey_jarvis") ==
+              "Turn on the bedroom light.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Garvis, what time is it?", "hey_jarvis") ==
+              "What time is it?");
+        CHECK(llama_voice::strip_leading_wake_phrase("Jervis.", "hey_jarvis").empty());
+        CHECK(llama_voice::strip_leading_wake_phrase("Alixa, play jazz.", "alexa") ==
+              "Play jazz.");
+        // Distant-mic wake-preroll vocative mishears ("Jerry, ...", "Jeremy, ...") strip ONLY when from_wake_preroll=true
+        CHECK(llama_voice::strip_leading_wake_phrase("Jerry, turn off the kitchen.", "hey_jarvis", {}, true) ==
+              "Turn off the kitchen.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Jeremy, turn off the kitchen.", "hey_jarvis", {}, true) ==
+              "Turn off the kitchen.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Jerry, turn off the kitchen.", "hey_jarvis", {}, false) ==
+              "Jerry, turn off the kitchen.");
+        // Common command words must NEVER be falsely stripped as phonetic wake variants
+        CHECK(llama_voice::strip_leading_wake_phrase("Service the heater.", "hey_jarvis") ==
+              "Service the heater.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Please turn on the lights.", "hey_jarvis") ==
+              "Please turn on the lights.");
+
         // 8b. One-breath wake handoff extraction (32000 samples = 2.0 s of 16 kHz audio with speech onset)
         std::vector<int16_t> speech_2s(32000, 0);
         for (size_t i = 4800; i < 30000; ++i) {
@@ -395,6 +420,33 @@ int main() {
             /*settle_delay_ms=*/0, /*wake_preroll_ms=*/350,
             /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true);
         CHECK(h_vs.size() >= 24000); // Preserves full utterance from speech onset instead of dropping!
+
+        // Case 1b (INC-036 20:00:37): VAD-SPOTTER heard phonetic "Jervis turn off the" -> full buffer preserved!
+        auto h_vs_jervis = llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Jervis turn off the", "hey_jarvis",
+            /*settle_delay_ms=*/0, /*wake_preroll_ms=*/600,
+            /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true);
+        CHECK(h_vs_jervis.size() == speech_2s.size());
+
+        // Case 1c (INC-036 LLR / INC-030 Clip C): VAD-SPOTTER accepted multi-word LLR burst -> full buffer preserved!
+        auto h_vs_llr3 = llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Jeremy, stand up.", "hey_jarvis",
+            /*settle_delay_ms=*/0, /*wake_preroll_ms=*/600,
+            /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true);
+        CHECK(h_vs_llr3.size() == speech_2s.size());
+        auto h_vs_llr6 = llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Drop is turn off the heat.", "hey_jarvis",
+            /*settle_delay_ms=*/0, /*wake_preroll_ms=*/600,
+            /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true);
+        CHECK(h_vs_llr6.size() == speech_2s.size());
+
+        // Case 1d: VAD-SPOTTER pure wake phrase (exact, phonetic, or 2-word LLR garble) -> still empty!
+        CHECK(llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Jarvis.", "hey_jarvis", 0, 600, true, true).empty());
+        CHECK(llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Jervis.", "hey_jarvis", 0, 600, true, true).empty());
+        CHECK(llama_voice::extract_one_breath_wake_handoff(
+            speech_2s, "Dark Star", "hey_jarvis", 0, 600, true, true).empty());
 
         // Case 2 (13:34:34): Near-miss openWakeWord heard "Jarvis, turn on the"
         auto h_nm = llama_voice::extract_one_breath_wake_handoff(
