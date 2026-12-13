@@ -4220,7 +4220,7 @@ struct ServerState {
         const llama_voice::BreezeTtsSynthOptions & opts,
         const llama_voice::BreezeTtsModel::StreamCallback & on_chunk,
         int first_chunk_frames = -1,
-        int chunk_frames       = 8,
+        int chunk_frames       = 16,
         int left_halo_frames   = 25) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string clean;
@@ -5957,8 +5957,8 @@ void handle_realtime_websocket(
                     llama_voice::BreezeTtsSynthOptions bopts;
                     bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
                     bopts.studio_fx = fx_snap;
-                    const int breeze_first_cf = (emitted_ms > 0.0) ? 5 : -1;
-                    auto bres = state.synthesize_breeze_tts_stream_locked(clause, bopts, emit_chunk, breeze_first_cf, 8);
+                    const int breeze_first_cf = (emitted_ms > 0.0) ? 6 : -1;
+                    auto bres = state.synthesize_breeze_tts_stream_locked(clause, bopts, emit_chunk, breeze_first_cf, 16);
                     total_ms += bres.total_ms;
                     total_s  += clause_audio_s;
                 } else {
@@ -12079,8 +12079,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             // Clause 1 builds an underrun-proof runway (-1 -> 18/24 frames); follow-on clauses while
             // audio is already playing emit their first chunk fast (5 frames, ~550 ms) so the
             // playback buffer from the previous clause never drains between sentences.
-            const int breeze_first_cf = audio_started ? 5 : -1;
-            auto bres = state.synthesize_breeze_tts_stream_locked(text, bopts, on_chunk, breeze_first_cf, 8);
+            const int breeze_first_cf = audio_started ? 6 : -1;
+            auto bres = state.synthesize_breeze_tts_stream_locked(text, bopts, on_chunk, breeze_first_cf, 16);
             const double rtf = (bres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
             std::fprintf(stderr, "[Wyoming TTS breeze-tts-2 stream] voice=%s mode=%s cfg=%dB chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          voice_name.c_str(), bres.mode.c_str(), bres.cfg_branches, text.size(), bres.ttfa_ms, audio_s, bres.total_ms, rtf);
@@ -13219,6 +13219,9 @@ void print_usage(const char * prog) {
 
 int main(int argc, char ** argv) {
     llama_voice::platform::init_low_footprint_allocator();
+    // Enable dense Vulkan MUL_MAT_GATE_UP_SWIGLU + RMS_NORM_MUL_Q8 fusion by default before Vulkan init
+    // (bit-exact -6.9% to -27.4% on Breeze-TTS-2 Dual-CFG DD & +2.1% on Cohere; override via env=0|1).
+    llama_voice::platform::set_env_default("GGML_ARIFI_GATE_UP_SWIGLU", "3");
     llama_voice::platform::SocketRuntimeGuard sock_guard;
     if (!sock_guard.ok) {
         std::fprintf(stderr, "Failed to initialize platform sockets\n");

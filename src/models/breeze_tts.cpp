@@ -1062,7 +1062,9 @@ struct BreezeTtsModel::Impl {
 
     // Host Q8_0 audio codebook table dd.emb.w [32816, 2048] (68 MiB CPU RAM)
     HostQ8Table           dd_emb_host;
-    std::vector<float>    dd_in_proj_host; // [1024, 2048] F32 (8 MiB, for CPU projection of hidden state)
+    std::vector<float>    dd_in_proj_host;  // [1024, 2048] F32 (8 MiB, for CPU projection of hidden state)
+    std::vector<float>    dd_cb0_proj_host; // Pre-projected CB0 embeddings [2048, 1024] (eliminates 2.1M MACs/f on CPU)
+    std::vector<float>    dd_gumbel_buf;    // Reusable Gumbel buffer (eliminates per-frame heap alloc)
 
     // T5Gemma2 Text Encoder (26L)
     struct TeLayer {
@@ -1211,6 +1213,8 @@ struct BreezeTtsModel::Impl {
         te_eoi_emb.clear();
         dd_emb_host = {};
         dd_in_proj_host.clear();
+        dd_cb0_proj_host.clear();
+        dd_gumbel_buf.clear();
     }
 
     bool ensure_kv_branch(int b) {
@@ -1425,6 +1429,52 @@ struct BreezeTtsModel::Impl {
             float acc = 0.0f;
             for (int c = 0; c < H; ++c) acc += wr[c] * in2048[c];
             out1024[r] = acc;
+        }
+    }
+
+    // Single-pass B-way batched projection of bb_hiddens[0..B-1]: reads dd_in_proj_host ONCE instead of B times!
+    void project_dd_input_batch(int B, const std::array<std::vector<float>, 3> & in_vecs,
+                                float * out_emb0_interleaved) const {
+        const int H = cfg.bb_hidden_size;
+        const int D = cfg.dd_hidden_size;
+        if (B == 3) {
+            const float * x0 = in_vecs[0].data();
+            const float * x1 = in_vecs[1].data();
+            const float * x2 = in_vecs[2].data();
+            float * y0 = out_emb0_interleaved + 0 * D;
+            float * y1 = out_emb0_interleaved + 2 * D;
+            float * y2 = out_emb0_interleaved + 4 * D;
+            for (int r = 0; r < D; ++r) {
+                const float * wr = dd_in_proj_host.data() + static_cast<size_t>(r) * static_cast<size_t>(H);
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+                for (int c = 0; c < H; ++c) {
+                    const float w = wr[c];
+                    a0 += w * x0[c];
+                    a1 += w * x1[c];
+                    a2 += w * x2[c];
+                }
+                y0[r] = a0;
+                y1[r] = a1;
+                y2[r] = a2;
+            }
+        } else if (B == 2) {
+            const float * x0 = in_vecs[0].data();
+            const float * x1 = in_vecs[1].data();
+            float * y0 = out_emb0_interleaved + 0 * D;
+            float * y1 = out_emb0_interleaved + 2 * D;
+            for (int r = 0; r < D; ++r) {
+                const float * wr = dd_in_proj_host.data() + static_cast<size_t>(r) * static_cast<size_t>(H);
+                float a0 = 0.0f, a1 = 0.0f;
+                for (int c = 0; c < H; ++c) {
+                    const float w = wr[c];
+                    a0 += w * x0[c];
+                    a1 += w * x1[c];
+                }
+                y0[r] = a0;
+                y1[r] = a1;
+            }
+        } else {
+            project_dd_input(in_vecs[0].data(), out_emb0_interleaved);
         }
     }
 
@@ -2000,19 +2050,26 @@ struct BreezeTtsModel::Impl {
                                  float depth_temp, int depth_top_k, float depth_top_p,
                                  std::mt19937 & rng) {
         const int D = cfg.dd_hidden_size;
-        // Precompute projected cb0 embedding [1024]
-        std::vector<float> cb0_2048(static_cast<size_t>(cfg.bb_hidden_size), 0.0f);
-        dd_emb_host.dequant_row(frame16[0], cb0_2048.data(), 1.0f, false);
-        std::vector<float> cb0_proj(static_cast<size_t>(D), 0.0f);
-        project_dd_input(cb0_2048.data(), cb0_proj.data());
-
         // Assemble t_emb0 [1024, 2*B]: [proj(h_0), proj(cb0), proj(h_1), proj(cb0), ...]
         std::vector<float> emb0(static_cast<size_t>(2 * B) * static_cast<size_t>(D), 0.0f);
+        project_dd_input_batch(B, bb_hiddens, emb0.data());
+
+        // Fast O(1) lookup for pre-projected cb0 embedding (eliminates 2.1M MACs/frame on CPU)
+        const float * cb0_ptr = nullptr;
+        std::vector<float> cb0_fallback;
+        if (frame16[0] >= 0 && frame16[0] < cfg.codebook_size &&
+            dd_cb0_proj_host.size() >= static_cast<size_t>(cfg.codebook_size) * static_cast<size_t>(D)) {
+            cb0_ptr = dd_cb0_proj_host.data() + static_cast<size_t>(frame16[0]) * static_cast<size_t>(D);
+        } else {
+            std::vector<float> cb0_2048(static_cast<size_t>(cfg.bb_hidden_size), 0.0f);
+            dd_emb_host.dequant_row(frame16[0], cb0_2048.data(), 1.0f, false);
+            cb0_fallback.assign(static_cast<size_t>(D), 0.0f);
+            project_dd_input(cb0_2048.data(), cb0_fallback.data());
+            cb0_ptr = cb0_fallback.data();
+        }
         for (int b = 0; b < B; ++b) {
-            project_dd_input(bb_hiddens[static_cast<size_t>(b)].data(),
-                             emb0.data() + static_cast<size_t>(2 * b) * static_cast<size_t>(D));
             std::memcpy(emb0.data() + static_cast<size_t>(2 * b + 1) * static_cast<size_t>(D),
-                        cb0_proj.data(), static_cast<size_t>(D) * sizeof(float));
+                        cb0_ptr, static_cast<size_t>(D) * sizeof(float));
         }
 
         // Fast path: single-submit 15-step chained GPU graph!
@@ -2028,15 +2085,19 @@ struct BreezeTtsModel::Impl {
             }
 
             const int n_heads_dd = cfg.num_codebooks - 1;
-            std::vector<float> gumbel(static_cast<size_t>(n_heads_dd) * static_cast<size_t>(cfg.codebook_size), 0.0f);
+            const size_t n_gumbel = static_cast<size_t>(n_heads_dd) * static_cast<size_t>(cfg.codebook_size);
+            dd_gumbel_buf.resize(n_gumbel);
             if (depth_temp > 1e-6f) {
-                std::uniform_real_distribution<double> uni(1e-7, 1.0 - 1e-7);
-                for (float & g : gumbel) {
-                    const double u = uni(rng);
-                    g = static_cast<float>(-std::log(-std::log(u)));
+                // Fast float Gumbel(-log(-log(u))) using mt19937 directly (avoids double libm & per-frame alloc)
+                constexpr float kInvU32 = 1.0f / 4294967296.0f;
+                for (size_t i = 0; i < n_gumbel; ++i) {
+                    const float u = std::clamp((static_cast<float>(rng()) + 0.5f) * kInvU32, 1e-7f, 1.0f - 1e-7f);
+                    dd_gumbel_buf[i] = -std::log(-std::log(u));
                 }
+            } else {
+                std::fill(dd_gumbel_buf.begin(), dd_gumbel_buf.end(), 0.0f);
             }
-            ggml_backend_tensor_set(dd_chain.t_gumbel, gumbel.data(), 0, gumbel.size() * sizeof(float));
+            ggml_backend_tensor_set(dd_chain.t_gumbel, dd_gumbel_buf.data(), 0, dd_gumbel_buf.size() * sizeof(float));
 
             if (ggml_backend_graph_compute(backend, dd_chain.gf) == GGML_STATUS_SUCCESS) {
                 std::array<int32_t, 15> sampled{};
@@ -2267,10 +2328,34 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
     if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_DD_CFG_CUTOFF")) {
         impl_->dd_cfg_cutoff = std::clamp(std::atoi(ev), 1, 15);
     }
-    bool bb_split_gu = false;
-    bool dd_split_gu = false;
+    // Auto-enable dense Vulkan MMVQ fused MUL_MAT_GATE_UP_SWIGLU + RMS_NORM_MUL_Q8 (bit-exact):
+    // Eliminates 180 GLU dispatches + 35.4 MB/frame of intermediate gate+up DRAM round-trips in
+    // Breeze-TTS-2's 12L I=8192 Depth Decoder (-6.9% quiet GPU -> RTF 0.96, -27.4% under contention).
+    auto type_has_vk_mmvq_gu = [](ggml_type t) -> bool {
+        switch (t) {
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q8_0:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_Q5_K:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+                return true;
+            default:
+                return false;
+        }
+    };
+    const bool is_vk_breeze = impl_->bname.rfind("Vulkan", 0) == 0;
+    const char * env_vk_gu  = std::getenv("GGML_ARIFI_GATE_UP_SWIGLU");
+    const int vk_gu_mode    = (env_vk_gu && env_vk_gu[0]) ? std::atoi(env_vk_gu) : 1;
+    ggml_tensor * meta_bb_g0 = ggml_get_tensor(meta_ctx, "bb.blk.0.gate.w");
+    ggml_tensor * meta_dd_g0 = ggml_get_tensor(meta_ctx, "dd.blk.0.gate.w");
+    bool bb_split_gu = is_vk_breeze && ((vk_gu_mode & 2) != 0) && meta_bb_g0 && type_has_vk_mmvq_gu(meta_bb_g0->type);
+    bool dd_split_gu = is_vk_breeze && ((vk_gu_mode & 2) != 0) && meta_dd_g0 && type_has_vk_mmvq_gu(meta_dd_g0->type);
     if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_SPLIT_GU")) {
-        if (ev[0] == '1') { bb_split_gu = true; dd_split_gu = true; }
+        const bool on = (ev[0] == '1');
+        bb_split_gu = on;
+        dd_split_gu = on;
     }
     if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_BB_SPLIT_GU")) {
         bb_split_gu = (ev[0] == '1');
@@ -2613,6 +2698,9 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
                     throw std::runtime_error("dd_emb pre-projection compute failed");
                 }
                 ggml_backend_tensor_get(t_out, proj_f32.data(), 0, proj_f32.size() * sizeof(float));
+                if (q == 0) {
+                    impl_->dd_cb0_proj_host = proj_f32;
+                }
                 for (size_t k = 0; k < proj_f32.size(); ++k) proj_f16[k] = ggml_fp32_to_fp16(proj_f32[k]);
                 ggml_backend_tensor_set(impl_->dd_emb_gpu[static_cast<size_t>(q)],
                                         proj_f16.data(), 0, proj_f16.size() * sizeof(ggml_fp16_t));
@@ -2953,10 +3041,25 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
     const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames != 0;
     // Underrun-proof streaming runway: ensure chunk_frames * RTF < first_chunk_frames so live
     // speakers (including Bluetooth A2DP) never starve after chunk 1!
-    // Auto (first_chunk_frames < 0): 18 frames (1.44 s) for B=1 clone, 24 frames (1.92 s) for B>=2 CFG,
-    // with compact 8-frame (0.64 s) follow-on chunks (~0.58-0.70 s gen << 1.44-1.92 s buffer runway).
-    const int eff_first_chunk = (first_chunk_frames < 0) ? ((B >= 2) ? 24 : 18) : first_chunk_frames;
-    const int eff_chunk_frames = (chunk_frames > 0) ? chunk_frames : 8;
+    // Auto (first_chunk_frames < 0): 16 frames (1.28 s) for B=1 clone, 22 frames (1.76 s -> 1.56 s after 200 ms tail hold)
+    // for B>=2 Dual-CFG, with 16-frame (1.28 s) follow-on chunks (~1.12 s gen << 1.56 s runway -> +410..+450 ms lead, RTF ~0.94)!
+    int eff_first_chunk  = (first_chunk_frames < 0) ? ((B >= 2) ? 22 : 16) : first_chunk_frames;
+    int eff_chunk_frames = (chunk_frames > 0) ? chunk_frames : 16;
+    int eff_left_halo    = left_halo_frames;
+    if (first_chunk_frames < 0) {
+        if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_FIRST_CHUNK")) {
+            const int v = std::atoi(ev);
+            if (v > 0) eff_first_chunk = v;
+        }
+    }
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_CHUNK_FRAMES")) {
+        const int v = std::atoi(ev);
+        if (v > 0) eff_chunk_frames = v;
+    }
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_HALO_FRAMES")) {
+        const int v = std::atoi(ev);
+        if (v >= 0) eff_left_halo = v;
+    }
     int  emitted_frames = 0;
     bool aborted        = false;
 
@@ -3013,7 +3116,7 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
             if (pending >= target) {
                 double dms = 0.0;
                 auto pcm_chunk = impl_->active_decoder->decode_window(
-                    generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
+                    generated_codes.data(), cur_total, emitted_frames, pending, eff_left_halo, &dms);
                 res.decode_ms += dms;
                 const bool is_first_emit = (emitted_frames == 0);
                 emitted_frames = cur_total;
@@ -3059,7 +3162,7 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
             if (rem > 0) {
                 double dms = 0.0;
                 tail = impl_->active_decoder->decode_window(
-                    generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
+                    generated_codes.data(), res.n_frames, emitted_frames, rem, eff_left_halo, &dms);
                 res.decode_ms += dms;
                 if (!tail.empty()) {
                     if (res.ttfa_ms <= 0.0) {

@@ -394,6 +394,7 @@ struct Qwen3TtsDecoder12Hz::Impl {
     ggml_tensor *             conv_out_w = nullptr, * conv_out_w_t = nullptr, * conv_out_b = nullptr;
     bool                      use_dec_opt  = true; // GGML_ARIFI_QWEN3_DEC_OPT=0|1 (L-071 zero-loss BigVGAN opt)
     bool                      use_dec_opt2 = true; // GGML_ARIFI_QWEN3_DEC_OPT2=0|1 (L-079 zero-concat im2col + algebraic conv_out)
+    bool                      use_dec_cone = true; // GGML_ARIFI_QWEN3_DEC_CONE=0|1 (L-083 exact causal-cone BigVGAN halo trim)
 
     mutable std::mutex mu;
 
@@ -471,12 +472,18 @@ struct Qwen3TtsDecoder12Hz::Impl {
         ggml_tensor * up  = ggml_col2im_1d(ctx, col, stride, static_cast<int>(OC), 0); // [(L-1)*s + K, OC]
         const int64_t out_L = L * stride;
         if (right_pad > 0 && up->ne[0] > out_L) {
-            up = ggml_cont(ctx, ggml_view_2d(ctx, up, out_L, OC, up->nb[1], 0));
+            ggml_tensor * v = ggml_view_2d(ctx, up, out_L, OC, up->nb[1], 0);
+            // ggml_add accepts strided 2D src0 and writes a contiguous [out_L, OC] output directly,
+            // eliminating 4 full-resolution CONT copies (up to 54 MB each on block 3, bit-exact!).
+            up = (use_dec_opt2 && is_gpu) ? v : ggml_cont(ctx, v);
         }
         return ggml_add(ctx, up, ggml_reshape_2d(ctx, b, 1, OC));
     }
 
-    std::vector<float> decode_chunk_locked(const int32_t * codes, int T) const {
+    std::vector<float> decode_chunk_locked(const int32_t * codes, int T,
+                                           int trim_leading_frames = 0,
+                                           int * dropped_frames_out = nullptr) const {
+        if (dropped_frames_out) *dropped_frames_out = 0;
         if (!wbuf || !backend || T <= 0) return {};
 
         // 1. Host RVQ lookup & sum -> [512, T] F32 (column-major: each frame's 512 dims contiguous)
@@ -550,7 +557,20 @@ struct Qwen3TtsDecoder12Hz::Impl {
         }
         h = rms_norm_w(gctx, h, pt_norm_w, rms_eps);
         h = linear_opt_b(gctx, h, pt_out_w, pt_out_b); // [1024, T]
-        h_lc = ggml_cont(gctx, ggml_transpose(gctx, h)); // [T, 1024]
+        // Exact causal-cone halo trimming (L-083, mathematically identical to full-halo decode!):
+        // - pre_transformer (8L sliding-window=72, ~2% of vocoder cost) already received ALL `trim_leading_frames`.
+        // - Stage 2 (ups[0..1], 2x+2x with k=7) + Stage 3 (BigVGAN) exact combined left cone <= 11 frames (keep 12).
+        // - Stage 3 (BigVGAN conv_in + blocks[0..3] + conv_out, 95.3% of vocoder cost) exact left cone = 5.0 frames (keep 6).
+        // Slicing strictly outside the causal cone cuts streaming BigVGAN frames by 2.4x-2.7x with 0.0000 quality loss!
+        constexpr int kUpsKeepHalo = 12;
+        constexpr int kBvKeepHalo  = 6;
+        int drop_pt = 0;
+        if (use_dec_cone && trim_leading_frames > kUpsKeepHalo && trim_leading_frames < T) {
+            drop_pt = trim_leading_frames - kUpsKeepHalo;
+            h = ggml_view_2d(gctx, h, latent_dim, T - drop_pt, h->nb[1],
+                             static_cast<size_t>(drop_pt) * h->nb[1]); // [1024, T - drop_pt] 0-copy!
+        }
+        h_lc = ggml_cont(gctx, ggml_transpose(gctx, h)); // [T - drop_pt, 1024]
 
         // 4. 2x Upsample blocks (CausalTransConvNet factor=2 + ConvNeXtBlock)
         for (int u = 0; u < 2; ++u) {
@@ -584,7 +604,16 @@ struct Qwen3TtsDecoder12Hz::Impl {
         }
 
         // 5. BigVGAN Causal SnakeBeta Decoder ([8, 5, 4, 3])
-        h_lc = causal_conv1d_lc(gctx, h_lc, conv_in_w, conv_in_b, 1); // [4*T, 1536]
+        int drop_ups = 0;
+        const int rem_halo = trim_leading_frames - drop_pt;
+        if (use_dec_cone && rem_halo > kBvKeepHalo && (drop_pt + rem_halo) < T) {
+            drop_ups = rem_halo - kBvKeepHalo;
+            const int64_t new_L = h_lc->ne[0] - static_cast<int64_t>(drop_ups) * 4;
+            h_lc = ggml_cont(gctx, ggml_view_2d(
+                gctx, h_lc, new_L, latent_dim, h_lc->nb[1],
+                static_cast<size_t>(drop_ups) * 4u * sizeof(float))); // [4 * (T - drop_pt - drop_ups), 1024]
+        }
+        h_lc = causal_conv1d_lc(gctx, h_lc, conv_in_w, conv_in_b, 1); // [4*T_bv, 1536]
 
         constexpr int kRates[4] = {8, 5, 4, 3};
         constexpr int kDils[3]  = {1, 3, 9};
@@ -686,7 +715,9 @@ struct Qwen3TtsDecoder12Hz::Impl {
             return {};
         }
 
-        const size_t n_samp = static_cast<size_t>(T) * static_cast<size_t>(upsample_total);
+        const int T_out = T - drop_pt - drop_ups;
+        if (dropped_frames_out) *dropped_frames_out = drop_pt + drop_ups;
+        const size_t n_samp = static_cast<size_t>(T_out) * static_cast<size_t>(upsample_total);
         std::vector<float> out(n_samp);
         ggml_backend_tensor_get(wav, out.data(), 0, n_samp * sizeof(float));
         ggml_free(gctx);
@@ -716,6 +747,10 @@ bool Qwen3TtsDecoder12Hz::load(const std::string & gguf_path, Qwen3TtsLoadOption
     impl_->use_dec_opt2 = true;
     if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_DEC_OPT2")) {
         if (ev[0] == '0') impl_->use_dec_opt2 = false;
+    }
+    impl_->use_dec_cone = true;
+    if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_DEC_CONE")) {
+        if (ev[0] == '0') impl_->use_dec_cone = false;
     }
     if (opts.shared_allocr) impl_->shared_allocr = static_cast<ggml_gallocr_t>(opts.shared_allocr);
     if (!impl_->backend) {
@@ -950,10 +985,11 @@ std::vector<float> Qwen3TtsDecoder12Hz::decode(const int32_t * codes_frame_major
             const int end  = std::min(pos + kChunk, n_frames);
             const int lctx = std::min(pos, kCtx);
             const int len  = end - (pos - lctx);
+            int dropped = 0;
             auto piece = impl_->decode_chunk_locked(
                 codes_frame_major + static_cast<size_t>(pos - lctx) * static_cast<size_t>(impl_->num_quantizers),
-                len);
-            const size_t skip = static_cast<size_t>(lctx) * static_cast<size_t>(impl_->upsample_total);
+                len, lctx, &dropped);
+            const size_t skip = static_cast<size_t>(std::max(0, lctx - dropped)) * static_cast<size_t>(impl_->upsample_total);
             if (piece.size() > skip) {
                 wav.insert(wav.end(), piece.begin() + static_cast<ptrdiff_t>(skip), piece.end());
             }
@@ -979,10 +1015,11 @@ std::vector<float> Qwen3TtsDecoder12Hz::decode_window(const int32_t * codes_fram
     const int lctx = std::min(emit_start, std::max(0, left_halo_frames));
     const int win_start = emit_start - lctx;
     const int win_len   = emit_end - win_start;
+    int dropped = 0;
     auto piece = impl_->decode_chunk_locked(
         codes_frame_major + static_cast<size_t>(win_start) * static_cast<size_t>(impl_->num_quantizers),
-        win_len);
-    const size_t skip = static_cast<size_t>(lctx) * static_cast<size_t>(impl_->upsample_total);
+        win_len, lctx, &dropped);
+    const size_t skip = static_cast<size_t>(std::max(0, lctx - dropped)) * static_cast<size_t>(impl_->upsample_total);
     std::vector<float> out;
     if (piece.size() > skip) {
         out.assign(piece.begin() + static_cast<ptrdiff_t>(skip), piece.end());

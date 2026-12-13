@@ -156,6 +156,7 @@ double max_rss_mb() {
 
 int main(int argc, char ** argv) {
     llama_voice::platform::init_low_footprint_allocator();
+    llama_voice::platform::set_env_default("GGML_ARIFI_GATE_UP_SWIGLU", "3");
     std::string reverb_path;
     std::string dac_path;
     std::string kale_path;

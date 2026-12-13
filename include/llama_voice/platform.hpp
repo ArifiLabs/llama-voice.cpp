@@ -358,4 +358,17 @@ inline bool set_process_cpu_affinity(const std::string & spec, std::string * err
 #endif
 }
 
+// Set an environment variable ONLY if it is not already set (preserves user kill-switches).
+inline void set_env_default(const char * key, const char * val) noexcept {
+    if (!key || !val) return;
+#ifdef _WIN32
+    char tmp[8];
+    if (::GetEnvironmentVariableA(key, tmp, sizeof(tmp)) == 0 && ::GetLastError() == ERROR_ENVVAR_NOT_FOUND) {
+        ::_putenv_s(key, val);
+    }
+#else
+    ::setenv(key, val, 0);
+#endif
+}
+
 } // namespace llama_voice::platform
