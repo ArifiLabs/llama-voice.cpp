@@ -352,6 +352,95 @@ inline std::vector<int16_t> extract_one_breath_wake_handoff(
         full_pcm16.end());
 }
 
+// Speech-preserving Silero VAD trim bounds for 16 kHz ASR clips (INC-038).
+// Uses Schmitt-trigger continuation hysteresis (start_thresh = vad_threshold,
+// cont_thresh = max(0.15, 0.60 * start_thresh)) so soft far-field onsets/tails are
+// never clipped while leading/trailing dead room noise and wake-gap bumps are removed.
+struct VadSpeechTrimBounds {
+    bool   no_speech    = false; // true when max_prob < silence_floor
+    bool   trimmed      = false; // true when [start_sample, end_sample) saves >= min_trim_samples
+    size_t start_sample = 0;
+    size_t end_sample   = 0;
+    float  max_prob     = 0.0f;
+};
+
+inline VadSpeechTrimBounds compute_vad_speech_trim_bounds(
+    const std::vector<float> & probs,
+    size_t                     total_samples,
+    float                      start_thresh          = 0.45f,
+    size_t                     frame_samples         = 512,
+    size_t                     min_clip_samples      = 19200, // 1.2 s @ 16 kHz
+    size_t                     pre_pad_samples       = 5120,  // 320 ms @ 16 kHz
+    size_t                     post_pad_samples      = 8192,  // 512 ms @ 16 kHz
+    size_t                     min_lead_trim_samples = 4000,  // 250 ms minimum leading noise to trim
+    float                      silence_floor         = 0.20f,
+    bool                       allow_trim_start      = true,
+    size_t                     hangover_gap_frames   = 16,    // 512 ms max gap for soft tail continuation
+    size_t                     min_tail_trim_samples = 32000) // 2.0 s dead silence beyond post_pad (never trims normal smart-eos tails!)
+{
+    VadSpeechTrimBounds out;
+    out.start_sample = 0;
+    out.end_sample   = total_samples;
+    if (probs.empty() || total_samples == 0 || frame_samples == 0) {
+        return out;
+    }
+
+    int first_sp = -1;
+    int last_sp  = -1;
+    for (size_t fi = 0; fi < probs.size(); ++fi) {
+        if (probs[fi] > out.max_prob) out.max_prob = probs[fi];
+        if (probs[fi] >= start_thresh) {
+            if (first_sp < 0) first_sp = static_cast<int>(fi);
+            last_sp = static_cast<int>(fi);
+        }
+    }
+
+    if (first_sp < 0) {
+        out.no_speech = (out.max_prob < silence_floor);
+        return out;
+    }
+
+    const float cont_thresh = std::max(0.15f, start_thresh * 0.60f);
+    // Walk onset backward through contiguous >= cont_thresh lead-in frames.
+    while (first_sp > 0 && probs[static_cast<size_t>(first_sp - 1)] >= cont_thresh) {
+        --first_sp;
+    }
+    // Walk tail forward through soft >= cont_thresh frames separated by <= hangover_gap_frames.
+    size_t gap = 0;
+    for (size_t fi = static_cast<size_t>(last_sp + 1); fi < probs.size(); ++fi) {
+        if (probs[fi] >= cont_thresh) {
+            last_sp = static_cast<int>(fi);
+            gap = 0;
+        } else {
+            ++gap;
+            if (gap > hangover_gap_frames) break;
+        }
+    }
+
+    if (total_samples < min_clip_samples) {
+        return out;
+    }
+
+    const size_t raw_start = static_cast<size_t>(first_sp) * frame_samples;
+    const size_t cand_s0 = allow_trim_start
+        ? ((raw_start > pre_pad_samples) ? (raw_start - pre_pad_samples) : 0)
+        : 0;
+    const size_t s0 = (cand_s0 >= min_lead_trim_samples) ? cand_s0 : 0;
+
+    const size_t cand_s1 = std::min(total_samples,
+                                    static_cast<size_t>(last_sp + 1) * frame_samples + post_pad_samples);
+    const size_t s1 = (total_samples > cand_s1 && (total_samples - cand_s1) >= min_tail_trim_samples)
+        ? cand_s1
+        : total_samples;
+
+    if (s1 > s0 && (s0 > 0 || s1 < total_samples)) {
+        out.trimmed      = true;
+        out.start_sample = s0;
+        out.end_sample   = s1;
+    }
+    return out;
+}
+
 // Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:
 //   stdin:  {"text":"..."}\n
 //   stdout: {"decision":"ignore|respond","respond":0.05,"open":0.02,"ms":4.2}\n

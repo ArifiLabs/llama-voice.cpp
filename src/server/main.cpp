@@ -11043,8 +11043,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         }
         if (!stt_stream_acq && !state.wyoming_server_vad_active()) return;
         asr_vad_buf.insert(asr_vad_buf.end(), clean_16k.begin(), clean_16k.end());
-        constexpr size_t kWin     = llama_voice::SileroVadModel::kWindowSamples; // 512 (32 ms)
-        constexpr size_t kPreRoll = 8192; // 512 ms pre-roll (prevents clipping slow far-field consonants)
+        constexpr size_t kWin = llama_voice::SileroVadModel::kWindowSamples; // 512 (32 ms)
+        static const size_t kPreRoll = []() -> size_t {
+            if (const char * e = std::getenv("GGML_ARIFI_ASR_PREROLL_MS")) {
+                const int ms = std::atoi(e);
+                if (ms >= 128 && ms <= 1024) return static_cast<size_t>(ms) * 16u;
+            }
+            return 5120u; // 320 ms pre-roll (keeps opening consonants intact while excluding wake-gap bumps, INC-038)
+        }();
         const float cont_thresh   = std::max(0.15f, state.vad_threshold * 0.60f);
         size_t pos = 0;
         while (pos + kWin <= asr_vad_buf.size()) {
@@ -11230,30 +11236,29 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 } else {
                     release_asr_filter();
                 }
-                // On long batch clips (> 3.0s, e.g. 15s HA timeouts), crop dead room noise using Silero VAD!
-                if (state.has_vad() && asr_rate == 16000 && asr_samples.size() > 48000) {
-                    auto vst = state.vad.make_state();
+                // Crop dead leading/trailing room noise using Silero VAD (applies to 1.2s+ clips, INC-038).
+                static const bool asr_vad_trim_enabled = []() {
+                    const char * e = std::getenv("GGML_ARIFI_ASR_VAD_TRIM");
+                    return !(e && std::strcmp(e, "0") == 0);
+                }();
+                if (asr_vad_trim_enabled && state.has_vad() && asr_rate == 16000 && asr_samples.size() >= 19200) {
+                    auto vst   = state.vad.make_state();
                     auto probs = state.vad.process_stream(asr_samples, vst);
-                    float max_p = 0.0f;
-                    int first_sp = -1, last_sp = -1;
-                    for (size_t fi = 0; fi < probs.size(); ++fi) {
-                        if (probs[fi] > max_p) max_p = probs[fi];
-                        if (probs[fi] >= state.vad_threshold) {
-                            if (first_sp < 0) first_sp = static_cast<int>(fi);
-                            last_sp = static_cast<int>(fi);
-                        }
-                    }
-                    if (first_sp < 0 && max_p < 0.20f) {
+                    const auto tb = llama_voice::compute_vad_speech_trim_bounds(
+                        probs, asr_samples.size(), state.vad_threshold,
+                        llama_voice::SileroVadModel::kWindowSamples,
+                        /*min_clip_samples=*/19200, /*pre_pad_samples=*/5120,
+                        /*post_pad_samples=*/8192, /*min_trim_samples=*/4000,
+                        /*silence_floor=*/0.20f,
+                        /*allow_trim_start=*/!(asr_had_wake_preroll && asr_has_cmd_cur));
+                    if (tb.no_speech) {
                         vad_no_speech = true;
                         res.audio_s = static_cast<double>(asr_samples.size()) / 16000.0;
-                    } else if (first_sp >= 0) {
-                        const size_t s0 = static_cast<size_t>(std::max(0, first_sp * 512 - 5120));
-                        const size_t s1 = std::min(asr_samples.size(), static_cast<size_t>((last_sp + 1) * 512 + 9600));
-                        if (s1 > s0 && (s1 - s0) + 16000 < asr_samples.size()) {
-                            std::vector<float> trimmed(asr_samples.begin() + static_cast<std::ptrdiff_t>(s0),
-                                                       asr_samples.begin() + static_cast<std::ptrdiff_t>(s1));
-                            asr_samples = std::move(trimmed);
-                        }
+                    } else if (tb.trimmed) {
+                        std::vector<float> trimmed(
+                            asr_samples.begin() + static_cast<std::ptrdiff_t>(tb.start_sample),
+                            asr_samples.begin() + static_cast<std::ptrdiff_t>(tb.end_sample));
+                        asr_samples = std::move(trimmed);
                     }
                 }
                 if (!vad_no_speech) {
@@ -11262,9 +11267,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             }
             // Symmetric adaptive filter rescue (--audio-filter-adaptive):
             // 1) Harsh noise (SNR < 5 dB, e.g. roaring range hood) with low confidence: re-denoise with 12 dB floor + AGC.
-            // 2) Quiet/moderate far-field room (SNR >= 8 dB) where DPDFNet suppressed faint consonants (lp < -0.20):
-            //    check raw audio (~45 ms) and adopt if Cohere is meaningfully more confident (+0.04 logprob).
-            // 0 ms overhead on normal high-confidence turns (lp >= -0.20).
+            // 2) Quiet/moderate far-field room (SNR >= 8 dB) where DPDFNet suppressed faint consonants (lp < -0.14):
+            //    check raw audio (~45 ms) and adopt if Cohere is meaningfully more confident (+0.03 logprob).
+            // 0 ms overhead on normal high-confidence turns (lp >= -0.14).
             const std::string recent_wmodel = asr_had_wake_preroll ? state.get_recent_wake_model(15.0) : std::string{};
             const bool low_conf_for_rescue = res.text.empty() || (!state.stt_is_whisper && res.avg_logprob < -0.14f);
             const bool one_breath_lost_wake = asr_had_wake_preroll && asr_has_cmd_cur &&
@@ -11275,8 +11280,31 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (!vad_no_speech && !raw_asr_backup.empty() &&
                 (low_conf_for_rescue || one_breath_lost_wake)) {
                 const float turn_snr = estimate_clip_snr_db(raw_asr_backup);
+                // Trim dead leading/trailing wake-gap room noise/clicks from raw rescue audio while keeping
+                // 320 ms pre-pad (and keeping start=0 on one-breath wake-loss rescue so quiet wake words stay intact).
+                static const bool raw_rescue_vad_trim = []() {
+                    const char * e = std::getenv("GGML_ARIFI_ASR_VAD_TRIM");
+                    return !(e && std::strcmp(e, "0") == 0);
+                }();
+                std::vector<float> raw_for_rescue = raw_asr_backup;
+                if (raw_rescue_vad_trim && state.has_vad() && raw_for_rescue.size() >= 19200) {
+                    auto vst   = state.vad.make_state();
+                    auto probs = state.vad.process_stream(raw_for_rescue, vst);
+                    const auto tb = llama_voice::compute_vad_speech_trim_bounds(
+                        probs, raw_for_rescue.size(), state.vad_threshold,
+                        llama_voice::SileroVadModel::kWindowSamples,
+                        /*min_clip_samples=*/19200, /*pre_pad_samples=*/5120,
+                        /*post_pad_samples=*/8192, /*min_trim_samples=*/4000,
+                        /*silence_floor=*/0.20f,
+                        /*allow_trim_start=*/!one_breath_lost_wake);
+                    if (tb.trimmed) {
+                        raw_for_rescue.assign(
+                            raw_asr_backup.begin() + static_cast<std::ptrdiff_t>(tb.start_sample),
+                            raw_asr_backup.begin() + static_cast<std::ptrdiff_t>(tb.end_sample));
+                    }
+                }
                 if (turn_snr < 5.0f && (res.text.empty() || res.avg_logprob < -0.50f)) {
-                    auto clean12 = state.dpdfnet.denoise(raw_asr_backup, 16000, /*attn_limit_db=*/12.0f);
+                    auto clean12 = state.dpdfnet.denoise(raw_for_rescue, 16000, /*attn_limit_db=*/12.0f);
                     if (clean12.size() >= 4800) {
                         apply_stage2_agc(clean12);
                         auto r12 = state.transcribe_locked(clean12, 16000, 0, true, asr_req_lang);
@@ -11288,7 +11316,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         }
                     }
                 } else if (turn_snr >= 5.0f || one_breath_lost_wake) {
-                    auto r_raw = state.transcribe_locked(raw_asr_backup, 16000, 0, true, asr_req_lang);
+                    auto r_raw = state.transcribe_locked(raw_for_rescue, 16000, 0, true, asr_req_lang);
                     const bool res_has_wake = !recent_wmodel.empty() && !res.text.empty() &&
                         llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases) != res.text;
                     const bool raw_has_wake = !recent_wmodel.empty() && !r_raw.text.empty() &&
@@ -11302,7 +11330,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                      turn_snr, res.avg_logprob, r_raw.avg_logprob,
                                      res_has_wake ? 1 : 0, raw_has_wake ? 1 : 0, r_raw.text.c_str());
                         res = std::move(r_raw);
-                        asr_samples = std::move(raw_asr_backup);
+                        asr_samples = std::move(raw_for_rescue);
                     }
                 }
             }

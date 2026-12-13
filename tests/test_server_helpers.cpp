@@ -658,6 +658,61 @@ int main() {
         CHECK(stats_js.find("\"computer\"") != std::string::npos);
     }
 
+    // 11. INC-038 regression: Silero VAD leading/trailing dead-noise trimming for 1.2s+ clips
+    {
+        // 11a. Normal 2.80s clip (87 frames) with 704 ms leading room noise/click before speech (INC-038 exact shape)
+        std::vector<float> p38(87, 0.02f);
+        p38[15] = 0.06f; // 50 ms ambient click at t=500ms ignored by VAD
+        p38[21] = 0.31f; // soft onset at 672ms (>= cont_thresh 0.27)
+        for (size_t i = 22; i <= 52; ++i) p38[i] = 0.96f;
+        const auto t38 = llama_voice::compute_vad_speech_trim_bounds(p38, 44800);
+        CHECK(!t38.no_speech);
+        CHECK(t38.trimmed);
+        // first_sp walks back to frame 21 (672 ms) - 320 ms pre-pad = 352 ms (5632 samples);
+        // trailing silence < 1.0 s beyond post_pad so tail stays intact at 44800 (never clips quiet endings!)
+        CHECK(t38.start_sample == 21u * 512u - 5120u);
+        CHECK(t38.end_sample == 44800u);
+
+        // 11b. Far-field 5.00s clip (INC-033 shape: brief >=0.45 onset + soft 0.28-0.36 continuation + >2.5s trailing timeout noise)
+        std::vector<float> p33(156, 0.02f);
+        p33[24] = 0.49f; p33[25] = 0.65f; p33[26] = 0.67f;
+        p33[27] = 0.32f; p33[31] = 0.36f; p33[32] = 0.29f; p33[37] = 0.29f; p33[44] = 0.30f;
+        // Late isolated noise blip at frame 140 (> 512 ms silence gap) must NOT prevent trailing trim!
+        p33[140] = 0.30f;
+        const auto t33 = llama_voice::compute_vad_speech_trim_bounds(p33, 80000);
+        CHECK(!t33.no_speech);
+        CHECK(t33.trimmed);
+        CHECK(t33.start_sample == 24u * 512u - 5120u);
+        CHECK(t33.end_sample == 45u * 512u + 8192u); // preserves soft tail through frame 44, drops >3s dead tail!
+
+        // 11c. One-breath allow_trim_start=false keeps start_sample=0 while still trimming >2.5s dead tail
+        const auto t_ob = llama_voice::compute_vad_speech_trim_bounds(
+            p33, 80000, 0.45f, 512, 19200, 5120, 8192, 4000, 0.20f, /*allow_trim_start=*/false);
+        CHECK(t_ob.trimmed);
+        CHECK(t_ob.start_sample == 0);
+        CHECK(t_ob.end_sample == 45u * 512u + 8192u);
+
+        // 11d. Quiet whisper (0.20 <= max_prob < 0.45) left untrimmed, never marked no_speech
+        std::vector<float> p_wh(80, 0.05f);
+        p_wh[30] = 0.31f;
+        const auto t_wh = llama_voice::compute_vad_speech_trim_bounds(p_wh, 40960);
+        CHECK(!t_wh.no_speech);
+        CHECK(!t_wh.trimmed);
+
+        // 11e. Pure dead room noise (< 0.20) marked no_speech
+        std::vector<float> p_sil(80, 0.04f);
+        const auto t_sil = llama_voice::compute_vad_speech_trim_bounds(p_sil, 40960);
+        CHECK(t_sil.no_speech);
+        CHECK(!t_sil.trimmed);
+
+        // 11f. Very short clip (< 1.2s) left untrimmed
+        std::vector<float> p_sh(28, 0.02f);
+        p_sh[16] = 0.90f; p_sh[17] = 0.90f;
+        const auto t_sh = llama_voice::compute_vad_speech_trim_bounds(p_sh, 14336);
+        CHECK(!t_sh.no_speech);
+        CHECK(!t_sh.trimmed);
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }
