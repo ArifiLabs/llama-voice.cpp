@@ -656,6 +656,12 @@ int main(int argc, char ** argv) {
             targets = {"cohere-nano", "dpdfnet8-48khz-hr"};
         } else if (download_preset == "starter-pack" || download_preset == "all") {
             targets = {"kokoro-82m", "whisper-tiny-q5_0", "silero-vad", "dpdfnet2", "wespeaker", "openwakeword"};
+        } else if (download_preset == "multi-speaker-pack") {
+            targets = {"voxlock", "nemotron-diarizer", "srota-turn"};
+        } else if (download_preset == "qwen3-tts-pack") {
+            targets = {"qwen3-tts-1b7", "qwen3-tts-decoder"};
+        } else if (download_preset == "actor-tts-pack") {
+            targets = {"breeze-tts-2", "qwen3-tts-decoder", "breeze-tts-encoder"};
         } else {
             targets.push_back(download_preset);
         }

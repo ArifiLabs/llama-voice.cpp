@@ -242,7 +242,7 @@ llama-voice-server --health-check http://127.0.0.1:8086/health --api-key-file /r
 
 ---
 
-## 11. Engines #18, #19, and #20 (Diarization, Target-Speaker Isolation & Qwen3-TTS Expressive Speech)
+## 11. Engines #18 to #21 (Diarization, Target-Speaker Isolation, Qwen3-TTS & Breeze-TTS-2 Actor Streaming)
 
 ```bash
 # Engine #18: Nemotron-3-Diarization (8 overlapping speakers at 10 ms, 360x RT Vulkan / 140x RT CPU):
@@ -253,13 +253,22 @@ llama-voice-cli --diarizer models/Nemotron-3-Diarization.q8_0.gguf \
 llama-voice-cli --voxlock models/voxlock-q8_0.gguf \
   --target-wav owner_ref.wav --in noisy_overlap.wav --out isolated_owner.wav
 
-# Engine #20: Qwen3-TTS-12Hz expressive multilingual TTS (natural-language --instruct, 1.35-1.40x RT Q4_K Vulkan):
-llama-voice-cli --qwen3-tts models/qwen3-tts-1b7-customvoice-q4_k.gguf \
+# Engine #20: Qwen3-TTS-12Hz expressive multilingual TTS (Q5_0+CP:Q4_K, 2.20x RT Vulkan, 512 ms streaming TTFA):
+llama-voice-cli --qwen3-tts models/qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf \
   --voice ryan --lang en --instruct "Speak in a soft, hushed, secretive whisper." \
   --text "Keep your voice down, everyone else is still asleep." --out whisper.wav
+
+# Engine #21: Breeze-TTS-2 Dual-CFG Voice Direction + inline (laugh)/(sigh) + 0 ms .breeze.codes ref cache:
+llama-voice-cli --breeze-tts models/breeze-tts-2-q4_k.gguf \
+  --breeze-dec models/qwen3-tts-decoder-12hz-f16.gguf \
+  --ref-wav voices/jarvis-ref.wav --ref-text "At your service, sir." \
+  --instruct "Speak in a hushed, amused whisper." --guidance-ref 2.3 --guidance-ins 1.5 \
+  --text "(laugh) All house systems are completely nominal, sir." --out jarvis_acted.wav
 ```
 
-- **Server HTTP Endpoints:**
+- **Server HTTP & Wyoming Endpoints:**
   - `POST /v1/audio/diarize?mode=offline|streaming|low_latency&format=json|rttm|srt` (with `--diarizer`, auto-bridged onto enrolled WeSpeaker Person Cards).
-  - `POST /v1/audio/isolate/enroll?name=owner` and `POST /v1/audio/isolate?target=owner` (with `--voxlock`, `0 MiB` VRAM).
-  - `POST /v1/audio/speech` with `{"voice":"qwen:serena","language":"french","instructions":"Speak warmly in Parisian French.","input":"..."}` (with `--qwen3-tts --lazy-qwen3-tts`, `0 MiB` idle RAM/VRAM until first request).
+  - `POST /v1/audio/isolate/enroll?speaker=owner` and `POST /v1/audio/isolate?speaker=owner` (with `--voxlock`, `0 MiB` VRAM).
+  - **Multi-Person Home Wake Isolation (`--wake-voxlock auto --aux-cpu`):** Locks Wyoming ASR onto whoever spoke the wake word (pre-enrolled `--voxlock-target` for household members or automatic ephemeral wake-voice enrollment for any guest) with `0 ms` overhead on single-speaker turns and `0 MiB` GPU VRAM (`--aux-cpu` pins `Srota-Turn`, `Nemotron-3-Diarization`, `WeSpeaker`, and `VoxLock` to CPU with parallel mutexes).
+  - **Hybrid Cinema Actor Router & Causal Streaming (`--breeze-actor-auto`, `--breeze-voices <csv|all>`, `--qwen3-actor-auto`):** Auto-routes utterances containing `(laugh)`/`(sigh)`/`[laugh]`/`[sigh]` or `[instruct:...]` to `Breeze-TTS-2` (auto-resolving sibling `<persona>-ref.wav` + `.breeze.codes` with Dual-CFG `2.3 / 1.5` while keeping Bosnian/Arabic/Romanian on `OmniVoice`) and streams causal 12.5 Hz BigVGAN chunks over Wyoming TTS (`512 ms` TTFA on `Qwen3-TTS-12Hz`, `810 ms` TTFA on `Breeze-TTS-2`), `/v1/realtime` WebSocket (with per-chunk barge-in cancellation), and HTTP `/v1/audio/speech` (`stream=true`, `response_format=pcm`).
+  - **Live Wake & Wyoming ASR Incident Diagnostics:** `GET /v1/wake/recent?limit=32&kind=wake|asr` and `GET /v1/wake/stats` expose the last 32 wake and Wyoming ASR turns (handoff ms, `has_cmd`, EOS reason, `avg_logprob`, SNR, VoxLock wins, custom wake phrases) in `< 16 KB` RAM (`0 MiB` VRAM), mirrored in the embedded Web Voice Console (`GET /`).

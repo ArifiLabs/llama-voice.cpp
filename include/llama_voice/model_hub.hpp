@@ -81,6 +81,27 @@ inline const std::vector<ModelPreset> & builtin_presets() {
         {"cohere-full", kDefaultRepo, "cohere-transcribe-2.0-q5_0.gguf", "Apache-2.0", "1.43 GiB",
          "d029383a41d01687f6615530133c88d8cb372e808acd90b96870ac9e5a7832c6",
          "Cohere Transcribe 2.0 Full 2B Q5_0 (max-accuracy dictation, 14 langs, 10 ms timestamps)"},
+        {"voxlock", kDefaultRepo, "voxlock-q8_0.gguf", "Apache-2.0", "27.0 MiB",
+         "b7f0028e9f5f17fe3e921a408b8a9b11e746f61c72a05395c7271c86eb3f78fe",
+         "Engine #19 VoxLock Q8_0 target speaker extraction (0 MiB VRAM CPU AVX-512, multi-person wake)"},
+        {"nemotron-diarizer", kDefaultRepo, "Nemotron-3-Diarization.q8_0.gguf", "NVIDIA-Open", "102.1 MiB",
+         "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
+         "Engine #18 Nemotron-3-Diarization Sortformer Q8_0 (overlap-aware 4-speaker diarizer)"},
+        {"srota-turn", kDefaultRepo, "srota-turn-q4_k.gguf", "Apache-2.0", "123.3 MiB",
+         "a1c837a83c575f7b60c6f3286dfc36b3a238f049e503fe0bb4c42a65ddba6b93",
+         "Engine #17 Srota-Turn Q4_K stereo/mono neural end-of-turn detector"},
+        {"qwen3-tts-decoder", kDefaultRepo, "qwen3-tts-decoder-12hz-f16.gguf", "Apache-2.0", "233.2 MiB",
+         "f3fcfe425783e8cf1899814324236530a93530880f6e02d385b7d8bb4fdb289c",
+         "Shared 12.5 Hz causal BigVGAN speech decoder F16 (shared by Qwen3-TTS-12Hz & Breeze-TTS-2)"},
+        {"qwen3-tts-1b7", kDefaultRepo, "qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf", "Apache-2.0", "1.42 GiB",
+         "4f8d2ffd58fdb5fbb966c0e8cfad942d35abee5c1b781eb9d8012f2949b8f869",
+         "Engine #20 Qwen3-TTS-12Hz 1.7B CustomVoice (Q5_0+CP:Q4_K, 9 voices, 10 langs, causal streaming)"},
+        {"breeze-tts-2", kDefaultRepo, "breeze-tts-2-q4_k.gguf", "Apache-2.0", "1.68 GiB",
+         "eadacd5ef7428c0a1aadc42f279a06a4b258c3d01e1b7e4c94999e24eb2ae36c",
+         "Engine #21 Breeze-TTS-2 Q4_K expressive actor TTS (Voice Design, Clone, Dual-CFG, (laugh)/(sigh))"},
+        {"breeze-tts-encoder", kDefaultRepo, "breeze-tts-2-encoder-12hz-f16.gguf", "Apache-2.0", "107.2 MiB",
+         "f118f53d32e5cc516db66f52088b8544560fb99183573e54",
+         "Mimi 12.5 Hz speech encoder F16 for Breeze-TTS-2 zero-Python voice cloning (optional with .breeze.codes)"},
     };
     return kPresets;
 }
@@ -258,7 +279,7 @@ inline bool download_hf_file(
             if (out_path) *out_path = dst;
             return true;
         }
-        std::fprintf(stderr, "[Hub] Existing %s checksum mismatch — re-downloading...\n", dst.string().c_str());
+        std::fprintf(stderr, "[Hub] Existing %s checksum mismatch, re-downloading...\n", dst.string().c_str());
     }
 
     const std::string url = "https://huggingface.co/" + repo + "/resolve/main/" + filename + "?download=true";
@@ -302,6 +323,12 @@ inline void print_presets() {
                 "Fast lightweight dictation & studio denoise: cohere-nano + dpdfnet8-48khz-hr");
     std::printf("  %-19s %-10s %-11s %s\n", "starter-pack", "~275 MiB", "MIT/Apache",
                 "Ultra-tiny 99-language starter stack: kokoro-82m + whisper-tiny-q5_0 + silero-vad + dpdfnet2 + wespeaker + openwakeword");
+    std::printf("  %-19s %-10s %-11s %s\n", "multi-speaker-pack", "~252 MiB", "Apache/NV",
+                "Multi-person home & meeting stack: voxlock + nemotron-diarizer + srota-turn (0 MiB VRAM with --aux-cpu)");
+    std::printf("  %-19s %-10s %-11s %s\n", "qwen3-tts-pack", "~1.65 GiB", "Apache-2.0",
+                "Engine #20 Qwen3-TTS-12Hz streaming expressive TTS: qwen3-tts-1b7 + qwen3-tts-decoder");
+    std::printf("  %-19s %-10s %-11s %s\n", "actor-tts-pack", "~2.01 GiB", "Apache-2.0",
+                "Engine #21 Breeze-TTS-2 actor pack (Design/Clone/Dual-CFG): breeze-tts-2 + qwen3-tts-decoder + breeze-tts-encoder");
     std::printf("\nUsage:\n  llama-voice-cli --download smart-home-pack --models-dir models\n"
                 "  llama-voice-server --profile smart-home --models-dir models\n"
                 "  llama-voice-cli --hf <org/repo:filename.gguf> [--models-dir models]\n");

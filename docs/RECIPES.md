@@ -147,6 +147,50 @@ curl -s http://127.0.0.1:18208/v1/audio/speech \
 
 ---
 
+### Recipe G: Multi-Person Smart Home & Zero GPU Contention (`--wake-voxlock auto --aux-cpu`)
+
+When guests or family members are talking in the same room as your voice assistant, pair Engine #19 `VoxLock` (`27 MiB`, `0 MiB` VRAM CPU AVX-512) with `--aux-cpu` so auxiliary engines never touch GPU VRAM or stall behind GPU TTS:
+
+```bash
+# Download auxiliary multi-speaker stack (~252 MiB)
+llama-voice-cli --download multi-speaker-pack --models-dir models
+
+# Launch smart-home hub with speaker-locked multi-person isolation and zero-VRAM aux engines:
+llama-voice-server --profile smart-home --models-dir models \
+  --voxlock models/voxlock-q8_0.gguf --wake-voxlock auto \
+  --srota-turn models/srota-turn-q4_k.gguf \
+  --diarizer models/Nemotron-3-Diarization.q8_0.gguf \
+  --aux-cpu --wake-preroll-ms 600
+```
+
+- Single-speaker commands skip `VoxLock` automatically (`0 ms` overhead).
+- On overlapping 2-speaker speech (`0 dB` SNR), `VoxLock` locks onto the wake speaker (using `--voxlock-target` for household members or ephemeral wake-voice enrollment for any guest) and recovers the target command verbatim.
+- Inspect the last 32 live wake and Wyoming ASR turns anytime at `GET /v1/wake/recent` and `GET /v1/wake/stats` (or in the Web Voice Console Lab tab).
+
+---
+
+### Recipe H: Expressive Actor TTS Streaming (`Breeze-TTS-2` + `Qwen3-TTS-12Hz`) & AMD iGPU Co-Execution
+
+Run natural-language directed voices (`whisper`, `excited`, `gritty noir`, `chilling calm`) and inline `(laugh)` / `(sigh)` / `(clears throat)` with sub-second causal BigVGAN streaming TTFA (`512 ms` on `Qwen3-TTS-12Hz`, `810 ms` on `Breeze-TTS-2`) and `0 MiB` idle VRAM:
+
+```bash
+# Download expressive actor packs (lazy-loaded on demand, 0 MiB idle):
+llama-voice-cli --download qwen3-tts-pack --models-dir models
+llama-voice-cli --download actor-tts-pack --models-dir models
+
+# On AMD Linux APUs (Radeon 780M / 890M) sharing a 4 GiB VRAM carveout with a large local LLM (:8080),
+# set GGML_VK_UMA_PLACEMENT=table to prevent TTM eviction thrashing (measured 2.51x speedup on Breeze-TTS-2):
+GGML_VK_UMA_PLACEMENT=table llama-voice-server --profile smart-home --models-dir models \
+  --voices-dir ./voices \
+  --breeze-tts models/breeze-tts-2-q4_k.gguf --breeze-dec models/qwen3-tts-decoder-12hz-f16.gguf \
+  --breeze-actor-auto \
+  --qwen3-tts models/qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf --qwen3-dec models/qwen3-tts-decoder-12hz-f16.gguf
+```
+
+- Pre-caching `<persona>-ref.wav.breeze.codes` (`~3 to 8 KB`/persona) cuts reference encoding from `~400 to 630 ms` down to **`0.0 ms`** and works even without loading the `107 MiB` Mimi encoder.
+
+---
+
 ## 3. Overriding Profile Defaults & Useful Flags
 
 Every `--profile` sets sensible defaults first, and **any explicit CLI flag overrides it**:
@@ -165,7 +209,7 @@ Every `--profile` sets sensible defaults first, and **any explicit CLI flag over
 
 ## 4. Reproducing Our Benchmarks & Converting Custom Models
 
-- **All native parity & DSP tests (`32/32`):** `ctest --test-dir build --output-on-failure`
+- **All native parity & DSP tests (`40/40`):** `ctest --test-dir build --output-on-failure`
 - **Zero-Python local quantization:** `llama-voice-cli --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>`
 - **Offline model converters:** Every converter used to create the Hugging Face packs is in [`tools/`](../tools/) (e.g. `tools/convert_cohere_asr_to_gguf.py`, `tools/convert_dpdfnet_to_gguf.py`, `tools/convert_kokoro_to_gguf.py`).
 - **Full benchmark receipts:** [`docs/receipts/`](./receipts/) contains exact numbers, methodology, and before/after tables for every release candidate.
