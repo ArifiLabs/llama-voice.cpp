@@ -874,6 +874,33 @@ std::vector<float> Qwen3TtsDecoder12Hz::decode(const int32_t * codes_frame_major
     return wav;
 }
 
+std::vector<float> Qwen3TtsDecoder12Hz::decode_window(const int32_t * codes_frame_major,
+                                                      int             total_frames,
+                                                      int             emit_start,
+                                                      int             emit_frames,
+                                                      int             left_halo_frames,
+                                                      double *        decode_ms_out) const {
+    if (!is_loaded() || !codes_frame_major || total_frames <= 0 || emit_frames <= 0 || emit_start < 0) return {};
+    const int emit_end = std::min(total_frames, emit_start + emit_frames);
+    if (emit_end <= emit_start) return {};
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const auto t0 = std::chrono::steady_clock::now();
+    const int lctx = std::min(emit_start, std::max(0, left_halo_frames));
+    const int win_start = emit_start - lctx;
+    const int win_len   = emit_end - win_start;
+    auto piece = impl_->decode_chunk_locked(
+        codes_frame_major + static_cast<size_t>(win_start) * static_cast<size_t>(impl_->num_quantizers),
+        win_len);
+    const size_t skip = static_cast<size_t>(lctx) * static_cast<size_t>(impl_->upsample_total);
+    std::vector<float> out;
+    if (piece.size() > skip) {
+        out.assign(piece.begin() + static_cast<ptrdiff_t>(skip), piece.end());
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    if (decode_ms_out) *decode_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return out;
+}
+
 // =============================================================================
 // Part 2: Qwen3TtsModel (Engine #20 Talker + CodePredictor + Shared 12Hz Decoder)
 // =============================================================================
@@ -1973,6 +2000,15 @@ bool Qwen3TtsModel::load(const std::string & talker_gguf,
 }
 
 Qwen3TtsResult Qwen3TtsModel::synthesize(const std::string & text, const Qwen3TtsSynthOptions & opts) {
+    return synthesize_stream(text, opts, StreamCallback{}, 0, 0, 25);
+}
+
+Qwen3TtsResult Qwen3TtsModel::synthesize_stream(const std::string &          text,
+                                                const Qwen3TtsSynthOptions & opts,
+                                                const StreamCallback &       on_chunk,
+                                                int                          first_chunk_frames,
+                                                int                          chunk_frames,
+                                                int                          left_halo_frames) {
     Qwen3TtsResult res;
     if (!is_loaded() || text.empty()) return res;
 
@@ -2120,6 +2156,8 @@ Qwen3TtsResult Qwen3TtsModel::synthesize(const std::string & text, const Qwen3Tt
     std::vector<int32_t> generated_codes; // frame-major [n_frames * 16]
     std::vector<int32_t> c0_history;
     generated_codes.reserve(static_cast<size_t>(max_steps) * static_cast<size_t>(c.num_code_groups));
+    int  emitted_frames = 0;
+    bool aborted        = false;
 
     int cur_pos = n_prefill;
     std::vector<float> cp_in_2(static_cast<size_t>(c.cp_hidden) * 2u);
@@ -2191,6 +2229,32 @@ Qwen3TtsResult Qwen3TtsModel::synthesize(const std::string & text, const Qwen3Tt
 
         generated_codes.insert(generated_codes.end(), frame_codes.begin(), frame_codes.end());
 
+        // Causal streaming chunk emit (sub-second TTFA!)
+        const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames > 0;
+        if (streaming_mode) {
+            const int cur_total = static_cast<int>(generated_codes.size()) / c.num_code_groups;
+            const int pending   = cur_total - emitted_frames;
+            const int target    = (emitted_frames == 0) ? first_chunk_frames : std::max(1, chunk_frames);
+            if (pending >= target) {
+                double dms = 0.0;
+                auto pcm_chunk = impl_->decoder.decode_window(
+                    generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
+                res.decode_ms += dms;
+                emitted_frames = cur_total;
+                if (!pcm_chunk.empty()) {
+                    if (res.ttfa_ms <= 0.0) {
+                        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start).count();
+                    }
+                    res.audio.insert(res.audio.end(), pcm_chunk.begin(), pcm_chunk.end());
+                    if (!on_chunk(pcm_chunk, false)) {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         // Add trailing text embedding (or tts_pad_embed) for next Talker step
         const float * trail = (static_cast<size_t>(step) < trailing_hiddens.size())
             ? trailing_hiddens[static_cast<size_t>(step)].data()
@@ -2205,12 +2269,34 @@ Qwen3TtsResult Qwen3TtsModel::synthesize(const std::string & text, const Qwen3Tt
     }
 
     res.n_frames = static_cast<int>(generated_codes.size()) / c.num_code_groups;
-    if (res.n_frames > 0) {
+    const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames > 0;
+    if (streaming_mode) {
+        if (!aborted) {
+            const int rem = res.n_frames - emitted_frames;
+            std::vector<float> tail;
+            if (rem > 0) {
+                double dms = 0.0;
+                tail = impl_->decoder.decode_window(
+                    generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
+                res.decode_ms += dms;
+                if (!tail.empty()) {
+                    if (res.ttfa_ms <= 0.0) {
+                        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start).count();
+                    }
+                    res.audio.insert(res.audio.end(), tail.begin(), tail.end());
+                }
+            }
+            (void) on_chunk(tail, true);
+        }
+    } else if (res.n_frames > 0) {
         res.audio = impl_->decoder.decode(generated_codes.data(), res.n_frames, &res.decode_ms);
         if (opts.studio_fx && !res.audio.empty()) {
             dsp::StudioFxChain fx;
             fx.process_inplace(res.audio);
         }
+        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
     }
 
     const auto t_end = std::chrono::steady_clock::now();

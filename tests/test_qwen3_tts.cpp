@@ -224,6 +224,39 @@ int main(int argc, char ** argv) {
 
         const std::string out_path = out_dir + "/" + c.filename;
         write_wav_pcm16_file(out_path, res.audio, res.sample_rate);
+
+        // Verify true causal streaming BigVGAN decode parity & sub-second TTFA on smoke case 0
+        if (!do_audition && c.seed == 42 && res.n_frames >= 16) {
+            std::vector<float> streamed;
+            int n_chunks = 0;
+            bool saw_final = false;
+            auto sres = model.synthesize_stream(
+                c.text, sopts,
+                [&](std::span<const float> ch, bool is_final) -> bool {
+                    if (!ch.empty()) {
+                        streamed.insert(streamed.end(), ch.begin(), ch.end());
+                        ++n_chunks;
+                    }
+                    if (is_final) saw_final = true;
+                    return true;
+                },
+                /*first_chunk_frames=*/10, /*chunk_frames=*/16, /*left_halo_frames=*/25);
+            const size_t n_cmp = std::min(res.audio.size(), streamed.size());
+            double dot = 0.0, ea = 0.0, eb = 0.0;
+            for (size_t i = 0; i < n_cmp; ++i) {
+                dot += static_cast<double>(res.audio[i]) * static_cast<double>(streamed[i]);
+                ea  += static_cast<double>(res.audio[i]) * static_cast<double>(res.audio[i]);
+                eb  += static_cast<double>(streamed[i])  * static_cast<double>(streamed[i]);
+            }
+            const double corr = (ea > 0.0 && eb > 0.0) ? (dot / std::sqrt(ea * eb)) : 0.0;
+            std::printf("[STREAM] chunks=%d ttfa=%.1fms (vs offline %.1fms) samples=%zu/%zu corr=%.6f\n",
+                        n_chunks, sres.ttfa_ms, res.total_ms, streamed.size(), res.audio.size(), corr);
+            check(saw_final, "streaming emitted final callback");
+            check(n_chunks >= 2, "streaming emitted multiple chunks");
+            check(streamed.size() == res.audio.size(), "streaming sample count matches offline exactly");
+            check(corr >= 0.995, "streaming causal BigVGAN waveform corr >= 0.995 vs offline");
+            check(sres.ttfa_ms > 0.0 && sres.ttfa_ms < res.total_ms * 0.75, "streaming TTFA beats offline total");
+        }
     }
 
     if (g_fail == 0) {

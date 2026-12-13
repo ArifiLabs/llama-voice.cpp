@@ -2241,6 +2241,17 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
         if (ev[0] == '0') impl_->use_dd_4d = false;
         else if (ev[0] == '1') impl_->use_dd_4d = true;
     }
+    bool bb_split_gu = false;
+    bool dd_split_gu = false;
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_SPLIT_GU")) {
+        if (ev[0] == '1') { bb_split_gu = true; dd_split_gu = true; }
+    }
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_BB_SPLIT_GU")) {
+        bb_split_gu = (ev[0] == '1');
+    }
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_DD_SPLIT_GU")) {
+        dd_split_gu = (ev[0] == '1');
+    }
 
     // Infer real runtime quantization string directly from tensor types (never stale after --quantize)
     if (ggml_tensor * bb_q = ggml_get_tensor(meta_ctx, "bb.blk.0.q.w")) {
@@ -2293,12 +2304,12 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
     for (int l = 0; l < c.bb_n_layers; ++l) {
         const std::string p = "bb.blk." + std::to_string(l) + ".";
         try_register_fused(p + "qkv.w",     {p + "q.w", p + "k.w", p + "v.w"});
-        try_register_fused(p + "gate_up.w", {p + "gate.w", p + "up.w"});
+        if (!bb_split_gu) try_register_fused(p + "gate_up.w", {p + "gate.w", p + "up.w"});
     }
     for (int l = 0; l < c.dd_n_layers; ++l) {
         const std::string p = "dd.blk." + std::to_string(l) + ".";
         try_register_fused(p + "qkv.w",     {p + "q.w", p + "k.w", p + "v.w"});
-        try_register_fused(p + "gate_up.w", {p + "gate.w", p + "up.w"});
+        if (!dd_split_gu) try_register_fused(p + "gate_up.w", {p + "gate.w", p + "up.w"});
     }
 
     const int64_t n_tensors = gguf_get_n_tensors(gctx);
@@ -2645,7 +2656,101 @@ std::vector<int32_t> BreezeTtsModel::encode_reference_wav(const std::string & wa
     return impl_->encoder.encode_wav_file(wav_path, out_frames, encode_ms_out, err);
 }
 
+bool BreezeTtsModel::save_codes_cache(const std::string &          cache_path,
+                                      const std::vector<int32_t> & codes,
+                                      int                          n_frames,
+                                      uint64_t                     src_file_size,
+                                      int64_t                      src_mtime_ns,
+                                      const std::string &          ref_text) {
+    if (cache_path.empty() || n_frames <= 0 || codes.size() != static_cast<size_t>(n_frames) * 16u) return false;
+    const std::string tmp = cache_path + ".tmp";
+    std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    const char magic[4] = {'B', 'R', 'Z', 'C'};
+    const uint32_t version = 1u;
+    const int32_t nf = n_frames;
+    const int32_t ncb = 16;
+    const uint32_t tlen = static_cast<uint32_t>(ref_text.size());
+    ofs.write(magic, 4);
+    ofs.write(reinterpret_cast<const char *>(&version), sizeof(version));
+    ofs.write(reinterpret_cast<const char *>(&src_file_size), sizeof(src_file_size));
+    ofs.write(reinterpret_cast<const char *>(&src_mtime_ns), sizeof(src_mtime_ns));
+    ofs.write(reinterpret_cast<const char *>(&nf), sizeof(nf));
+    ofs.write(reinterpret_cast<const char *>(&ncb), sizeof(ncb));
+    ofs.write(reinterpret_cast<const char *>(&tlen), sizeof(tlen));
+    if (tlen > 0) ofs.write(ref_text.data(), static_cast<std::streamsize>(tlen));
+    ofs.write(reinterpret_cast<const char *>(codes.data()), static_cast<std::streamsize>(codes.size() * sizeof(int32_t)));
+    ofs.close();
+    if (!ofs) {
+        std::error_code ec;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, cache_path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool BreezeTtsModel::load_codes_cache(const std::string &    cache_path,
+                                      std::vector<int32_t> & out_codes,
+                                      int &                  out_frames,
+                                      uint64_t               expected_file_size,
+                                      int64_t                expected_mtime_ns,
+                                      std::string *          out_ref_text) {
+    out_codes.clear();
+    out_frames = 0;
+    if (cache_path.empty()) return false;
+    std::ifstream ifs(cache_path, std::ios::binary);
+    if (!ifs) return false;
+    char magic[4] = {};
+    uint32_t version = 0, tlen = 0;
+    uint64_t fsz = 0;
+    int64_t mt = 0;
+    int32_t nf = 0, ncb = 0;
+    ifs.read(magic, 4);
+    ifs.read(reinterpret_cast<char *>(&version), sizeof(version));
+    ifs.read(reinterpret_cast<char *>(&fsz), sizeof(fsz));
+    ifs.read(reinterpret_cast<char *>(&mt), sizeof(mt));
+    ifs.read(reinterpret_cast<char *>(&nf), sizeof(nf));
+    ifs.read(reinterpret_cast<char *>(&ncb), sizeof(ncb));
+    ifs.read(reinterpret_cast<char *>(&tlen), sizeof(tlen));
+    if (!ifs || std::memcmp(magic, "BRZC", 4) != 0 || version != 1u || ncb != 16 || nf <= 0 || nf > 8192 || tlen > 65536u) {
+        return false;
+    }
+    if (expected_file_size != 0 && (fsz != expected_file_size || mt != expected_mtime_ns)) {
+        return false;
+    }
+    std::string rtxt;
+    if (tlen > 0) {
+        rtxt.resize(tlen);
+        ifs.read(rtxt.data(), static_cast<std::streamsize>(tlen));
+        if (!ifs) return false;
+    }
+    out_codes.resize(static_cast<size_t>(nf) * 16u);
+    ifs.read(reinterpret_cast<char *>(out_codes.data()), static_cast<std::streamsize>(out_codes.size() * sizeof(int32_t)));
+    if (!ifs) {
+        out_codes.clear();
+        return false;
+    }
+    out_frames = nf;
+    if (out_ref_text) *out_ref_text = std::move(rtxt);
+    return true;
+}
+
 BreezeTtsResult BreezeTtsModel::synthesize(const std::string & text, const BreezeTtsSynthOptions & opts) {
+    return synthesize_stream(text, opts, StreamCallback{}, 0, 0, 25);
+}
+
+BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          text,
+                                                  const BreezeTtsSynthOptions & opts,
+                                                  const StreamCallback &       on_chunk,
+                                                  int                          first_chunk_frames,
+                                                  int                          chunk_frames,
+                                                  int                          left_halo_frames) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     BreezeTtsResult res;
     if (!impl_->wbuf || !impl_->active_decoder || !impl_->active_decoder->is_loaded() || text.empty()) {
@@ -2671,20 +2776,25 @@ BreezeTtsResult BreezeTtsModel::synthesize(const std::string & text, const Breez
         if (!opts.ref_codes.empty() && (opts.ref_codes.size() % static_cast<size_t>(c.num_codebooks)) == 0) {
             ref_codes  = opts.ref_codes;
             ref_frames = static_cast<int>(ref_codes.size()) / c.num_codebooks;
-        } else if (!opts.ref_wav_path.empty() && impl_->encoder.is_loaded()) {
+        } else if (!opts.ref_wav_path.empty()) {
             std::error_code ec;
             const uint64_t fsz = std::filesystem::file_size(opts.ref_wav_path, ec);
             const auto ftime   = std::filesystem::last_write_time(opts.ref_wav_path, ec);
             const int64_t mt   = ec ? 0 : static_cast<int64_t>(ftime.time_since_epoch().count());
+            const std::string sidecar = opts.ref_wav_path + ".breeze.codes";
             auto it = impl_->ref_cache.find(opts.ref_wav_path);
             if (!ec && it != impl_->ref_cache.end() && it->second.file_size == fsz && it->second.mtime_ns == mt) {
                 ref_codes  = it->second.codes;
                 ref_frames = it->second.frames;
                 res.ref_enc_ms = 0.0;
-            } else {
+            } else if (!ec && load_codes_cache(sidecar, ref_codes, ref_frames, fsz, mt)) {
+                impl_->ref_cache[opts.ref_wav_path] = {fsz, mt, ref_frames, ref_codes};
+                res.ref_enc_ms = 0.0;
+            } else if (impl_->encoder.is_loaded()) {
                 ref_codes = impl_->encoder.encode_wav_file(opts.ref_wav_path, ref_frames, &res.ref_enc_ms, nullptr);
                 if (!ec && ref_frames > 0) {
                     impl_->ref_cache[opts.ref_wav_path] = {fsz, mt, ref_frames, ref_codes};
+                    (void) save_codes_cache(sidecar, ref_codes, ref_frames, fsz, mt, opts.ref_text);
                 }
             }
         }
@@ -2814,6 +2924,9 @@ BreezeTtsResult BreezeTtsModel::synthesize(const std::string & text, const Breez
     std::vector<bool> seen_cb0(static_cast<size_t>(V_bb), false);
     std::vector<float> comb_logits(static_cast<size_t>(V_bb));
     std::vector<float> next_frame_emb(static_cast<size_t>(c.bb_hidden_size));
+    const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames > 0;
+    int  emitted_frames = 0;
+    bool aborted        = false;
 
     for (int step = 0; step < max_steps; ++step) {
         // Combine CFG logits across active branches
@@ -2861,6 +2974,30 @@ BreezeTtsResult BreezeTtsModel::synthesize(const std::string & text, const Breez
 
         generated_codes.insert(generated_codes.end(), frame.begin(), frame.end());
 
+        if (streaming_mode) {
+            const int cur_total = static_cast<int>(generated_codes.size()) / c.num_codebooks;
+            const int pending   = cur_total - emitted_frames;
+            const int target    = (emitted_frames == 0) ? first_chunk_frames : std::max(1, chunk_frames);
+            if (pending >= target) {
+                double dms = 0.0;
+                auto pcm_chunk = impl_->active_decoder->decode_window(
+                    generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
+                res.decode_ms += dms;
+                emitted_frames = cur_total;
+                if (!pcm_chunk.empty()) {
+                    if (res.ttfa_ms <= 0.0) {
+                        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_total0).count();
+                    }
+                    res.audio.insert(res.audio.end(), pcm_chunk.begin(), pcm_chunk.end());
+                    if (!on_chunk(pcm_chunk, false)) {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         if (step + 1 < max_steps) {
             impl_->embed_audio_frame(frame.data(), next_frame_emb.data());
             const auto t_bb0 = std::chrono::steady_clock::now();
@@ -2874,12 +3011,33 @@ BreezeTtsResult BreezeTtsModel::synthesize(const std::string & text, const Breez
     }
 
     res.n_frames = static_cast<int>(generated_codes.size()) / c.num_codebooks;
-    if (res.n_frames > 0) {
+    if (streaming_mode) {
+        if (!aborted) {
+            const int rem = res.n_frames - emitted_frames;
+            std::vector<float> tail;
+            if (rem > 0) {
+                double dms = 0.0;
+                tail = impl_->active_decoder->decode_window(
+                    generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
+                res.decode_ms += dms;
+                if (!tail.empty()) {
+                    if (res.ttfa_ms <= 0.0) {
+                        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_total0).count();
+                    }
+                    res.audio.insert(res.audio.end(), tail.begin(), tail.end());
+                }
+            }
+            (void) on_chunk(tail, true);
+        }
+    } else if (res.n_frames > 0) {
         res.audio = impl_->active_decoder->decode(generated_codes.data(), res.n_frames, &res.decode_ms);
         if (opts.studio_fx && !res.audio.empty()) {
             dsp::StudioFxChain fx;
             fx.process_inplace(res.audio);
         }
+        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_total0).count();
     }
     res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_total0).count();
     return res;

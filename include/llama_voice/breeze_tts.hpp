@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,7 @@ struct BreezeTtsResult {
     double             backbone_ms   = 0.0;
     double             depth_ms      = 0.0;
     double             decode_ms     = 0.0;
+    double             ttfa_ms       = 0.0;
     double             total_ms      = 0.0;
 };
 
@@ -186,8 +189,34 @@ public:
                                               double * encode_ms_out = nullptr,
                                               std::string * err = nullptr) const;
 
+    // Persistent sidecar cache (<ref_wav>.breeze.codes) storing pre-encoded 12.5 Hz Mimi codes
+    // + optional ref_text with (file_size, mtime_ns) validation so voice cloning skips the 107 MiB
+    // Mimi encoder completely (0 ms ref encode, 0 MiB encoder VRAM).
+    static bool save_codes_cache(const std::string &          cache_path,
+                                 const std::vector<int32_t> & codes,
+                                 int                          n_frames,
+                                 uint64_t                     src_file_size = 0,
+                                 int64_t                      src_mtime_ns  = 0,
+                                 const std::string &          ref_text      = "");
+    static bool load_codes_cache(const std::string &    cache_path,
+                                 std::vector<int32_t> & out_codes,
+                                 int &                  out_frames,
+                                 uint64_t               expected_file_size = 0,
+                                 int64_t                expected_mtime_ns  = 0,
+                                 std::string *          out_ref_text       = nullptr);
+
     BreezeTtsResult synthesize(const std::string &          text,
                                const BreezeTtsSynthOptions & opts = {});
+
+    // True causal streaming synthesis: emits 24 kHz PCM chunks via on_chunk(pcm, is_final)
+    // using shared Qwen3TtsDecoder12Hz::decode_window() for sub-second TTFA.
+    using StreamCallback = std::function<bool(std::span<const float> pcm_24k, bool is_final)>;
+    BreezeTtsResult synthesize_stream(const std::string &          text,
+                                      const BreezeTtsSynthOptions & opts,
+                                      const StreamCallback &       on_chunk,
+                                      int                          first_chunk_frames = 10,
+                                      int                          chunk_frames       = 16,
+                                      int                          left_halo_frames   = 25);
 
 private:
     struct Impl;

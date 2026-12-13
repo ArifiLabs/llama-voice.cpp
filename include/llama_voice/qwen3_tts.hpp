@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -44,6 +45,7 @@ struct Qwen3TtsResult {
     double             talker_ms   = 0.0;
     double             cp_ms       = 0.0;
     double             decode_ms   = 0.0;
+    double             ttfa_ms     = 0.0;
     double             total_ms    = 0.0;
     std::string        speaker;
     std::string        language;
@@ -115,6 +117,16 @@ public:
     std::vector<float> decode(const int32_t * codes_frame_major, int n_frames,
                               double * decode_ms_out = nullptr) const;
 
+    // Causal left-halo streaming decode: decodes frames [emit_start .. emit_start + emit_frames)
+    // using up to left_halo_frames (default 25 = 2.0 s) of preceding context frames from codes_frame_major,
+    // returning ONLY the newly emitted emit_frames * 1920 samples (near bit-exact vs full offline decode).
+    std::vector<float> decode_window(const int32_t * codes_frame_major,
+                                     int             total_frames,
+                                     int             emit_start,
+                                     int             emit_frames,
+                                     int             left_halo_frames = 25,
+                                     double *        decode_ms_out    = nullptr) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -150,6 +162,17 @@ public:
 
     Qwen3TtsResult synthesize(const std::string &          text,
                               const Qwen3TtsSynthOptions & opts = {});
+
+    // True causal streaming synthesis: emits 24 kHz PCM chunks via on_chunk(pcm, is_final)
+    // as soon as first_chunk_frames (default 10 = 0.80 s) are generated, then every chunk_frames (16 = 1.28 s).
+    // Return false from on_chunk to abort immediately (e.g. barge-in).
+    using StreamCallback = std::function<bool(std::span<const float> pcm_24k, bool is_final)>;
+    Qwen3TtsResult synthesize_stream(const std::string &          text,
+                                     const Qwen3TtsSynthOptions & opts,
+                                     const StreamCallback &       on_chunk,
+                                     int                          first_chunk_frames = 10,
+                                     int                          chunk_frames       = 16,
+                                     int                          left_halo_frames   = 25);
 
 private:
     struct Impl;

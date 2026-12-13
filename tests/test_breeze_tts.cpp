@@ -180,6 +180,54 @@ int main(int argc, char ** argv) {
             if (v < 0 || v >= 2048) { valid_range = false; break; }
         }
         check(valid_range, "all Mimi encoded RVQ codes in [0..2047]");
+
+        // 5b. Persistent .breeze.codes sidecar cache round-trip & invalidation check
+        const std::string cache_path = out_dir + "/00_smoke_design.wav.breeze.codes";
+        check(BreezeTtsModel::save_codes_cache(cache_path, codes, enc_frames, 12345u, 67890, "Hello cache."),
+              "save_codes_cache succeeded");
+        std::vector<int32_t> loaded_codes;
+        int loaded_frames = 0;
+        std::string loaded_txt;
+        check(BreezeTtsModel::load_codes_cache(cache_path, loaded_codes, loaded_frames, 12345u, 67890, &loaded_txt),
+              "load_codes_cache succeeded on matching size+mtime");
+        check(loaded_frames == enc_frames && loaded_codes == codes && loaded_txt == "Hello cache.",
+              "loaded .breeze.codes matches saved codes & ref_text bit-for-bit");
+        check(!BreezeTtsModel::load_codes_cache(cache_path, loaded_codes, loaded_frames, 99999u, 67890),
+              "load_codes_cache rejects mismatched source WAV size");
+    }
+
+    // 6. Causal streaming BigVGAN decode parity & TTFA check
+    if (res.n_frames >= 16) {
+        std::vector<float> streamed;
+        int n_chunks = 0;
+        bool saw_final = false;
+        auto sres = model.synthesize_stream(
+            "Good evening. All lights in the living room are now on.", opts,
+            [&](std::span<const float> ch, bool is_final) -> bool {
+                if (!ch.empty()) {
+                    streamed.insert(streamed.end(), ch.begin(), ch.end());
+                    ++n_chunks;
+                }
+                if (is_final) saw_final = true;
+                return true;
+            },
+            /*first_chunk_frames=*/10, /*chunk_frames=*/16, /*left_halo_frames=*/25);
+        const size_t n_cmp = std::min(res.audio.size(), streamed.size());
+        double dot = 0.0, ea = 0.0, eb = 0.0;
+        for (size_t i = 0; i < n_cmp; ++i) {
+            dot += static_cast<double>(res.audio[i]) * static_cast<double>(streamed[i]);
+            ea  += static_cast<double>(res.audio[i]) * static_cast<double>(res.audio[i]);
+            eb  += static_cast<double>(streamed[i])  * static_cast<double>(streamed[i]);
+        }
+        const double corr = (ea > 0.0 && eb > 0.0) ? (dot / std::sqrt(ea * eb)) : 0.0;
+        std::cout << "[STREAM] chunks=" << n_chunks << " ttfa=" << sres.ttfa_ms
+                  << "ms (vs offline " << res.total_ms << "ms) samples=" << streamed.size()
+                  << "/" << res.audio.size() << " corr=" << corr << "\n";
+        check(saw_final, "streaming emitted final callback");
+        check(n_chunks >= 2, "streaming emitted multiple chunks");
+        check(streamed.size() == res.audio.size(), "streaming sample count matches offline");
+        check(corr >= 0.995, "streaming causal BigVGAN corr >= 0.995 vs offline");
+        check(sres.ttfa_ms > 0.0 && sres.ttfa_ms < res.total_ms * 0.75, "streaming TTFA beats offline total");
     }
 
     if (g_fail == 0) {
