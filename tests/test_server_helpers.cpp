@@ -5,6 +5,7 @@
 #include "llama_voice/hotwords.hpp"
 #include "llama_voice/omarchy_compat.hpp"
 #include "llama_voice/stt_pipeline.hpp"
+#include "llama_voice/actor_router.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -569,6 +570,91 @@ int main() {
         CHECK(!llama_voice::is_dialogue_exit_phrase("please stop the kitchen timer"));
         CHECK(!llama_voice::is_dialogue_exit_phrase("tell me the weather"));
         CHECK(!llama_voice::is_dialogue_exit_phrase(""));
+    }
+
+    // 10. L-075B / L-076 Hybrid Cinema Actor Router & Wake/ASR Diagnostics Ring Buffer
+    {
+        using Router = llama_voice::BreezeActorRouter;
+        CHECK(Router::has_inline_breeze_cue("Well (laugh) that worked."));
+        CHECK(Router::has_inline_breeze_cue("(sigh) Rain on the glass."));
+        CHECK(Router::has_inline_breeze_cue("[laugh] Welcome back, sir."));
+        CHECK(!Router::has_inline_breeze_cue("Turn on the kitchen lights."));
+
+        const auto parsed_cue = llama_voice::VoiceDirectives::parse_segments("[mood:whisper] [sigh] All systems nominal.");
+        const std::string prep = Router::prepare_breeze_text("[mood:whisper] [sigh] All systems nominal.", parsed_cue);
+        CHECK(prep == "(sigh) All systems nominal.");
+
+        const std::string m_inst = Router::mood_to_breeze_instruct("whisper");
+        CHECK(m_inst.find("whisper") != std::string::npos);
+
+        // Language guard: EN/FR/ZH/JA/KO allowed; Bosnian/Arabic/Romanian stay on OmniVoice
+        CHECK(Router::is_breeze_supported_lang("en"));
+        CHECK(Router::is_breeze_supported_lang("fr-FR"));
+        CHECK(!Router::is_breeze_supported_lang("bs"));
+        CHECK(!Router::is_breeze_supported_lang("ar"));
+        CHECK(!Router::is_breeze_supported_lang("ro"));
+
+        // --breeze-voices routing (keeps *_fast on Reverb, routes listed personas when ref exists)
+        const std::vector<std::string> bvoices = {"jarvis", "noir"};
+        CHECK(Router::should_auto_route_breeze("Good evening.", "jarvis", "", "", "en", false, bvoices, false, true));
+        CHECK(!Router::should_auto_route_breeze("Good evening.", "jarvis_fast", "", "", "en", false, bvoices, false, true));
+        CHECK(!Router::should_auto_route_breeze("Dobar dan.", "jarvis", "", "", "bs", false, bvoices, false, true));
+        CHECK(Router::should_auto_route_breeze("(laugh) Quite right, sir.", "jarvis", "", "", "en", false, {}, true, true));
+        CHECK(!Router::should_auto_route_breeze("Kitchen lights off.", "jarvis", "", "", "en", false, {}, true, true));
+
+        // Dual-CFG defaults engage only when BOTH ref and instruct are present
+        float gs = 2.0f, gs_ref = 0.0f, gs_ins = 0.0f;
+        Router::apply_dual_cfg_defaults(gs, gs_ref, gs_ins, true, true);
+        CHECK(gs_ref > 2.2f && gs_ref < 2.4f && gs_ins > 1.4f && gs_ins < 1.6f);
+        float gs_ref2 = 0.0f, gs_ins2 = 0.0f;
+        Router::apply_dual_cfg_defaults(gs, gs_ref2, gs_ins2, true, false);
+        CHECK(gs_ref2 == 0.0f && gs_ins2 == 0.0f);
+
+        // Persona sibling -ref.wav / -ref.txt resolution
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "lv_test_actor_router";
+        std::error_code ec;
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream w(tmp_dir / "jarvis-ref.wav", std::ios::binary);
+            w << "RIFF";
+            std::ofstream t(tmp_dir / "jarvis-ref.txt");
+            t << "At your service, sir.\n";
+        }
+        std::string rwav, rtxt;
+        CHECK(Router::resolve_persona_ref("jarvis_studio", {tmp_dir.string()}, "fallback", rwav, rtxt));
+        CHECK(rwav.find("jarvis-ref.wav") != std::string::npos);
+        CHECK(rtxt == "At your service, sir.");
+        CHECK(Router::resolve_persona_ref("breeze:jarvis", {tmp_dir.string()}, "fallback", rwav, rtxt));
+        CHECK(!Router::resolve_persona_ref("breeze:S0", {tmp_dir.string()}, "fallback", rwav, rtxt));
+        std::filesystem::remove_all(tmp_dir, ec);
+
+        // WakeAsrTurnLog ring eviction + stats JSON
+        llama_voice::WakeAsrTurnLog log;
+        for (int i = 0; i < 40; ++i) {
+            llama_voice::WakeAsrTurnRecord rec;
+            rec.time       = "2026-12-13T01:00:00";
+            rec.kind       = (i % 2 == 0) ? "wake" : "asr";
+            rec.model      = (i % 2 == 0) ? "hey_jarvis" : "cohere_asr_v2";
+            rec.source     = (i % 2 == 0) ? "vad_spotter" : "wyoming-asr";
+            rec.accepted   = true;
+            rec.handoff_ms = 1400;
+            rec.has_cmd    = true;
+            rec.total_ms   = 150.0;
+            rec.voxlock    = (i == 39) ? "voxlock=WIN(cos 0.27->0.44)" : "";
+            rec.transcript = (i % 2 == 1) ? "Turn off the kitchen." : "";
+            log.record(std::move(rec));
+        }
+        CHECK(log.size() == llama_voice::WakeAsrTurnLog::kMaxTurns);
+        const std::string rec_all  = log.build_recent_json(32);
+        const std::string rec_asr  = log.build_recent_json(10, "asr");
+        const std::string stats_js = log.build_stats_json({"computer"}, "auto", true, 5, 2, 10, 4);
+        CHECK(rec_all.find("\"count\":32") != std::string::npos);
+        CHECK(rec_asr.find("\"count\":10") != std::string::npos);
+        CHECK(rec_asr.find("\"kind\":\"wake\"") == std::string::npos);
+        CHECK(stats_js.find("\"wake_hits\":20") != std::string::npos);
+        CHECK(stats_js.find("\"asr_turns\":20") != std::string::npos);
+        CHECK(stats_js.find("\"asr_voxlock_wins\":1") != std::string::npos);
+        CHECK(stats_js.find("\"computer\"") != std::string::npos);
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

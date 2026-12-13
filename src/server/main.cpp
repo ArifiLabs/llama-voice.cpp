@@ -35,6 +35,7 @@
 #include "llama_voice/voxlock.hpp"
 #include "llama_voice/qwen3_tts.hpp"
 #include "llama_voice/breeze_tts.hpp"
+#include "llama_voice/actor_router.hpp"
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/streaming_stt_stabilizer.hpp"
 #include "llama_voice/prosody_analyzer.hpp"
@@ -697,6 +698,7 @@ struct VoiceEntry {
     std::string               description;
     llama_voice::VoiceProfile profile;
     llama_voice::SynthesisOptions defaults;
+    std::string               source_dir;
 };
 
 struct ServerState {
@@ -745,19 +747,33 @@ struct ServerState {
     bool                                            tts_restore_enabled    = false;   // --tts-restore (LavaSR v2 studio mastering on TTS)
     bool                                            omni_voices_all     = false; // --omni-voices all|*
     std::vector<std::string>                        omni_voices_list;            // --omni-voices jarvis,noir,hal9000,joker
+    bool                                            breeze_voices_all   = false; // --breeze-voices all|*
+    std::vector<std::string>                        breeze_voices_list;          // --breeze-voices jarvis,noir,hal9000,joker
+    bool                                            breeze_actor_auto   = false; // --breeze-actor-auto
+    bool                                            qwen3_actor_auto    = false; // --qwen3-actor-auto
+    llama_voice::WakeAsrTurnLog                     wake_asr_log;                // Live last-32 wake + ASR incident ring buffer
     llama_voice::SrotaTurnModel                     srota_turn;
     std::string                                     srota_turn_path;
     bool                                            srota_turn_force_cpu = false;
     bool                                            srota_turn_va_hint   = true;
+    std::mutex                                      srota_turn_mu;       // CPU-parallel lock (never stalls behind GPU TTS synth_mu!)
     llama_voice::NemotronDiarizerModel              diarizer;
     std::string                                     diarizer_path;
     bool                                            diarizer_force_cpu   = false;
     std::string                                     diarizer_preset      = "offline";
+    std::mutex                                      diarizer_mu;         // CPU-parallel lock when --diarizer-cpu / --aux-cpu
     std::atomic<int>                                last_diar_active_speakers{0};
     std::atomic<float>                              last_diar_overlap_ratio{0.0f};
     llama_voice::VoxLockModel                       voxlock;
     std::string                                     voxlock_path;
+    std::string                                     wake_voxlock_mode    = "off"; // "off" | "auto" | "always"
     std::map<std::string, llama_voice::VoxLockEnrollment> voxlock_enrollments;
+    std::vector<float>                              wake_voxlock_ref_f32;
+    std::string                                     wake_voxlock_speaker;
+    llama_voice::VoxLockEnrollment                  wake_voxlock_enr;
+    int64_t                                         wake_voxlock_ts_ms   = 0;
+    std::atomic<uint64_t>                           wake_voxlock_runs{0};
+    std::atomic<uint64_t>                           wake_voxlock_wins{0};
     std::mutex                                      voxlock_mu;
     llama_voice::NpuSidecarBackend                  npu;
     llama_voice::NpuOffloadPolicy                   npu_policy;
@@ -1047,6 +1063,13 @@ struct ServerState {
     bool has_srota_turn() const noexcept       { return !srota_turn_path.empty() && srota_turn.is_loaded(); }
     bool has_diarizer() const noexcept         { return !diarizer_path.empty() && diarizer.is_loaded(); }
     bool has_voxlock() const noexcept          { return !voxlock_path.empty() && voxlock.is_loaded(); }
+    bool wake_voxlock_active() const noexcept {
+        static const bool env_off = []() {
+            const char * e = std::getenv("GGML_ARIFI_WAKE_VOXLOCK");
+            return e && e[0] == '0';
+        }();
+        return !env_off && has_voxlock() && wake_voxlock_mode != "off";
+    }
     bool use_gpu_for_restorer() const noexcept { return load_opts.use_vulkan && !restorer_force_cpu; }
     bool use_gpu_for_srota_turn() const noexcept { return load_opts.use_vulkan && !srota_turn_force_cpu; }
     bool use_gpu_for_diarizer() const noexcept { return load_opts.use_vulkan && !diarizer_force_cpu; }
@@ -1091,22 +1114,23 @@ struct ServerState {
                (use_gpu_for_diarizer() && diarizer.is_loaded());
     }
 
-    void register_voice_profile_unlocked(const std::string & base_name, llama_voice::VoiceProfile vp) {
+    void register_voice_profile_unlocked(const std::string & base_name, llama_voice::VoiceProfile vp,
+                                         const std::string & src_dir = "") {
         vp.name = base_name;
         const auto & def_sopts = default_reverb_opts;
-        voices[base_name] = VoiceEntry{base_name, base_name + " (default)", vp, def_sopts};
+        voices[base_name] = VoiceEntry{base_name, base_name + " (default)", vp, def_sopts, src_dir};
 
         auto fast_opts = def_sopts;
         fast_opts.sampler.steps = 8;
         fast_opts.sampler.speed = 1.04f;
         fast_opts.studio_fx     = true;
-        voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (8-step fast studio)", vp, fast_opts};
+        voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (8-step fast studio)", vp, fast_opts, src_dir};
 
         auto studio_opts = def_sopts;
         studio_opts.sampler.steps = 12;
         studio_opts.sampler.speed = 1.00f;
         studio_opts.studio_fx     = true;
-        voices[base_name + "_studio"] = {base_name + "_studio", base_name + " (12-step studio)", vp, studio_opts};
+        voices[base_name + "_studio"] = {base_name + "_studio", base_name + " (12-step studio)", vp, studio_opts, src_dir};
 
         auto brisk_opts = def_sopts;
         brisk_opts.sampler.steps           = 12;
@@ -1114,7 +1138,7 @@ struct ServerState {
         brisk_opts.sampler.polish_bias     = 0.4f;
         brisk_opts.sampler.polish_guidance = 0.2f;
         brisk_opts.studio_fx               = def_sopts.studio_fx;
-        voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (12-step brisk)", vp, brisk_opts};
+        voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (12-step brisk)", vp, brisk_opts, src_dir};
 
         auto mild_opts = def_sopts;
         mild_opts.sampler.steps           = 12;
@@ -1122,7 +1146,7 @@ struct ServerState {
         mild_opts.sampler.polish_bias     = 0.4f;
         mild_opts.sampler.polish_guidance = 0.2f;
         mild_opts.studio_fx               = def_sopts.studio_fx;
-        voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts};
+        voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts, src_dir};
 
         if (default_voice.empty()) default_voice = base_name;
         voice_count_.store(voices.size(), std::memory_order_release);
@@ -1620,6 +1644,81 @@ struct ServerState {
         out_peak           = last_wake_peak;
         out_verified_owner = last_wake_verified_owner;
         return true;
+    }
+
+    bool get_recent_wake_speaker_emb(double window_s, std::vector<float> & out_emb, std::string & out_spk) const {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        if (last_wake_ms <= 0 || last_wake_speaker_emb.empty()) return false;
+        const double age_s = static_cast<double>(now_ms() - last_wake_ms) / 1000.0;
+        if (age_s < -1.0 || age_s > window_s) return false;
+        out_emb = last_wake_speaker_emb;
+        out_spk = last_wake_speaker;
+        return true;
+    }
+
+    // Record the waking speaker's audio clip for lazy speaker-locked VoxLock isolation (0.00 ms wake overhead!).
+    // Works for both enrolled household speakers (reuses cached --voxlock-target if present) and arbitrary guests!
+    void record_wake_voxlock_ref(
+        const std::string &      speaker,
+        std::span<const int16_t> pcm16,
+        std::span<const float>   clean_16k = {}) {
+        if (!wake_voxlock_active()) return;
+        std::vector<float> ref;
+        constexpr size_t kMaxRefSamp = 48000; // up to 3.0 s @ 16 kHz
+        if (clean_16k.size() >= 6400) {
+            const size_t off = clean_16k.size() > kMaxRefSamp ? (clean_16k.size() - kMaxRefSamp) : 0;
+            ref.assign(clean_16k.begin() + static_cast<std::ptrdiff_t>(off), clean_16k.end());
+        } else if (pcm16.size() >= 6400) {
+            const size_t off = pcm16.size() > kMaxRefSamp ? (pcm16.size() - kMaxRefSamp) : 0;
+            ref.resize(pcm16.size() - off);
+            for (size_t i = 0; i < ref.size(); ++i) {
+                ref[i] = static_cast<float>(pcm16[off + i]) / 32768.0f;
+            }
+        }
+        std::lock_guard<std::mutex> lk(voxlock_mu);
+        wake_voxlock_speaker = speaker;
+        wake_voxlock_ref_f32 = std::move(ref);
+        wake_voxlock_enr     = {};
+        wake_voxlock_ts_ms   = now_ms();
+    }
+
+    // Retrieve cached pre-enrolled VoxLock target matching the waking speaker (0.00 ms) OR lazily enroll
+    // an ephemeral target from the wake utterance (~30 ms CPU, 0 MiB VRAM) on first multi-speaker turn.
+    bool get_or_enroll_wake_voxlock(double window_s, llama_voice::VoxLockEnrollment & out_enr, std::string & out_spk) {
+        if (!wake_voxlock_active()) return false;
+        std::lock_guard<std::mutex> lk(voxlock_mu);
+        if (wake_voxlock_ts_ms <= 0) return false;
+        const double age_s = static_cast<double>(now_ms() - wake_voxlock_ts_ms) / 1000.0;
+        if (age_s < -1.0 || age_s > window_s) return false;
+        if (wake_voxlock_enr.valid()) {
+            out_enr = wake_voxlock_enr;
+            out_spk = wake_voxlock_speaker;
+            return true;
+        }
+        // 1) Reuse pre-enrolled named target if WeSpeaker identified a known speaker
+        if (!wake_voxlock_speaker.empty() && wake_voxlock_speaker != "unknown") {
+            const std::string want = to_lower_ascii(wake_voxlock_speaker);
+            for (const auto & kv : voxlock_enrollments) {
+                if (to_lower_ascii(kv.first) == want && kv.second.valid()) {
+                    wake_voxlock_enr = kv.second;
+                    out_enr          = kv.second;
+                    out_spk          = kv.first;
+                    return true;
+                }
+            }
+        }
+        // 2) Speaker-agnostic ephemeral enrollment from the actual wake utterance (~30 ms CPU)
+        if (wake_voxlock_ref_f32.size() >= 6400) {
+            auto enr = voxlock.enroll(wake_voxlock_ref_f32, 16000,
+                                      wake_voxlock_speaker.empty() ? "wake_speaker" : wake_voxlock_speaker);
+            if (enr.valid()) {
+                wake_voxlock_enr = enr;
+                out_enr          = std::move(enr);
+                out_spk          = wake_voxlock_speaker.empty() ? "wake_speaker" : wake_voxlock_speaker;
+                return true;
+            }
+        }
+        return false;
     }
 
     WakeVerifyResult verify_wake_stage2(
@@ -2961,25 +3060,71 @@ struct ServerState {
         return false;
     }
 
-    bool use_breeze_tts_for(const std::string & voice_name, const std::string & model_name = "") const {
-        if (!has_breeze_tts()) return false;
-        if (!has_reverb() && !has_kokoro() && !has_kale() && !has_qwen3_tts()) return true;
-        if (!voice_name.empty()) {
-            std::string vl = voice_name;
-            for (char & c : vl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (vl.rfind("breeze:", 0) == 0 || vl == "breeze") return true;
-        }
-        if (!model_name.empty()) {
-            std::string ml = model_name;
-            for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (ml.find("breeze") != std::string::npos) return true;
-        }
-        return false;
+    static std::string current_local_iso_time() {
+        const std::time_t now_t = std::time(nullptr);
+        std::tm lt{};
+        llama_voice::platform::local_time(now_t, lt);
+        char tbuf[64] = {};
+        std::strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S", &lt);
+        return std::string(tbuf);
     }
 
-    bool use_qwen3_tts_for(const std::string & voice_name, const std::string & model_name = "") const {
+    bool resolve_breeze_persona_ref_locked(
+        const std::string & voice_name,
+        std::string &       out_ref_wav,
+        std::string &       out_ref_text) const {
+        const std::string eff = voice_name.empty() ? default_voice : voice_name;
+        const std::string stripped = llama_voice::BreezeActorRouter::strip_preset_suffix(eff);
+        std::vector<std::string> dirs;
+        std::string fallback_txt;
+        auto check_voice = [&](const std::string & key) {
+            if (key.empty()) return;
+            auto it = voices.find(key);
+            if (it != voices.end()) {
+                if (!it->second.source_dir.empty()) dirs.push_back(it->second.source_dir);
+                if (fallback_txt.empty() && !it->second.profile.transcript.empty()) {
+                    fallback_txt = it->second.profile.transcript;
+                }
+            }
+        };
+        check_voice(eff);
+        check_voice(stripped);
+        const std::string root = llama_voice::VoiceDirectives::split_voice_name(stripped).root_base;
+        if (root != stripped) check_voice(root);
+        if (!voices_dir.empty()) dirs.push_back(voices_dir);
+        return llama_voice::BreezeActorRouter::resolve_persona_ref(eff, dirs, fallback_txt, out_ref_wav, out_ref_text);
+    }
+
+    bool has_breeze_persona_ref(const std::string & voice_name) const {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string w, t;
+        return resolve_breeze_persona_ref_locked(voice_name, w, t);
+    }
+
+    bool use_breeze_tts_for(
+        const std::string & voice_name,
+        const std::string & model_name        = "",
+        const std::string & text              = "",
+        const std::string & explicit_instruct = "",
+        const std::string & explicit_lang     = "") const {
+        if (!has_breeze_tts()) return false;
+        if (!has_reverb() && !has_kokoro() && !has_kale() && !has_qwen3_tts()) return true;
+        const std::string eff_voice = voice_name.empty() ? get_default_voice() : voice_name;
+        const bool need_ref_probe = breeze_voices_all || !breeze_voices_list.empty() || breeze_actor_auto;
+        const bool has_ref = need_ref_probe ? has_breeze_persona_ref(eff_voice) : false;
+        return llama_voice::BreezeActorRouter::should_auto_route_breeze(
+            text, voice_name, model_name, explicit_instruct, explicit_lang,
+            breeze_voices_all, breeze_voices_list, breeze_actor_auto, has_ref);
+    }
+
+    bool use_qwen3_tts_for(
+        const std::string & voice_name,
+        const std::string & model_name        = "",
+        const std::string & text              = "",
+        const std::string & explicit_instruct = "",
+        const std::string & explicit_lang     = "") const {
         if (!has_qwen3_tts()) return false;
-        if (use_breeze_tts_for(voice_name, model_name)) return false;
+        if (use_breeze_tts_for(voice_name, model_name, text, explicit_instruct, explicit_lang)) return false;
         if (!has_reverb() && !has_kokoro() && !has_kale()) return true;
         if (!voice_name.empty()) {
             std::string vl = voice_name;
@@ -2991,6 +3136,14 @@ struct ServerState {
             std::string ml = model_name;
             for (char & c : ml) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (ml.find("qwen") != std::string::npos) return true;
+        }
+        if (qwen3_actor_auto && !llama_voice::BreezeActorRouter::is_fast_preset(voice_name)) {
+            const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", explicit_lang, explicit_instruct);
+            const bool has_inst = !llama_voice::BreezeActorRouter::trim(explicit_instruct).empty() ||
+                                  !llama_voice::BreezeActorRouter::trim(parsed.final_instruct).empty();
+            if (has_inst && (voice_name.empty() || !has_reverb_voice(voice_name))) {
+                return true;
+            }
         }
         return false;
     }
@@ -3901,27 +4054,48 @@ struct ServerState {
         return kale.synthesize(clean, opts);
     }
 
-    llama_voice::BreezeTtsResult synthesize_breeze_tts_locked(
-        const std::string & text,
-        const llama_voice::BreezeTtsSynthOptions & opts) {
-        auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", "", opts.instruct);
-        const std::string clean = llama_voice::VoiceDirectives::strip_directives(text);
-        if (clean.empty()) return {};
+    llama_voice::BreezeTtsSynthOptions prepare_breeze_options_locked(
+        const std::string &                   text,
+        const llama_voice::BreezeTtsSynthOptions & opts,
+        std::string &                         out_clean) const {
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", "", opts.instruct);
+        out_clean = llama_voice::BreezeActorRouter::prepare_breeze_text(text, parsed);
         llama_voice::BreezeTtsSynthOptions eff = opts;
+        const std::string raw_voice = eff.speaker;
         {
-            std::string sl = eff.speaker;
-            std::string sl_low = sl;
-            for (char & c : sl_low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (sl_low.rfind("breeze:", 0) == 0) eff.speaker = sl.substr(7);
-            else if (sl_low == "breeze") eff.speaker = "S0";
-            if (eff.speaker.empty()) eff.speaker = "S0";
+            std::string stripped = llama_voice::BreezeActorRouter::strip_breeze_prefix(raw_voice);
+            if (llama_voice::BreezeActorRouter::is_breeze_speaker_slot(stripped)) {
+                eff.speaker = stripped;
+            } else {
+                eff.speaker = "S0";
+            }
+        }
+        if (eff.ref_wav_path.empty() && eff.ref_codes.empty()) {
+            std::string rwav, rtxt;
+            if (resolve_breeze_persona_ref_locked(raw_voice, rwav, rtxt)) {
+                eff.ref_wav_path = std::move(rwav);
+                if (eff.ref_text.empty()) eff.ref_text = std::move(rtxt);
+            }
         }
         if (eff.instruct.empty() && !parsed.final_instruct.empty()) {
             eff.instruct = parsed.final_instruct;
         } else if (eff.instruct.empty() && !parsed.final_mood.empty()) {
-            eff.instruct = "Speak with a " + parsed.final_mood + " tone.";
+            eff.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(parsed.final_mood, raw_voice);
         }
+        const bool has_ref = (!eff.ref_wav_path.empty() || !eff.ref_codes.empty()) && !eff.ref_text.empty();
+        llama_voice::BreezeActorRouter::apply_dual_cfg_defaults(
+            eff.guidance_scale, eff.guidance_scale_ref, eff.guidance_scale_ins,
+            has_ref, !eff.instruct.empty());
+        return eff;
+    }
+
+    llama_voice::BreezeTtsResult synthesize_breeze_tts_locked(
+        const std::string & text,
+        const llama_voice::BreezeTtsSynthOptions & opts) {
         std::lock_guard<std::mutex> lk(synth_mu);
+        std::string clean;
+        const auto eff = prepare_breeze_options_locked(text, opts, clean);
+        if (clean.empty()) return {};
         std::string err;
         if (!ensure_breeze_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Breeze-TTS-2: " + err);
@@ -3934,21 +4108,43 @@ struct ServerState {
         return res;
     }
 
-    llama_voice::Qwen3TtsResult synthesize_qwen3_tts_locked(
-        const std::string & text,
-        const llama_voice::Qwen3TtsSynthOptions & opts) {
-        auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", opts.language, opts.instruct);
-        const std::string clean = llama_voice::VoiceDirectives::strip_directives(text);
+    llama_voice::BreezeTtsResult synthesize_breeze_tts_stream_locked(
+        const std::string &                        text,
+        const llama_voice::BreezeTtsSynthOptions & opts,
+        const llama_voice::BreezeTtsModel::StreamCallback & on_chunk,
+        int first_chunk_frames = 10,
+        int chunk_frames       = 16,
+        int left_halo_frames   = 25) {
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string clean;
+        const auto eff = prepare_breeze_options_locked(text, opts, clean);
         if (clean.empty()) return {};
+        std::string err;
+        if (!ensure_breeze_tts_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to load Breeze-TTS-2: " + err);
+        }
+        auto res = breeze_tts.synthesize_stream(clean, eff, on_chunk, first_chunk_frames, chunk_frames, left_halo_frames);
+        maybe_shrink_gpu_scratch_locked();
+        const int64_t tnow = now_ms();
+        breeze_tts_last_used_ms.store(tnow);
+        last_activity_ms.store(tnow);
+        return res;
+    }
+
+    llama_voice::Qwen3TtsSynthOptions prepare_qwen3_options(
+        const std::string & text,
+        const llama_voice::Qwen3TtsSynthOptions & opts,
+        std::string & out_clean) const {
+        auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", opts.language, opts.instruct);
+        out_clean = llama_voice::VoiceDirectives::strip_directives(text);
         llama_voice::Qwen3TtsSynthOptions eff = opts;
-        // Strip optional "qwen:" / "qwen3:" prefix from voice name
         {
             std::string sl = eff.speaker;
             for (char & c : sl) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (sl.rfind("qwen:", 0) == 0) eff.speaker = sl.substr(5);
             else if (sl.rfind("qwen3:", 0) == 0) eff.speaker = sl.substr(6);
             else eff.speaker = sl;
-            if (eff.speaker.empty()) eff.speaker = "ryan";
+            if (eff.speaker.empty() || !has_qwen3_speaker_cached(eff.speaker)) eff.speaker = "ryan";
         }
         if ((eff.language.empty() || eff.language == "auto") && !parsed.final_language.empty()) {
             eff.language = parsed.final_language;
@@ -3956,14 +4152,46 @@ struct ServerState {
         if (eff.instruct.empty() && !parsed.final_instruct.empty()) {
             eff.instruct = parsed.final_instruct;
         } else if (eff.instruct.empty() && !parsed.final_mood.empty()) {
-            eff.instruct = "Speak with a " + parsed.final_mood + " tone.";
+            eff.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(parsed.final_mood);
         }
+        return eff;
+    }
+
+    llama_voice::Qwen3TtsResult synthesize_qwen3_tts_locked(
+        const std::string & text,
+        const llama_voice::Qwen3TtsSynthOptions & opts) {
+        std::string clean;
+        const auto eff = prepare_qwen3_options(text, opts, clean);
+        if (clean.empty()) return {};
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_qwen3_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Qwen3-TTS-12Hz: " + err);
         }
         auto res = qwen3_tts.synthesize(clean, eff);
+        maybe_shrink_gpu_scratch_locked();
+        const int64_t tnow = now_ms();
+        qwen3_tts_last_used_ms.store(tnow);
+        last_activity_ms.store(tnow);
+        return res;
+    }
+
+    llama_voice::Qwen3TtsResult synthesize_qwen3_tts_stream_locked(
+        const std::string &                        text,
+        const llama_voice::Qwen3TtsSynthOptions &  opts,
+        const llama_voice::Qwen3TtsModel::StreamCallback & on_chunk,
+        int first_chunk_frames = 10,
+        int chunk_frames       = 16,
+        int left_halo_frames   = 25) {
+        std::string clean;
+        const auto eff = prepare_qwen3_options(text, opts, clean);
+        if (clean.empty()) return {};
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_qwen3_tts_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to load Qwen3-TTS-12Hz: " + err);
+        }
+        auto res = qwen3_tts.synthesize_stream(clean, eff, on_chunk, first_chunk_frames, chunk_frames, left_halo_frames);
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
         qwen3_tts_last_used_ms.store(tnow);
@@ -5534,10 +5762,83 @@ void handle_realtime_websocket(
             std::string rt_active_mood;
             std::string rt_active_expr;
             std::string rt_active_lang = (!lang_snap.empty() && lang_snap != "en") ? lang_snap : std::string{};
+            const std::vector<int16_t> gap(2400, 0);
+            auto can_direct_stream_clause = [&](const std::string & clause) -> int {
+                if (state.use_breeze_tts_for(r_voice, r_model, clause, "", rt_active_lang)) return 1;
+                if (state.use_qwen3_tts_for(r_voice, r_model, clause, "", rt_active_lang)) return 2;
+                return 0;
+            };
+            auto stream_direct_clause = [&](size_t ci, const std::string & clause, int engine_id,
+                                            bool & playback_started,
+                                            std::chrono::steady_clock::time_point & playback_t0,
+                                            double & emitted_ms) -> bool {
+                bool first_pcm = true;
+                double clause_audio_s = 0.0;
+                const double clause_start_ms = emitted_ms + (ci > 0 ? (static_cast<double>(gap.size()) * 1000.0 / 24000.0) : 0.0);
+                auto emit_chunk = [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
+                    if (cancel->load() || g_stop.load()) return false;
+                    if (chunk_f32.empty()) return true;
+                    std::vector<int16_t> pcm;
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(chunk_f32, pcm);
+                    if (first_pcm) {
+                        first_pcm = false;
+                        if (!playback_started) {
+                            playback_started = true;
+                            playback_t0 = std::chrono::steady_clock::now();
+                            tracker->mark_playback_started();
+                        }
+                        if (ci > 0) {
+                            if (!stream_pcm_deltas(gap.data(), gap.size())) return false;
+                            emitted_ms += static_cast<double>(gap.size()) * 1000.0 / 24000.0;
+                        }
+                    }
+                    const double chunk_s = static_cast<double>(pcm.size()) / 24000.0;
+                    clause_audio_s += chunk_s;
+                    emitted_ms += chunk_s * 1000.0;
+                    return stream_pcm_deltas(pcm.data(), pcm.size());
+                };
+                if (engine_id == 1) {
+                    llama_voice::BreezeTtsSynthOptions bopts;
+                    bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
+                    bopts.studio_fx = fx_snap;
+                    auto bres = state.synthesize_breeze_tts_stream_locked(clause, bopts, emit_chunk);
+                    total_ms += bres.total_ms;
+                    total_s  += clause_audio_s;
+                } else {
+                    llama_voice::Qwen3TtsSynthOptions qopts;
+                    qopts.speaker   = r_voice.empty() ? "ryan" : r_voice;
+                    qopts.language  = rt_active_lang.empty() ? "auto" : rt_active_lang;
+                    qopts.studio_fx = fx_snap;
+                    auto qres = state.synthesize_qwen3_tts_stream_locked(clause, qopts, emit_chunk);
+                    total_ms += qres.total_ms;
+                    total_s  += clause_audio_s;
+                }
+                if (clause_audio_s > 0.0) {
+                    tracker->record_clause(clause, clause_start_ms, clause_start_ms + clause_audio_s * 1000.0);
+                }
+                return !cancel->load() && !g_stop.load();
+            };
             auto synth_one_clause = [&](size_t ci, const std::string & clause) -> PipelinedClauseAudio {
                 PipelinedClauseAudio item;
                 item.index = ci;
-                if (use_kokoro) {
+                if (state.use_breeze_tts_for(r_voice, r_model, clause, "", rt_active_lang)) {
+                    llama_voice::BreezeTtsSynthOptions bopts;
+                    bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
+                    bopts.studio_fx = fx_snap;
+                    auto bres = state.synthesize_breeze_tts_locked(clause, bopts);
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(bres.audio, item.pcm);
+                    item.synth_ms = bres.total_ms;
+                    item.audio_s  = static_cast<double>(bres.audio.size()) / bres.sample_rate;
+                } else if (state.use_qwen3_tts_for(r_voice, r_model, clause, "", rt_active_lang)) {
+                    llama_voice::Qwen3TtsSynthOptions qopts;
+                    qopts.speaker   = r_voice.empty() ? "ryan" : r_voice;
+                    qopts.language  = rt_active_lang.empty() ? "auto" : rt_active_lang;
+                    qopts.studio_fx = fx_snap;
+                    auto qres = state.synthesize_qwen3_tts_locked(clause, qopts);
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(qres.audio, item.pcm);
+                    item.synth_ms = qres.total_ms;
+                    item.audio_s  = static_cast<double>(qres.audio.size()) / qres.sample_rate;
+                } else if (use_kokoro) {
                     llama_voice::KokoroSynthOptions kopts;
                     kopts.voice = r_voice.empty() ? "af_heart" : r_voice;
                     if (speed_snap > 0.0f) kopts.speed = speed_snap;
@@ -5576,7 +5877,6 @@ void handle_realtime_websocket(
                 return item;
             };
 
-            const std::vector<int16_t> gap(2400, 0);
             std::string full_transcript;
 
             if (use_llm_bridge && state.has_llm()) {
@@ -5625,24 +5925,33 @@ void handle_realtime_websocket(
                             if (cancel->load() || g_stop.load()) break;
                         }
                         try {
-                            auto item = synth_one_clause(clause_idx++, clause);
-                            if (cancel->load() || g_stop.load()) break;
-                            total_ms += item.synth_ms;
-                            total_s  += item.audio_s;
-                            if (!playback_started) {
-                                playback_started = true;
-                                playback_t0 = std::chrono::steady_clock::now();
-                                tracker->mark_playback_started();
+                            const size_t cur_ci = clause_idx++;
+                            const int direct_eng = can_direct_stream_clause(clause);
+                            if (direct_eng > 0) {
+                                if (!stream_direct_clause(cur_ci, clause, direct_eng, playback_started, playback_t0, emitted_ms)) {
+                                    cancel->store(true);
+                                    break;
+                                }
+                            } else {
+                                auto item = synth_one_clause(cur_ci, clause);
+                                if (cancel->load() || g_stop.load()) break;
+                                total_ms += item.synth_ms;
+                                total_s  += item.audio_s;
+                                if (!playback_started) {
+                                    playback_started = true;
+                                    playback_t0 = std::chrono::steady_clock::now();
+                                    tracker->mark_playback_started();
+                                }
+                                if (item.index > 0) {
+                                    if (!stream_pcm_deltas(gap.data(), gap.size())) { cancel->store(true); break; }
+                                    emitted_ms += static_cast<double>(gap.size()) * 1000.0 / 24000.0;
+                                }
+                                const double clause_start_ms = emitted_ms;
+                                const double clause_end_ms   = clause_start_ms + item.audio_s * 1000.0;
+                                tracker->record_clause(clause, clause_start_ms, clause_end_ms);
+                                if (!stream_pcm_deltas(item.pcm.data(), item.pcm.size())) { cancel->store(true); break; }
+                                emitted_ms = clause_end_ms;
                             }
-                            if (item.index > 0) {
-                                if (!stream_pcm_deltas(gap.data(), gap.size())) { cancel->store(true); break; }
-                                emitted_ms += static_cast<double>(gap.size()) * 1000.0 / 24000.0;
-                            }
-                            const double clause_start_ms = emitted_ms;
-                            const double clause_end_ms   = clause_start_ms + item.audio_s * 1000.0;
-                            tracker->record_clause(clause, clause_start_ms, clause_end_ms);
-                            if (!stream_pcm_deltas(item.pcm.data(), item.pcm.size())) { cancel->store(true); break; }
-                            emitted_ms = clause_end_ms;
                         } catch (const std::exception & e) {
                             std::fprintf(stderr, "[WS LLM->TTS] clause synth error: %s\n", e.what());
                             break;
@@ -5796,26 +6105,63 @@ void handle_realtime_websocket(
                 const bool rt_low_ttfa = rt_spoken_n > (probe_rt.had_directives ? 160u : 115u);
                 const auto clauses = llama_voice::StreamChunker::split_for_synthesis(full_transcript, {}, rt_low_ttfa);
                 double emitted_ms = 0.0;
-                ok = run_pipelined_clauses(
-                    clauses,
-                    synth_one_clause,
-                    [&](const PipelinedClauseAudio & item) -> bool {
-                        total_ms += item.synth_ms;
-                        total_s  += item.audio_s;
-                        tracker->mark_playback_started();
-                        if (item.index > 0) {
-                            if (!stream_pcm_deltas(gap.data(), gap.size())) return false;
-                            emitted_ms += static_cast<double>(gap.size()) * 1000.0 / 24000.0;
+                bool any_direct = false;
+                for (const auto & cl : clauses) {
+                    if (can_direct_stream_clause(cl) > 0) { any_direct = true; break; }
+                }
+                if (any_direct) {
+                    bool pb_started = false;
+                    auto pb_t0      = std::chrono::steady_clock::now();
+                    for (size_t ci = 0; ci < clauses.size(); ++ci) {
+                        if (cancel->load() || g_stop.load()) { ok = false; break; }
+                        const int eng = can_direct_stream_clause(clauses[ci]);
+                        if (eng > 0) {
+                            if (!stream_direct_clause(ci, clauses[ci], eng, pb_started, pb_t0, emitted_ms)) {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            auto item = synth_one_clause(ci, clauses[ci]);
+                            total_ms += item.synth_ms;
+                            total_s  += item.audio_s;
+                            if (!pb_started) {
+                                pb_started = true;
+                                pb_t0 = std::chrono::steady_clock::now();
+                                tracker->mark_playback_started();
+                            }
+                            if (ci > 0) {
+                                if (!stream_pcm_deltas(gap.data(), gap.size())) { ok = false; break; }
+                                emitted_ms += static_cast<double>(gap.size()) * 1000.0 / 24000.0;
+                            }
+                            const double cs = emitted_ms;
+                            const double ce = cs + item.audio_s * 1000.0;
+                            tracker->record_clause(clauses[ci], cs, ce);
+                            emitted_ms = ce;
+                            if (!stream_pcm_deltas(item.pcm.data(), item.pcm.size())) { ok = false; break; }
                         }
-                        const double clause_start_ms = emitted_ms;
-                        const double clause_end_ms   = clause_start_ms + item.audio_s * 1000.0;
-                        if (item.index < clauses.size()) {
-                            tracker->record_clause(clauses[item.index], clause_start_ms, clause_end_ms);
-                        }
-                        emitted_ms = clause_end_ms;
-                        return stream_pcm_deltas(item.pcm.data(), item.pcm.size());
-                    },
-                    cancel.get());
+                    }
+                } else {
+                    ok = run_pipelined_clauses(
+                        clauses,
+                        synth_one_clause,
+                        [&](const PipelinedClauseAudio & item) -> bool {
+                            total_ms += item.synth_ms;
+                            total_s  += item.audio_s;
+                            tracker->mark_playback_started();
+                            if (item.index > 0) {
+                                if (!stream_pcm_deltas(gap.data(), gap.size())) return false;
+                                emitted_ms += static_cast<double>(gap.size()) * 1000.0 / 24000.0;
+                            }
+                            const double clause_start_ms = emitted_ms;
+                            const double clause_end_ms   = clause_start_ms + item.audio_s * 1000.0;
+                            if (item.index < clauses.size()) {
+                                tracker->record_clause(clauses[item.index], clause_start_ms, clause_end_ms);
+                            }
+                            emitted_ms = clause_end_ms;
+                            return stream_pcm_deltas(item.pcm.data(), item.pcm.size());
+                        },
+                        cancel.get());
+                }
             }
 
             if (cancel->load()) {
@@ -6236,7 +6582,7 @@ void handle_realtime_websocket(
                             rt_last_srota_ms = vad_total_audio_ms;
                             llama_voice::SrotaTurnResult sres;
                             {
-                                std::lock_guard<std::mutex> lk(state.synth_mu);
+                                std::lock_guard<std::mutex> lk(state.use_gpu_for_srota_turn() ? state.synth_mu : state.srota_turn_mu);
                                 sres = rt_srota_stream.evaluate(state.srota_turn, state.srota_turn_va_hint);
                             }
                             if (sres.n_frames > 0) {
@@ -6847,6 +7193,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"voxlock_enabled\":" << (state.has_voxlock() ? "true" : "false")
            << ",\"voxlock_backend\":\"" << (state.has_voxlock() ? state.voxlock.backend_name() : "none") << "\""
            << ",\"voxlock_enrolled\":" << state.voxlock_enrollments.size()
+           << ",\"wake_voxlock_mode\":\"" << json_escape(state.wake_voxlock_mode) << "\""
+           << ",\"wake_voxlock_runs\":" << state.wake_voxlock_runs.load()
+           << ",\"wake_voxlock_wins\":" << state.wake_voxlock_wins.load()
            << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
            << ",\"tts_restore_enabled\":" << ((state.tts_restore_enabled && state.has_restorer()) ? "true" : "false")
@@ -6877,6 +7226,27 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"breeze_tts_loaded\":" << (state.breeze_tts.is_loaded() ? "true" : "false")
            << ",\"breeze_tts_lazy\":" << (state.breeze_tts_lazy ? "true" : "false")
            << ",\"breeze_tts_backend\":\"" << (state.breeze_tts.is_loaded() ? state.breeze_tts.backend_name() : (state.has_breeze_tts() ? "lazy" : "none")) << "\""
+           << ",\"breeze_actor_auto\":" << (state.breeze_actor_auto ? "true" : "false")
+           << ",\"qwen3_actor_auto\":" << (state.qwen3_actor_auto ? "true" : "false")
+           << ",\"breeze_voices\":" << (state.breeze_voices_all ? "\"all\"" : ([&]() {
+                std::string s = "[";
+                for (size_t i = 0; i < state.breeze_voices_list.size(); ++i) {
+                    if (i) s += ",";
+                    s += "\"" + json_escape(state.breeze_voices_list[i]) + "\"";
+                }
+                s += "]";
+                return s;
+            }()))
+           << ",\"wake_custom_phrases\":" << ([&]() {
+                std::string s = "[";
+                for (size_t i = 0; i < state.wake_custom_phrases.size(); ++i) {
+                    if (i) s += ",";
+                    s += "\"" + json_escape(llama_voice::BreezeActorRouter::trim(state.wake_custom_phrases[i])) + "\"";
+                }
+                s += "]";
+                return s;
+            }())
+           << ",\"wake_recent_turns\":" << state.wake_asr_log.size()
            << ",\"pronunciation_rules\":" << llama_voice::PronunciationLexicon::global().size()
            << ",\"enrolled_speakers\":[";
         {
@@ -7351,7 +7721,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         (void) json_get_bool(body, "va_hint", use_hint);
         llama_voice::SrotaTurnResult tr;
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
+            std::lock_guard<std::mutex> lk(state.use_gpu_for_srota_turn() ? state.synth_mu : state.srota_turn_mu);
             if (use_hint) {
                 const size_t n50 = u_pcm.size() / 320u;
                 std::vector<float> va(n50, 0.0f);
@@ -7703,7 +8073,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         const char * eng = "silero-vad";
         if (state.has_srota_turn()) {
             std::vector<float> u_vec(in_16k.begin(), in_16k.end());
-            std::lock_guard<std::mutex> lk(state.synth_mu);
+            std::lock_guard<std::mutex> lk(state.use_gpu_for_srota_turn() ? state.synth_mu : state.srota_turn_mu);
             const auto tr = state.srota_turn.infer_stereo(u_vec, {});
             prob = tr.latest_user_eot();
             eng  = "srota-turn";
@@ -7759,12 +8129,15 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         llama_voice::NemotronDiarResult dr;
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
+            std::lock_guard<std::mutex> dlk(state.use_gpu_for_diarizer() ? state.synth_mu : state.diarizer_mu);
             if (mode_q == "streaming" || mode_q == "low_latency" || mode_q == "v3-streaming") {
                 dr = state.diarizer.diarize_streaming(in_16k, llama_voice::NemotronDiarGeometry::from_preset(mode_q));
             } else {
                 dr = state.diarizer.diarize_offline(in_16k);
             }
+        }
+        {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
             // Bridge clusters onto enrolled WeSpeaker Person Cards if available
             std::string spk_err;
             if (state.has_speaker_id() && state.ensure_speaker_id_loaded_locked(&spk_err) &&
@@ -8357,6 +8730,34 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (v > 0) lim = static_cast<size_t>(v);
         }
         const std::string s = state.build_wake_events_json(lim);
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "GET" && path == "/v1/wake/recent") {
+        size_t lim = llama_voice::WakeAsrTurnLog::kMaxTurns;
+        const std::string lim_s = get_query_param("limit");
+        if (!lim_s.empty()) {
+            const int v = std::atoi(lim_s.c_str());
+            if (v > 0) lim = static_cast<size_t>(v);
+        }
+        const std::string kind_f = get_query_param("kind");
+        const std::string s = state.wake_asr_log.build_recent_json(lim, kind_f);
+        send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "GET" && path == "/v1/wake/stats") {
+        const std::string s = state.wake_asr_log.build_stats_json(
+            state.wake_custom_phrases,
+            state.wake_voxlock_mode,
+            state.voxlock.is_loaded(),
+            state.wake_nearmiss_checked.load(),
+            state.wake_nearmiss_rescued.load(),
+            state.wake_vad_checked.load(),
+            state.wake_vad_rescued.load());
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
         close_socket(fd);
         return;
@@ -9582,15 +9983,20 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             (void) send_all(fd, "0\r\n\r\n", 5);
         };
 
-        if (state.use_breeze_tts_for(voice_name, model_name)) {
+        std::string req_instruct_probe, req_lang_probe;
+        if (!json_get_string(body, "instructions", req_instruct_probe) || req_instruct_probe.empty()) {
+            (void) json_get_string(body, "instruct", req_instruct_probe);
+        }
+        (void) json_get_string(body, "language", req_lang_probe);
+
+        if (state.use_breeze_tts_for(voice_name, model_name, input_text, req_instruct_probe, req_lang_probe)) {
             llama_voice::BreezeTtsSynthOptions bopts;
             bopts.speaker   = voice_name.empty() ? "S0" : voice_name;
             bopts.studio_fx = state.default_reverb_opts.studio_fx;
             std::string sval;
             double dval = 0.0;
             bool bval = false;
-            if (json_get_string(body, "instructions", sval) && !sval.empty()) bopts.instruct = sval;
-            else if (json_get_string(body, "instruct", sval) && !sval.empty()) bopts.instruct = sval;
+            if (!req_instruct_probe.empty()) bopts.instruct = req_instruct_probe;
             if (json_get_number(body, "guidance_scale", dval)) bopts.guidance_scale = static_cast<float>(dval);
             if (json_get_number(body, "guidance_scale_ref", dval)) bopts.guidance_scale_ref = static_cast<float>(dval);
             if (json_get_number(body, "guidance_scale_ins", dval)) bopts.guidance_scale_ins = static_cast<float>(dval);
@@ -9610,21 +10016,38 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
                 if (send_chunked_pcm_header("breeze-tts-2")) {
                     const std::vector<int16_t> gap(2400, 0);
-                    double total_ms = 0.0, total_s = 0.0;
-                    for (size_t ci = 0; ci < clauses.size(); ++ci) {
-                        auto bres = state.synthesize_breeze_tts_locked(clauses[ci], bopts);
-                        std::vector<int16_t> pcm;
-                        llama_voice::dsp::StudioFxChain::float_to_pcm16(bres.audio, pcm);
+                    double total_ms = 0.0, total_s = 0.0, first_ttfa_ms = 0.0;
+                    bool write_ok = true;
+                    for (size_t ci = 0; ci < clauses.size() && write_ok; ++ci) {
+                        bool sent_gap = false;
+                        auto bres = state.synthesize_breeze_tts_stream_locked(
+                            clauses[ci], bopts,
+                            [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
+                                if (chunk_f32.empty()) return true;
+                                std::vector<int16_t> pcm;
+                                llama_voice::dsp::StudioFxChain::float_to_pcm16(chunk_f32, pcm);
+                                total_s += static_cast<double>(pcm.size()) / 24000.0;
+                                state.tap_playback_ref_pcm16(pcm, 24000);
+                                if (ci > 0 && !sent_gap) {
+                                    sent_gap = true;
+                                    if (!send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) {
+                                        write_ok = false;
+                                        return false;
+                                    }
+                                }
+                                if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) {
+                                    write_ok = false;
+                                    return false;
+                                }
+                                return true;
+                            });
+                        if (ci == 0) first_ttfa_ms = bres.ttfa_ms;
                         total_ms += bres.total_ms;
-                        total_s  += static_cast<double>(bres.audio.size()) / bres.sample_rate;
-                        state.tap_playback_ref_pcm16(pcm, bres.sample_rate);
-                        if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
-                        if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) break;
                     }
                     end_http_chunks();
                     state.record_agent_turn(input_text);
-                    std::fprintf(stderr, "[HTTP] /v1/audio/speech (breeze-tts-2 stream) audio=%.2fs in %.1f ms\n",
-                                 total_s, total_ms);
+                    std::fprintf(stderr, "[HTTP] /v1/audio/speech (breeze-tts-2 causal stream) ttfa=%.1f ms audio=%.2fs in %.1f ms\n",
+                                 first_ttfa_ms, total_s, total_ms);
                 }
                 close_socket(fd);
                 return;
@@ -9659,7 +10082,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
 
-        if (state.use_qwen3_tts_for(voice_name, model_name)) {
+        if (state.use_qwen3_tts_for(voice_name, model_name, input_text, req_instruct_probe, req_lang_probe)) {
             llama_voice::Qwen3TtsSynthOptions qopts;
             qopts.speaker   = voice_name.empty() ? "ryan" : voice_name;
             qopts.language  = "auto";
@@ -9667,9 +10090,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             std::string sval;
             double dval = 0.0;
             bool bval = false;
-            if (json_get_string(body, "instructions", sval) && !sval.empty()) qopts.instruct = sval;
-            else if (json_get_string(body, "instruct", sval) && !sval.empty()) qopts.instruct = sval;
-            if (json_get_string(body, "language", sval) && !sval.empty()) qopts.language = sval;
+            if (!req_instruct_probe.empty()) qopts.instruct = req_instruct_probe;
+            if (!req_lang_probe.empty()) qopts.language = req_lang_probe;
             if (json_get_number(body, "seed", dval)) qopts.seed = static_cast<uint32_t>(dval);
             if (json_get_bool(body, "studio_fx", bval)) qopts.studio_fx = bval;
 
@@ -9677,21 +10099,38 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 const auto clauses = llama_voice::StreamChunker::split_for_synthesis(input_text, {}, true);
                 if (send_chunked_pcm_header("qwen3-tts-12hz")) {
                     const std::vector<int16_t> gap(2400, 0);
-                    double total_ms = 0.0, total_s = 0.0;
-                    for (size_t ci = 0; ci < clauses.size(); ++ci) {
-                        auto qres = state.synthesize_qwen3_tts_locked(clauses[ci], qopts);
-                        std::vector<int16_t> pcm;
-                        llama_voice::dsp::StudioFxChain::float_to_pcm16(qres.audio, pcm);
+                    double total_ms = 0.0, total_s = 0.0, first_ttfa_ms = 0.0;
+                    bool write_ok = true;
+                    for (size_t ci = 0; ci < clauses.size() && write_ok; ++ci) {
+                        bool sent_gap = false;
+                        auto qres = state.synthesize_qwen3_tts_stream_locked(
+                            clauses[ci], qopts,
+                            [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
+                                if (chunk_f32.empty()) return true;
+                                std::vector<int16_t> pcm;
+                                llama_voice::dsp::StudioFxChain::float_to_pcm16(chunk_f32, pcm);
+                                total_s += static_cast<double>(pcm.size()) / 24000.0;
+                                state.tap_playback_ref_pcm16(pcm, 24000);
+                                if (ci > 0 && !sent_gap) {
+                                    sent_gap = true;
+                                    if (!send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) {
+                                        write_ok = false;
+                                        return false;
+                                    }
+                                }
+                                if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) {
+                                    write_ok = false;
+                                    return false;
+                                }
+                                return true;
+                            });
+                        if (ci == 0) first_ttfa_ms = qres.ttfa_ms;
                         total_ms += qres.total_ms;
-                        total_s  += static_cast<double>(qres.audio.size()) / qres.sample_rate;
-                        state.tap_playback_ref_pcm16(pcm, qres.sample_rate);
-                        if (ci > 0 && !send_http_chunk(gap.data(), gap.size() * sizeof(int16_t))) break;
-                        if (!send_http_chunk(pcm.data(), pcm.size() * sizeof(int16_t))) break;
                     }
                     end_http_chunks();
                     state.record_agent_turn(input_text);
-                    std::fprintf(stderr, "[HTTP] /v1/audio/speech (qwen3-tts-12hz stream) voice=%s audio=%.2fs in %.1f ms\n",
-                                 qopts.speaker.c_str(), total_s, total_ms);
+                    std::fprintf(stderr, "[HTTP] /v1/audio/speech (qwen3-tts-12hz causal stream) voice=%s ttfa=%.1f ms audio=%.2fs in %.1f ms\n",
+                                 qopts.speaker.c_str(), first_ttfa_ms, total_s, total_ms);
                 }
                 close_socket(fd);
                 return;
@@ -10102,10 +10541,12 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
     const bool show_reverb = ((role_mask & kWyoReverb) != 0) && state.has_reverb();
     const bool show_kale   = ((role_mask & kWyoKale)   != 0) && state.has_kale();
     const bool show_kokoro = ((role_mask & (kWyoReverb | kWyoKale)) != 0) && state.has_kokoro();
-    if (show_reverb || show_kale || show_kokoro) {
-        js << "\"tts\":[{\"name\":\"llama-voice.cpp\",\"description\":\"Native C++20/ggml-vulkan & CPU Unified TTS (Reverb-TTS + OmniVoice + Kokoro-82M + Kale-Nano)\","
+    const bool show_qwen3  = ((role_mask & (kWyoReverb | kWyoKale)) != 0) && state.has_qwen3_tts();
+    const bool show_breeze = ((role_mask & (kWyoReverb | kWyoKale)) != 0) && state.has_breeze_tts();
+    if (show_reverb || show_kale || show_kokoro || show_qwen3 || show_breeze) {
+        js << "\"tts\":[{\"name\":\"llama-voice.cpp\",\"description\":\"Native C++20/ggml-vulkan & CPU Unified TTS (Reverb-TTS + OmniVoice + Breeze-TTS-2 + Qwen3-TTS-12Hz + Kokoro-82M + Kale-Nano)\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
-           << "\"installed\":true,\"version\":\"0.6.0\",\"supports_synthesize_streaming\":true,\"voices\":[";
+           << "\"installed\":true,\"version\":\"0.6.1\",\"supports_synthesize_streaming\":true,\"voices\":[";
         bool first = true;
         if (show_reverb) {
             std::lock_guard<std::mutex> lk(state.synth_mu);
@@ -10145,6 +10586,22 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
                 }
                 js << "]}";
             }
+        }
+        if (show_qwen3 && !state.qwen3_tts_speakers_cache.empty()) {
+            for (const auto & spk : state.qwen3_tts_speakers_cache) {
+                if (!first) js << ",";
+                first = false;
+                js << "{\"name\":\"qwen:" << json_escape(spk) << "\",\"description\":\"Qwen3-TTS-12Hz (" << json_escape(spk) << ")\","
+                   << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
+                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"en\",\"fr\",\"de\",\"es\",\"it\",\"pt\",\"ru\",\"zh\",\"ja\",\"ko\"]}";
+            }
+        }
+        if (show_breeze) {
+            if (!first) js << ",";
+            first = false;
+            js << "{\"name\":\"breeze:S0\",\"description\":\"Breeze-TTS-2 Expressive Actor (Voice Design, Clone, Dual-CFG, (laugh)/(sigh))\","
+               << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
+               << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"en\",\"en-us\",\"en-gb\",\"fr\",\"fr-fr\",\"zh\",\"ja\",\"ko\"]}";
         }
         js << "]}]";
         need_comma = true;
@@ -10259,6 +10716,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     bool                 asr_had_wake_preroll     = false;
     int                  asr_preroll_speech_cnt   = 0;
     bool                 asr_post_preroll_speech  = false;
+    int                  asr_handoff_ms_cur       = 0;
+    bool                 asr_has_cmd_cur          = false;
     std::string          asr_req_lang;
 
     // Wake-word streaming state (Wyoming Detect -> AudioStart -> AudioChunk* -> Detection / NotDetected)
@@ -10381,23 +10840,77 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     vs_speech_raw.end());
             }
 
+            int  vs_handoff_ms_log = 0;
+            bool vs_has_cmd_log    = false;
             if (vs_is_one_breath_cmd && !vs_handoff.empty()) {
                 const std::string verified_cmd = (!stripped_cmd.empty() && stripped_cmd != handoff_stt)
                     ? stripped_cmd : std::string{};
                 state.seed_wake_handoff_pcm16(vs_handoff, verified_cmd, vver.stt_logprob, /*has_cmd=*/true);
+                vs_handoff_ms_log = static_cast<int>(vs_handoff.size() / 16u);
+                vs_has_cmd_log    = true;
             } else {
                 state.begin_wake_handoff_capture(vs_handoff);
+                vs_handoff_ms_log = static_cast<int>(vs_handoff.size() / 16u);
             }
             wake_handoff_capture = true;
+            state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
+            state.record_wake_voxlock_ref(vver.verified_owner ? vver.speaker : "unknown", vs_speech_raw, vs_speech_clean);
+            llama_voice::WakeWordDetection vdet;
+            vdet.model         = vs_model;
+            vdet.probability   = 0.50f;
+            vdet.from_dpdfnet  = wake_sess && wake_sess->has_dpdfnet_branch();
+            vdet.from_filtered = vdet.from_dpdfnet;
+            vdet.is_nearmiss   = true;
+            state.log_wake_detection(vdet, vs_speech_raw, &vver);
+            {
+                llama_voice::WakeAsrTurnRecord trec;
+                trec.time          = ServerState::current_local_iso_time();
+                trec.kind          = "wake";
+                trec.model         = vs_model;
+                trec.source        = is_eos_flush ? "vad_spotter+eos" : "vad_spotter";
+                trec.accepted      = true;
+                trec.reason        = vver.reason;
+                trec.peak          = 0.50f;
+                trec.speaker       = vver.speaker;
+                trec.speaker_cos   = vver.speaker_cos;
+                trec.wake_stt      = vver.stt_text;
+                trec.handoff_ms    = vs_handoff_ms_log;
+                trec.has_cmd       = vs_has_cmd_log;
+                trec.avg_logprob   = vver.stt_logprob;
+                trec.total_ms      = vver.ms;
+                trec.custom_phrase = !state.wake_custom_phrases.empty() &&
+                                     vver.reason.find("custom") != std::string::npos;
+                state.wake_asr_log.record(std::move(trec));
+            }
+        } else {
+            state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
+            state.record_wake_voxlock_ref(vver.verified_owner ? vver.speaker : "unknown", vs_speech_raw, vs_speech_clean);
+            llama_voice::WakeWordDetection vdet;
+            vdet.model         = vs_model;
+            vdet.probability   = 0.50f;
+            vdet.from_dpdfnet  = wake_sess && wake_sess->has_dpdfnet_branch();
+            vdet.from_filtered = vdet.from_dpdfnet;
+            vdet.is_nearmiss   = true;
+            state.log_wake_detection(vdet, vs_speech_raw, &vver);
+            {
+                llama_voice::WakeAsrTurnRecord trec;
+                trec.time          = ServerState::current_local_iso_time();
+                trec.kind          = "wake";
+                trec.model         = vs_model;
+                trec.source        = is_eos_flush ? "vad_spotter+eos" : "vad_spotter";
+                trec.accepted      = true;
+                trec.reason        = vver.reason;
+                trec.peak          = 0.50f;
+                trec.speaker       = vver.speaker;
+                trec.speaker_cos   = vver.speaker_cos;
+                trec.wake_stt      = vver.stt_text;
+                trec.avg_logprob   = vver.stt_logprob;
+                trec.total_ms      = vver.ms;
+                trec.custom_phrase = !state.wake_custom_phrases.empty() &&
+                                     vver.reason.find("custom") != std::string::npos;
+                state.wake_asr_log.record(std::move(trec));
+            }
         }
-        state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
-        llama_voice::WakeWordDetection vdet;
-        vdet.model         = vs_model;
-        vdet.probability   = 0.50f;
-        vdet.from_dpdfnet  = wake_sess && wake_sess->has_dpdfnet_branch();
-        vdet.from_filtered = vdet.from_dpdfnet;
-        vdet.is_nearmiss   = true;
-        state.log_wake_detection(vdet, vs_speech_raw, &vver);
         char vjson[256];
         std::snprintf(vjson, sizeof(vjson), "{\"name\":\"%s\",\"timestamp\":%lld}",
                       json_escape(vs_model).c_str(), static_cast<long long>(now_ts));
@@ -10649,7 +11162,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     asr_stt_pushed += asr_vad_buf.size();
                     asr_vad_buf.clear();
                 }
-                if (state.audio_filter_adaptive && state.isolator_is_dpdfnet && state.dpdfnet.is_loaded() &&
+                if ((state.audio_filter_adaptive || state.wake_voxlock_active()) &&
+                    state.isolator_is_dpdfnet && state.dpdfnet.is_loaded() &&
                     asr_rate == 16000 && asr_samples.size() >= 4800) {
                     raw_asr_backup = asr_samples;
                 }
@@ -10832,16 +11346,18 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
             }
             float rms_dbfs = -96.0f;
-            const float snr_db = compute_audio_snr_db(asr_samples, rms_dbfs);
+            float snr_db = compute_audio_snr_db(asr_samples, rms_dbfs);
 
             std::string spk_note;
             std::string utt_spk_name;
             float       utt_spk_score = 0.0f;
             bool speaker_blocked = false;
             bool utt_owner_match = false;
-            if (!vad_no_speech && state.has_enrolled_speakers() && !transcript.empty() && !asr_samples.empty()) {
+            std::vector<float> utt_emb;
+            if (!vad_no_speech && (state.has_enrolled_speakers() || state.wake_voxlock_active()) &&
+                state.has_speaker_id() && !asr_samples.empty()) {
                 llama_voice::SpeakerMatch sm;
-                if (state.identify_utterance_speaker_locked(asr_samples, asr_rate, sm, &speaker_blocked)) {
+                if (state.identify_utterance_speaker_locked(asr_samples, asr_rate, sm, &speaker_blocked, &utt_emb)) {
                     utt_owner_match = true;
                     utt_spk_name    = sm.name;
                     utt_spk_score   = sm.score;
@@ -10852,6 +11368,106 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     char sbuf[128];
                     std::snprintf(sbuf, sizeof(sbuf), "spk=BLOCKED:%s(%.2f)", sm.name.c_str(), sm.score);
                     spk_note = sbuf;
+                }
+            }
+
+            // Speaker-Locked VoxLock Multi-Person Isolation (L-074, 0 MiB VRAM, pure CPU AVX-512):
+            // Suppresses overlapping guests / background TV dialogue by +9..11 dB while adding 0.0 ms
+            // latency on crisp single-speaker turns in --wake-voxlock auto mode!
+            std::string voxlock_note;
+            if (!vad_no_speech && state.wake_voxlock_active() && asr_rate == 16000) {
+                std::vector<float> wake_emb;
+                std::string wake_spk_nm;
+                const bool has_wake_emb = state.get_recent_wake_speaker_emb(15.0, wake_emb, wake_spk_nm);
+                float mix_wake_cos = -1.0f;
+                if (has_wake_emb && !utt_emb.empty()) {
+                    mix_wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(utt_emb, wake_emb);
+                }
+                const bool low_conf     = !state.stt_is_whisper && res.avg_logprob < -0.18f;
+                const bool spk_mismatch = has_wake_emb && mix_wake_cos >= 0.0f && mix_wake_cos < 0.42f;
+                const bool low_snr      = snr_db < 12.0f;
+                const bool want_vl      = (state.wake_voxlock_mode == "always") ||
+                                          transcript.empty() || low_conf || spk_mismatch || low_snr || speaker_blocked;
+                llama_voice::VoxLockEnrollment vl_enr;
+                std::string vl_spk;
+                if (want_vl && state.get_or_enroll_wake_voxlock(15.0, vl_enr, vl_spk)) {
+                    std::vector<float> vl_mix;
+                    if (!raw_asr_backup.empty()) {
+                        vl_mix = raw_asr_backup;
+                    } else if (!asr_pcm16.empty()) {
+                        vl_mix.resize(asr_pcm16.size());
+                        for (size_t i = 0; i < asr_pcm16.size(); ++i) {
+                            vl_mix[i] = static_cast<float>(asr_pcm16[i]) / 32768.0f;
+                        }
+                    } else {
+                        vl_mix = asr_samples;
+                    }
+                    if (vl_mix.size() >= 4800 && vl_mix.size() <= 16000u * 15u) {
+                        state.wake_voxlock_runs.fetch_add(1);
+                        llama_voice::VoxLockStats vl_st;
+                        std::vector<float> vl_audio;
+                        {
+                            std::lock_guard<std::mutex> vlk(state.voxlock_mu);
+                            vl_audio = state.voxlock.isolate(vl_mix, 16000, vl_enr, &vl_st);
+                        }
+                        if (vl_audio.size() >= 4800) {
+                            auto vl_res = state.transcribe_locked(vl_audio, 16000, 0, true, asr_req_lang);
+                            float vl_wake_cos = -1.0f;
+                            bool vl_spk_blocked = false;
+                            bool vl_owner_ok = false;
+                            llama_voice::SpeakerMatch vl_sm;
+                            std::vector<float> vl_emb;
+                            if (state.has_speaker_id() && (state.has_enrolled_speakers() || has_wake_emb)) {
+                                vl_owner_ok = state.identify_utterance_speaker_locked(vl_audio, 16000, vl_sm, &vl_spk_blocked, &vl_emb);
+                                if (has_wake_emb && !vl_emb.empty()) {
+                                    vl_wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(vl_emb, wake_emb);
+                                }
+                            }
+                            const bool biometric_win = (mix_wake_cos >= 0.0f && vl_wake_cos >= mix_wake_cos + 0.08f &&
+                                                        (state.stt_is_whisper || vl_res.avg_logprob >= res.avg_logprob - 0.18f));
+                            const bool conf_win      = !state.stt_is_whisper && (vl_res.avg_logprob > res.avg_logprob + 0.05f);
+                            const bool unblock_win   = speaker_blocked && !vl_spk_blocked && !vl_res.text.empty();
+                            const bool vl_wins       = !vl_res.text.empty() && (
+                                (state.wake_voxlock_mode == "always") ||
+                                res.text.empty() || unblock_win || biometric_win || conf_win);
+                            if (vl_wins) {
+                                state.wake_voxlock_wins.fetch_add(1);
+                                char vbuf[160];
+                                std::snprintf(vbuf, sizeof(vbuf), "voxlock=WIN(%s,cos %.2f->%.2f,lp %.2f->%.2f,%.0fms)",
+                                              vl_spk.c_str(), mix_wake_cos, vl_wake_cos,
+                                              res.avg_logprob, vl_res.avg_logprob, vl_st.total_ms);
+                                voxlock_note = vbuf;
+                                res         = std::move(vl_res);
+                                asr_samples = std::move(vl_audio);
+                                snr_db      = compute_audio_snr_db(asr_samples, rms_dbfs);
+                                transcript  = state.transcript_rules.normalize(res.text);
+                                if (!transcript.empty() && (asr_had_wake_preroll || !state.get_recent_wake_model(4.0).empty())) {
+                                    const std::string wmodel = state.get_recent_wake_model(15.0);
+                                    if (!wmodel.empty()) {
+                                        const std::string stripped = llama_voice::strip_leading_wake_phrase(
+                                            transcript, wmodel, state.wake_custom_phrases, asr_had_wake_preroll);
+                                        if (!stripped.empty() && stripped != transcript) transcript = stripped;
+                                    }
+                                }
+                                speaker_blocked = vl_spk_blocked;
+                                utt_owner_match = vl_owner_ok;
+                                if (vl_owner_ok) {
+                                    utt_spk_name  = vl_sm.name;
+                                    utt_spk_score = vl_sm.score;
+                                    char sbuf[128];
+                                    std::snprintf(sbuf, sizeof(sbuf), "spk=%s(%.2f)", vl_sm.name.c_str(), vl_sm.score);
+                                    spk_note = sbuf;
+                                } else if (!vl_spk_blocked) {
+                                    spk_note.clear();
+                                }
+                            } else {
+                                char vbuf[128];
+                                std::snprintf(vbuf, sizeof(vbuf), "voxlock=keep-orig(cos %.2f->%.2f,%.0fms)",
+                                              mix_wake_cos, vl_wake_cos, vl_st.total_ms);
+                                voxlock_note = vbuf;
+                            }
+                        }
+                    }
                 }
             }
 
@@ -10899,7 +11515,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count()
                                     + (used_smart_peek ? res.total_ms : 0.0);
             const double rtf = (res.total_ms / 1000.0) / (res.audio_s > 1e-6 ? res.audio_s : 1e-6);
-            std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f lp=%.2f snr=%.1fdB, %s%.0f ms%s%s%s%s%s%s) -> %s\n",
+            std::fprintf(stderr, "[Wyoming ASR] audio=%.2fs in %.1f ms (stt=%.1f ms RTF=%.4f lp=%.2f snr=%.1fdB, %s%.0f ms%s%s%s%s%s%s%s%s) -> %s\n",
                          res.audio_s, total_ms, res.total_ms, rtf, res.avg_logprob, snr_db,
                          (used_stream && used_filter) ? "dpdf+stream " : (used_stream ? "stream " : (used_filter ? "filter+" : "raw ")),
                          filter_ms,
@@ -10909,9 +11525,46 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                          gate_note.c_str(),
                          spk_note.empty() ? "" : ", ",
                          spk_note.c_str(),
+                         voxlock_note.empty() ? "" : ", ",
+                         voxlock_note.c_str(),
                          transcript.c_str());
+            {
+                llama_voice::WakeAsrTurnRecord trec;
+                trec.time        = ServerState::current_local_iso_time();
+                trec.kind        = "asr";
+                trec.model       = state.stt_is_cohere ? "cohere_asr_v2" : (state.stt_is_whisper ? "whisper" : "moonshine");
+                trec.source      = "wyoming-asr";
+                trec.accepted    = !transcript.empty();
+                trec.reason      = gate_note;
+                trec.speaker     = utt_spk_name;
+                trec.speaker_cos = utt_spk_score;
+                trec.handoff_ms  = asr_handoff_ms_cur;
+                trec.has_cmd     = asr_has_cmd_cur;
+                trec.audio_s     = res.audio_s;
+                trec.stt_ms      = res.total_ms;
+                trec.total_ms    = total_ms;
+                trec.eos_reason  = (eos_reason && eos_reason[0]) ? eos_reason : "";
+                trec.avg_logprob = res.avg_logprob;
+                trec.snr_db      = snr_db;
+                trec.voxlock     = voxlock_note;
+                trec.transcript  = transcript;
+                state.wake_asr_log.record(std::move(trec));
+            }
         } else {
             release_asr_filter();
+            if (eos_reason && eos_reason[0]) {
+                llama_voice::WakeAsrTurnRecord trec;
+                trec.time       = ServerState::current_local_iso_time();
+                trec.kind       = "asr";
+                trec.model      = state.stt_is_cohere ? "cohere_asr_v2" : (state.stt_is_whisper ? "whisper" : "moonshine");
+                trec.source     = "wyoming-asr";
+                trec.accepted   = false;
+                trec.reason     = "no-audio";
+                trec.handoff_ms = asr_handoff_ms_cur;
+                trec.has_cmd    = asr_has_cmd_cur;
+                trec.eos_reason = eos_reason;
+                state.wake_asr_log.record(std::move(trec));
+            }
         }
         const std::string tjson = "{\"text\":\"" + json_escape(transcript) + "\"}";
         const bool ok = wyoming_write_event(fd, "transcript", tjson);
@@ -10921,7 +11574,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         return ok;
     };
 
-    auto send_pcm = [&](const std::vector<int16_t> & pcm) -> bool {
+    auto send_pcm = [&](const std::vector<int16_t> & pcm, bool insert_gap = true) -> bool {
         if (pcm.empty()) return true;
         state.tap_playback_ref_pcm16(pcm, rate);
         char audio_hdr[96];
@@ -10929,7 +11582,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         if (!audio_started) {
             if (!wyoming_write_event(fd, "audio-start", audio_hdr)) return false;
             audio_started = true;
-        } else {
+        } else if (insert_gap) {
             if (!wyoming_write_event(fd, "audio-chunk", audio_hdr, gap_bytes.data(), gap_bytes.size())) return false;
         }
         const uint8_t * raw = reinterpret_cast<const uint8_t *>(pcm.data());
@@ -10939,6 +11592,52 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (!wyoming_write_event(fd, "audio-chunk", audio_hdr, raw + off, n)) return false;
         }
         return true;
+    };
+
+    auto stream_causal_clause = [&](const std::string & text, int engine_id) -> bool {
+        bool first_chunk = true;
+        bool write_ok = true;
+        double audio_s = 0.0;
+        auto on_chunk = [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
+            if (chunk_f32.empty()) return true;
+            std::vector<int16_t> pcm;
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(chunk_f32, pcm);
+            audio_s += static_cast<double>(pcm.size()) / static_cast<double>(rate);
+            const bool gap = first_chunk;
+            first_chunk = false;
+            if (!send_pcm(pcm, gap)) {
+                write_ok = false;
+                return false;
+            }
+            return true;
+        };
+        if (engine_id == 1) {
+            llama_voice::BreezeTtsSynthOptions bopts;
+            bopts.speaker   = voice_name.empty() ? "S0" : voice_name;
+            bopts.studio_fx = state.default_reverb_opts.studio_fx;
+            auto bres = state.synthesize_breeze_tts_stream_locked(text, bopts, on_chunk);
+            const double rtf = (bres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+            std::fprintf(stderr, "[Wyoming TTS breeze-tts-2 stream] voice=%s mode=%s cfg=%dB chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         voice_name.c_str(), bres.mode.c_str(), bres.cfg_branches, text.size(), bres.ttfa_ms, audio_s, bres.total_ms, rtf);
+        } else {
+            llama_voice::Qwen3TtsSynthOptions qopts;
+            qopts.speaker   = voice_name.empty() ? "ryan" : voice_name;
+            qopts.language  = wyo_active_lang.empty() ? "auto" : wyo_active_lang;
+            qopts.studio_fx = state.default_reverb_opts.studio_fx;
+            auto qres = state.synthesize_qwen3_tts_stream_locked(text, qopts, on_chunk);
+            const double rtf = (qres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+            std::fprintf(stderr, "[Wyoming TTS qwen3-tts-12hz stream] voice=%s lang=%s chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         qres.speaker.c_str(), qres.language.c_str(), text.size(), qres.ttfa_ms, audio_s, qres.total_ms, rtf);
+        }
+        return write_ok;
+    };
+
+    auto causal_stream_engine_for = [&](const std::string & text) -> int {
+        const bool force_kale = ((role_mask & kWyoKale) != 0) && ((role_mask & kWyoReverb) == 0);
+        if (force_kale || !state.has_tts() || !has_speech_chars(text)) return 0;
+        if (state.use_breeze_tts_for(voice_name, "", text, "", wyo_active_lang)) return 1;
+        if (state.use_qwen3_tts_for(voice_name, "", text, "", wyo_active_lang)) return 2;
+        return 0;
     };
 
     auto synth_clause_pcm = [&](size_t ci, const std::string & text) -> PipelinedClauseAudio {
@@ -10999,6 +11698,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     };
 
     auto speak_clause = [&](const std::string & text) -> bool {
+        if (const int ceng = causal_stream_engine_for(text); ceng > 0) {
+            return stream_causal_clause(text, ceng);
+        }
         // Route all clauses (including leading cues) through synthesize_locked -> synthesize_segments_locked
         // so live Wyoming playback always gets the exact same StudioFX-matched, equal-power crossfade join
         // as HTTP previews (no hard digital-zero PCM splices or underrun stalls).
@@ -11008,6 +11710,16 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     };
 
     auto speak_clauses_pipelined = [&](const std::vector<std::string> & clauses) -> bool {
+        bool any_causal = false;
+        for (const auto & cl : clauses) {
+            if (causal_stream_engine_for(cl) > 0) { any_causal = true; break; }
+        }
+        if (any_causal) {
+            for (const auto & cl : clauses) {
+                if (!speak_clause(cl)) return false;
+            }
+            return true;
+        }
         return run_pipelined_clauses(
             clauses,
             synth_clause_pcm,
@@ -11165,6 +11877,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             if (!h.is_nearmiss) {
                                 state.log_wake_detection(h, recent_pcm, &ver);
                                 wake_sess->clear_refractory(h.model);
+                                llama_voice::WakeAsrTurnRecord trec;
+                                trec.time        = ServerState::current_local_iso_time();
+                                trec.kind        = "wake";
+                                trec.model       = h.model;
+                                trec.source      = wake_src;
+                                trec.accepted    = false;
+                                trec.reason      = ver.reason;
+                                trec.peak        = h.probability;
+                                trec.speaker     = ver.speaker;
+                                trec.speaker_cos = ver.speaker_cos;
+                                trec.wake_stt    = ver.stt_text;
+                                trec.avg_logprob = ver.stt_logprob;
+                                trec.total_ms    = ver.ms;
+                                state.wake_asr_log.record(std::move(trec));
                             }
                             std::fprintf(stderr,
                                          "[Wyoming Wake] %s %s prob=%.3f (src=%s, floor=%.2f, pb=%d, reason=%s, spk=%s:%.2f, self=%.2f, lp=%.2f, stt=%s, %.1f ms)\n",
@@ -11182,12 +11908,16 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         }
                         state.log_wake_detection(h, recent_pcm, &ver);
                         state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos, h.model, wake_src, ver.speaker_emb);
+                        state.record_wake_voxlock_ref(ver.verified_owner ? ver.speaker : "unknown", recent_pcm, recent_clean_f32);
                     } else {
                         state.log_wake_detection(h, recent_pcm, nullptr);
                         state.record_wake_state(h.probability, false, "unknown", 0.0f, h.model, wake_src);
+                        state.record_wake_voxlock_ref("unknown", recent_pcm, recent_clean_f32);
                     }
                     wake_detected  = true;
                     chunk_detected = true;
+                    int wake_handoff_ms_log = 0;
+                    bool wake_has_cmd_log   = false;
                     if (state.wake_preroll_ms > 0) {
                         // Lossless one-breath handoff: if Stage-2 STT already heard command words after
                         // the wake phrase ("Jarvis, turn on the..."), preserve the full utterance from
@@ -11199,8 +11929,31 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             recent_pcm, ver.stt_text, h.model, h.settle_delay_ms,
                             state.wake_preroll_ms, /*is_vad_spotter=*/false, weak_or_nm,
                             state.wake_custom_phrases);
+                        wake_handoff_ms_log = static_cast<int>(handoff_pcm.size() / 16u);
+                        const std::string post_cmd = llama_voice::strip_leading_wake_phrase(ver.stt_text, h.model, state.wake_custom_phrases);
+                        wake_has_cmd_log    = !ver.stt_text.empty() && !post_cmd.empty() && post_cmd != ver.stt_text;
                         state.begin_wake_handoff_capture(handoff_pcm);
                         wake_handoff_capture = true;
+                    }
+                    {
+                        llama_voice::WakeAsrTurnRecord trec;
+                        trec.time          = ServerState::current_local_iso_time();
+                        trec.kind          = "wake";
+                        trec.model         = h.model;
+                        trec.source        = wake_src;
+                        trec.accepted      = true;
+                        trec.reason        = state.wake_verify ? ver.reason : "unverified";
+                        trec.peak          = h.probability;
+                        trec.speaker       = state.wake_verify ? ver.speaker : "unknown";
+                        trec.speaker_cos   = state.wake_verify ? ver.speaker_cos : 0.0f;
+                        trec.wake_stt      = ver.stt_text;
+                        trec.handoff_ms    = wake_handoff_ms_log;
+                        trec.has_cmd       = wake_has_cmd_log;
+                        trec.avg_logprob   = ver.stt_logprob;
+                        trec.total_ms      = ver.ms;
+                        trec.custom_phrase = !state.wake_custom_phrases.empty() &&
+                                             ver.reason.find("custom") != std::string::npos;
+                        state.wake_asr_log.record(std::move(trec));
                     }
                     char djson[256];
                     std::snprintf(djson, sizeof(djson), "{\"name\":\"%s\",\"timestamp\":%lld}",
@@ -11289,12 +12042,30 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             wake_handoff_capture = true;
                             wake_detected        = true;
                             state.record_wake_state(0.45f, fver.verified_owner, fver.speaker, fver.speaker_cos, fu_model, "followup", fver.speaker_emb);
+                            state.record_wake_voxlock_ref(fver.verified_owner ? fver.speaker : "unknown", fu_speech_pcm);
                             llama_voice::WakeWordDetection fdet;
                             fdet.model        = fu_model;
                             fdet.probability  = 0.45f;
                             fdet.from_dpdfnet = wake_sess->has_dpdfnet_branch();
                             fdet.from_filtered = fdet.from_dpdfnet;
                             state.log_wake_detection(fdet, fu_speech_pcm, &fver);
+                            {
+                                llama_voice::WakeAsrTurnRecord trec;
+                                trec.time        = ServerState::current_local_iso_time();
+                                trec.kind        = "wake";
+                                trec.model       = fu_model;
+                                trec.source      = "followup";
+                                trec.accepted    = true;
+                                trec.reason      = fver.reason;
+                                trec.peak        = 0.45f;
+                                trec.speaker     = fver.speaker;
+                                trec.speaker_cos = fver.speaker_cos;
+                                trec.wake_stt    = fver.stt_text;
+                                trec.handoff_ms  = static_cast<int>(fu_speech_pcm.size() / 16u);
+                                trec.has_cmd     = true;
+                                trec.total_ms    = fver.ms;
+                                state.wake_asr_log.record(std::move(trec));
+                            }
                             char fjson[256];
                             std::snprintf(fjson, sizeof(fjson), "{\"name\":\"%s\",\"timestamp\":%lld}",
                                           json_escape(fu_model).c_str(), static_cast<long long>(fu_now));
@@ -11583,6 +12354,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_had_wake_preroll     = false;
             asr_preroll_speech_cnt   = 0;
             asr_post_preroll_speech  = false;
+            asr_handoff_ms_cur       = 0;
+            asr_has_cmd_cur          = false;
             pending_wake_handoff_text.clear();
             pending_wake_handoff_lp      = -10.0f;
             pending_wake_handoff_has_cmd = false;
@@ -11636,6 +12409,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             asr_had_wake_preroll = true;
                             const int preroll_vad_frames = static_cast<int>(stitched.size() / llama_voice::SileroVadModel::kWindowSamples);
                             const bool has_preroll_cmd   = pending_wake_handoff_has_cmd || !pending_wake_handoff_text.empty() || (stitched.size() >= 14400u);
+                            asr_handoff_ms_cur           = static_cast<int>(stitched.size() / 16u);
+                            asr_has_cmd_cur              = has_preroll_cmd;
                             asr_eos.set_wake_preroll_info(preroll_vad_frames, has_preroll_cmd);
                             std::fprintf(stderr, "[Wyoming ASR] Prepended %.0f ms one-breath wake handoff pre-roll (vad_frames=%d, has_cmd=%d)\n",
                                          static_cast<double>(stitched.size()) / 16.0, preroll_vad_frames, has_preroll_cmd ? 1 : 0);
@@ -11925,6 +12700,7 @@ void print_usage(const char * prog) {
         "  --threads <int>            CPU threads (default: auto-detected from CPU cores, capped at 8)\n"
         "  --stt-cpu                  Pin STT model strictly to CPU (0 MiB VRAM, zero GPU contention)\n"
         "  --speaker-id-cpu           Pin WeSpeaker Speaker ID strictly to CPU (0 MiB VRAM)\n"
+        "  --aux-cpu                  Pin all auxiliary neural engines (Srota-Turn, Diarizer, Speaker-ID) strictly to CPU (0 MiB VRAM)\n"
         "  --tts-cpu                  Pin Kokoro / Reverb TTS strictly to CPU (0 MiB VRAM)\n"
         "  --cpu-affinity <spec>      Pin process/worker threads to CPU cores on Linux (e.g. 4-7 or 8-15)\n"
         "  --wake-prewarm-url <url>   Non-blocking llama.cpp URL to pre-warm on wake detection (e.g. http://127.0.0.1:8080)\n"
@@ -11935,6 +12711,9 @@ void print_usage(const char * prog) {
         "  --tts-restore [gguf]       Apply Engine #15 LavaSR v2 neural studio mastering to TTS output (~12-28 ms, 0 extra scratch)\n"
         "  --tts-restore-cutoff-hz <Hz> FastLRMerge cutoff Hz for 24 kHz TTS mastering (default: 8500; preserves 100%% actor identity)\n"
         "  --omni-voices <csv|all>    Route listed cloned personas (or 'all') to 613M OmniVoice by default (keeps *_fast on Reverb)\n"
+        "  --breeze-voices <csv|all>  Route listed personas (or 'all') with sibling -ref.wav to Engine #21 Breeze-TTS-2 (Dual-CFG + streaming BigVGAN)\n"
+        "  --breeze-actor-auto        Auto-route utterances with inline (laugh)/(sigh)/[laugh] or [instruct:...] to Breeze-TTS-2 when loaded\n"
+        "  --qwen3-actor-auto         Auto-route non-cloned [instruct:...] utterances to Qwen3-TTS-12Hz when Breeze-TTS-2 is not selected\n"
         "  --srota-turn <gguf>        Engine #16 Srota-Turn causal stereo full-duplex turn/barge-in GGUF\n"
         "  --srota-turn-cpu           Pin Engine #16 Srota-Turn strictly to CPU (0 MiB VRAM)\n"
         "  --srota-turn-stereo        Evaluate full stereo user+assistant audio (default: fast va-hint mode)\n"
@@ -11943,6 +12722,7 @@ void print_usage(const char * prog) {
         "  --diarizer-preset <mode>   Default /v1/audio/diarize mode: offline|streaming|low_latency (default: offline)\n"
         "  --voxlock <gguf>           Engine #19 VoxLock target-speaker voice isolation GGUF (24 ms causal, 0 MiB VRAM)\n"
         "  --voxlock-target <n=wav>   Enroll named target speaker clip for /v1/audio/isolate (repeatable)\n"
+        "  --wake-voxlock [mode]      Speaker-locked VoxLock on Wyoming ASR: off|auto|always (default: off; auto adds 0 ms on clean single-speaker turns)\n"
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
         "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|on|off|server (default: auto)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
@@ -12006,6 +12786,9 @@ int main(int argc, char ** argv) {
     std::string breeze_enc_path;
     bool        breeze_tts_lazy      = true;
     bool        breeze_tts_force_cpu = false;
+    std::string breeze_voices_spec;
+    bool        breeze_actor_auto    = false;
+    bool        qwen3_actor_auto     = false;
     int         lazy_idle_s = 300;
     std::string stt_path;
     std::string lazy_whisper_stt_path;
@@ -12132,6 +12915,7 @@ int main(int argc, char ** argv) {
     bool                           diarizer_force_cpu   = false;
     std::string                    diarizer_preset      = "offline";
     std::string                    voxlock_path;
+    std::string                    wake_voxlock_mode    = "off";
     std::vector<std::pair<std::string, std::string>> voxlock_targets;
     bool                           npu_sidecar_enable   = false;
     bool                           llm_bridge_ack       = true;
@@ -12407,6 +13191,11 @@ int main(int argc, char ** argv) {
         else if (a == "--cpu") lopts.use_vulkan = false;
         else if (a == "--stt-cpu") stt_force_cpu = true;
         else if (a == "--speaker-id-cpu") speaker_id_force_cpu = true;
+        else if (a == "--aux-cpu") {
+            speaker_id_force_cpu = true;
+            srota_turn_force_cpu = true;
+            diarizer_force_cpu   = true;
+        }
         else if (a == "--tts-cpu") tts_force_cpu = true;
         else if (a == "--cpu-affinity" && i + 1 < argc) cpu_affinity_spec = argv[++i];
         else if (a == "--wake-prewarm-url" && i + 1 < argc) wake_prewarm_url = argv[++i];
@@ -12431,6 +13220,9 @@ int main(int argc, char ** argv) {
             }
             else if (a == "--tts-restore-cutoff-hz" && i + 1 < argc) tts_restorer_cutoff_hz = std::strtof(argv[++i], nullptr);
             else if (a == "--omni-voices" && i + 1 < argc) omni_voices_spec = argv[++i];
+            else if (a == "--breeze-voices" && i + 1 < argc) breeze_voices_spec = argv[++i];
+            else if (a == "--breeze-actor-auto") breeze_actor_auto = true;
+            else if (a == "--qwen3-actor-auto") qwen3_actor_auto = true;
             else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
             else if (a == "--srota-turn-cpu") srota_turn_force_cpu = true;
             else if (a == "--srota-turn-stereo") srota_turn_va_hint = false;
@@ -12438,6 +13230,17 @@ int main(int argc, char ** argv) {
             else if (a == "--diarizer-cpu") diarizer_force_cpu = true;
             else if (a == "--diarizer-preset" && i + 1 < argc) diarizer_preset = argv[++i];
             else if (a == "--voxlock" && i + 1 < argc) voxlock_path = argv[++i];
+            else if (a == "--wake-voxlock") {
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    wake_voxlock_mode = to_lower_ascii(argv[++i]);
+                } else {
+                    wake_voxlock_mode = "auto";
+                }
+                if (wake_voxlock_mode != "off" && wake_voxlock_mode != "auto" && wake_voxlock_mode != "always") {
+                    std::fprintf(stderr, "Invalid --wake-voxlock '%s' (use off|auto|always)\n", wake_voxlock_mode.c_str());
+                    return EXIT_FAILURE;
+                }
+            }
             else if (a == "--voxlock-target" && i + 1 < argc) {
                 std::string kv = argv[++i];
                 auto eq = kv.find('=');
@@ -12589,6 +13392,22 @@ int main(int argc, char ** argv) {
         }
         push_ov(cur);
     }
+    state.breeze_actor_auto = breeze_actor_auto;
+    state.qwen3_actor_auto  = qwen3_actor_auto;
+    if (!breeze_voices_spec.empty()) {
+        std::string cur;
+        auto push_bv = [&](std::string tok) {
+            tok = llama_voice::VoiceDirectives::to_lower_ascii(llama_voice::VoiceDirectives::trim(tok));
+            if (tok.empty()) return;
+            if (tok == "all" || tok == "*") state.breeze_voices_all = true;
+            else state.breeze_voices_list.push_back(std::move(tok));
+        };
+        for (char c : breeze_voices_spec) {
+            if (c == ',' || c == ';') { push_bv(cur); cur.clear(); }
+            else cur.push_back(c);
+        }
+        push_bv(cur);
+    }
     state.srota_turn_path     = srota_turn_path;
     state.srota_turn_force_cpu = srota_turn_force_cpu;
     state.srota_turn_va_hint  = srota_turn_va_hint;
@@ -12596,6 +13415,7 @@ int main(int argc, char ** argv) {
     state.diarizer_force_cpu  = diarizer_force_cpu;
     state.diarizer_preset     = diarizer_preset;
     state.voxlock_path        = voxlock_path;
+    state.wake_voxlock_mode   = wake_voxlock_mode;
     state.llm_bridge_ack        = llm_bridge_ack;
     state.speculative_prefill   = speculative_prefill;
     state.cohere_alignatt       = cohere_alignatt;
@@ -13017,7 +13837,8 @@ int main(int argc, char ** argv) {
             return;
         }
         const std::string base_name = name_override.empty() ? vp.name : name_override;
-        state.register_voice_profile_unlocked(base_name, std::move(vp));
+        const std::string src_dir   = std::filesystem::path(path).parent_path().string();
+        state.register_voice_profile_unlocked(base_name, std::move(vp), src_dir);
     };
 
     for (const auto & spec : voice_specs) {
@@ -13198,9 +14019,10 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "Warning: failed to read --voxlock-target %s (%s)\n", kv.first.c_str(), kv.second.c_str());
             }
         }
-        std::fprintf(stderr, "[Server] Loaded Engine #19 VoxLock (%s/%s, %.1f MiB, 0 MiB VRAM, %zu target(s))\n",
+        std::fprintf(stderr, "[Server] Loaded Engine #19 VoxLock (%s/%s, %.1f MiB, 0 MiB VRAM, %zu target(s), wake_voxlock=%s)\n",
                      state.voxlock.backend_name().c_str(), state.voxlock.config().quant.c_str(),
-                     state.voxlock.weight_bytes() / (1024.0 * 1024.0), state.voxlock_enrollments.size());
+                     state.voxlock.weight_bytes() / (1024.0 * 1024.0), state.voxlock_enrollments.size(),
+                     state.wake_voxlock_mode.c_str());
     }
     const auto t_ready = std::chrono::steady_clock::now();
     // Release freed glibc brk() shader-compile and GGUF staging arenas immediately back to the OS!
