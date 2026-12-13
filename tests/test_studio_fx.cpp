@@ -188,6 +188,46 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + anti-boom flatness + tanh soft-knee + edge fades + silence trim + RMS leveling + room-air join)\n");
+    // 9. Speech-preserving smooth tail fade (Home Lane cinema ambiance cutoff regression):
+    //    dissolves 180-200 ms room ambiance/reverb smoothly to 0 while leaving active speech 100% untouched.
+    {
+        // (a) Full utterance: 800 ms active speech (0.20 peak -> ~0.141 RMS) + 200 ms ambiance (0.056 peak -> ~0.040 RMS)
+        const size_t n_speech = static_cast<size_t>(0.800f * kFs);
+        const size_t n_amb    = static_cast<size_t>(0.200f * kFs);
+        std::vector<float> buf(n_speech + n_amb);
+        for (size_t i = 0; i < n_speech; ++i) {
+            buf[i] = 0.20f * std::sin(2.0f * std::numbers::pi_v<float> * 320.0f * static_cast<float>(i) / kFs);
+        }
+        for (size_t i = 0; i < n_amb; ++i) {
+            buf[n_speech + i] = 0.056f * std::sin(2.0f * std::numbers::pi_v<float> * 180.0f * static_cast<float>(i) / kFs);
+        }
+        const float speech_before = rms(std::vector<float>(buf.begin() + 2400, buf.begin() + n_speech - 480));
+        StudioFxChain::apply_smooth_tail_fade(buf, kFs, 6.0f, 120.0f, 200.0f);
+        const float speech_after  = rms(std::vector<float>(buf.begin() + 2400, buf.begin() + n_speech - 480));
+        const size_t win20        = static_cast<size_t>(0.020f * kFs);
+        const float last20_rms    = rms(std::vector<float>(buf.end() - static_cast<std::ptrdiff_t>(win20), buf.end()));
+        if (speech_after < speech_before * 0.99f || last20_rms > 0.002f || std::fabs(buf.back()) > 0.0005f) {
+            std::fprintf(stderr, "FAIL: apply_smooth_tail_fade full utterance failed (speech %.4f->%.4f last20=%.5f end=%.6f)\n",
+                         speech_before, speech_after, last20_rms, std::fabs(buf.back()));
+            return EXIT_FAILURE;
+        }
+
+        // (b) Standalone 200 ms Wyoming tail-hold buffer (pure room ambiance, ~0.040 RMS)
+        std::vector<float> tail_hold(n_amb);
+        for (size_t i = 0; i < n_amb; ++i) {
+            tail_hold[i] = 0.056f * std::sin(2.0f * std::numbers::pi_v<float> * 180.0f * static_cast<float>(i) / kFs);
+        }
+        const float head_before = rms(std::vector<float>(tail_hold.begin(), tail_hold.begin() + static_cast<std::ptrdiff_t>(win20)));
+        StudioFxChain::apply_smooth_tail_fade(tail_hold, kFs, 0.0f, 120.0f, 200.0f);
+        const float head_after  = rms(std::vector<float>(tail_hold.begin(), tail_hold.begin() + static_cast<std::ptrdiff_t>(win20)));
+        const float tail_last20 = rms(std::vector<float>(tail_hold.end() - static_cast<std::ptrdiff_t>(win20), tail_hold.end()));
+        if (head_after < head_before * 0.90f || tail_last20 > 0.002f || std::fabs(tail_hold.back()) > 0.0005f) {
+            std::fprintf(stderr, "FAIL: apply_smooth_tail_fade tail_hold failed (head %.4f->%.4f last20=%.5f end=%.6f)\n",
+                         head_before, head_after, tail_last20, std::fabs(tail_hold.back()));
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + anti-boom flatness + tanh soft-knee + edge fades + smooth tail fade + silence trim + RMS leveling + room-air join)\n");
     return EXIT_SUCCESS;
 }

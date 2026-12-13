@@ -1,9 +1,14 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -132,6 +137,104 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Thread-safe live text-token feed for true bidirectional text->audio streaming
+// (Qwen3-TTS non_streaming_mode=false). Callers (e.g. LLM SSE stream or Wyoming
+// synthesize-chunk loop) push incremental UTF-8 text deltas while Qwen3TtsModel
+// simultaneously generates acoustic frames and emits 24 kHz PCM chunks.
+// Buffers deltas to exact Qwen2 BPE word boundaries (splitting BEFORE ASCII/UTF-8
+// whitespace so leading-space "Ġword" merges stay bit-identical to full-text BPE).
+class Qwen3TtsTextFeed {
+public:
+    void push_text(const std::string & delta) {
+        if (delta.empty()) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (finished_ || cancelled_) return;
+        pending_.append(delta);
+        flush_word_boundaries_locked(/*flush_all=*/false);
+        cv_.notify_all();
+    }
+
+    void finish() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!finished_) {
+            finished_ = true;
+            flush_word_boundaries_locked(/*flush_all=*/true);
+            cv_.notify_all();
+        }
+    }
+
+    void cancel() {
+        std::lock_guard<std::mutex> lk(mu_);
+        cancelled_ = true;
+        finished_  = true;
+        cv_.notify_all();
+    }
+
+    bool is_finished() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return finished_;
+    }
+
+    bool is_cancelled() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return cancelled_;
+    }
+
+    // Drain currently committed BPE-safe text segments; optionally waits up to timeout_ms
+    // if empty and not yet finished/cancelled.
+    bool pop_ready(std::vector<std::string> & out, int timeout_ms = 0) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (ready_.empty() && !finished_ && !cancelled_ && timeout_ms > 0) {
+            cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] {
+                return !ready_.empty() || finished_ || cancelled_;
+            });
+        }
+        bool got = false;
+        while (!ready_.empty()) {
+            out.push_back(std::move(ready_.front()));
+            ready_.pop_front();
+            got = true;
+        }
+        return got;
+    }
+
+private:
+    void flush_word_boundaries_locked(bool flush_all) {
+        if (flush_all) {
+            if (!pending_.empty()) {
+                ready_.push_back(std::move(pending_));
+                pending_.clear();
+            }
+            return;
+        }
+        // Split strictly BEFORE whitespace transitions following a non-space character so each
+        // committed segment matches Qwen2 BPE's leading-space ("Ġword") merge boundaries identically!
+        size_t cut = 0;
+        bool saw_non_space = false;
+        for (size_t i = 0; i < pending_.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(pending_[i]);
+            const bool is_sp = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r');
+            if (!is_sp) {
+                saw_non_space = true;
+            } else if (saw_non_space) {
+                cut = i; // keep pending_[i] (the space) attached to the NEXT word!
+                saw_non_space = false;
+            }
+        }
+        if (cut > 0) {
+            ready_.push_back(pending_.substr(0, cut));
+            pending_.erase(0, cut);
+        }
+    }
+
+    mutable std::mutex      mu_;
+    std::condition_variable cv_;
+    std::string             pending_;
+    std::deque<std::string> ready_;
+    bool                    finished_  = false;
+    bool                    cancelled_ = false;
+};
+
 // Engine #20: Native C++20/ggml Qwen3-TTS-12Hz (0.6B / 1.7B CustomVoice & VoiceDesign).
 // Supports 9 premium multilingual timbres, 10 languages (EN, FR, DE, ES, IT, PT, ZH, JA, KO, RU),
 // and natural-language emotion/prosody instruction control on Vulkan0 GPU or CPU.
@@ -173,6 +276,19 @@ public:
                                      int                          first_chunk_frames = 10,
                                      int                          chunk_frames       = 16,
                                      int                          left_halo_frames   = 25);
+
+    // True bidirectional text-to-audio streaming synthesis (non_streaming_mode=false):
+    // Starts Talker prefill as soon as min_start_tokens arrive from `feed`, adds each subsequent
+    // text token on the fly per generated 12.5 Hz frame (never terminating before feed.finish()),
+    // and emits causal 24 kHz PCM chunks via `on_chunk` before the full text even finishes arriving.
+    Qwen3TtsResult synthesize_text_stream(Qwen3TtsTextFeed &           feed,
+                                          const Qwen3TtsSynthOptions & opts,
+                                          const StreamCallback &       on_chunk,
+                                          int                          first_chunk_frames = 8,
+                                          int                          chunk_frames       = 10,
+                                          int                          left_halo_frames   = 25,
+                                          int                          min_start_tokens   = 2,
+                                          int                          wait_token_ms      = 60);
 
 private:
     struct Impl;

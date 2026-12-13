@@ -192,6 +192,67 @@ void StudioFxChain::apply_edge_fades(
     }
 }
 
+void StudioFxChain::apply_smooth_tail_fade(
+    std::span<float> samples,
+    float            sample_rate_hz,
+    float            fade_in_ms,
+    float            min_fade_out_ms,
+    float            max_fade_out_ms) noexcept {
+    if (samples.size() < 16 || sample_rate_hz <= 0.0f) return;
+    const size_t n = samples.size();
+    if (fade_in_ms > 0.0f) {
+        apply_edge_fades(samples, sample_rate_hz, fade_in_ms, 0.0f);
+    }
+    const size_t min_n = static_cast<size_t>(std::max(0.0f, min_fade_out_ms) * 1e-3f * sample_rate_hz);
+    const size_t max_n = std::max(min_n, static_cast<size_t>(std::max(0.0f, max_fade_out_ms) * 1e-3f * sample_rate_hz));
+    if (max_n == 0) return;
+
+    // Locate the end of active vocal energy (20 ms RMS > 0.050 ~= -26 dBFS, PCM16 ~1638) so spoken
+    // words stay 100% untouched while cinematic room ambiance/reverb dissolves smoothly to 0.
+    const size_t win = std::max<size_t>(1, static_cast<size_t>(0.020f * sample_rate_hz));
+    size_t last_vocal_end = 0;
+    for (size_t end = n; end > 0; ) {
+        const size_t start = (end > win) ? (end - win) : 0;
+        double sum2 = 0.0;
+        for (size_t i = start; i < end; ++i) {
+            const float v = samples[i];
+            if (std::isfinite(v)) sum2 += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float win_rms = static_cast<float>(std::sqrt(sum2 / static_cast<double>(end - start)));
+        if (win_rms > 0.050f) {
+            last_vocal_end = end;
+            break;
+        }
+        end = start;
+    }
+
+    size_t n_out = 0;
+    if (last_vocal_end == 0) {
+        // Entire buffer is low-level ambiance/decay (e.g. a 200 ms Wyoming tail-hold buffer):
+        // dissolve the full ambiance window smoothly without halving it.
+        n_out = std::min(n, max_n);
+    } else if (last_vocal_end < n) {
+        const size_t tail_avail = n - last_vocal_end;
+        if (tail_avail >= min_n) {
+            // Pure non-vocal decay tail: fade up to max_n without touching vocal energy.
+            n_out = std::min(tail_avail, max_n);
+        } else {
+            // Short decay tail: fade at least min_n (bounded to n/2 if short buffer).
+            n_out = std::min(min_n, std::max(tail_avail, n / 2));
+        }
+    } else {
+        // Vocal energy reaches the final 20 ms window: gentle bounded fade to eliminate click/cutoff.
+        n_out = std::min(min_n, n / 2);
+    }
+    if (n_out > 0) {
+        const float inv = kPi / static_cast<float>(n_out);
+        for (size_t i = 0; i < n_out; ++i) {
+            const float w = 0.5f * (1.0f - std::cos((static_cast<float>(i) + 0.5f) * inv));
+            samples[n - 1 - i] *= w;
+        }
+    }
+}
+
 void StudioFxChain::trim_edge_silence(
     std::vector<float> & samples,
     float                sample_rate_hz,

@@ -55,8 +55,11 @@ struct LlmStreamConfig {
     // Adaptive reasoning control for llama.cpp v1.2.5-dev (--reasoning-auto / chat_template_kwargs):
     //   "" / "server": omit override (defer strictly to server --reasoning-auto)
     //   "auto":        fast zero-thinking for short home/status commands, deep thinking for analytical queries
+    //   "parallel":    2-slot Think-While-Talking (Anchor slot 0 + background EP thinker slot 1 + Verdict Guard)
     //   "on" / "off":  force enable_thinking true/false
     std::string reasoning_mode;
+    int         id_slot = -1;            // Optional llama-server KV slot pinning (-1 = auto)
+    std::vector<std::string> stop;       // Optional stop strings for clause-by-clause steering
     std::vector<std::pair<std::string, std::string>> extra_headers; // e.g. X-Voice-Speaker, X-Voice-Prosody
 };
 
@@ -449,6 +452,17 @@ inline bool stream_openai_chat(
     jb << "{\"model\":\"" << detail::llm_json_escape(cfg.model.empty() ? "default" : cfg.model)
        << "\",\"stream\":true,\"cache_prompt\":true,\"max_tokens\":" << cfg.max_tokens
        << ",\"temperature\":" << cfg.temperature;
+    if (cfg.id_slot >= 0) {
+        jb << ",\"id_slot\":" << cfg.id_slot;
+    }
+    if (!cfg.stop.empty()) {
+        jb << ",\"stop\":[";
+        for (size_t si = 0; si < cfg.stop.size(); ++si) {
+            if (si > 0) jb << ",";
+            jb << "\"" << detail::llm_json_escape(cfg.stop[si]) << "\"";
+        }
+        jb << "]";
+    }
     if (cfg.reasoning_mode == "on" || cfg.reasoning_mode == "off" || cfg.reasoning_mode == "auto") {
         const bool en_think = (cfg.reasoning_mode == "on") ||
                               (cfg.reasoning_mode == "auto" && voice_query_needs_reasoning(last_user));

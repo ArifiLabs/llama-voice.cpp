@@ -2,6 +2,8 @@
 #include "llama_voice/wav_io.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -113,7 +116,8 @@ int main(int argc, char ** argv) {
     std::cout << "[INFO] Peeked " << peeked.size() << " speakers:";
     for (const auto & s : peeked) std::cout << " " << s;
     std::cout << "\n";
-    check(peeked.size() == 9, "expected 9 CustomVoice speakers");
+    check(custom_talker.empty() ? (peeked.size() == 9) : (!peeked.empty()),
+          "expected valid CustomVoice speakers");
 
     // 3. Load Talker + 12 Hz Decoder
     Qwen3TtsModel model;
@@ -256,6 +260,76 @@ int main(int argc, char ** argv) {
             check(streamed.size() == res.audio.size(), "streaming sample count matches offline exactly");
             check(corr >= 0.995, "streaming causal BigVGAN waveform corr >= 0.995 vs offline");
             check(sres.ttfa_ms > 0.0 && sres.ttfa_ms < res.total_ms * 0.75, "streaming TTFA beats offline total");
+
+            // Verify true bidirectional text-to-audio streaming (non_streaming_mode=false + Qwen3TtsTextFeed):
+            // Producer thread drips incremental LLM-style text deltas every 35 ms while Qwen3-TTS generates
+            // and emits first audio chunks BEFORE the full sentence even finishes arriving!
+            {
+                Qwen3TtsTextFeed feed;
+                std::atomic<bool> producer_done{false};
+                std::atomic<bool> got_first_audio{false};
+                std::atomic<bool> audio_before_text_done{false};
+                std::vector<float> tstreamed;
+                int tchunks = 0;
+                bool tsaw_final = false;
+
+                const std::vector<std::string> deltas = {
+                    "Good", " morning.", " All", " lights", " in", " the",
+                    " living", " room", " are", " now", " on,", " and",
+                    " the", " temperature", " is", " set", " to", " twenty", "-one", " degrees."
+                };
+                std::thread producer([&]() {
+                    // Drip opening half of the sentence, then hold the remaining half until the
+                    // first PCM audio chunk arrives (bounded by 2.5 s) so the test deterministically
+                    // proves true text-streaming audio emission BEFORE feed.finish(), even under
+                    // parallel ctest GPU contention.
+                    const size_t half = deltas.size() / 2;
+                    for (size_t i = 0; i < half; ++i) {
+                        feed.push_text(deltas[i]);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                    const auto wait_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+                    while (!got_first_audio.load() && std::chrono::steady_clock::now() < wait_end) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    for (size_t i = half; i < deltas.size(); ++i) {
+                        feed.push_text(deltas[i]);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    }
+                    producer_done.store(true);
+                    feed.finish();
+                });
+
+                auto tres = model.synthesize_text_stream(
+                    feed, sopts,
+                    [&](std::span<const float> ch, bool is_final) -> bool {
+                        if (!ch.empty()) {
+                            if (tchunks == 0 && !producer_done.load()) {
+                                audio_before_text_done.store(true);
+                            }
+                            got_first_audio.store(true);
+                            tstreamed.insert(tstreamed.end(), ch.begin(), ch.end());
+                            ++tchunks;
+                        }
+                        if (is_final) tsaw_final = true;
+                        return true;
+                    },
+                    /*first_chunk_frames=*/8, /*chunk_frames=*/10, /*left_halo_frames=*/25,
+                    /*min_start_tokens=*/2, /*wait_token_ms=*/60);
+                producer.join();
+
+                auto tst = analyze_audio(tstreamed, tres.sample_rate);
+                std::printf("[TEXT-STREAM] frames=%d dur=%.2fs chunks=%d ttfa=%.1fms total=%.1fms audio_before_text_done=%d\n",
+                            tres.n_frames, tst.dur_s, tchunks, tres.ttfa_ms, tres.total_ms,
+                            audio_before_text_done.load() ? 1 : 0);
+                check(tsaw_final, "text-stream emitted final callback");
+                check(tst.finite, "text-stream samples finite");
+                check(tchunks >= 2, "text-stream emitted multiple chunks");
+                check(tres.n_frames >= 25, "text-stream did not truncate early");
+                check(tst.rms > 0.005f, "text-stream non-silent audio");
+                check(audio_before_text_done.load(), "text-stream emitted first PCM chunk before LLM text finished");
+                write_wav_pcm16_file(out_dir + "/01_ryan_text_stream.wav", tstreamed, tres.sample_rate);
+            }
         }
     }
 

@@ -49,6 +49,16 @@ public:
         float            fade_in_ms  = 6.0f,
         float            fade_out_ms = 8.0f) noexcept;
 
+    // Speech-preserving smooth raised-cosine fade-out for final utterance tails (especially
+    // cinematic voice clones with room ambiance/reverb): detects where active vocal energy ends
+    // so spoken words remain 100% untouched while 80-200 ms of room ambiance dissolves smoothly to 0.
+    static void apply_smooth_tail_fade(
+        std::span<float> samples,
+        float            sample_rate_hz,
+        float            fade_in_ms      = 6.0f,
+        float            min_fade_out_ms = 80.0f,
+        float            max_fade_out_ms = 200.0f) noexcept;
+
     // Trim excessive leading/trailing neural pad silence while preserving natural breath cushions.
     static void trim_edge_silence(
         std::vector<float> & samples,

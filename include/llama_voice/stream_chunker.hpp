@@ -648,11 +648,73 @@ public:
     // Returns zero or one ready clause to synthesize immediately.
     std::string on_chunk(const std::string & chunk) {
         if (!streaming_) return {};
+        const bool was_empty_first = !audio_started_ && !has_nonspace_outside_brackets(pending_) && !chunk.empty();
         pending_ += chunk;
+        if (was_empty_first) {
+            // If a single incoming chunk already holds a complete short multi-sentence reply
+            // (first_sentence_min_chars..max_oneshot_chars, e.g. a 55-char status or 104-char
+            // 2-sentence joke from HA), keep it in ONE cohesive TTS pass instead of splitting at
+            // the first '?'/'.' into two separate takes with an audible seam or mid-joke stall!
+            const std::string trimmed = StreamChunker::trim(pending_);
+            const size_t sp_n = StreamChunker::spoken_char_count(trimmed);
+            if (sp_n >= cfg_.first_sentence_min_chars && sp_n <= cfg_.max_oneshot_chars &&
+                ends_with_sentence_terminal(trimmed)) {
+                pending_.clear();
+                audio_started_ = true;
+                return trimmed;
+            }
+        }
         std::string ready = StreamChunker::pop_ready_clause(pending_, !audio_started_, cfg_);
         if (!ready.empty()) audio_started_ = true;
         return ready;
     }
+
+private:
+    static bool has_nonspace_outside_brackets(const std::string & s) {
+        int depth = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '[') { ++depth; continue; }
+            if (s[i] == ']' && depth > 0) { --depth; continue; }
+            if (depth == 0 && !std::isspace(static_cast<unsigned char>(s[i]))) return true;
+        }
+        return false;
+    }
+    static bool ends_with_sentence_terminal(const std::string & s) {
+        if (s.empty()) return false;
+        size_t i = s.size();
+        while (i > 0) {
+            const unsigned char c = static_cast<unsigned char>(s[i - 1]);
+            if (std::isspace(c) || c == '"' || c == '\'' || c == ')') {
+                --i;
+                continue;
+            }
+            // UTF-8 closing double quotes (E2 80 9D / E2 80 99)
+            if (i >= 3 && static_cast<unsigned char>(s[i - 3]) == 0xE2 &&
+                static_cast<unsigned char>(s[i - 2]) == 0x80 &&
+                (static_cast<unsigned char>(s[i - 1]) == 0x9D || static_cast<unsigned char>(s[i - 1]) == 0x99)) {
+                i -= 3;
+                continue;
+            }
+            break;
+        }
+        if (i == 0) return false;
+        const char last = s[i - 1];
+        if (last == '?' || last == '!') return true;
+        if (last == '.' && !StreamChunker::is_abbreviation_dot(s, i - 1)) return true;
+        // CJK full-width sentence terminators (。！？)
+        if (i >= 3) {
+            const unsigned char b0 = static_cast<unsigned char>(s[i - 3]);
+            const unsigned char b1 = static_cast<unsigned char>(s[i - 2]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i - 1]);
+            if ((b0 == 0xE3 && b1 == 0x80 && b2 == 0x82) ||
+                (b0 == 0xEF && b1 == 0xBC && (b2 == 0x81 || b2 == 0x9F))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+public:
 
     // Returns true ONLY if this one-shot `synthesize` event should be spoken (false when streaming is active!).
     bool should_handle_oneshot_synthesize() const noexcept {

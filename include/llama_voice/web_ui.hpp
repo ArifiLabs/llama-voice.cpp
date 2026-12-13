@@ -226,6 +226,23 @@ audio{width:100%;margin-top:10px}
         <span id="liveBridgePill" class="pill">LLM Bridge: checking...</span>
       </div>
 
+      <div id="dualLanes" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px">
+        <div style="background:rgba(139,92,246,.08);border:1px solid rgba(139,92,246,.32);border-radius:8px;padding:7px 10px;min-height:46px">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:600;color:#c4b5fd;margin-bottom:3px">
+            <span>THINKING LANE</span>
+            <span id="thinkLaneBadge" style="font-weight:500;opacity:.85">idle</span>
+          </div>
+          <div id="thinkLaneText" style="font-size:12px;color:var(--mut);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Waiting for reasoning tokens...</div>
+        </div>
+        <div style="background:rgba(249,115,22,.08);border:1px solid rgba(249,115,22,.32);border-radius:8px;padding:7px 10px;min-height:46px">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:600;color:#fdba74;margin-bottom:3px">
+            <span>VOICE LANE</span>
+            <span id="voiceLaneBadge" style="font-weight:500;opacity:.85">idle</span>
+          </div>
+          <div id="voiceLaneText" style="font-size:12px;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Ready to speak...</div>
+        </div>
+      </div>
+
       <div id="chatLog" class="chat-log">
         <div class="msg sys">Click "Connect &amp; Start Mic" to open a live full-duplex session, or type a message below.</div>
       </div>
@@ -1057,10 +1074,28 @@ audio{width:100%;margin-top:10px}
         $('chatLog').scrollTop = $('chatLog').scrollHeight;
       } else if (m.type === 'response.created') {
         curAsstEl = addChat('asst', '');
+        if ($('thinkLaneText')) { $('thinkLaneText').textContent = 'Waiting for reasoning...'; $('thinkLaneBadge').textContent = 'active'; }
+        if ($('voiceLaneText')) { $('voiceLaneText').textContent = ''; $('voiceLaneBadge').textContent = 'speaking'; }
+      } else if (m.type === 'response.thought.delta') {
+        if ($('thinkLaneText')) {
+          const prev = $('thinkLaneBadge').textContent === 'thinking' ? $('thinkLaneText').textContent : '';
+          $('thinkLaneBadge').textContent = 'thinking';
+          $('thinkLaneText').textContent = (prev + (m.delta || '')).slice(-140);
+        }
+      } else if (m.type === 'response.verdict.held') {
+        if ($('thinkLaneBadge')) $('thinkLaneBadge').textContent = 'verdict held';
+        addChat('sys', 'Verdict Guard held early guess until reasoning completed.');
       } else if (m.type === 'response.audio_transcript.delta') {
         if (!curAsstEl) curAsstEl = addChat('asst', '');
         curAsstEl.textContent += m.delta || '';
+        if ($('voiceLaneText')) {
+          $('voiceLaneBadge').textContent = 'speaking';
+          $('voiceLaneText').textContent = curAsstEl.textContent.slice(-140);
+        }
         $('chatLog').scrollTop = $('chatLog').scrollHeight;
+      } else if (m.type === 'response.done') {
+        if ($('thinkLaneBadge')) $('thinkLaneBadge').textContent = 'done';
+        if ($('voiceLaneBadge')) $('voiceLaneBadge').textContent = 'idle';
       } else if (m.type === 'response.audio.delta' && m.delta) {
         queuePcm24kBase64(m.delta);
       } else if (m.type === 'response.cancelled') {

@@ -44,6 +44,7 @@
 #include "llama_voice/barge_in_tracker.hpp"
 #include "llama_voice/async_delegator.hpp"
 #include "llama_voice/omarchy_compat.hpp"
+#include "llama_voice/think_while_talking.hpp"
 #include "llama_voice/web_ui.hpp"
 
 #include <atomic>
@@ -3700,7 +3701,9 @@ struct ServerState {
     llama_voice::SynthesisResult synthesize_segments_locked(
         std::span<const llama_voice::VoiceSegment> segments,
         const std::string &                        voice_name,
-        const llama_voice::SynthesisOptions *      override_opts = nullptr) {
+        const llama_voice::SynthesisOptions *      override_opts        = nullptr,
+        bool                                       skip_final_tail_fade = false,
+        int                                        forced_seed          = 0) {
         std::lock_guard<std::mutex> lk(synth_mu);
         const auto t0 = std::chrono::steady_clock::now();
         VoiceEntry base_entry;
@@ -3779,7 +3782,9 @@ struct ServerState {
 
         bool last_was_cue = false;
         bool last_was_breathy_cue = false;
-        for (const auto & seg : eff_segments) {
+        for (size_t seg_idx = 0; seg_idx < eff_segments.size(); ++seg_idx) {
+            const auto & seg = eff_segments[seg_idx];
+            const bool is_last_seg = (seg_idx + 1 == eff_segments.size());
             if (seg.kind == llama_voice::VoiceSegment::Kind::Pause) {
                 const size_t n_pad = static_cast<size_t>((static_cast<uint64_t>(std::clamp(seg.pause_ms, 50, 1500)) * res.sample_rate) / 1000u);
                 std::vector<float> pause_buf(n_pad, 0.0f);
@@ -3807,7 +3812,7 @@ struct ServerState {
                     seg_entry = base_entry;
                 }
                 llama_voice::SynthesisOptions opts = override_opts ? *override_opts : seg_entry.defaults;
-                opts.sampler.seed  = resolve_sampler_seed(opts.sampler.seed);
+                opts.sampler.seed  = (forced_seed > 0) ? forced_seed : resolve_sampler_seed(opts.sampler.seed);
                 if (!seg.language.empty()) {
                     opts.language = seg.language;
                 }
@@ -3861,15 +3866,15 @@ struct ServerState {
                 }
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
-                    // Preserve natural decay tail (65 ms) + breath lead-in (28 ms) and gently level
-                    // active speech RMS to -19.6 dBFS so all personas stay balanced without pumping.
+                    // Preserve natural decay tail (180 ms on final segment so cinema room ambiance dissolves
+                    // smoothly; 65 ms on internal segments before cues/pauses) + 28 ms breath lead-in, and
+                    // gently level active speech RMS to -19.6 dBFS so all personas stay balanced without pumping.
+                    const float trail_ms = is_last_seg ? 180.0f : 65.0f;
                     llama_voice::dsp::StudioFxChain::trim_edge_silence(
-                        sub.audio_f32, static_cast<float>(res.sample_rate), 0.006f, 28.0f, 65.0f);
+                        sub.audio_f32, static_cast<float>(res.sample_rate), 0.006f, 28.0f, trail_ms);
                     llama_voice::dsp::StudioFxChain::level_speech_rms(
                         sub.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
                     if (res.audio_f32.empty()) {
-                        llama_voice::dsp::StudioFxChain::apply_edge_fades(
-                            sub.audio_f32, static_cast<float>(res.sample_rate), 6.0f, 10.0f);
                         res.audio_f32.insert(res.audio_f32.end(), sub.audio_f32.begin(), sub.audio_f32.end());
                     } else if (last_was_breathy_cue) {
                         llama_voice::dsp::StudioFxChain::join_with_room_air(
@@ -3906,6 +3911,13 @@ struct ServerState {
             apply_tts_restore_locked(res.audio_f32, res.sample_rate);
             llama_voice::dsp::StudioFxChain::level_speech_rms(
                 res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
+            if (skip_final_tail_fade) {
+                llama_voice::dsp::StudioFxChain::apply_edge_fades(
+                    res.audio_f32, static_cast<float>(res.sample_rate), 6.0f, 0.0f);
+            } else {
+                llama_voice::dsp::StudioFxChain::apply_smooth_tail_fade(
+                    res.audio_f32, static_cast<float>(res.sample_rate), 6.0f, 120.0f, 200.0f);
+            }
         }
         llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
         res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -3917,13 +3929,15 @@ struct ServerState {
     llama_voice::SynthesisResult synthesize_locked(
         const std::string &                 text,
         const std::string &                 voice_name,
-        const llama_voice::SynthesisOptions * override_opts = nullptr,
-        const std::string *                 active_mood_in  = nullptr,
-        std::string *                       active_mood_out = nullptr,
-        const std::string *                 active_expr_in  = nullptr,
-        std::string *                       active_expr_out = nullptr,
-        const std::string *                 active_lang_in  = nullptr,
-        std::string *                       active_lang_out = nullptr) {
+        const llama_voice::SynthesisOptions * override_opts      = nullptr,
+        const std::string *                 active_mood_in       = nullptr,
+        std::string *                       active_mood_out      = nullptr,
+        const std::string *                 active_expr_in       = nullptr,
+        std::string *                       active_expr_out      = nullptr,
+        const std::string *                 active_lang_in       = nullptr,
+        std::string *                       active_lang_out      = nullptr,
+        bool                                skip_final_tail_fade = false,
+        int                                 forced_seed          = 0) {
         const std::string init_mood = active_mood_in ? *active_mood_in : std::string{};
         const std::string init_expr = active_expr_in ? *active_expr_in : std::string{};
         const std::string init_lang = (active_lang_in && !active_lang_in->empty())
@@ -3934,7 +3948,7 @@ struct ServerState {
         if (active_expr_out) *active_expr_out = parsed.final_expressiveness;
         if (active_lang_out) *active_lang_out = parsed.final_language;
         if (parsed.had_directives || !init_mood.empty() || !init_expr.empty() || !init_lang.empty()) {
-            return synthesize_segments_locked(parsed.segments, voice_name, override_opts);
+            return synthesize_segments_locked(parsed.segments, voice_name, override_opts, skip_final_tail_fade, forced_seed);
         }
         std::lock_guard<std::mutex> lk(synth_mu);
         VoiceEntry entry;
@@ -3942,7 +3956,7 @@ struct ServerState {
             throw std::runtime_error("No Reverb-TTS voices loaded (pass --voice or clone via POST /v1/audio/voices/clone)");
         }
         llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
-        opts.sampler.seed = resolve_sampler_seed(opts.sampler.seed);
+        opts.sampler.seed = (forced_seed > 0) ? forced_seed : resolve_sampler_seed(opts.sampler.seed);
         std::string err;
         if (!ensure_reverb_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
@@ -3971,9 +3985,18 @@ struct ServerState {
             res = pipeline.synthesize(text, entry.profile, opts);
         }
         if (!res.audio_f32.empty()) {
+            llama_voice::dsp::StudioFxChain::trim_edge_silence(
+                res.audio_f32, static_cast<float>(res.sample_rate), 0.006f, 28.0f, 180.0f);
             apply_tts_restore_locked(res.audio_f32, res.sample_rate);
             llama_voice::dsp::StudioFxChain::level_speech_rms(
                 res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
+            if (skip_final_tail_fade) {
+                llama_voice::dsp::StudioFxChain::apply_edge_fades(
+                    res.audio_f32, static_cast<float>(res.sample_rate), 6.0f, 0.0f);
+            } else {
+                llama_voice::dsp::StudioFxChain::apply_smooth_tail_fade(
+                    res.audio_f32, static_cast<float>(res.sample_rate), 6.0f, 120.0f, 200.0f);
+            }
             llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio_f32, res.audio_pcm16);
         }
         maybe_shrink_gpu_scratch_locked();
@@ -4192,6 +4215,31 @@ struct ServerState {
             throw std::runtime_error("Failed to load Qwen3-TTS-12Hz: " + err);
         }
         auto res = qwen3_tts.synthesize_stream(clean, eff, on_chunk, first_chunk_frames, chunk_frames, left_halo_frames);
+        maybe_shrink_gpu_scratch_locked();
+        const int64_t tnow = now_ms();
+        qwen3_tts_last_used_ms.store(tnow);
+        last_activity_ms.store(tnow);
+        return res;
+    }
+
+    llama_voice::Qwen3TtsResult synthesize_qwen3_tts_text_stream_locked(
+        llama_voice::Qwen3TtsTextFeed &                    feed,
+        const llama_voice::Qwen3TtsSynthOptions &          opts,
+        const llama_voice::Qwen3TtsModel::StreamCallback & on_chunk,
+        int first_chunk_frames = 8,
+        int chunk_frames       = 10,
+        int left_halo_frames   = 25) {
+        llama_voice::Qwen3TtsSynthOptions eff = opts;
+        eff.non_streaming_mode = false;
+        if (eff.speaker.rfind("qwen3:", 0) == 0 || eff.speaker.rfind("qwen:", 0) == 0) {
+            eff.speaker = eff.speaker.substr(eff.speaker.find(':') + 1);
+        }
+        std::lock_guard<std::mutex> lk(synth_mu);
+        std::string err;
+        if (!ensure_qwen3_tts_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to load Qwen3-TTS-12Hz: " + err);
+        }
+        auto res = qwen3_tts.synthesize_text_stream(feed, eff, on_chunk, first_chunk_frames, chunk_frames, left_halo_frames);
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
         qwen3_tts_last_used_ms.store(tnow);
@@ -5742,9 +5790,11 @@ void handle_realtime_websocket(
             double total_ms = 0.0;
             double total_s  = 0.0;
             bool   ok       = true;
+            llama_voice::AudioRunwayTracker audio_runway;
 
             auto stream_pcm_deltas = [&](const int16_t * pcm, size_t n_samp) -> bool {
                 state.tap_playback_ref_pcm16({pcm, n_samp}, 24000);
+                audio_runway.on_audio_emitted(static_cast<double>(n_samp) / 24000.0);
                 constexpr size_t kChunkSamp = 2400; // 100 ms @ 24 kHz
                 for (size_t off = 0; off < n_samp; off += kChunkSamp) {
                     if (cancel->load() || g_stop.load()) return false;
@@ -6006,67 +6056,272 @@ void handle_realtime_websocket(
                     cq_cv.notify_one();
                 };
 
-                const bool llm_ok = llama_voice::stream_openai_chat(
-                    req_llm_cfg,
-                    msgs,
-                    [&](const std::string & delta) -> bool {
-                        if (cancel->load() || g_stop.load()) return false;
+                const bool use_parallel_think =
+                    (req_llm_cfg.reasoning_mode == "parallel") &&
+                    llama_voice::voice_query_needs_reasoning(user_snap);
+
+                static const bool qwen3_live_text_stream_en = []() {
+                    const char * e = std::getenv("GGML_ARIFI_QWEN3_TEXT_STREAM");
+                    return !(e && std::strcmp(e, "0") == 0);
+                }();
+                const bool use_qwen3_text_feed =
+                    !use_parallel_think && qwen3_live_text_stream_en &&
+                    state.use_qwen3_tts_for(r_voice, r_model, "", "", rt_active_lang);
+
+                bool llm_ok = false;
+                if (use_parallel_think) {
+                    // Audio-runway-paced 2-slot "Think While Talking" with Verdict Guard:
+                    //   Slot 0 (Anchor): generates Clause 1 immediately (EP_DEFER=1) with zero GPU contention,
+                    //                    then paces subsequent clauses against live audio_runway while Slot 1 thinks.
+                    //   Slot 1 (EP):     streams background <think>...</think> into ParallelThoughtState & WS thought lane.
+                    llama_voice::ThinkWhileTalkingConfig twt_cfg;
+                    auto ep_state = std::make_shared<llama_voice::ParallelThoughtState>();
+                    auto ep_cancel = std::make_shared<std::atomic<bool>>(false);
+                    std::thread ep_thread;
+                    bool ep_started = false;
+
+                    auto launch_ep = [&]() {
+                        if (ep_started) return;
+                        ep_started = true;
+                        llama_voice::LlmStreamConfig ep_cfg = req_llm_cfg;
+                        ep_cfg.reasoning_mode = "on";
+                        ep_cfg.id_slot        = 1;
+                        ep_cfg.max_tokens     = twt_cfg.thought_budget_tokens;
+                        ep_thread = std::thread([ep_cfg, msgs, ep_state, ep_cancel, cancel, &send_event, resp_id, item_id]() {
+                            std::string ep_spoken, ep_err;
+                            (void) llama_voice::stream_openai_chat(
+                                ep_cfg, msgs,
+                                [&](const std::string & /*delta*/) -> bool {
+                                    return !ep_cancel->load() && !cancel->load() && !g_stop.load();
+                                },
+                                *ep_cancel,
+                                &ep_spoken,
+                                &ep_err,
+                                [&](const std::string & thought_delta) -> bool {
+                                    if (ep_cancel->load() || cancel->load() || g_stop.load()) return false;
+                                    ep_state->append_thought(thought_delta);
+                                    (void) send_event("response.thought.delta",
+                                                      "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                                      "\",\"delta\":\"" + json_escape(thought_delta) + "\"");
+                                    return true;
+                                });
+                            if (!ep_spoken.empty()) ep_state->set_final_answer(ep_spoken);
+                            ep_state->mark_done();
+                        });
+                    };
+
+                    auto push_spoken_clause = [&](const std::string & txt) {
+                        std::string cl = txt;
+                        while (!cl.empty() && std::isspace(static_cast<unsigned char>(cl.front()))) cl.erase(cl.begin());
+                        while (!cl.empty() && std::isspace(static_cast<unsigned char>(cl.back()))) cl.pop_back();
+                        if (cl.empty()) return;
+                        if (!full_transcript.empty()) full_transcript.push_back(' ');
+                        full_transcript += cl;
                         any_spoken_emitted = true;
                         (void) send_event("response.audio_transcript.delta",
                                           "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
-                                          "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" + json_escape(delta) + "\"");
-                        pending_text += delta;
-                        llama_voice::StreamChunkerConfig llm_chunk_cfg;
-                        llm_chunk_cfg.first_subclause_min_chars = 20;
-                        std::string ready = llama_voice::StreamChunker::pop_ready_clause(pending_text, first_clause, llm_chunk_cfg);
-                        if (!ready.empty()) {
-                            first_clause = false;
-                            {
-                                std::lock_guard<std::mutex> lk(cq_mu);
-                                clause_q.push_back(std::move(ready));
+                                          "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" +
+                                          json_escape((full_transcript.size() > cl.size() ? " " : "") + cl) + "\"");
+                        {
+                            std::lock_guard<std::mutex> lk(cq_mu);
+                            clause_q.push_back(std::move(cl));
+                        }
+                        cq_cv.notify_one();
+                    };
+
+                    int fillers_used = 0;
+                    bool verdict_waited = false;
+                    llm_ok = true;
+                    for (int ci = 0; ci < twt_cfg.max_anchor_clauses && !cancel->load() && !g_stop.load(); ++ci) {
+                        if (ci > 0) {
+                            while (!ep_state->is_done() && audio_runway.runway_s() > twt_cfg.lead_s &&
+                                   !cancel->load() && !g_stop.load()) {
+                                std::this_thread::sleep_for(std::chrono::milliseconds(20));
                             }
-                            cq_cv.notify_one();
+                            if (cancel->load() || g_stop.load()) break;
                         }
-                        return true;
-                    },
-                    *cancel,
-                    &full_transcript,
-                    &llm_err,
-                    [&](const std::string & thought_delta) -> bool {
-                        if (cancel->load() || g_stop.load()) return false;
-                        // Fallback timer trigger when upstream LLM does not emit SSE chunk-0 reasoning_auto
-                        if (state.llm_bridge_ack && !thought_bridge_fired && !any_spoken_emitted && !server_confirmed_fast_turn) {
-                            const double wait_ms = std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - llm_t0).count();
-                            if (wait_ms >= 220.0) {
-                                trigger_thinking_bridge(false, "thought_timer");
+                        const bool th_done = ep_state->is_done();
+                        std::vector<llama_voice::ChatMessage> anchor_msgs;
+                        anchor_msgs.push_back({"system", llama_voice::ThinkWhileTalking::build_anchor_steering_prompt(
+                            instr_snap, ep_state->thought_snapshot(900), th_done, ep_state->final_answer(), full_transcript)});
+                        for (const auto & m : msgs) {
+                            if (m.role != "system") anchor_msgs.push_back(m);
+                        }
+                        llama_voice::LlmStreamConfig a_cfg = req_llm_cfg;
+                        a_cfg.reasoning_mode = "off";
+                        a_cfg.id_slot        = 0;
+                        a_cfg.max_tokens     = th_done ? 128 : twt_cfg.anchor_clause_tokens;
+                        if (!th_done) a_cfg.stop = {"\n"};
+
+                        std::string cand;
+                        std::string a_err;
+                        const bool a_ok = llama_voice::stream_openai_chat(
+                            a_cfg, anchor_msgs,
+                            [&](const std::string & /*d*/) -> bool { return !cancel->load() && !g_stop.load(); },
+                            *cancel, &cand, &a_err);
+                        if (ci == 0) launch_ep(); // EP_DEFER=1: Anchor Clause 1 had GPU to itself; now EP starts!
+                        if (!a_ok) {
+                            if (full_transcript.empty()) { llm_ok = false; llm_err = a_err; }
+                            break;
+                        }
+                        if (cand.empty()) {
+                            if (!th_done) {
+                                (void) ep_state->wait_done(twt_cfg.hold_max_s, *cancel);
+                                continue;
                             }
+                            break;
                         }
-                        (void) send_event("response.thought.delta",
-                                          "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
-                                          "\",\"delta\":\"" + json_escape(thought_delta) + "\"");
-                        return true;
-                    },
-                    [&](const llama_voice::LlmReasoningAutoTelemetry & ra) -> bool {
-                        if (cancel->load() || g_stop.load()) return false;
-                        std::ostringstream raf;
-                        raf << "\"response_id\":\"" << resp_id
-                            << "\",\"engaged\":" << (ra.engaged ? "true" : "false")
-                            << ",\"mode\":\"" << json_escape(ra.mode)
-                            << "\",\"trig\":\"" << json_escape(ra.trig)
-                            << "\",\"tok_idx\":" << ra.tok_idx
-                            << ",\"lp\":" << ra.lp
-                            << ",\"entropy\":" << ra.entropy;
-                        (void) send_event("response.reasoning_auto", raf.str());
-                        if (ra.engaged) {
-                            // Sub-100 ms exact signal from ArifiLabs/llama.cpp >= 89e4b6354d: speak bridge immediately!
-                            trigger_thinking_bridge(ra.mode == "tools", "reasoning_auto");
-                        } else {
-                            // Server confirmed fast non-thinking turn: stay silent until real tokens arrive
-                            server_confirmed_fast_turn = true;
+                        // Verdict Guard: intercept early numbers/yes-no/conclusions while EP is still thinking!
+                        if (!th_done && llama_voice::ThinkWhileTalking::contains_early_verdict(cand)) {
+                            (void) send_event("response.verdict.held",
+                                              "\"response_id\":\"" + resp_id + "\",\"held_clause\":\"" +
+                                              json_escape(cand) + "\"");
+                            if (fillers_used < twt_cfg.max_fillers) {
+                                push_spoken_clause(llama_voice::ThinkWhileTalking::select_verdict_hold_bridge(
+                                    static_cast<size_t>(fillers_used++)));
+                            }
+                            if (!verdict_waited) {
+                                verdict_waited = true;
+                                (void) ep_state->wait_done(twt_cfg.hold_max_s, *cancel);
+                            }
+                            continue;
                         }
-                        return true;
+                        push_spoken_clause(cand);
+                        if (th_done) break;
+                    }
+                    ep_cancel->store(true);
+                    if (ep_thread.joinable()) ep_thread.join();
+                } else if (use_qwen3_text_feed) {
+                    // True bidirectional LLM token -> Qwen3TtsTextFeed -> causal 24 kHz PCM streaming!
+                    // Stop the clause-based tts_worker cleanly and run a single live text-stream worker instead.
+                    {
+                        std::lock_guard<std::mutex> lk(cq_mu);
+                        llm_done = true;
+                    }
+                    cq_cv.notify_all();
+                    if (tts_worker.joinable()) tts_worker.join();
+
+                    llama_voice::Qwen3TtsTextFeed q3_feed;
+                    std::thread q3_worker([&]() {
+                        bool playback_started = false;
+                        double emitted_ms = 0.0;
+                        llama_voice::Qwen3TtsSynthOptions qopts;
+                        qopts.speaker   = r_voice.empty() ? "ryan" : r_voice;
+                        qopts.language  = rt_active_lang.empty() ? "auto" : rt_active_lang;
+                        qopts.studio_fx = fx_snap;
+                        auto emit_chunk = [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
+                            if (cancel->load() || g_stop.load()) { q3_feed.cancel(); return false; }
+                            if (chunk_f32.empty()) return true;
+                            std::vector<int16_t> pcm;
+                            llama_voice::dsp::StudioFxChain::float_to_pcm16(chunk_f32, pcm);
+                            if (!playback_started) {
+                                playback_started = true;
+                                tracker->mark_playback_started();
+                            }
+                            const double chunk_s = static_cast<double>(pcm.size()) / 24000.0;
+                            total_s    += chunk_s;
+                            emitted_ms += chunk_s * 1000.0;
+                            return stream_pcm_deltas(pcm.data(), pcm.size());
+                        };
+                        try {
+                            auto qres = state.synthesize_qwen3_tts_text_stream_locked(q3_feed, qopts, emit_chunk, 8, 10, 25);
+                            total_ms += qres.total_ms;
+                        } catch (const std::exception & e) {
+                            std::fprintf(stderr, "[WS LLM->Qwen3TextStream] error: %s\n", e.what());
+                        }
                     });
+
+                    llm_ok = llama_voice::stream_openai_chat(
+                        req_llm_cfg,
+                        msgs,
+                        [&](const std::string & delta) -> bool {
+                            if (cancel->load() || g_stop.load()) { q3_feed.cancel(); return false; }
+                            any_spoken_emitted = true;
+                            (void) send_event("response.audio_transcript.delta",
+                                              "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                              "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" + json_escape(delta) + "\"");
+                            q3_feed.push_text(delta);
+                            return true;
+                        },
+                        *cancel,
+                        &full_transcript,
+                        &llm_err,
+                        [&](const std::string & thought_delta) -> bool {
+                            if (cancel->load() || g_stop.load()) return false;
+                            (void) send_event("response.thought.delta",
+                                              "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                              "\",\"delta\":\"" + json_escape(thought_delta) + "\"");
+                            return true;
+                        });
+                    if (cancel->load() || g_stop.load()) q3_feed.cancel();
+                    else q3_feed.finish();
+                    if (q3_worker.joinable()) q3_worker.join();
+                    if (!full_transcript.empty()) {
+                        tracker->record_clause(full_transcript, 0.0, total_s * 1000.0);
+                    }
+                } else {
+                    llm_ok = llama_voice::stream_openai_chat(
+                        req_llm_cfg,
+                        msgs,
+                        [&](const std::string & delta) -> bool {
+                            if (cancel->load() || g_stop.load()) return false;
+                            any_spoken_emitted = true;
+                            (void) send_event("response.audio_transcript.delta",
+                                              "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                              "\",\"output_index\":0,\"content_index\":0,\"delta\":\"" + json_escape(delta) + "\"");
+                            pending_text += delta;
+                            llama_voice::StreamChunkerConfig llm_chunk_cfg;
+                            llm_chunk_cfg.first_subclause_min_chars = 20;
+                            std::string ready = llama_voice::StreamChunker::pop_ready_clause(pending_text, first_clause, llm_chunk_cfg);
+                            if (!ready.empty()) {
+                                first_clause = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(cq_mu);
+                                    clause_q.push_back(std::move(ready));
+                                }
+                                cq_cv.notify_one();
+                            }
+                            return true;
+                        },
+                        *cancel,
+                        &full_transcript,
+                        &llm_err,
+                        [&](const std::string & thought_delta) -> bool {
+                            if (cancel->load() || g_stop.load()) return false;
+                            // Fallback timer trigger when upstream LLM does not emit SSE chunk-0 reasoning_auto
+                            if (state.llm_bridge_ack && !thought_bridge_fired && !any_spoken_emitted && !server_confirmed_fast_turn) {
+                                const double wait_ms = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - llm_t0).count();
+                                if (wait_ms >= 220.0) {
+                                    trigger_thinking_bridge(false, "thought_timer");
+                                }
+                            }
+                            (void) send_event("response.thought.delta",
+                                              "\"response_id\":\"" + resp_id + "\",\"item_id\":\"" + item_id +
+                                              "\",\"delta\":\"" + json_escape(thought_delta) + "\"");
+                            return true;
+                        },
+                        [&](const llama_voice::LlmReasoningAutoTelemetry & ra) -> bool {
+                            if (cancel->load() || g_stop.load()) return false;
+                            std::ostringstream raf;
+                            raf << "\"response_id\":\"" << resp_id
+                                << "\",\"engaged\":" << (ra.engaged ? "true" : "false")
+                                << ",\"mode\":\"" << json_escape(ra.mode)
+                                << "\",\"trig\":\"" << json_escape(ra.trig)
+                                << "\",\"tok_idx\":" << ra.tok_idx
+                                << ",\"lp\":" << ra.lp
+                                << ",\"entropy\":" << ra.entropy;
+                            (void) send_event("response.reasoning_auto", raf.str());
+                            if (ra.engaged) {
+                                // Sub-100 ms exact signal from ArifiLabs/llama.cpp >= 89e4b6354d: speak bridge immediately!
+                                trigger_thinking_bridge(ra.mode == "tools", "reasoning_auto");
+                            } else {
+                                // Server confirmed fast non-thinking turn: stay silent until real tokens arrive
+                                server_confirmed_fast_turn = true;
+                            }
+                            return true;
+                        });
+                }
 
                 if (!full_transcript.empty()) {
                     tracker->set_full_text(full_transcript);
@@ -10670,7 +10925,12 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
 void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_mask = kWyoAll) {
     const uint32_t rate  = 24000;
     const size_t chunk_b = 4096;
-    const std::vector<uint8_t> gap_bytes(static_cast<size_t>(rate / 10) * 2, 0);
+    // Hold 200 ms of trailing audio across Wyoming clauses so inter-clause boundaries crossfade
+    // room ambiance seamlessly (40 ms equal-power cosine, zero digital-zero cliff) and only the
+    // final utterance tail gets a smooth 120-200 ms raised-cosine dissolve into silence.
+    const size_t wyo_tail_hold_n = static_cast<size_t>((static_cast<uint64_t>(rate) * 200u) / 1000u);
+    const size_t wyo_xfade_n     = static_cast<size_t>((static_cast<uint64_t>(rate) * 40u) / 1000u);
+    std::vector<int16_t> wyo_tail_hold;
 
     bool                         audio_started = false;
     const std::string            port_def_voice =
@@ -10683,6 +10943,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::string                  wyo_active_lang;
     std::string                  wyo_active_instruct;
     bool                         wyo_reply_breeze = false;
+    int                          wyo_reply_seed   = 0;
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
@@ -11611,24 +11872,66 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         return ok;
     };
 
-    auto send_pcm = [&](const std::vector<int16_t> & pcm, bool insert_gap = true) -> bool {
-        if (pcm.empty()) return true;
-        state.tap_playback_ref_pcm16(pcm, rate);
+    auto write_raw_pcm = [&](const int16_t * data, size_t n_samples) -> bool {
+        if (!data || n_samples == 0) return true;
+        state.tap_playback_ref_pcm16(std::span<const int16_t>(data, n_samples), rate);
         char audio_hdr[96];
         std::snprintf(audio_hdr, sizeof(audio_hdr), "{\"rate\":%u,\"width\":2,\"channels\":1}", rate);
         if (!audio_started) {
             if (!wyoming_write_event(fd, "audio-start", audio_hdr)) return false;
             audio_started = true;
-        } else if (insert_gap) {
-            if (!wyoming_write_event(fd, "audio-chunk", audio_hdr, gap_bytes.data(), gap_bytes.size())) return false;
         }
-        const uint8_t * raw = reinterpret_cast<const uint8_t *>(pcm.data());
-        const size_t total  = pcm.size() * sizeof(int16_t);
+        const uint8_t * raw = reinterpret_cast<const uint8_t *>(data);
+        const size_t total  = n_samples * sizeof(int16_t);
         for (size_t off = 0; off < total; off += chunk_b) {
             const size_t n = std::min(chunk_b, total - off);
             if (!wyoming_write_event(fd, "audio-chunk", audio_hdr, raw + off, n)) return false;
         }
         return true;
+    };
+
+    auto send_pcm = [&](const std::vector<int16_t> & pcm, bool is_new_clause = true) -> bool {
+        if (pcm.empty()) return true;
+        if (is_new_clause && !wyo_tail_hold.empty()) {
+            // Equal-power cosine crossfade (40 ms) directly from previous clause's room ambiance
+            // into the opening breath of the new clause (eliminating dead digital-zero splices).
+            const size_t xf_n = std::min({wyo_xfade_n, wyo_tail_hold.size(), pcm.size()});
+            const size_t base = wyo_tail_hold.size() - xf_n;
+            const float half_pi = 1.5707963267948966f;
+            for (size_t i = 0; i < xf_n; ++i) {
+                const float t     = (static_cast<float>(i) + 0.5f) / static_cast<float>(xf_n);
+                const float w_out = std::cos(t * half_pi);
+                const float w_in  = std::sin(t * half_pi);
+                const float mix   = static_cast<float>(wyo_tail_hold[base + i]) * w_out +
+                                    static_cast<float>(pcm[i]) * w_in;
+                wyo_tail_hold[base + i] = static_cast<int16_t>(std::clamp(std::lround(mix), -32768l, 32767l));
+            }
+            if (pcm.size() > xf_n) {
+                wyo_tail_hold.insert(wyo_tail_hold.end(), pcm.begin() + static_cast<std::ptrdiff_t>(xf_n), pcm.end());
+            }
+        } else {
+            wyo_tail_hold.insert(wyo_tail_hold.end(), pcm.begin(), pcm.end());
+        }
+        if (wyo_tail_hold.size() > wyo_tail_hold_n) {
+            const size_t n_emit = wyo_tail_hold.size() - wyo_tail_hold_n;
+            if (!write_raw_pcm(wyo_tail_hold.data(), n_emit)) return false;
+            wyo_tail_hold.erase(wyo_tail_hold.begin(), wyo_tail_hold.begin() + static_cast<std::ptrdiff_t>(n_emit));
+        }
+        return true;
+    };
+
+    auto flush_wyo_tail = [&]() -> bool {
+        if (wyo_tail_hold.empty()) return true;
+        std::vector<float> tail_f32(wyo_tail_hold.size());
+        for (size_t i = 0; i < wyo_tail_hold.size(); ++i) {
+            tail_f32[i] = static_cast<float>(wyo_tail_hold[i]) / 32768.0f;
+        }
+        llama_voice::dsp::StudioFxChain::apply_smooth_tail_fade(
+            tail_f32, static_cast<float>(rate), 0.0f, 120.0f, 200.0f);
+        std::vector<int16_t> faded;
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(tail_f32, faded);
+        wyo_tail_hold.clear();
+        return write_raw_pcm(faded.data(), faded.size());
     };
 
     auto stream_causal_clause = [&](const std::string & text, int engine_id) -> bool {
@@ -11736,7 +12039,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             text, voice_name, nullptr,
             &wyo_active_mood, &wyo_active_mood,
             &wyo_active_expr, &wyo_active_expr,
-            &wyo_active_lang, &wyo_active_lang);
+            &wyo_active_lang, &wyo_active_lang,
+            /*skip_final_tail_fade=*/true,
+            /*forced_seed=*/wyo_reply_seed);
         item.pcm      = std::move(res.audio_pcm16);
         item.synth_ms = res.total_ms;
         item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
@@ -12560,6 +12865,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             wyo_active_expr.clear();
             wyo_active_instruct.clear();
             wyo_reply_breeze = false;
+            wyo_reply_seed   = state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed);
+            wyo_tail_hold.clear();
             // Only lock Wyoming request language when explicitly non-English, since Home Assistant sends
             // "en" by default even when the assistant answers a multilingual question in French/Spanish/Italian.
             wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
@@ -12571,6 +12878,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             const bool use_low_ttfa = spoken_n > (probe_dir.had_directives ? 160u : 115u);
             const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, use_low_ttfa);
             if (!speak_clauses_pipelined(clauses)) break;
+            if (!flush_wyo_tail()) break;
             if (!text.empty()) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(text));
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
@@ -12590,6 +12898,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             wyo_active_expr.clear();
             wyo_active_instruct.clear();
             wyo_reply_breeze = false;
+            wyo_reply_seed   = state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed);
+            wyo_tail_hold.clear();
             wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
             audio_started   = false;
             wyo_tts.on_start();
@@ -12615,6 +12925,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         } else if (ev.type == "synthesize-stop" && wyo_tts.is_streaming()) {
             const auto rem_clauses = wyo_tts.on_stop();
             if (!speak_clauses_pipelined(rem_clauses)) break;
+            if (!flush_wyo_tail()) break;
             for (const auto & rc : rem_clauses) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(rc));
             if (audio_started) {
                 if (!wyoming_write_event(fd, "audio-stop")) break;
@@ -12785,7 +13096,7 @@ void print_usage(const char * prog) {
         "  --voxlock-target <n=wav>   Enroll named target speaker clip for /v1/audio/isolate (repeatable)\n"
         "  --wake-voxlock [mode]      Speaker-locked VoxLock on Wyoming ASR: off|auto|always (default: off; auto adds 0 ms on clean single-speaker turns)\n"
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
-        "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|on|off|server (default: auto)\n"
+        "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|parallel|on|off|server (default: auto; parallel enables 2-slot Think-While-Talking + Verdict Guard)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
         "  --no-speculative-prefill   Disable speculative LLM KV pre-warm from stabilized partial STT\n"
         "  --stt-stream-latency <m>   Cohere AlignAtt streaming latency preset: low (0.32s) | balanced (0.64s) | accurate (1.28s)\n"

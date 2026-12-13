@@ -2262,7 +2262,10 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_stream(const std::string &          tex
         for (int v = c.vocab_size - 1024; v < c.vocab_size; ++v) {
             if (v != c.codec_eos_id) logits[static_cast<size_t>(v)] = -INFINITY;
         }
-        if (step < opts.min_new_tokens) {
+        const int min_eos_step = std::max(
+            opts.min_new_tokens,
+            opts.non_streaming_mode ? 0 : static_cast<int>(trailing_hiddens.size()));
+        if (step < min_eos_step) {
             logits[static_cast<size_t>(c.codec_eos_id)] = -INFINITY;
         }
         // Repetition penalty on codebook-0 history
@@ -2359,6 +2362,338 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_stream(const std::string &          tex
         ++cur_pos;
     }
 
+    res.n_frames = static_cast<int>(generated_codes.size()) / c.num_code_groups;
+    const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames > 0;
+    if (streaming_mode) {
+        if (!aborted) {
+            const int rem = res.n_frames - emitted_frames;
+            std::vector<float> tail;
+            if (rem > 0) {
+                double dms = 0.0;
+                tail = impl_->decoder.decode_window(
+                    generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
+                res.decode_ms += dms;
+                if (!tail.empty()) {
+                    if (res.ttfa_ms <= 0.0) {
+                        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start).count();
+                    }
+                    res.audio.insert(res.audio.end(), tail.begin(), tail.end());
+                }
+            }
+            (void) on_chunk(tail, true);
+        }
+    } else if (res.n_frames > 0) {
+        res.audio = impl_->decoder.decode(generated_codes.data(), res.n_frames, &res.decode_ms);
+        if (opts.studio_fx && !res.audio.empty()) {
+            dsp::StudioFxChain fx;
+            fx.process_inplace(res.audio);
+        }
+        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_start).count();
+    }
+
+    const auto t_end = std::chrono::steady_clock::now();
+    res.total_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    return res;
+}
+
+Qwen3TtsResult Qwen3TtsModel::synthesize_text_stream(Qwen3TtsTextFeed &           feed,
+                                                     const Qwen3TtsSynthOptions & opts,
+                                                     const StreamCallback &       on_chunk,
+                                                     int                          first_chunk_frames,
+                                                     int                          chunk_frames,
+                                                     int                          left_halo_frames,
+                                                     int                          min_start_tokens,
+                                                     int                          wait_token_ms) {
+    Qwen3TtsResult res;
+    if (!is_loaded()) return res;
+
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto & c = impl_->cfg;
+    const int H = c.hidden_size;
+
+    // Resolve speaker & language
+    std::string spk = to_lower_ascii(opts.speaker);
+    int32_t spk_id = -1;
+    if (!spk.empty()) {
+        auto it = c.speakers.find(spk);
+        if (it != c.speakers.end()) {
+            spk_id = it->second;
+        } else if (!c.speakers.empty()) {
+            spk    = c.speakers.begin()->first;
+            spk_id = c.speakers.begin()->second;
+        }
+    }
+    std::string lang = normalize_language(opts.language);
+    int32_t lang_id = -1;
+    if (lang != "auto") {
+        auto it = c.languages.find(lang);
+        if (it != c.languages.end()) lang_id = it->second;
+    }
+    if ((lang == "chinese" || lang == "auto") && !spk.empty()) {
+        auto dit = c.speaker_dialects.find(spk);
+        if (dit != c.speaker_dialects.end() && !dit->second.empty()) {
+            auto lit = c.languages.find(dit->second);
+            if (lit != c.languages.end()) lang_id = lit->second;
+        }
+    }
+    res.speaker  = spk;
+    res.language = lang;
+
+    std::ifstream ifs(impl_->talker_gguf_path, std::ios::binary);
+    if (!ifs) return res;
+
+    // Precompute constant prompt embeddings while waiting for initial text tokens!
+    std::vector<float> tts_pad_e(static_cast<size_t>(H));
+    std::vector<float> tts_bos_e(static_cast<size_t>(H));
+    std::vector<float> tts_eos_e(static_cast<size_t>(H));
+    impl_->lookup_and_project_text(ifs, c.tts_pad_id, tts_pad_e.data());
+    impl_->lookup_and_project_text(ifs, c.tts_bos_id, tts_bos_e.data());
+    impl_->lookup_and_project_text(ifs, c.tts_eos_id, tts_eos_e.data());
+
+    std::vector<float> codec_pad_e(static_cast<size_t>(H));
+    std::vector<float> codec_bos_e(static_cast<size_t>(H));
+    impl_->talker_codec_emb.copy_row_to(c.codec_pad_id, codec_pad_e.data());
+    impl_->talker_codec_emb.copy_row_to(c.codec_bos_id, codec_bos_e.data());
+
+    std::vector<float> prefill_embeds;
+    auto push_vec = [&](const float * v) {
+        prefill_embeds.insert(prefill_embeds.end(), v, v + H);
+    };
+    auto push_sum = [&](const float * a, const float * b) {
+        const size_t base = prefill_embeds.size();
+        prefill_embeds.resize(base + static_cast<size_t>(H));
+        for (int i = 0; i < H; ++i) prefill_embeds[base + static_cast<size_t>(i)] = a[i] + b[i];
+    };
+
+    // 1. Optional natural-language instruct prefix (1.7B models)
+    if (!opts.instruct.empty() && c.model_size != "0b6") {
+        const std::string ins_str = "<|im_start|>user\n" + opts.instruct + "<|im_end|>\n";
+        const auto ins_ids = impl_->tokenizer.encode(ins_str);
+        std::vector<float> tmp(static_cast<size_t>(H));
+        for (int32_t id : ins_ids) {
+            impl_->lookup_and_project_text(ifs, id, tmp.data());
+            push_vec(tmp.data());
+        }
+    }
+
+    // 2a. Role prefix (<|im_start|>, assistant, \n)
+    {
+        const auto role_ids = impl_->tokenizer.encode("<|im_start|>assistant\n");
+        std::vector<float> tmp(static_cast<size_t>(H));
+        for (size_t i = 0; i < std::min<size_t>(3, role_ids.size()); ++i) {
+            impl_->lookup_and_project_text(ifs, role_ids[i], tmp.data());
+            push_vec(tmp.data());
+        }
+    }
+
+    // 2b. Codec tag + speaker + pad prefill (aligned with tts_pad... + tts_bos)
+    std::vector<int32_t> codec_pre;
+    if (lang_id < 0) {
+        codec_pre = {c.codec_nothink_id, c.codec_think_bos_id, c.codec_think_eos_id};
+    } else {
+        codec_pre = {c.codec_think_id, c.codec_think_bos_id, lang_id, c.codec_think_eos_id};
+    }
+    if (spk_id >= 0) codec_pre.push_back(spk_id);
+    codec_pre.push_back(c.codec_pad_id);
+    {
+        std::vector<float> ce(static_cast<size_t>(H));
+        for (size_t i = 0; i < codec_pre.size(); ++i) {
+            impl_->talker_codec_emb.copy_row_to(codec_pre[i], ce.data());
+            const float * te = (i + 1 == codec_pre.size()) ? tts_bos_e.data() : tts_pad_e.data();
+            push_sum(te, ce.data());
+        }
+    }
+
+    // Helper: drain BPE-safe text segments from `feed` into `tok_q`, stripping leading whitespace before token 0.
+    std::deque<int32_t> tok_q;
+    bool first_seg_seen = false;
+    auto drain_feed = [&](int timeout_ms) {
+        std::vector<std::string> segs;
+        (void) feed.pop_ready(segs, timeout_ms);
+        for (auto & seg : segs) {
+            if (!first_seg_seen) {
+                size_t p = 0;
+                while (p < seg.size() && (seg[p] == ' ' || seg[p] == '\t' || seg[p] == '\n' || seg[p] == '\r')) ++p;
+                if (p >= seg.size()) continue;
+                if (p > 0) seg.erase(0, p);
+                first_seg_seen = true;
+            }
+            const auto ids = impl_->tokenizer.encode(seg);
+            for (int32_t id : ids) tok_q.push_back(id);
+        }
+    };
+
+    // Wait for initial min_start_tokens (or finish/cancel) before Talker prefill.
+    const int need_init = std::max(1, min_start_tokens);
+    while (static_cast<int>(tok_q.size()) < need_init && !feed.is_finished() && !feed.is_cancelled()) {
+        drain_feed(50);
+    }
+    drain_feed(0);
+    if (feed.is_cancelled() || tok_q.empty()) {
+        ifs.close();
+        return res;
+    }
+
+    // 2c. First text token + codec_bos (non_streaming_mode=false streaming layout!)
+    {
+        const int32_t tok0 = tok_q.front();
+        tok_q.pop_front();
+        std::vector<float> te(static_cast<size_t>(H));
+        impl_->lookup_and_project_text(ifs, tok0, te.data());
+        push_sum(te.data(), codec_bos_e.data());
+    }
+
+    const int n_prefill = static_cast<int>(prefill_embeds.size()) / H;
+    const int max_steps = std::min(opts.max_new_tokens, Impl::kMaxTalkerSeq - n_prefill - 2);
+    if (max_steps <= 0) {
+        ifs.close();
+        return res;
+    }
+
+    // 3. Talker Prefill
+    const auto tp0 = std::chrono::steady_clock::now();
+    std::vector<float> past_hidden, logits;
+    if (!impl_->run_talker_step(prefill_embeds.data(), n_prefill, 0, past_hidden, logits)) {
+        ifs.close();
+        return res;
+    }
+    const auto tp1 = std::chrono::steady_clock::now();
+    res.prefill_ms = std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+
+    std::mt19937 rng(opts.seed);
+    std::vector<int32_t> generated_codes;
+    std::vector<int32_t> c0_history;
+    generated_codes.reserve(static_cast<size_t>(max_steps) * static_cast<size_t>(c.num_code_groups));
+    int  emitted_frames = 0;
+    bool aborted        = false;
+    bool tts_eos_fed    = false;
+
+    int cur_pos = n_prefill;
+    std::vector<float> cp_in_2(static_cast<size_t>(c.cp_hidden) * 2u);
+    std::vector<float> cp_in_1(static_cast<size_t>(c.cp_hidden));
+    std::vector<float> c0_emb(static_cast<size_t>(H));
+    std::vector<float> next_emb(static_cast<size_t>(H));
+    std::vector<float> tok_emb(static_cast<size_t>(H));
+    std::vector<float> sub_logits;
+
+    for (int step = 0; step < max_steps; ++step) {
+        if (feed.is_cancelled()) {
+            aborted = true;
+            break;
+        }
+        for (int v = c.vocab_size - 1024; v < c.vocab_size; ++v) {
+            if (v != c.codec_eos_id) logits[static_cast<size_t>(v)] = -INFINITY;
+        }
+        // Never allow codec_eos before the text feed finishes AND tts_eos has been consumed!
+        if (step < opts.min_new_tokens || !tts_eos_fed) {
+            logits[static_cast<size_t>(c.codec_eos_id)] = -INFINITY;
+        }
+        if (opts.repetition_penalty > 1.0f) {
+            for (int32_t prev : c0_history) {
+                float & lv = logits[static_cast<size_t>(prev)];
+                if (std::isfinite(lv)) {
+                    lv = (lv > 0.0f) ? (lv / opts.repetition_penalty) : (lv * opts.repetition_penalty);
+                }
+            }
+        }
+
+        const int32_t c0 = sample_token(logits, opts.temperature, opts.top_k, opts.top_p, rng);
+        if (c0 == c.codec_eos_id) break;
+        c0_history.push_back(c0);
+
+        // CodePredictor: predict residual codebooks 1..15
+        const auto tcp0 = std::chrono::steady_clock::now();
+        impl_->talker_codec_emb.copy_row_to(c0, c0_emb.data());
+        impl_->project_to_cp(past_hidden.data(), cp_in_2.data());
+        impl_->project_to_cp(c0_emb.data(), cp_in_2.data() + c.cp_hidden);
+
+        std::array<int32_t, 16> frame_codes{};
+        frame_codes[0] = c0;
+        std::memcpy(next_emb.data(), c0_emb.data(), static_cast<size_t>(H) * sizeof(float));
+
+        const bool can_chain_cp = impl_->use_cp_chain && !impl_->cp_emb_gpu.empty() &&
+            (opts.sub_temperature <= 1e-6f || opts.sub_top_p >= 0.999f);
+        if (can_chain_cp && impl_->run_cp_chain(cp_in_2.data(), opts.sub_temperature, opts.sub_top_k, rng, frame_codes.data() + 1)) {
+            for (int g = 0; g < c.num_code_groups - 1; ++g) {
+                impl_->cp_codec_embs[static_cast<size_t>(g)].add_row_to(
+                    frame_codes[static_cast<size_t>(g + 1)], next_emb.data());
+            }
+        } else {
+            if (!impl_->run_cp_step(cp_in_2.data(), 2, 0, 0, sub_logits)) break;
+            int32_t cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
+            frame_codes[1] = cg;
+
+            std::vector<float> tmp_g(static_cast<size_t>(H));
+            for (int g = 1; g < c.num_code_groups - 1; ++g) {
+                impl_->cp_codec_embs[static_cast<size_t>(g - 1)].copy_row_to(cg, tmp_g.data());
+                for (int i = 0; i < H; ++i) next_emb[static_cast<size_t>(i)] += tmp_g[static_cast<size_t>(i)];
+
+                impl_->project_to_cp(tmp_g.data(), cp_in_1.data());
+                if (!impl_->run_cp_step(cp_in_1.data(), 1, g + 1, g, sub_logits)) break;
+                cg = sample_token(sub_logits, opts.sub_temperature, opts.sub_top_k, opts.sub_top_p, rng);
+                frame_codes[static_cast<size_t>(g + 1)] = cg;
+            }
+            impl_->cp_codec_embs[static_cast<size_t>(c.num_code_groups - 2)].add_row_to(
+                frame_codes[static_cast<size_t>(c.num_code_groups - 1)], next_emb.data());
+        }
+        const auto tcp1 = std::chrono::steady_clock::now();
+        res.cp_ms += std::chrono::duration<double, std::milli>(tcp1 - tcp0).count();
+
+        generated_codes.insert(generated_codes.end(), frame_codes.begin(), frame_codes.end());
+
+        // Causal streaming chunk emit
+        const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames > 0;
+        if (streaming_mode) {
+            const int cur_total = static_cast<int>(generated_codes.size()) / c.num_code_groups;
+            const int pending   = cur_total - emitted_frames;
+            const int target    = (emitted_frames == 0) ? first_chunk_frames : std::max(1, chunk_frames);
+            if (pending >= target) {
+                double dms = 0.0;
+                auto pcm_chunk = impl_->decoder.decode_window(
+                    generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
+                res.decode_ms += dms;
+                emitted_frames = cur_total;
+                if (!pcm_chunk.empty()) {
+                    if (res.ttfa_ms <= 0.0) {
+                        res.ttfa_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_start).count();
+                    }
+                    res.audio.insert(res.audio.end(), pcm_chunk.begin(), pcm_chunk.end());
+                    if (!on_chunk(pcm_chunk, false)) {
+                        aborted = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Pull next live text token (brief bounded wait if LLM is mid-word, else feed tts_pad / tts_eos)
+        if (tok_q.empty() && !tts_eos_fed) {
+            drain_feed(feed.is_finished() ? 0 : std::max(0, wait_token_ms));
+        }
+        const float * trail = tts_pad_e.data();
+        if (!tok_q.empty()) {
+            const int32_t next_tok = tok_q.front();
+            tok_q.pop_front();
+            impl_->lookup_and_project_text(ifs, next_tok, tok_emb.data());
+            trail = tok_emb.data();
+        } else if (!tts_eos_fed && feed.is_finished()) {
+            trail       = tts_eos_e.data();
+            tts_eos_fed = true;
+        }
+        for (int i = 0; i < H; ++i) next_emb[static_cast<size_t>(i)] += trail[i];
+
+        const auto ttk0 = std::chrono::steady_clock::now();
+        if (!impl_->run_talker_step(next_emb.data(), 1, cur_pos, past_hidden, logits)) break;
+        const auto ttk1 = std::chrono::steady_clock::now();
+        res.talker_ms += std::chrono::duration<double, std::milli>(ttk1 - ttk0).count();
+        ++cur_pos;
+    }
+
+    ifs.close();
     res.n_frames = static_cast<int>(generated_codes.size()) / c.num_code_groups;
     const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames > 0;
     if (streaming_mode) {

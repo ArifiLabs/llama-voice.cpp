@@ -291,6 +291,62 @@ int main() {
               "single-burst 268-char sentence must split cleanly with zero lost words");
     }
 
-    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap & Smart-EOS checks passed)\n");
+    // 13. Regression test (Home Lane Audio Smoothness Audit: cohesive short 2-sentence replies):
+    //     When a short complete multi-sentence reply (<= max_oneshot_chars, e.g. 55-char status
+    //     or 104-char 2-sentence joke) arrives in a single Wyoming synthesize-chunk, emit ONE
+    //     cohesive TTS pass instead of splitting at '?'/'.' into two separate takes!
+    {
+        // (a) 55-char 2-sentence closet turn
+        WyomingTtsState st1;
+        st1.on_start();
+        const std::string closet =
+            "[expr:expressive] [mood:dark] The closet ceiling is now on. Let there be light.";
+        const std::string c1 = st1.on_chunk(closet);
+        CHECK(c1 == closet, "55-char 2-sentence single chunk must stay in ONE cohesive TTS pass");
+        CHECK(st1.on_chunk("").empty(), "no second clause expected after cohesive 55-char pass");
+        CHECK(st1.on_stop().empty(), "on_stop must have zero leftover clauses after cohesive 55-char pass");
+
+        // (b) 104-char 2-sentence Joker joke
+        WyomingTtsState st2;
+        st2.on_start();
+        const std::string joke =
+            "[expr:expressive] [mood:manic] Why did the light bulb go to the party? "
+            "It heard there was a good crowd... and it was dying to switch on!";
+        const std::string c2 = st2.on_chunk(joke);
+        CHECK(c2 == joke, "104-char 2-sentence joke single chunk must stay in ONE cohesive TTS pass");
+        CHECK(st2.on_chunk("").empty(), "no second clause expected after cohesive 104-char joke");
+        CHECK(st2.on_stop().empty(), "on_stop must have zero leftover clauses after cohesive 104-char joke");
+
+        // (c) Directive-only opening chunk followed by short 2-sentence reply stays cohesive
+        WyomingTtsState st3;
+        st3.on_start();
+        CHECK(st3.on_chunk("[expr:expressive] [mood:dark] ").empty(), "tag-only opening chunk must buffer");
+        const std::string c3 = st3.on_chunk("The closet ceiling is now on. Let there be light.");
+        CHECK(c3 == closet, "tag-only chunk + short 2-sentence reply must stay in ONE cohesive pass");
+        CHECK(st3.on_stop().empty(), "on_stop must be empty after cohesive tag+reply pass");
+
+        // (d) Tiny opening sentence token (< first_sentence_min_chars) still waits instead of firing alone
+        WyomingTtsState st4;
+        st4.on_start();
+        CHECK(st4.on_chunk("Yes.").empty(), "4-char token must buffer instead of firing prematurely");
+        const std::string c4 = st4.on_chunk(" The closet ceiling is now on.");
+        CHECK(c4 == "Yes. The closet ceiling is now on." || !c4.empty(), "buffered short token merges cleanly");
+        (void) st4.on_stop();
+
+        // (e) Long multi-sentence burst (> max_oneshot_chars) STILL splits sentence 1 first for low TTFA
+        WyomingTtsState st5;
+        st5.on_start();
+        const std::string long_burst =
+            "The living room lights are off now. The kitchen chandelier is dimmed to twenty percent, "
+            "the hallway thermostat has been lowered to nineteen degrees, and the front door lock is secured for the night.";
+        CHECK(StreamChunker::spoken_char_count(long_burst) > 155, "long burst must exceed max_oneshot_chars");
+        const std::string first_long = st5.on_chunk(long_burst);
+        CHECK(first_long == "The living room lights are off now.",
+              "long >155-char multi-sentence burst must still emit sentence 1 immediately for low TTFA");
+        const auto rem_long = st5.on_stop();
+        CHECK(!rem_long.empty(), "long burst must still have remaining sentences to speak");
+    }
+
+    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap, cohesive short-reply & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

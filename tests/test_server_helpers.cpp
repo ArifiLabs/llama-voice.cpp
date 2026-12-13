@@ -6,6 +6,7 @@
 #include "llama_voice/omarchy_compat.hpp"
 #include "llama_voice/stt_pipeline.hpp"
 #include "llama_voice/actor_router.hpp"
+#include "llama_voice/think_while_talking.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -711,6 +712,52 @@ int main() {
         const auto t_sh = llama_voice::compute_vad_speech_trim_bounds(p_sh, 14336);
         CHECK(!t_sh.no_speech);
         CHECK(!t_sh.trimmed);
+    }
+
+    // 12. L-081: Think-While-Talking Verdict Guard, AudioRunwayTracker & ParallelThoughtState
+    {
+        using TWT = llama_voice::ThinkWhileTalking;
+        CHECK(TWT::contains_early_verdict("Yes, that is right."));
+        CHECK(TWT::contains_early_verdict("No, it won't work."));
+        CHECK(TWT::contains_early_verdict("So the answer is B."));
+        CHECK(TWT::contains_early_verdict("That equals 42 dollars."));
+        CHECK(TWT::contains_early_verdict("There are three options here."));
+        CHECK(TWT::contains_early_verdict("That argument is not valid."));
+        CHECK(TWT::contains_early_verdict("It does not follow logically."));
+        CHECK(!TWT::contains_early_verdict("Good question, let me walk through the trade-offs."));
+        CHECK(!TWT::contains_early_verdict("Let me check both options carefully."));
+        CHECK(!TWT::contains_early_verdict("Looking at how the pieces fit together."));
+
+        llama_voice::AudioRunwayTracker rw;
+        CHECK(rw.runway_s() == 0.0);
+        rw.on_audio_emitted(1.5);
+        CHECK(rw.runway_s() > 1.0 && rw.runway_s() <= 1.55);
+        rw.on_audio_emitted(0.8);
+        CHECK(rw.runway_s() > 1.8 && rw.runway_s() <= 2.35);
+        rw.reset();
+        CHECK(rw.runway_s() == 0.0);
+
+        llama_voice::ParallelThoughtState ps;
+        CHECK(!ps.is_done());
+        ps.append_thought("First check step A. ");
+        ps.append_thought("Then verify step B.");
+        CHECK(ps.chunk_count() == 2);
+        CHECK(ps.thought_snapshot(100) == "First check step A. Then verify step B.");
+        CHECK(ps.thought_snapshot(10) == "fy step B.");
+        ps.set_final_answer("Option B is faster.");
+        ps.mark_done();
+        CHECK(ps.is_done());
+        std::atomic<bool> cflag{false};
+        CHECK(ps.wait_done(0.1, cflag));
+
+        const std::string p_wait = TWT::build_anchor_steering_prompt(
+            "Be concise.", ps.thought_snapshot(), false, "", "Good question.");
+        CHECK(p_wait.find("still in progress") != std::string::npos);
+        CHECK(p_wait.find("Good question.") != std::string::npos);
+        const std::string p_done = TWT::build_anchor_steering_prompt(
+            "Be concise.", ps.thought_snapshot(), true, ps.final_answer(), "Good question.");
+        CHECK(p_done.find("COMPLETE") != std::string::npos);
+        CHECK(p_done.find("Option B is faster.") != std::string::npos);
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

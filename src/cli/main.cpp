@@ -79,6 +79,7 @@ void print_usage(const char * prog) {
         "  --kokoro <kokoro.gguf>   Kokoro-82M Multilingual TTS GGUF (54 voices, Vulkan/Metal/CPU)\n"
         "  --qwen3-tts <gguf>       Engine #20 Qwen3-TTS-12Hz Expressive Multilingual TTS Talker GGUF\n"
         "  --qwen3-dec <gguf>       Qwen3-TTS 12 Hz Speech Decoder GGUF (auto-detected in same dir if omitted)\n"
+        "  --text-stream            Enable Qwen3-TTS token-by-token text streaming layout (non_streaming_mode=false)\n"
         "  --breeze-tts <gguf>      Engine #21 Breeze-TTS-2 GGUF (Voice Design, inline (laugh)/(sigh), Voice Clone & Direction)\n"
         "  --breeze-dec <gguf>      Shared 12 Hz Speech Decoder GGUF for Breeze-TTS-2 (auto-detected if omitted)\n"
         "  --breeze-enc <gguf>      Mimi 12.5 Hz Speech Encoder GGUF for zero-Python Voice Clone/Direction (auto-detected)\n"
@@ -220,6 +221,7 @@ int main(int argc, char ** argv) {
     bool        stt_translate      = false;
     bool        stt_timestamps     = false;
     bool        stt_stream         = false;
+    bool        qwen3_text_stream  = false;
     llama_voice::CohereAsrStreamLatency stt_stream_latency = llama_voice::CohereAsrStreamLatency::Balanced;
     float       stt_stream_step_s  = 0.50f;
     float       stt_stream_pad_s   = 0.32f;
@@ -254,6 +256,7 @@ int main(int argc, char ** argv) {
         else if (a == "--kokoro" && i + 1 < argc) kokoro_path = argv[++i];
         else if (a == "--qwen3-tts" && i + 1 < argc) qwen3_tts_path = argv[++i];
         else if (a == "--qwen3-dec" && i + 1 < argc) qwen3_dec_path = argv[++i];
+        else if (a == "--text-stream") qwen3_text_stream = true;
         else if (a == "--breeze-tts" && i + 1 < argc) breeze_tts_path = argv[++i];
         else if (a == "--breeze-dec" && i + 1 < argc) breeze_dec_path = argv[++i];
         else if (a == "--breeze-enc" && i + 1 < argc) breeze_enc_path = argv[++i];
@@ -1546,11 +1549,12 @@ int main(int argc, char ** argv) {
             return EXIT_FAILURE;
         }
         llama_voice::Qwen3TtsSynthOptions qs;
-        qs.speaker   = voice_path.empty() ? "ryan" : voice_path;
-        qs.language  = lang_set ? lang : "auto";
-        qs.instruct  = qwen3_instruct;
-        qs.seed      = sopts.sampler.seed;
-        qs.studio_fx = sopts.studio_fx;
+        qs.speaker            = voice_path.empty() ? "ryan" : voice_path;
+        qs.language           = lang_set ? lang : "auto";
+        qs.instruct           = qwen3_instruct;
+        qs.non_streaming_mode = !qwen3_text_stream;
+        qs.seed               = sopts.sampler.seed;
+        qs.studio_fx          = sopts.studio_fx;
         if (warmup) (void) qwen.synthesize("Ready.", qs);
         auto res = qwen.synthesize(text, qs);
         std::vector<int16_t> pcm;
