@@ -364,7 +364,7 @@ struct Qwen3TtsDecoder12Hz::Impl {
 
     struct UpBlock {
         ggml_tensor * tc_w_gemm = nullptr, * tc_b = nullptr;
-        ggml_tensor * dw_w = nullptr, * dw_b = nullptr; // [7, 1024]
+        ggml_tensor * dw_w = nullptr, * dw_w_t = nullptr, * dw_b = nullptr; // [7, 1024] & pre-transposed [1024, 7]
         ggml_tensor * ln_w = nullptr, * ln_b = nullptr;
         ggml_tensor * pw1_w = nullptr, * pw1_b = nullptr;
         ggml_tensor * pw2_w = nullptr, * pw2_b = nullptr;
@@ -391,8 +391,9 @@ struct Qwen3TtsDecoder12Hz::Impl {
     ggml_tensor *             conv_in_w  = nullptr, * conv_in_b  = nullptr;
     std::array<DecBlockW, 4>  blocks;
     SnakeW                    snake_out;
-    ggml_tensor *             conv_out_w = nullptr, * conv_out_b = nullptr;
-    bool                      use_dec_opt = true; // GGML_ARIFI_QWEN3_DEC_OPT=0|1 (L-071 zero-loss BigVGAN opt)
+    ggml_tensor *             conv_out_w = nullptr, * conv_out_w_t = nullptr, * conv_out_b = nullptr;
+    bool                      use_dec_opt  = true; // GGML_ARIFI_QWEN3_DEC_OPT=0|1 (L-071 zero-loss BigVGAN opt)
+    bool                      use_dec_opt2 = true; // GGML_ARIFI_QWEN3_DEC_OPT2=0|1 (L-079 zero-concat im2col + algebraic conv_out)
 
     mutable std::mutex mu;
 
@@ -430,15 +431,24 @@ struct Qwen3TtsDecoder12Hz::Impl {
         const int64_t lpad = (K - 1) * dilation;
 
         ggml_tensor * x_in = x_lc;
+        int im_p0 = 0;
         if (lpad > 0) {
-            ggml_tensor * zpad = ggml_view_2d(ctx, zero_pad_pool, lpad, IC, zero_pad_pool->nb[1], 0);
-            x_in = ggml_concat(ctx, zpad, x_lc, 0); // [L + lpad, IC]
+            if (use_dec_opt2 && is_gpu) {
+                // Zero-CONCAT causal im2col: symmetric p0=lpad yields exact left-zero-padded columns in [0..L-1],
+                // which is a 0-copy contiguous view (eliminates 15 full-tensor CONCAT copies!).
+                im_p0 = static_cast<int>(lpad);
+            } else {
+                ggml_tensor * zpad = ggml_view_2d(ctx, zero_pad_pool, lpad, IC, zero_pad_pool->nb[1], 0);
+                x_in = ggml_concat(ctx, zpad, x_lc, 0); // [L + lpad, IC]
+            }
         }
         const ggml_type im_type = (is_gpu && w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
         ggml_tensor * x_3d   = ggml_reshape_3d(ctx, x_in, x_in->ne[0], IC, 1);
-        ggml_tensor * im2col = ggml_im2col(ctx, w, x_3d, 1, 0, 0, 0, dilation, 0, false, im_type); // [K*IC, L, 1]
+        ggml_tensor * im2col = ggml_im2col(ctx, w, x_3d, 1, 0, im_p0, 0, dilation, 0, false, im_type); // [K*IC, L(+lpad), 1]
         ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w, K * IC, OC);
-        ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L);
+        ggml_tensor * im_2d  = (im_p0 > 0)
+            ? ggml_view_2d(ctx, im2col, K * IC, L, im2col->nb[1], 0)
+            : ggml_reshape_2d(ctx, im2col, K * IC, L);
 
         const int64_t lc_max_oc = use_dec_opt ? 1536 : 256;
         if (is_gpu && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) && OC <= lc_max_oc) {
@@ -555,9 +565,11 @@ struct Qwen3TtsDecoder12Hz::Impl {
             for (int k = 0; k < 7; ++k) {
                 ggml_tensor * sl = ggml_view_2d(gctx, xpad, Lu, latent_dim, xpad->nb[1],
                                                 static_cast<size_t>(k) * sizeof(float));
-                // ub.dw_w has shape [7, 1024] (ne[0]=7, ne[1]=1024)
-                ggml_tensor * wk = ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
-                                                                static_cast<size_t>(k) * sizeof(float)));
+                ggml_tensor * wk = (use_dec_opt2 && ub.dw_w_t)
+                    ? ggml_view_2d(gctx, ub.dw_w_t, 1, latent_dim, sizeof(float),
+                                   static_cast<size_t>(k) * static_cast<size_t>(latent_dim) * sizeof(float))
+                    : ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
+                                                   static_cast<size_t>(k) * sizeof(float)));
                 ggml_tensor * term = ggml_mul(gctx, sl, wk);
                 dw_acc = dw_acc ? ggml_add(gctx, dw_acc, term) : term;
             }
@@ -590,7 +602,8 @@ struct Qwen3TtsDecoder12Hz::Impl {
                 x = causal_conv1d_lc(gctx, x, ru.c1_w, ru.c1_b, kDils[r]);
                 x = apply_snake_lc(gctx, x, ru.act2);
                 // Pointwise Conv1d(OC -> OC, k=1)
-                if (is_gpu && ru.c2_w->type == GGML_TYPE_F16 && OC <= 256) {
+                const int64_t c2_max_oc = use_dec_opt2 ? 768 : 256;
+                if (is_gpu && ru.c2_w->type == GGML_TYPE_F16 && OC <= c2_max_oc) {
                     ggml_tensor * xt_dst = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, OC, cur_L);
                     ggml_tensor * xt = ggml_cpy(gctx, ggml_transpose(gctx, x), xt_dst);
                     x = ggml_mul_mat(gctx, xt, ru.c2_w); // [cur_L, OC]
@@ -605,7 +618,36 @@ struct Qwen3TtsDecoder12Hz::Impl {
         }
 
         h_lc = apply_snake_lc(gctx, h_lc, snake_out);
-        ggml_tensor * wav = causal_conv1d_lc(gctx, h_lc, conv_out_w, conv_out_b, 1); // [T*1920, 1]
+        ggml_tensor * wav = nullptr;
+        const int64_t out_L  = h_lc->ne[0];
+        const int64_t out_IC = h_lc->ne[1];
+        const int64_t out_K  = conv_out_w->ne[0];
+        if (use_dec_opt2 && is_gpu && conv_out_w_t && out_L > out_K && conv_out_w->ne[2] == 1) {
+            // Zero-IM2COL algebraic causal conv_out: avoids 212 MB F32 im2col + 37 GFLOPS/s F32 MUL_MAT_VEC!
+            // taps[l, k] = sum_c h_lc[l, c] * conv_out_w[k, c] -> [L, K] F32, then shift-add K contiguous 1D rows (MULTI_ADD).
+            ggml_tensor * xt_dst = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, out_IC, out_L);
+            ggml_tensor * xt     = ggml_cpy(gctx, ggml_transpose(gctx, h_lc), xt_dst);
+            ggml_tensor * taps   = ggml_mul_mat(gctx, xt, conv_out_w_t); // [L, K] F32
+            ggml_tensor * acc    = ggml_view_2d(gctx, taps, out_L, 1, taps->nb[1],
+                                                static_cast<size_t>(out_K - 1) * taps->nb[1]);
+            std::vector<ggml_tensor *> sh_rows;
+            sh_rows.reserve(static_cast<size_t>(out_K - 1));
+            for (int64_t k = out_K - 2; k >= 0; --k) {
+                const int64_t shift = (out_K - 1) - k;
+                ggml_tensor * z_sh  = ggml_view_2d(gctx, zero_pad_pool, shift, 1, zero_pad_pool->nb[1], 0);
+                ggml_tensor * sl    = ggml_view_2d(gctx, taps, out_L - shift, 1, taps->nb[1],
+                                                   static_cast<size_t>(k) * taps->nb[1]);
+                ggml_tensor * sh_row = ggml_concat(gctx, z_sh, sl, 0); // [L, 1]
+                ggml_build_forward_expand(gf, sh_row);
+                sh_rows.push_back(sh_row);
+            }
+            for (ggml_tensor * sh_row : sh_rows) {
+                acc = ggml_add(gctx, acc, sh_row); // consecutive same-shape [L,1] ADDs fuse into 1 MULTI_ADD!
+            }
+            wav = ggml_add(gctx, acc, ggml_reshape_2d(gctx, conv_out_b, 1, 1));
+        } else {
+            wav = causal_conv1d_lc(gctx, h_lc, conv_out_w, conv_out_b, 1); // [T*1920, 1]
+        }
         wav = ggml_clamp(gctx, wav, -1.0f, 1.0f);
         ggml_set_output(wav);
         ggml_build_forward_expand(gf, wav);
@@ -671,6 +713,10 @@ bool Qwen3TtsDecoder12Hz::load(const std::string & gguf_path, Qwen3TtsLoadOption
     if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_DEC_OPT")) {
         if (ev[0] == '0') impl_->use_dec_opt = false;
     }
+    impl_->use_dec_opt2 = true;
+    if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_DEC_OPT2")) {
+        if (ev[0] == '0') impl_->use_dec_opt2 = false;
+    }
     if (opts.shared_allocr) impl_->shared_allocr = static_cast<ggml_gallocr_t>(opts.shared_allocr);
     if (!impl_->backend) {
         if (err) *err = "Qwen3TtsDecoder12Hz: failed to initialize backend";
@@ -713,6 +759,21 @@ bool Qwen3TtsDecoder12Hz::load(const std::string & gguf_path, Qwen3TtsLoadOption
         ggml_tensor * dst = ggml_dup_tensor(impl_->wctx, src);
         ggml_set_name(dst, name);
     }
+    // Pre-transposed tiny helpers (~60 KB total) for zero-CONT ups depthwise conv & zero-IM2COL algebraic conv_out
+    ggml_tensor * meta_conv_out = ggml_get_tensor(meta_ctx, "dec.conv_out.w");
+    if (meta_conv_out && meta_conv_out->ne[2] == 1) {
+        impl_->conv_out_w_t = ggml_new_tensor_2d(impl_->wctx, GGML_TYPE_F32, meta_conv_out->ne[1], meta_conv_out->ne[0]);
+        ggml_set_name(impl_->conv_out_w_t, "dec.conv_out.w_t");
+    }
+    for (int u = 0; u < 2; ++u) {
+        const std::string dw_nm = "dec.up." + std::to_string(u) + ".dw.w";
+        ggml_tensor * meta_dw = ggml_get_tensor(meta_ctx, dw_nm.c_str());
+        if (meta_dw && meta_dw->ne[0] == 7) {
+            impl_->ups[static_cast<size_t>(u)].dw_w_t =
+                ggml_new_tensor_2d(impl_->wctx, GGML_TYPE_F32, meta_dw->ne[1], meta_dw->ne[0]);
+            ggml_set_name(impl_->ups[static_cast<size_t>(u)].dw_w_t, (dw_nm + "_t").c_str());
+        }
+    }
     impl_->wbuf = ggml_backend_alloc_ctx_tensors(impl_->wctx, impl_->backend);
     if (!impl_->wbuf) {
         if (err) *err = "Qwen3TtsDecoder12Hz: backend weight allocation failed";
@@ -754,6 +815,36 @@ bool Qwen3TtsDecoder12Hz::load(const std::string & gguf_path, Qwen3TtsLoadOption
             ifs.seekg(static_cast<std::streamoff>(off));
             ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
             ggml_backend_tensor_set(dst, staging.data(), 0, sz);
+
+            // Populate pre-transposed helper tensors (2.6 KB conv_out_w_t + 2x 28 KB dw_w_t)
+            auto upload_transposed_2d = [&](ggml_tensor * dst_t, int64_t K, int64_t C) {
+                std::vector<float> tmp_t(static_cast<size_t>(K) * static_cast<size_t>(C), 0.0f);
+                if (dst->type == GGML_TYPE_F32) {
+                    const float * src_f = reinterpret_cast<const float *>(staging.data());
+                    for (int64_t c = 0; c < C; ++c) {
+                        for (int64_t k = 0; k < K; ++k) {
+                            tmp_t[static_cast<size_t>(k) * static_cast<size_t>(C) + static_cast<size_t>(c)] =
+                                src_f[static_cast<size_t>(c) * static_cast<size_t>(K) + static_cast<size_t>(k)];
+                        }
+                    }
+                } else if (dst->type == GGML_TYPE_F16) {
+                    const ggml_fp16_t * src_h = reinterpret_cast<const ggml_fp16_t *>(staging.data());
+                    for (int64_t c = 0; c < C; ++c) {
+                        for (int64_t k = 0; k < K; ++k) {
+                            tmp_t[static_cast<size_t>(k) * static_cast<size_t>(C) + static_cast<size_t>(c)] =
+                                ggml_fp16_to_fp32(src_h[static_cast<size_t>(c) * static_cast<size_t>(K) + static_cast<size_t>(k)]);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(dst_t, tmp_t.data(), 0, tmp_t.size() * sizeof(float));
+            };
+            if (impl_->conv_out_w_t && std::strcmp(name, "dec.conv_out.w") == 0) {
+                upload_transposed_2d(impl_->conv_out_w_t, dst->ne[0], dst->ne[1]);
+            } else if (impl_->ups[0].dw_w_t && std::strcmp(name, "dec.up.0.dw.w") == 0) {
+                upload_transposed_2d(impl_->ups[0].dw_w_t, dst->ne[0], dst->ne[1]);
+            } else if (impl_->ups[1].dw_w_t && std::strcmp(name, "dec.up.1.dw.w") == 0) {
+                upload_transposed_2d(impl_->ups[1].dw_w_t, dst->ne[0], dst->ne[1]);
+            }
         }
 
         auto req = [&](const std::string & nm) -> ggml_tensor * {

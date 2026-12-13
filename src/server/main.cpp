@@ -11266,13 +11266,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             //    check raw audio (~45 ms) and adopt if Cohere is meaningfully more confident (+0.04 logprob).
             // 0 ms overhead on normal high-confidence turns (lp >= -0.20).
             const std::string recent_wmodel = asr_had_wake_preroll ? state.get_recent_wake_model(15.0) : std::string{};
-            const bool one_breath_lost_wake = asr_had_wake_preroll &&
+            const bool low_conf_for_rescue = res.text.empty() || (!state.stt_is_whisper && res.avg_logprob < -0.14f);
+            const bool one_breath_lost_wake = asr_had_wake_preroll && asr_has_cmd_cur &&
                 raw_asr_backup.size() > 16000 &&
                 !res.text.empty() &&
                 !recent_wmodel.empty() &&
                 llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases) == res.text;
             if (!vad_no_speech && !raw_asr_backup.empty() &&
-                (res.text.empty() || (!state.stt_is_whisper && res.avg_logprob < -0.14f) || one_breath_lost_wake)) {
+                (low_conf_for_rescue || one_breath_lost_wake)) {
                 const float turn_snr = estimate_clip_snr_db(raw_asr_backup);
                 if (turn_snr < 5.0f && (res.text.empty() || res.avg_logprob < -0.50f)) {
                     auto clean12 = state.dpdfnet.denoise(raw_asr_backup, 16000, /*attn_limit_db=*/12.0f);
@@ -11294,7 +11295,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         llama_voice::strip_leading_wake_phrase(r_raw.text, recent_wmodel, state.wake_custom_phrases) != r_raw.text;
                     const bool raw_wins = !r_raw.text.empty() && (
                         res.text.empty() ||
-                        r_raw.avg_logprob > res.avg_logprob + 0.03f ||
+                        (low_conf_for_rescue && r_raw.avg_logprob > res.avg_logprob + 0.03f) ||
                         (raw_has_wake && !res_has_wake && r_raw.avg_logprob >= res.avg_logprob - 0.12f));
                     if (raw_wins) {
                         std::fprintf(stderr, "[Wyoming ASR] Adaptive raw rescue (SNR=%.1fdB, lp=%.2f->%.2f, wake=%d->%d): %s\n",

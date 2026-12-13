@@ -7,20 +7,24 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 
-#if defined(__AVX512F__) || defined(__AVX2__)
+#if defined(__AVX512F__) || defined(__AVX2__) || defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -157,22 +161,63 @@ struct Fft512 {
     }
 };
 
+inline bool env_flag_on(const char * name, bool def_val) noexcept {
+    const char * v = std::getenv(name);
+    if (!v || !v[0]) return def_val;
+    return v[0] != '0';
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__) && defined(__AVX512VL__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#define LV_VOXLOCK_HAVE_AVX512_VNNI 1
+#define LV_VOXLOCK_AVX512_ATTR
+#define LV_VOXLOCK_AVX512_INLINE_ATTR __attribute__((always_inline))
+inline bool voxlock_has_avx512_vnni() noexcept { return true; }
+#else
+#define LV_VOXLOCK_HAVE_AVX512_VNNI 1
+#define LV_VOXLOCK_AVX512_ATTR __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx512vnni"), noinline))
+#define LV_VOXLOCK_AVX512_INLINE_ATTR __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx512vnni"), always_inline))
+inline bool voxlock_has_avx512_vnni() noexcept {
+    static const bool avail = []() noexcept -> bool {
+        if (!env_flag_on("GGML_ARIFI_VOXLOCK_RT_AVX512", true)) return false;
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") &&
+               __builtin_cpu_supports("avx512dq") &&
+               __builtin_cpu_supports("avx512vl") &&
+               __builtin_cpu_supports("avx512bw") &&
+               __builtin_cpu_supports("avx512vnni");
+    }();
+    return avail;
+}
+#endif
+#else
+#define LV_VOXLOCK_HAVE_AVX512_VNNI 0
+inline bool voxlock_has_avx512_vnni() noexcept { return false; }
+#endif
+
 // Compact matrix holding either F32 or quantized Q8_0 rows for fast SIMD matvec/matmul.
 struct WeightMat {
-    int rows   = 0;
-    int cols   = 0;
-    bool is_q8 = false;
+    int rows     = 0;
+    int rows_pad = 0; // padded to multiple of 16 for Pack16 kernels
+    int cols     = 0;
+    bool is_q8   = false;
+    bool is_p16  = false;
 
-    std::vector<float>  f32;       // [rows * cols] when !is_q8
-    std::vector<float>  q8_scales; // [rows * (cols / 32)]
+    std::vector<float>   f32;          // [rows * cols] when !is_q8
+    std::vector<float>   q8_scales;    // [rows * (cols / 32)] (legacy OPT=0)
+    std::vector<float>   q8_p16_scales;// [(rows_pad/16) * (cols/32) * 16] (OPT=1 Pack16)
+    std::vector<uint8_t> q8_p16;       // [(rows_pad/16) * (cols/32) * 8 * 64] (OPT=1 Pack16 u8 = q8^0x80)
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    std::vector<uint8_t> q8_u8;    // [rows * cols] = q8_qs + 128 for single-op vpdpbusd
+    std::vector<uint8_t> q8_u8;        // [rows * cols] = q8_qs + 128 (legacy OPT=0)
 #else
-    std::vector<int8_t> q8_qs;     // [rows * cols]
+    std::vector<int8_t>  q8_qs;        // [rows * cols] (legacy OPT=0)
 #endif
 
     size_t mem_bytes() const noexcept {
         if (is_q8) {
+            if (is_p16) {
+                return q8_p16_scales.size() * sizeof(float) + q8_p16.size();
+            }
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
             return q8_scales.size() * sizeof(float) + q8_u8.size();
 #else
@@ -184,18 +229,53 @@ struct WeightMat {
 };
 
 struct QuantVecQ8 {
+    static constexpr int kMaxCols   = 1024;
+    static constexpr int kMaxBlocks = kMaxCols / 32;
     int                  n_blocks = 0;
-    std::vector<float>   scales;   // [n_blocks]
-    std::vector<int8_t>  qs;       // [n_blocks * 32]
-    std::vector<int32_t> blk_sums; // [n_blocks] sum of qs[0..31] for VNNI unsigned shift
+    alignas(64) float    scales[kMaxBlocks]{};
+    alignas(64) int8_t   qs[kMaxCols]{};
+    alignas(64) int32_t  blk_sums[kMaxBlocks]{};
 };
 
-inline void quantize_vec_q8(const float * x, int cols, QuantVecQ8 & q) {
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+LV_VOXLOCK_AVX512_ATTR
+static void quantize_vec_q8_avx512(const float * x, int cols, QuantVecQ8 & q) noexcept {
     const int nb = cols >> 5;
     q.n_blocks = nb;
-    q.scales.resize(static_cast<size_t>(nb));
-    q.qs.resize(static_cast<size_t>(cols));
-    q.blk_sums.resize(static_cast<size_t>(nb));
+    const __m512 abs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512i v_lo = _mm512_set1_epi32(-127);
+    const __m512i v_hi = _mm512_set1_epi32(127);
+    for (int b = 0; b < nb; ++b) {
+        const float * xb = x + (b << 5);
+        const __m512 v0 = _mm512_loadu_ps(xb);
+        const __m512 v1 = _mm512_loadu_ps(xb + 16);
+        const __m512 vm = _mm512_max_ps(_mm512_and_ps(v0, abs_mask), _mm512_and_ps(v1, abs_mask));
+        const float amax = _mm512_reduce_max_ps(vm);
+        const float d     = amax * (1.0f / 127.0f);
+        const float inv_d = (d > 1e-12f) ? (1.0f / d) : 0.0f;
+        q.scales[b] = d;
+        const __m512 vinv = _mm512_set1_ps(inv_d);
+        const __m512i i0 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v0, vinv)), v_lo), v_hi);
+        const __m512i i1 = _mm512_min_epi32(_mm512_max_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(v1, vinv)), v_lo), v_hi);
+        q.blk_sums[b] = _mm512_reduce_add_epi32(_mm512_add_epi32(i0, i1));
+        int8_t * dst = q.qs + (b << 5);
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst),      _mm512_cvtepi32_epi8(i0));
+        _mm_storeu_si128(reinterpret_cast<__m128i *>(dst + 16), _mm512_cvtepi32_epi8(i1));
+    }
+}
+#endif
+
+inline void quantize_vec_q8(const float * x, int cols, QuantVecQ8 & q, bool use_simd = true) noexcept {
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+    if (use_simd && voxlock_has_avx512_vnni()) {
+        quantize_vec_q8_avx512(x, cols, q);
+        return;
+    }
+#else
+    (void) use_simd;
+#endif
+    const int nb = cols >> 5;
+    q.n_blocks = nb;
     for (int b = 0; b < nb; ++b) {
         const float * xb = x + (b << 5);
         float amax = 0.0f;
@@ -203,17 +283,17 @@ inline void quantize_vec_q8(const float * x, int cols, QuantVecQ8 & q) {
             const float a = std::fabs(xb[i]);
             if (a > amax) amax = a;
         }
-        const float d     = amax / 127.0f;
+        const float d     = amax * (1.0f / 127.0f);
         const float inv_d = (d > 1e-12f) ? (1.0f / d) : 0.0f;
-        q.scales[static_cast<size_t>(b)] = d;
-        int8_t * dst = q.qs.data() + (b << 5);
+        q.scales[b] = d;
+        int8_t * dst = q.qs + (b << 5);
         int32_t bsum = 0;
         for (int i = 0; i < 32; ++i) {
             const int v = std::clamp(static_cast<int>(std::lrintf(xb[i] * inv_d)), -127, 127);
             dst[i] = static_cast<int8_t>(v);
             bsum  += v;
         }
-        q.blk_sums[static_cast<size_t>(b)] = bsum;
+        q.blk_sums[b] = bsum;
     }
 }
 
@@ -272,12 +352,12 @@ inline float dot_f32_simd(const float * a, const float * b, int n, bool use_simd
 inline float dot_q8_row(const WeightMat & w, int row, const QuantVecQ8 & qx, bool use_simd) noexcept {
     const int nb = qx.n_blocks;
     const float * ws = w.q8_scales.data() + static_cast<size_t>(row) * static_cast<size_t>(nb);
-    const float * xs = qx.scales.data();
-    const int8_t * xq = qx.qs.data();
+    const float * xs = qx.scales;
+    const int8_t * xq = qx.qs;
 
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
     const uint8_t * wu = w.q8_u8.data() + static_cast<size_t>(row) * static_cast<size_t>(w.cols);
-    const int32_t * xbs = qx.blk_sums.data();
+    const int32_t * xbs = qx.blk_sums;
     if (use_simd) {
         float total = 0.0f;
         for (int b = 0; b < nb; ++b) {
@@ -336,16 +416,16 @@ inline float dot_q8_row(const WeightMat & w, int row, const QuantVecQ8 & qx, boo
 #endif
 }
 
-// 4-row-tiled Q8_0 matvec: shares every x block load across 4 rows and collapses 4 horizontal sums together!
+// Legacy 4-row-tiled Q8_0 matvec (used when GGML_ARIFI_VOXLOCK_OPT=0 for ABBA comparison).
 inline void matvec_q8_range(const WeightMat & w, int r0, int nrows, const QuantVecQ8 & qx,
                             const float * bias, float * y, bool use_simd, bool add) noexcept {
     const int nb = qx.n_blocks;
-    const float * xs = qx.scales.data();
-    const int8_t * xq = qx.qs.data();
+    const float * xs = qx.scales;
+    const int8_t * xq = qx.qs;
     int r = 0;
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
     if (use_simd) {
-        const int32_t * xbs = qx.blk_sums.data();
+        const int32_t * xbs = qx.blk_sums;
         const size_t stride_w = static_cast<size_t>(w.cols);
         const size_t stride_s = static_cast<size_t>(nb);
         for (; r + 4 <= nrows; r += 4) {
@@ -366,7 +446,6 @@ inline void matvec_q8_range(const WeightMat & w, int r0, int nrows, const QuantV
                 const __m256i p1 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w1 + off)), vx);
                 const __m256i p2 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w2 + off)), vx);
                 const __m256i p3 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_loadu_si256(reinterpret_cast<const __m256i *>(w3 + off)), vx);
-                // Parallel 4-row horizontal sum: [sum(p0), sum(p1), sum(p2), sum(p3)]
                 const __m256i h01 = _mm256_hadd_epi32(p0, p1);
                 const __m256i h23 = _mm256_hadd_epi32(p2, p3);
                 const __m256i h0123 = _mm256_hadd_epi32(h01, h23);
@@ -425,46 +504,594 @@ inline void matvec_q8_range(const WeightMat & w, int r0, int nrows, const QuantV
     }
 }
 
+// -----------------------------------------------------------------------------
+// Pack16 Zero-Horizontal-Sum Batched Q8_0 GEMM (M=1..8 vectors per weight read)
+// -----------------------------------------------------------------------------
+
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+template <int M>
+LV_VOXLOCK_AVX512_ATTR
+static void matmat_q8_p16_avx512_m(const WeightMat & w, int r0, int nrows,
+                                   const QuantVecQ8 * qx,
+                                   const float * bias, float * const * ys, bool add) noexcept {
+    const int nb = w.cols >> 5;
+    const int rt0 = r0 >> 4;
+    const int n_tiles = (nrows + 15) >> 4;
+    const size_t tile_w_stride = static_cast<size_t>(nb) * 512u;
+    const size_t tile_s_stride = static_cast<size_t>(nb) * 16u;
+    const uint8_t * base_w = w.q8_p16.data() + static_cast<size_t>(rt0) * tile_w_stride;
+    const float *   base_s = w.q8_p16_scales.data() + static_cast<size_t>(rt0) * tile_s_stride;
+
+    int rt = 0;
+    if constexpr (M == 1) {
+        // Dual-tile 32x1 unroll for M=1: doubles VNNI ILP with zero horizontal sums
+        for (; rt + 2 <= n_tiles; rt += 2) {
+            const int row_off0 = rt << 4;
+            const int row_off1 = (rt + 1) << 4;
+            if (row_off1 + 16 > nrows) break;
+            const uint8_t * wp0 = base_w + static_cast<size_t>(rt) * tile_w_stride;
+            const uint8_t * wp1 = wp0 + tile_w_stride;
+            const float *   sp0 = base_s + static_cast<size_t>(rt) * tile_s_stride;
+            const float *   sp1 = sp0 + tile_s_stride;
+            __m512 y0 = bias ? _mm512_loadu_ps(bias + row_off0) : _mm512_setzero_ps();
+            __m512 y1 = bias ? _mm512_loadu_ps(bias + row_off1) : _mm512_setzero_ps();
+            if (add) {
+                y0 = _mm512_add_ps(y0, _mm512_loadu_ps(ys[0] + row_off0));
+                y1 = _mm512_add_ps(y1, _mm512_loadu_ps(ys[0] + row_off1));
+            }
+            for (int b = 0; b < nb; ++b) {
+                __m512i a0 = _mm512_setzero_si512();
+                __m512i a1 = _mm512_setzero_si512();
+                const int32_t * x32 = reinterpret_cast<const int32_t *>(qx[0].qs + (b << 5));
+                for (int g = 0; g < 8; ++g) {
+                    const __m512i vx = _mm512_set1_epi32(x32[g]);
+                    a0 = _mm512_dpbusd_epi32(a0, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(wp0)), vx);
+                    a1 = _mm512_dpbusd_epi32(a1, _mm512_loadu_si512(reinterpret_cast<const __m512i *>(wp1)), vx);
+                    wp0 += 64;
+                    wp1 += 64;
+                }
+                const __m512i corr = _mm512_set1_epi32(qx[0].blk_sums[b] << 7);
+                const __m512  vxs  = _mm512_set1_ps(qx[0].scales[b]);
+                y0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(a0, corr)), _mm512_mul_ps(_mm512_loadu_ps(sp0), vxs), y0);
+                y1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_sub_epi32(a1, corr)), _mm512_mul_ps(_mm512_loadu_ps(sp1), vxs), y1);
+                sp0 += 16;
+                sp1 += 16;
+            }
+            _mm512_storeu_ps(ys[0] + row_off0, y0);
+            _mm512_storeu_ps(ys[0] + row_off1, y1);
+        }
+    }
+
+    for (; rt < n_tiles; ++rt) {
+        const int row_off = rt << 4;
+        const int rem = nrows - row_off;
+        const __mmask16 mask = (rem >= 16) ? static_cast<__mmask16>(0xFFFFu)
+                                           : static_cast<__mmask16>((1u << rem) - 1u);
+        const uint8_t * wp = base_w + static_cast<size_t>(rt) * tile_w_stride;
+        const float *   sp = base_s + static_cast<size_t>(rt) * tile_s_stride;
+        const __m512 vb = bias ? ((rem >= 16) ? _mm512_loadu_ps(bias + row_off)
+                                              : _mm512_maskz_loadu_ps(mask, bias + row_off))
+                               : _mm512_setzero_ps();
+        __m512 y[M];
+        for (int m = 0; m < M; ++m) {
+            if (add) {
+                const __m512 prev = (rem >= 16) ? _mm512_loadu_ps(ys[m] + row_off)
+                                                : _mm512_maskz_loadu_ps(mask, ys[m] + row_off);
+                y[m] = _mm512_add_ps(prev, vb);
+            } else {
+                y[m] = vb;
+            }
+        }
+        for (int b = 0; b < nb; ++b) {
+            __m512i a[M];
+            const int32_t * x32[M];
+            for (int m = 0; m < M; ++m) {
+                a[m]   = _mm512_setzero_si512();
+                x32[m] = reinterpret_cast<const int32_t *>(qx[m].qs + (b << 5));
+            }
+            for (int g = 0; g < 8; ++g) {
+                const __m512i vw = _mm512_loadu_si512(reinterpret_cast<const __m512i *>(wp));
+                wp += 64;
+                for (int m = 0; m < M; ++m) {
+                    a[m] = _mm512_dpbusd_epi32(a[m], vw, _mm512_set1_epi32(x32[m][g]));
+                }
+            }
+            const __m512 ws = _mm512_loadu_ps(sp);
+            sp += 16;
+            for (int m = 0; m < M; ++m) {
+                const __m512i c = _mm512_sub_epi32(a[m], _mm512_set1_epi32(qx[m].blk_sums[b] << 7));
+                const __m512 sc = _mm512_mul_ps(ws, _mm512_set1_ps(qx[m].scales[b]));
+                y[m] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(c), sc, y[m]);
+            }
+        }
+        if (rem >= 16) {
+            for (int m = 0; m < M; ++m) _mm512_storeu_ps(ys[m] + row_off, y[m]);
+        } else {
+            for (int m = 0; m < M; ++m) _mm512_mask_storeu_ps(ys[m] + row_off, mask, y[m]);
+        }
+    }
+}
+
+static void matmat_q8_p16_avx512(const WeightMat & w, int r0, int nrows, int M,
+                                 const QuantVecQ8 * qx,
+                                 const float * bias, float * const * ys, bool add) noexcept {
+    switch (M) {
+        case 8: matmat_q8_p16_avx512_m<8>(w, r0, nrows, qx, bias, ys, add); return;
+        case 4: matmat_q8_p16_avx512_m<4>(w, r0, nrows, qx, bias, ys, add); return;
+        case 3: matmat_q8_p16_avx512_m<3>(w, r0, nrows, qx, bias, ys, add); return;
+        case 2: matmat_q8_p16_avx512_m<2>(w, r0, nrows, qx, bias, ys, add); return;
+        case 1: matmat_q8_p16_avx512_m<1>(w, r0, nrows, qx, bias, ys, add); return;
+        case 5: matmat_q8_p16_avx512_m<5>(w, r0, nrows, qx, bias, ys, add); return;
+        case 6: matmat_q8_p16_avx512_m<6>(w, r0, nrows, qx, bias, ys, add); return;
+        case 7: matmat_q8_p16_avx512_m<7>(w, r0, nrows, qx, bias, ys, add); return;
+        default: break;
+    }
+    int off = 0;
+    while (off < M) {
+        const int take = std::min(8, M - off);
+        matmat_q8_p16_avx512(w, r0, nrows, take, qx + off, bias, ys + off, add);
+        off += take;
+    }
+}
+#endif
+
+#if defined(__AVX2__)
+template <int M>
+static void matmat_q8_p16_avx2_m(const WeightMat & w, int r0, int nrows,
+                                 const QuantVecQ8 * qx,
+                                 const float * bias, float * const * ys, bool add) noexcept {
+    const int nb = w.cols >> 5;
+    const int rt0 = r0 >> 4;
+    const int n_tiles = (nrows + 15) >> 4;
+    const size_t tile_w_stride = static_cast<size_t>(nb) * 512u;
+    const size_t tile_s_stride = static_cast<size_t>(nb) * 16u;
+    const uint8_t * base_w = w.q8_p16.data() + static_cast<size_t>(rt0) * tile_w_stride;
+    const float *   base_s = w.q8_p16_scales.data() + static_cast<size_t>(rt0) * tile_s_stride;
+    const __m256i sign80 = _mm256_set1_epi8(static_cast<char>(0x80));
+    const __m256i ones16 = _mm256_set1_epi16(1);
+
+    for (int rt = 0; rt < n_tiles; ++rt) {
+        const int row_off = rt << 4;
+        const int rem = nrows - row_off;
+        const uint8_t * wp = base_w + static_cast<size_t>(rt) * tile_w_stride;
+        const float *   sp = base_s + static_cast<size_t>(rt) * tile_s_stride;
+
+        for (int half = 0; half < 2; ++half) {
+            const int h_off = row_off + (half << 3);
+            const int h_rem = nrows - h_off;
+            if (h_rem <= 0) break;
+            __m256 y[M];
+            alignas(32) float tmp[8]{};
+            __m256 vb = _mm256_setzero_ps();
+            if (bias) {
+                if (h_rem >= 8) vb = _mm256_loadu_ps(bias + h_off);
+                else {
+                    std::memset(tmp, 0, sizeof(tmp));
+                    std::memcpy(tmp, bias + h_off, static_cast<size_t>(h_rem) * sizeof(float));
+                    vb = _mm256_load_ps(tmp);
+                }
+            }
+            for (int m = 0; m < M; ++m) {
+                if (add) {
+                    if (h_rem >= 8) {
+                        y[m] = _mm256_add_ps(_mm256_loadu_ps(ys[m] + h_off), vb);
+                    } else {
+                        std::memset(tmp, 0, sizeof(tmp));
+                        std::memcpy(tmp, ys[m] + h_off, static_cast<size_t>(h_rem) * sizeof(float));
+                        y[m] = _mm256_add_ps(_mm256_load_ps(tmp), vb);
+                    }
+                } else {
+                    y[m] = vb;
+                }
+            }
+            const uint8_t * wph = wp + (half << 5);
+            const float *   sph = sp + (half << 3);
+            for (int b = 0; b < nb; ++b) {
+                __m256i a[M];
+                const int32_t * x32[M];
+                for (int m = 0; m < M; ++m) {
+                    a[m]   = _mm256_setzero_si256();
+                    x32[m] = reinterpret_cast<const int32_t *>(qx[m].qs + (b << 5));
+                }
+                for (int g = 0; g < 8; ++g) {
+                    const __m256i vw = _mm256_xor_si256(
+                        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(wph)), sign80);
+                    wph += 64;
+                    for (int m = 0; m < M; ++m) {
+                        const __m256i vx  = _mm256_set1_epi32(x32[m][g]);
+                        const __m256i ax  = _mm256_abs_epi8(vx);
+                        const __m256i sw  = _mm256_sign_epi8(vw, vx);
+                        const __m256i p16 = _mm256_maddubs_epi16(ax, sw);
+                        a[m] = _mm256_add_epi32(a[m], _mm256_madd_epi16(p16, ones16));
+                    }
+                }
+                const __m256 ws = _mm256_loadu_ps(sph);
+                sph += 16;
+                for (int m = 0; m < M; ++m) {
+                    const __m256 sc = _mm256_mul_ps(ws, _mm256_set1_ps(qx[m].scales[b]));
+                    y[m] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a[m]), sc, y[m]);
+                }
+            }
+            if (h_rem >= 8) {
+                for (int m = 0; m < M; ++m) _mm256_storeu_ps(ys[m] + h_off, y[m]);
+            } else {
+                for (int m = 0; m < M; ++m) {
+                    _mm256_store_ps(tmp, y[m]);
+                    std::memcpy(ys[m] + h_off, tmp, static_cast<size_t>(h_rem) * sizeof(float));
+                }
+            }
+            (void) rem;
+        }
+    }
+}
+
+static void matmat_q8_p16_avx2(const WeightMat & w, int r0, int nrows, int M,
+                               const QuantVecQ8 * qx,
+                               const float * bias, float * const * ys, bool add) noexcept {
+    int off = 0;
+    while (off < M) {
+        const int take = std::min(4, M - off);
+        switch (take) {
+            case 4: matmat_q8_p16_avx2_m<4>(w, r0, nrows, qx + off, bias, ys + off, add); break;
+            case 3: matmat_q8_p16_avx2_m<3>(w, r0, nrows, qx + off, bias, ys + off, add); break;
+            case 2: matmat_q8_p16_avx2_m<2>(w, r0, nrows, qx + off, bias, ys + off, add); break;
+            default: matmat_q8_p16_avx2_m<1>(w, r0, nrows, qx + off, bias, ys + off, add); break;
+        }
+        off += take;
+    }
+}
+#endif
+
+static void matmat_q8_p16_scalar(const WeightMat & w, int r0, int nrows, int M,
+                                 const QuantVecQ8 * qx,
+                                 const float * bias, float * const * ys, bool add) noexcept {
+    const int nb = w.cols >> 5;
+    const int rt0 = r0 >> 4;
+    const int n_tiles = (nrows + 15) >> 4;
+    const size_t tile_w_stride = static_cast<size_t>(nb) * 512u;
+    const size_t tile_s_stride = static_cast<size_t>(nb) * 16u;
+    const uint8_t * base_w = w.q8_p16.data() + static_cast<size_t>(rt0) * tile_w_stride;
+    const float *   base_s = w.q8_p16_scales.data() + static_cast<size_t>(rt0) * tile_s_stride;
+    for (int rt = 0; rt < n_tiles; ++rt) {
+        const int row_off = rt << 4;
+        const int lim = std::min(16, nrows - row_off);
+        const uint8_t * wp = base_w + static_cast<size_t>(rt) * tile_w_stride;
+        const float *   sp = base_s + static_cast<size_t>(rt) * tile_s_stride;
+        float acc[8][16];
+        for (int m = 0; m < M; ++m) {
+            for (int r = 0; r < lim; ++r) {
+                float v = bias ? bias[row_off + r] : 0.0f;
+                if (add) v += ys[m][row_off + r];
+                acc[m][r] = v;
+            }
+        }
+        for (int b = 0; b < nb; ++b) {
+            int32_t dot[8][16]{};
+            for (int g = 0; g < 8; ++g) {
+                for (int r = 0; r < lim; ++r) {
+                    const uint8_t * wr = wp + r * 4;
+                    const int w0 = static_cast<int>(wr[0]) - 128;
+                    const int w1 = static_cast<int>(wr[1]) - 128;
+                    const int w2 = static_cast<int>(wr[2]) - 128;
+                    const int w3 = static_cast<int>(wr[3]) - 128;
+                    for (int m = 0; m < M; ++m) {
+                        const int8_t * xm = qx[m].qs + (b << 5) + (g << 2);
+                        dot[m][r] += w0 * xm[0] + w1 * xm[1] + w2 * xm[2] + w3 * xm[3];
+                    }
+                }
+                wp += 64;
+            }
+            for (int m = 0; m < M; ++m) {
+                const float xs = qx[m].scales[b];
+                for (int r = 0; r < lim; ++r) {
+                    acc[m][r] += static_cast<float>(dot[m][r]) * (sp[r] * xs);
+                }
+            }
+            sp += 16;
+        }
+        for (int m = 0; m < M; ++m) {
+            for (int r = 0; r < lim; ++r) ys[m][row_off + r] = acc[m][r];
+        }
+    }
+}
+
+// Batched F32 GEMM: shares each weight row load across M vectors (1..8)
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+template <int M>
+LV_VOXLOCK_AVX512_ATTR
+static void matmat_f32_avx512_m(const WeightMat & w, int r0, int nrows,
+                                const float * const * xs,
+                                const float * bias, float * const * ys, bool add) noexcept {
+    const int cols = w.cols;
+    for (int r = 0; r < nrows; ++r) {
+        const float * wp = w.f32.data() + static_cast<size_t>(r0 + r) * static_cast<size_t>(cols);
+        __m512 acc[M];
+        for (int m = 0; m < M; ++m) acc[m] = _mm512_setzero_ps();
+        int k = 0;
+        for (; k + 16 <= cols; k += 16) {
+            const __m512 vw = _mm512_loadu_ps(wp + k);
+            for (int m = 0; m < M; ++m) {
+                acc[m] = _mm512_fmadd_ps(vw, _mm512_loadu_ps(xs[m] + k), acc[m]);
+            }
+        }
+        const float bv = bias ? bias[r] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            float s = _mm512_reduce_add_ps(acc[m]) + bv;
+            for (int j = k; j < cols; ++j) s += wp[j] * xs[m][j];
+            ys[m][r] = add ? (ys[m][r] + s) : s;
+        }
+    }
+}
+#endif
+
+static void matmat_f32_range(const WeightMat & w, int r0, int nrows, int M,
+                             const float * const * xs,
+                             const float * bias, float * const * ys, bool use_simd, bool add) noexcept {
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+    if (use_simd && M >= 2 && w.cols >= 16 && voxlock_has_avx512_vnni()) {
+        int off = 0;
+        while (off < M) {
+            const int take = std::min(8, M - off);
+            switch (take) {
+                case 8: matmat_f32_avx512_m<8>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+                case 4: matmat_f32_avx512_m<4>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+                case 3: matmat_f32_avx512_m<3>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+                case 2: matmat_f32_avx512_m<2>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+                case 5: matmat_f32_avx512_m<5>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+                case 6: matmat_f32_avx512_m<6>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+                case 7: matmat_f32_avx512_m<7>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+                default: matmat_f32_avx512_m<1>(w, r0, nrows, xs + off, bias, ys + off, add); break;
+            }
+            off += take;
+        }
+        return;
+    }
+#endif
+    const int cols = w.cols;
+    for (int r = 0; r < nrows; ++r) {
+        const float * rowp = w.f32.data() + static_cast<size_t>(r0 + r) * static_cast<size_t>(cols);
+        const float bv = bias ? bias[r] : 0.0f;
+        for (int m = 0; m < M; ++m) {
+            const float v = dot_f32_simd(rowp, xs[m], cols, use_simd) + bv;
+            ys[m][r] = add ? (ys[m][r] + v) : v;
+        }
+    }
+}
+
+inline void matmat_q8_range(const WeightMat & w, int r0, int nrows, int M,
+                            const QuantVecQ8 * qx,
+                            const float * bias, float * const * ys, bool use_simd, bool add) noexcept {
+    if (w.is_p16) {
+        if (use_simd) {
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+            if (voxlock_has_avx512_vnni()) {
+                matmat_q8_p16_avx512(w, r0, nrows, M, qx, bias, ys, add);
+                return;
+            }
+#endif
+#if defined(__AVX2__)
+            matmat_q8_p16_avx2(w, r0, nrows, M, qx, bias, ys, add);
+            return;
+#endif
+        }
+        matmat_q8_p16_scalar(w, r0, nrows, M, qx, bias, ys, add);
+        return;
+    }
+    for (int m = 0; m < M; ++m) {
+        matvec_q8_range(w, r0, nrows, qx[m], bias, ys[m], use_simd, add);
+    }
+}
+
+// Compute Y[m] = W[r0..r0+nrows] @ X[m] + bias for M vectors (1 <= M <= 8).
+void matmat_range(const WeightMat & w, int r0, int nrows, int M,
+                  const float * const * xs, const float * bias, float * const * ys,
+                  bool use_simd, bool add = false, const QuantVecQ8 * pre_q = nullptr) noexcept {
+    if (w.is_q8) {
+        QuantVecQ8 local_q[8];
+        const QuantVecQ8 * q = pre_q;
+        if (!q) {
+            for (int m = 0; m < M; ++m) quantize_vec_q8(xs[m], w.cols, local_q[m], use_simd);
+            q = local_q;
+        }
+        matmat_q8_range(w, r0, nrows, M, q, bias, ys, use_simd, add);
+        return;
+    }
+    matmat_f32_range(w, r0, nrows, M, xs, bias, ys, use_simd, add);
+}
+
+inline void matmat(const WeightMat & w, int M,
+                   const float * const * xs, const float * bias, float * const * ys,
+                   bool use_simd, bool add = false, const QuantVecQ8 * pre_q = nullptr) noexcept {
+    matmat_range(w, 0, w.rows, M, xs, bias, ys, use_simd, add, pre_q);
+}
+
+inline void matmat_band(const WeightMat & w, int band, int rows_per_band, int M,
+                        const float * const * xs, const float * bias, float * const * ys,
+                        bool use_simd, const QuantVecQ8 * pre_q = nullptr) noexcept {
+    matmat_range(w, band * rows_per_band, rows_per_band, M, xs, bias, ys, use_simd, false, pre_q);
+}
+
 // Compute y = W @ x + bias (or accumulate when add=true).
 void matvec(const WeightMat & w, const float * x, const float * bias, float * y,
             bool use_simd, bool add = false, const QuantVecQ8 * pre_q = nullptr) {
-    if (w.is_q8) {
-        QuantVecQ8 local_q;
-        const QuantVecQ8 * q = pre_q;
-        if (!q) {
-            quantize_vec_q8(x, w.cols, local_q);
-            q = &local_q;
-        }
-        matvec_q8_range(w, 0, w.rows, *q, bias, y, use_simd, add);
-        return;
-    }
-    const int cols = w.cols;
-    for (int r = 0; r < w.rows; ++r) {
-        const float * rowp = w.f32.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
-        const float v = dot_f32_simd(rowp, x, cols, use_simd) + (bias ? bias[r] : 0.0f);
-        y[r] = add ? (y[r] + v) : v;
-    }
+    const float * xs[1] = {x};
+    float * ys[1] = {y};
+    matmat_range(w, 0, w.rows, 1, xs, bias, ys, use_simd, add, pre_q);
 }
 
 // Compute slice matvec for a stacked [nband, rows_per_band, cols] matrix at band `band`.
 void matvec_band(const WeightMat & w, int band, int rows_per_band, const float * x,
                  const float * bias, float * y, bool use_simd, const QuantVecQ8 * pre_q = nullptr) {
-    const int r0 = band * rows_per_band;
-    if (w.is_q8) {
-        QuantVecQ8 local_q;
-        const QuantVecQ8 * q = pre_q;
-        if (!q) {
-            quantize_vec_q8(x, w.cols, local_q);
-            q = &local_q;
+    const float * xs[1] = {x};
+    float * ys[1] = {y};
+    matmat_range(w, band * rows_per_band, rows_per_band, 1, xs, bias, ys, use_simd, false, pre_q);
+}
+
+// -----------------------------------------------------------------------------
+// Fast Vectorized Activations (LSTM gates & BandMasker tanh, <3e-7 max err)
+// -----------------------------------------------------------------------------
+
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+LV_VOXLOCK_AVX512_INLINE_ATTR
+static inline __m512 fast_exp_avx512(__m512 x) noexcept {
+    const __m512 lo = _mm512_set1_ps(-87.3f);
+    const __m512 hi = _mm512_set1_ps(88.3f);
+    x = _mm512_min_ps(_mm512_max_ps(x, lo), hi);
+    const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2_h = _mm512_set1_ps(0.693359375f);
+    const __m512 ln2_l = _mm512_set1_ps(-2.12194440e-4f);
+    const __m512 fx = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512 r  = _mm512_fnmadd_ps(fx, ln2_l, _mm512_fnmadd_ps(fx, ln2_h, x));
+    __m512 p = _mm512_set1_ps(1.3981999507e-3f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.0f));
+    const __m512i n = _mm512_slli_epi32(_mm512_add_epi32(_mm512_cvtps_epi32(fx), _mm512_set1_epi32(127)), 23);
+    return _mm512_mul_ps(p, _mm512_castsi512_ps(n));
+}
+
+LV_VOXLOCK_AVX512_INLINE_ATTR
+static inline __m512 fast_sigmoid_avx512(__m512 x) noexcept {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    return _mm512_div_ps(one, _mm512_add_ps(one, fast_exp_avx512(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+
+LV_VOXLOCK_AVX512_INLINE_ATTR
+static inline __m512 fast_tanh_avx512(__m512 x) noexcept {
+    const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(static_cast<int>(0x80000000u)));
+    const __m512 abs_mask  = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512 one       = _mm512_set1_ps(1.0f);
+    const __m512 sgn       = _mm512_and_ps(x, sign_mask);
+    const __m512 ax        = _mm512_min_ps(_mm512_and_ps(x, abs_mask), _mm512_set1_ps(10.0f));
+    const __m512 e         = fast_exp_avx512(_mm512_mul_ps(ax, _mm512_set1_ps(-2.0f)));
+    const __m512 t         = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+    return _mm512_or_ps(t, sgn);
+}
+
+LV_VOXLOCK_AVX512_ATTR
+static void lstm_step_avx512(const float * gates, float * c, float * h, int H) noexcept {
+    const float * gi = gates;
+    const float * gf = gates + H;
+    const float * gg = gates + 2 * H;
+    const float * go = gates + 3 * H;
+    for (int i = 0; i < H; i += 16) {
+        const __m512 ig = fast_sigmoid_avx512(_mm512_loadu_ps(gi + i));
+        const __m512 fg = fast_sigmoid_avx512(_mm512_loadu_ps(gf + i));
+        const __m512 cg = fast_tanh_avx512(_mm512_loadu_ps(gg + i));
+        const __m512 og = fast_sigmoid_avx512(_mm512_loadu_ps(go + i));
+        const __m512 nc = _mm512_fmadd_ps(fg, _mm512_loadu_ps(c + i), _mm512_mul_ps(ig, cg));
+        _mm512_storeu_ps(c + i, nc);
+        _mm512_storeu_ps(h + i, _mm512_mul_ps(og, fast_tanh_avx512(nc)));
+    }
+}
+
+LV_VOXLOCK_AVX512_ATTR
+static void tanh_inplace_avx512(float * y, int n) noexcept {
+    for (int i = 0; i < n; i += 16) {
+        _mm512_storeu_ps(y + i, fast_tanh_avx512(_mm512_loadu_ps(y + i)));
+    }
+}
+#endif
+
+#if defined(__AVX2__)
+static inline __m256 fast_exp_avx2(__m256 x) noexcept {
+    x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.3f)), _mm256_set1_ps(88.3f));
+    const __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r  = _mm256_fnmadd_ps(fx, _mm256_set1_ps(-2.12194440e-4f), _mm256_fnmadd_ps(fx, _mm256_set1_ps(0.693359375f), x));
+    __m256 p = _mm256_set1_ps(1.3981999507e-3f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i n = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(fx), _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(n));
+}
+
+static inline __m256 fast_sigmoid_avx2(__m256 x) noexcept {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    return _mm256_div_ps(one, _mm256_add_ps(one, fast_exp_avx2(_mm256_sub_ps(_mm256_setzero_ps(), x))));
+}
+
+static inline __m256 fast_tanh_avx2(__m256 x) noexcept {
+    const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0x80000000u)));
+    const __m256 abs_mask  = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 one       = _mm256_set1_ps(1.0f);
+    const __m256 sgn       = _mm256_and_ps(x, sign_mask);
+    const __m256 ax        = _mm256_min_ps(_mm256_and_ps(x, abs_mask), _mm256_set1_ps(10.0f));
+    const __m256 e         = fast_exp_avx2(_mm256_mul_ps(ax, _mm256_set1_ps(-2.0f)));
+    const __m256 t         = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+    return _mm256_or_ps(t, sgn);
+}
+
+static void lstm_step_avx2(const float * gates, float * c, float * h, int H) noexcept {
+    const float * gi = gates;
+    const float * gf = gates + H;
+    const float * gg = gates + 2 * H;
+    const float * go = gates + 3 * H;
+    for (int i = 0; i < H; i += 8) {
+        const __m256 ig = fast_sigmoid_avx2(_mm256_loadu_ps(gi + i));
+        const __m256 fg = fast_sigmoid_avx2(_mm256_loadu_ps(gf + i));
+        const __m256 cg = fast_tanh_avx2(_mm256_loadu_ps(gg + i));
+        const __m256 og = fast_sigmoid_avx2(_mm256_loadu_ps(go + i));
+        const __m256 nc = _mm256_fmadd_ps(fg, _mm256_loadu_ps(c + i), _mm256_mul_ps(ig, cg));
+        _mm256_storeu_ps(c + i, nc);
+        _mm256_storeu_ps(h + i, _mm256_mul_ps(og, fast_tanh_avx2(nc)));
+    }
+}
+
+static void tanh_inplace_avx2(float * y, int n) noexcept {
+    for (int i = 0; i < n; i += 8) {
+        _mm256_storeu_ps(y + i, fast_tanh_avx2(_mm256_loadu_ps(y + i)));
+    }
+}
+#endif
+
+inline void lstm_step_fast(const float * gates, float * c, float * h, int H, bool use_simd) noexcept {
+    if (use_simd) {
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+        if ((H & 15) == 0 && voxlock_has_avx512_vnni()) {
+            lstm_step_avx512(gates, c, h, H);
+            return;
         }
-        matvec_q8_range(w, r0, rows_per_band, *q, bias, y, use_simd, false);
-        return;
+#endif
+#if defined(__AVX2__)
+        if ((H & 7) == 0) {
+            lstm_step_avx2(gates, c, h, H);
+            return;
+        }
+#endif
     }
-    const int cols = w.cols;
-    for (int r = 0; r < rows_per_band; ++r) {
-        const float * rowp = w.f32.data() + static_cast<size_t>(r0 + r) * static_cast<size_t>(cols);
-        y[r] = dot_f32_simd(rowp, x, cols, use_simd) + (bias ? bias[r] : 0.0f);
+    for (int i = 0; i < H; ++i) {
+        const float ig = sigmoid_f(gates[i]);
+        const float fg = sigmoid_f(gates[H + i]);
+        const float gg = std::tanh(gates[2 * H + i]);
+        const float og = sigmoid_f(gates[3 * H + i]);
+        c[i] = fg * c[i] + ig * gg;
+        h[i] = og * std::tanh(c[i]);
     }
+}
+
+inline void tanh_inplace_fast(float * y, int n, bool use_simd) noexcept {
+    if (use_simd) {
+#if LV_VOXLOCK_HAVE_AVX512_VNNI
+        if ((n & 15) == 0 && voxlock_has_avx512_vnni()) {
+            tanh_inplace_avx512(y, n);
+            return;
+        }
+#endif
+#if defined(__AVX2__)
+        if ((n & 7) == 0) {
+            tanh_inplace_avx2(y, n);
+            return;
+        }
+#endif
+    }
+    for (int i = 0; i < n; ++i) y[i] = std::tanh(y[i]);
 }
 
 inline void layer_norm_vec(const float * x, float * y, const float * g, const float * b, int n, float eps) noexcept {
@@ -481,6 +1108,114 @@ inline void layer_norm_vec(const float * x, float * y, const float * g, const fl
         y[i] = (x[i] - mu) * inv * g[i] + b[i];
     }
 }
+
+// Persistent zero-idle-CPU worker pool (eliminates 15 OS std::thread spawns per chunk)
+class VoxLockPool {
+public:
+    VoxLockPool() = default;
+    ~VoxLockPool() { shutdown(); }
+    VoxLockPool(const VoxLockPool &) = delete;
+    VoxLockPool & operator=(const VoxLockPool &) = delete;
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (workers_.empty()) return;
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (auto & th : workers_) {
+            if (th.joinable()) th.join();
+        }
+        workers_.clear();
+        stop_ = false;
+    }
+
+    template <typename Fn>
+    void parallel_for(int n, int n_threads, Fn && fn) {
+        if (n <= 1 || n_threads <= 1) {
+            for (int i = 0; i < n; ++i) fn(i);
+            return;
+        }
+        std::unique_lock<std::mutex> call_lk(call_mu_, std::try_to_lock);
+        if (!call_lk.owns_lock()) {
+            // Concurrent caller fallback: run inline rather than blocking
+            for (int i = 0; i < n; ++i) fn(i);
+            return;
+        }
+        const int want_total = std::min(n, n_threads);
+        const int want_bg    = want_total - 1;
+        ensure_workers(n_threads - 1);
+
+        struct TaskView {
+            const Fn * fn;
+            int n;
+            int total_workers;
+        } tv{&fn, n, want_total};
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_fn_ = [&tv](int tid) {
+                const int b = (tid * tv.n) / tv.total_workers;
+                const int e = ((tid + 1) * tv.n) / tv.total_workers;
+                for (int i = b; i < e; ++i) (*tv.fn)(i);
+            };
+            active_bg_ = want_bg;
+            done_bg_   = 0;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        // Main thread executes worker 0 slice
+        const int e0 = n / want_total;
+        for (int i = 0; i < e0; ++i) fn(i);
+
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return done_bg_ >= active_bg_; });
+        cur_fn_ = nullptr;
+    }
+
+private:
+    void ensure_workers(int bg_count) {
+        if (static_cast<int>(workers_.size()) >= bg_count) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        while (static_cast<int>(workers_.size()) < bg_count) {
+            const int tid = static_cast<int>(workers_.size()) + 1;
+            workers_.emplace_back([this, tid]() {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    std::function<void(int)> fn_copy;
+                    int my_active = 0;
+                    {
+                        std::unique_lock<std::mutex> ul(mu_);
+                        cv_work_.wait(ul, [&]() { return stop_ || gen_ != my_gen; });
+                        if (stop_) return;
+                        my_gen    = gen_;
+                        my_active = active_bg_;
+                        if (tid <= my_active) fn_copy = cur_fn_;
+                    }
+                    if (fn_copy) {
+                        fn_copy(tid);
+                        std::lock_guard<std::mutex> ul(mu_);
+                        if (++done_bg_ >= active_bg_) cv_done_.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    std::mutex               call_mu_;
+    std::mutex               mu_;
+    std::condition_variable  cv_work_;
+    std::condition_variable  cv_done_;
+    std::vector<std::thread> workers_;
+    std::function<void(int)> cur_fn_;
+    uint64_t                 gen_       = 0;
+    int                      active_bg_ = 0;
+    int                      done_bg_   = 0;
+    bool                     stop_      = false;
+};
 
 template <typename Fn>
 void parallel_for(int n, int n_threads, Fn && fn) {
@@ -539,16 +1274,17 @@ std::vector<float> read_tensor_f32(std::ifstream & ifs, size_t data_off,
     return out;
 }
 
-// Load a 2D/3D weight matrix directly into WeightMat (keeping Q8_0 compact when stored as Q8_0!).
+// Load a 2D/3D weight matrix directly into WeightMat (Pack16 Q8_0 when use_pack16=true).
 WeightMat read_weight_mat(std::ifstream & ifs, size_t data_off,
                           const gguf_context * gctx, ggml_context * meta_ctx,
-                          const std::string & name) {
+                          const std::string & name, bool use_pack16 = true) {
     const int64_t tid = gguf_find_tensor(gctx, name.c_str());
     if (tid < 0) throw std::runtime_error("VoxLock: missing tensor " + name);
     ggml_tensor * t = ggml_get_tensor(meta_ctx, name.c_str());
     WeightMat wm;
     wm.cols = static_cast<int>(t->ne[0]);
     wm.rows = static_cast<int>(ggml_nelements(t) / t->ne[0]);
+    wm.rows_pad = (wm.rows + 15) & ~15;
 
     if (t->type == GGML_TYPE_Q8_0 && (wm.cols % 32 == 0)) {
         const size_t off = data_off + gguf_get_tensor_offset(gctx, tid);
@@ -557,31 +1293,60 @@ WeightMat read_weight_mat(std::ifstream & ifs, size_t data_off,
         ifs.seekg(static_cast<std::streamoff>(off));
         ifs.read(reinterpret_cast<char *>(raw.data()), static_cast<std::streamsize>(sz));
 
-        const size_t n_blocks = static_cast<size_t>(wm.rows) * static_cast<size_t>(wm.cols / 32);
+        const int nb = wm.cols >> 5;
+        const size_t n_blocks = static_cast<size_t>(wm.rows) * static_cast<size_t>(nb);
         wm.is_q8 = true;
-        wm.q8_scales.resize(n_blocks);
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        wm.q8_u8.resize(static_cast<size_t>(wm.rows) * static_cast<size_t>(wm.cols));
-#else
-        wm.q8_qs.resize(static_cast<size_t>(wm.rows) * static_cast<size_t>(wm.cols));
-#endif
-        for (size_t b = 0; b < n_blocks; ++b) {
-            const uint8_t * blk = raw.data() + b * 34u;
-            ggml_fp16_t d16;
-            std::memcpy(&d16, blk, 2);
-            wm.q8_scales[b] = ggml_fp16_to_fp32(d16);
-            const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2);
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-            for (size_t i = 0; i < 32u; ++i) {
-                wm.q8_u8[b * 32u + i] = static_cast<uint8_t>(static_cast<int>(qs[i]) + 128);
+        if (use_pack16) {
+            wm.is_p16 = true;
+            const size_t n_tiles = static_cast<size_t>(wm.rows_pad >> 4);
+            wm.q8_p16.assign(n_tiles * static_cast<size_t>(nb) * 512u, 128u);
+            wm.q8_p16_scales.assign(n_tiles * static_cast<size_t>(nb) * 16u, 0.0f);
+            for (int r = 0; r < wm.rows; ++r) {
+                const size_t rt = static_cast<size_t>(r >> 4);
+                const size_t rl = static_cast<size_t>(r & 15);
+                for (int b = 0; b < nb; ++b) {
+                    const uint8_t * blk = raw.data() + (static_cast<size_t>(r) * static_cast<size_t>(nb) + static_cast<size_t>(b)) * 34u;
+                    ggml_fp16_t d16;
+                    std::memcpy(&d16, blk, 2);
+                    wm.q8_p16_scales[(rt * static_cast<size_t>(nb) + static_cast<size_t>(b)) * 16u + rl] = ggml_fp16_to_fp32(d16);
+                    const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2);
+                    uint8_t * tile_b = wm.q8_p16.data() + (rt * static_cast<size_t>(nb) + static_cast<size_t>(b)) * 512u;
+                    for (int g = 0; g < 8; ++g) {
+                        uint8_t * dst4 = tile_b + static_cast<size_t>(g) * 64u + rl * 4u;
+                        for (int k = 0; k < 4; ++k) {
+                            const int qv = std::max(-127, static_cast<int>(qs[g * 4 + k]));
+                            dst4[k] = static_cast<uint8_t>(qv + 128);
+                        }
+                    }
+                }
             }
+        } else {
+            wm.is_p16 = false;
+            wm.q8_scales.resize(n_blocks);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+            wm.q8_u8.resize(static_cast<size_t>(wm.rows) * static_cast<size_t>(wm.cols));
 #else
-            std::memcpy(wm.q8_qs.data() + b * 32u, qs, 32u);
+            wm.q8_qs.resize(static_cast<size_t>(wm.rows) * static_cast<size_t>(wm.cols));
 #endif
+            for (size_t b = 0; b < n_blocks; ++b) {
+                const uint8_t * blk = raw.data() + b * 34u;
+                ggml_fp16_t d16;
+                std::memcpy(&d16, blk, 2);
+                wm.q8_scales[b] = ggml_fp16_to_fp32(d16);
+                const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                for (size_t i = 0; i < 32u; ++i) {
+                    wm.q8_u8[b * 32u + i] = static_cast<uint8_t>(static_cast<int>(qs[i]) + 128);
+                }
+#else
+                std::memcpy(wm.q8_qs.data() + b * 32u, qs, 32u);
+#endif
+            }
         }
     } else {
-        wm.is_q8 = false;
-        wm.f32   = read_tensor_f32(ifs, data_off, gctx, meta_ctx, name);
+        wm.is_q8  = false;
+        wm.is_p16 = false;
+        wm.f32    = read_tensor_f32(ifs, data_off, gctx, meta_ctx, name);
     }
     return wm;
 }
@@ -596,9 +1361,20 @@ struct VoxLockModel::Impl {
     VoxLockConfig cfg;
     bool          loaded      = false;
     bool          use_simd    = true;
+    bool          use_opt     = true;
     int           cpu_threads = 4;
     std::string   bname       = "CPU";
     size_t        wbytes      = 0;
+    mutable VoxLockPool pool;
+
+    template <typename Fn>
+    void run_for(int n, Fn && fn) const {
+        if (use_opt) {
+            pool.parallel_for(n, cpu_threads, std::forward<Fn>(fn));
+        } else {
+            parallel_for(n, cpu_threads, std::forward<Fn>(fn));
+        }
+    }
 
     Fft512             fft;
     std::vector<float> hann512;
@@ -1026,7 +1802,7 @@ struct VoxLockModel::Impl {
         const int Fe = enr.n_stft_frames;
         std::vector<float> mag(static_cast<size_t>(kNFreq) * static_cast<size_t>(K));
         std::vector<float> tf_feat(static_cast<size_t>(kNFreq) * static_cast<size_t>(K));
-        parallel_for(K, cpu_threads, [&](int t) {
+        run_for(K, [&](int t) {
             std::array<float, kNFreq> m_col{};
             std::array<float, kNFreq> mn_col{};
             double sq = 0.0;
@@ -1079,60 +1855,134 @@ struct VoxLockModel::Impl {
         // 3. BandSplit + SubbandNorm + CrossFuse -> feat [32, K, 128]
         const int Fc = enr.n_ctx_frames;
         std::vector<float> feat(static_cast<size_t>(kNBand) * static_cast<size_t>(K) * 128u);
-        parallel_for(kNBand, cpu_threads, [&](int b) {
-            const int bw   = kBandWidths[static_cast<size_t>(b)];
-            const int f0   = band_off[static_cast<size_t>(b)];
-            const int c_in = 3 * bw;
-            const auto & sw = sub[static_cast<size_t>(b)];
-            std::vector<float> raw_x(static_cast<size_t>(c_in));
-            std::vector<float> ln_x(static_cast<size_t>(c_in));
-            std::array<float, 128> q_vec{};
-            std::array<float, 128> a_vec{};
-            std::array<float, 128> g_vec{};
-            std::vector<float> scores(static_cast<size_t>(Fc));
+        if (use_opt) {
+            run_for(kNBand, [&](int b) {
+                const int bw   = kBandWidths[static_cast<size_t>(b)];
+                const int f0   = band_off[static_cast<size_t>(b)];
+                const int c_in = 3 * bw;
+                const auto & sw = sub[static_cast<size_t>(b)];
+                std::vector<float> raw_x(static_cast<size_t>(c_in));
+                std::vector<float> ln_buf(8u * static_cast<size_t>(c_in));
+                alignas(64) float q_buf[8][128];
+                alignas(64) float a_buf[8][128];
+                alignas(64) float g_buf[8][128];
+                std::vector<float> scores(static_cast<size_t>(Fc));
 
-            for (int t = 0; t < K; ++t) {
-                for (int k = 0; k < bw; ++k) {
-                    const size_t idx = static_cast<size_t>(f0 + k) * static_cast<size_t>(K) + static_cast<size_t>(t);
-                    raw_x[static_cast<size_t>(k)]          = re[idx];
-                    raw_x[static_cast<size_t>(bw + k)]     = im[idx];
-                    raw_x[static_cast<size_t>(2 * bw + k)] = tf_feat[idx];
-                }
-                layer_norm_vec(raw_x.data(), ln_x.data(), sw.ln_w.data(), sw.ln_b.data(), c_in, cfg.subband_eps);
-                float * dst = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
-                matvec(sw.proj_w, ln_x.data(), sw.proj_b.data(), dst, use_simd);
-
-                // CrossFuse: q = dst @ wq^T + bq -> 2 heads of 64
-                matvec(fuse_wq, dst, fuse_bq.data(), q_vec.data(), use_simd);
-                for (int h = 0; h < 2; ++h) {
-                    const float * qh = q_vec.data() + h * 64;
-                    const float * kh = enr.k.data() + (static_cast<size_t>(b) * 2u + static_cast<size_t>(h)) * 64u * static_cast<size_t>(Fc);
-                    const float * vh = enr.v.data() + (static_cast<size_t>(b) * 2u + static_cast<size_t>(h)) * static_cast<size_t>(Fc) * 64u;
-                    std::fill(scores.begin(), scores.end(), 0.0f);
-                    for (int d = 0; d < 64; ++d) {
-                        const float qd = qh[d];
-                        const float * krow = kh + static_cast<size_t>(d) * static_cast<size_t>(Fc);
-                        for (int e = 0; e < Fc; ++e) scores[static_cast<size_t>(e)] += qd * krow[e];
+                for (int t0 = 0; t0 < K; t0 += 8) {
+                    const int M = std::min(8, K - t0);
+                    const float * ln_ptrs[8];
+                    float * dst_ptrs[8];
+                    float * q_ptrs[8];
+                    const float * q_in_ptrs[8];
+                    const float * a_ptrs[8];
+                    float * g_ptrs[8];
+                    for (int m = 0; m < M; ++m) {
+                        const int t = t0 + m;
+                        for (int k = 0; k < bw; ++k) {
+                            const size_t idx = static_cast<size_t>(f0 + k) * static_cast<size_t>(K) + static_cast<size_t>(t);
+                            raw_x[static_cast<size_t>(k)]          = re[idx];
+                            raw_x[static_cast<size_t>(bw + k)]     = im[idx];
+                            raw_x[static_cast<size_t>(2 * bw + k)] = tf_feat[idx];
+                        }
+                        float * lnp = ln_buf.data() + static_cast<size_t>(m) * static_cast<size_t>(c_in);
+                        layer_norm_vec(raw_x.data(), lnp, sw.ln_w.data(), sw.ln_b.data(), c_in, cfg.subband_eps);
+                        ln_ptrs[m]  = lnp;
+                        dst_ptrs[m] = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                        q_ptrs[m]   = q_buf[m];
+                        q_in_ptrs[m]= dst_ptrs[m];
+                        a_ptrs[m]   = a_buf[m];
+                        g_ptrs[m]   = g_buf[m];
                     }
-                    float smax = -std::numeric_limits<float>::infinity();
-                    for (float v : scores) if (v > smax) smax = v;
-                    float ssum = 0.0f;
-                    for (float & v : scores) { v = std::exp(v - smax); ssum += v; }
-                    const float inv_s = 1.0f / std::max(ssum, 1e-12f);
-                    for (float & v : scores) v *= inv_s;
+                    matmat(sw.proj_w, M, ln_ptrs, sw.proj_b.data(), dst_ptrs, use_simd, false);
+                    matmat(fuse_wq, M, q_in_ptrs, fuse_bq.data(), q_ptrs, use_simd, false);
+                    for (int m = 0; m < M; ++m) {
+                        for (int h = 0; h < 2; ++h) {
+                            const float * qh = q_buf[m] + h * 64;
+                            const float * kh = enr.k.data() + (static_cast<size_t>(b) * 2u + static_cast<size_t>(h)) * 64u * static_cast<size_t>(Fc);
+                            const float * vh = enr.v.data() + (static_cast<size_t>(b) * 2u + static_cast<size_t>(h)) * static_cast<size_t>(Fc) * 64u;
+                            std::fill(scores.begin(), scores.end(), 0.0f);
+                            for (int d = 0; d < 64; ++d) {
+                                const float qd = qh[d];
+                                const float * krow = kh + static_cast<size_t>(d) * static_cast<size_t>(Fc);
+                                for (int e = 0; e < Fc; ++e) scores[static_cast<size_t>(e)] += qd * krow[e];
+                            }
+                            float smax = -std::numeric_limits<float>::infinity();
+                            for (float v : scores) if (v > smax) smax = v;
+                            float ssum = 0.0f;
+                            for (float & v : scores) { v = std::exp(v - smax); ssum += v; }
+                            const float inv_s = 1.0f / std::max(ssum, 1e-12f);
+                            for (float & v : scores) v *= inv_s;
 
-                    float * ah = a_vec.data() + h * 64;
-                    std::fill_n(ah, 64, 0.0f);
-                    for (int e = 0; e < Fc; ++e) {
-                        const float w_e = scores[static_cast<size_t>(e)];
-                        const float * vrow = vh + static_cast<size_t>(e) * 64u;
-                        for (int d = 0; d < 64; ++d) ah[d] += w_e * vrow[d];
+                            float * ah = a_buf[m] + h * 64;
+                            std::fill_n(ah, 64, 0.0f);
+                            for (int e = 0; e < Fc; ++e) {
+                                const float w_e = scores[static_cast<size_t>(e)];
+                                const float * vrow = vh + static_cast<size_t>(e) * 64u;
+                                for (int d = 0; d < 64; ++d) ah[d] += w_e * vrow[d];
+                            }
+                        }
+                    }
+                    matmat(fuse_wo, M, a_ptrs, fuse_bo.data(), g_ptrs, use_simd, false);
+                    for (int m = 0; m < M; ++m) {
+                        for (int d = 0; d < 128; ++d) dst_ptrs[m][d] *= g_buf[m][d];
                     }
                 }
-                matvec(fuse_wo, a_vec.data(), fuse_bo.data(), g_vec.data(), use_simd);
-                for (int d = 0; d < 128; ++d) dst[d] *= g_vec[static_cast<size_t>(d)];
-            }
-        });
+            });
+        } else {
+            parallel_for(kNBand, cpu_threads, [&](int b) {
+                const int bw   = kBandWidths[static_cast<size_t>(b)];
+                const int f0   = band_off[static_cast<size_t>(b)];
+                const int c_in = 3 * bw;
+                const auto & sw = sub[static_cast<size_t>(b)];
+                std::vector<float> raw_x(static_cast<size_t>(c_in));
+                std::vector<float> ln_x(static_cast<size_t>(c_in));
+                std::array<float, 128> q_vec{};
+                std::array<float, 128> a_vec{};
+                std::array<float, 128> g_vec{};
+                std::vector<float> scores(static_cast<size_t>(Fc));
+
+                for (int t = 0; t < K; ++t) {
+                    for (int k = 0; k < bw; ++k) {
+                        const size_t idx = static_cast<size_t>(f0 + k) * static_cast<size_t>(K) + static_cast<size_t>(t);
+                        raw_x[static_cast<size_t>(k)]          = re[idx];
+                        raw_x[static_cast<size_t>(bw + k)]     = im[idx];
+                        raw_x[static_cast<size_t>(2 * bw + k)] = tf_feat[idx];
+                    }
+                    layer_norm_vec(raw_x.data(), ln_x.data(), sw.ln_w.data(), sw.ln_b.data(), c_in, cfg.subband_eps);
+                    float * dst = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                    matvec(sw.proj_w, ln_x.data(), sw.proj_b.data(), dst, use_simd);
+
+                    matvec(fuse_wq, dst, fuse_bq.data(), q_vec.data(), use_simd);
+                    for (int h = 0; h < 2; ++h) {
+                        const float * qh = q_vec.data() + h * 64;
+                        const float * kh = enr.k.data() + (static_cast<size_t>(b) * 2u + static_cast<size_t>(h)) * 64u * static_cast<size_t>(Fc);
+                        const float * vh = enr.v.data() + (static_cast<size_t>(b) * 2u + static_cast<size_t>(h)) * static_cast<size_t>(Fc) * 64u;
+                        std::fill(scores.begin(), scores.end(), 0.0f);
+                        for (int d = 0; d < 64; ++d) {
+                            const float qd = qh[d];
+                            const float * krow = kh + static_cast<size_t>(d) * static_cast<size_t>(Fc);
+                            for (int e = 0; e < Fc; ++e) scores[static_cast<size_t>(e)] += qd * krow[e];
+                        }
+                        float smax = -std::numeric_limits<float>::infinity();
+                        for (float v : scores) if (v > smax) smax = v;
+                        float ssum = 0.0f;
+                        for (float & v : scores) { v = std::exp(v - smax); ssum += v; }
+                        const float inv_s = 1.0f / std::max(ssum, 1e-12f);
+                        for (float & v : scores) v *= inv_s;
+
+                        float * ah = a_vec.data() + h * 64;
+                        std::fill_n(ah, 64, 0.0f);
+                        for (int e = 0; e < Fc; ++e) {
+                            const float w_e = scores[static_cast<size_t>(e)];
+                            const float * vrow = vh + static_cast<size_t>(e) * 64u;
+                            for (int d = 0; d < 64; ++d) ah[d] += w_e * vrow[d];
+                        }
+                    }
+                    matvec(fuse_wo, a_vec.data(), fuse_bo.data(), g_vec.data(), use_simd);
+                    for (int d = 0; d < 128; ++d) dst[d] *= g_vec[static_cast<size_t>(d)];
+                }
+            });
+        }
 
         // 4. 6-Repeat BSRNN Separator
         constexpr int H = 256;
@@ -1140,144 +1990,328 @@ struct VoxLockModel::Impl {
             const auto & blk = sep[static_cast<size_t>(j)];
 
             // 4A. band_rnn: causal unidirectional LSTM along time K, independent per band b=0..31!
-            parallel_for(kNBand, cpu_threads, [&](int b) {
-                float * hb = h_state.data() + (static_cast<size_t>(j) * kNBand + static_cast<size_t>(b)) * H;
-                float * cb = c_state.data() + (static_cast<size_t>(j) * kNBand + static_cast<size_t>(b)) * H;
-                std::array<float, 128> xn{};
-                std::array<float, 4 * H> gates{};
-                for (int t = 0; t < K; ++t) {
-                    float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
-                    layer_norm_vec(xbt, xn.data(), blk.trnn_norm_w.data(), blk.trnn_norm_b.data(), 128, cfg.norm_eps);
-                    matvec(blk.trnn_w_ih, xn.data(), blk.trnn_b.data(), gates.data(), use_simd, /*add=*/false);
-                    matvec(blk.trnn_w_hh, hb,        nullptr,           gates.data(), use_simd, /*add=*/true);
-                    for (int h = 0; h < H; ++h) {
-                        const float ig = sigmoid_f(gates[static_cast<size_t>(h)]);
-                        const float fg = sigmoid_f(gates[static_cast<size_t>(H + h)]);
-                        const float gg = std::tanh(gates[static_cast<size_t>(2 * H + h)]);
-                        const float og = sigmoid_f(gates[static_cast<size_t>(3 * H + h)]);
-                        cb[h] = fg * cb[h] + ig * gg;
-                        hb[h] = og * std::tanh(cb[h]);
+            if (use_opt) {
+                // Batch G bands simultaneously (G=4 on >=8 threads, G=8 on <=4 threads) so trnn_w_ih/hh/proj
+                // stay resident in each core's private L2 cache with Gx lower weight bandwidth!
+                const int n_groups = (cpu_threads >= 8) ? 8 : 4;
+                const int G        = kNBand / n_groups;
+                run_for(n_groups, [&](int gi) {
+                    const int b0 = gi * G;
+                    alignas(64) float xn[8][128];
+                    alignas(64) float gates[8][4 * H];
+                    const float * xn_ptrs[8];
+                    const float * hb_ptrs[8];
+                    float * gate_ptrs[8];
+                    float * hb_mut[8];
+                    float * cb_mut[8];
+                    for (int g = 0; g < G; ++g) {
+                        const int b = b0 + g;
+                        hb_mut[g]    = h_state.data() + (static_cast<size_t>(j) * kNBand + static_cast<size_t>(b)) * H;
+                        cb_mut[g]    = c_state.data() + (static_cast<size_t>(j) * kNBand + static_cast<size_t>(b)) * H;
+                        hb_ptrs[g]   = hb_mut[g];
+                        xn_ptrs[g]   = xn[g];
+                        gate_ptrs[g] = gates[g];
                     }
-                    matvec(blk.trnn_proj_w, hb, blk.trnn_proj_b.data(), xbt, use_simd, /*add=*/true);
-                }
-            });
+                    for (int t = 0; t < K; ++t) {
+                        float * xbt_ptrs[8];
+                        for (int g = 0; g < G; ++g) {
+                            const int b = b0 + g;
+                            xbt_ptrs[g] = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                            layer_norm_vec(xbt_ptrs[g], xn[g], blk.trnn_norm_w.data(), blk.trnn_norm_b.data(), 128, cfg.norm_eps);
+                        }
+                        matmat(blk.trnn_w_ih, G, xn_ptrs, blk.trnn_b.data(), gate_ptrs, use_simd, false);
+                        matmat(blk.trnn_w_hh, G, hb_ptrs, nullptr,           gate_ptrs, use_simd, true);
+                        for (int g = 0; g < G; ++g) {
+                            lstm_step_fast(gates[g], cb_mut[g], hb_mut[g], H, use_simd);
+                        }
+                        matmat(blk.trnn_proj_w, G, hb_ptrs, blk.trnn_proj_b.data(), xbt_ptrs, use_simd, true);
+                    }
+                });
+            } else {
+                parallel_for(kNBand, cpu_threads, [&](int b) {
+                    float * hb = h_state.data() + (static_cast<size_t>(j) * kNBand + static_cast<size_t>(b)) * H;
+                    float * cb = c_state.data() + (static_cast<size_t>(j) * kNBand + static_cast<size_t>(b)) * H;
+                    std::array<float, 128> xn{};
+                    std::array<float, 4 * H> gates{};
+                    for (int t = 0; t < K; ++t) {
+                        float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                        layer_norm_vec(xbt, xn.data(), blk.trnn_norm_w.data(), blk.trnn_norm_b.data(), 128, cfg.norm_eps);
+                        matvec(blk.trnn_w_ih, xn.data(), blk.trnn_b.data(), gates.data(), use_simd, /*add=*/false);
+                        matvec(blk.trnn_w_hh, hb,        nullptr,           gates.data(), use_simd, /*add=*/true);
+                        for (int h = 0; h < H; ++h) {
+                            const float ig = sigmoid_f(gates[static_cast<size_t>(h)]);
+                            const float fg = sigmoid_f(gates[static_cast<size_t>(H + h)]);
+                            const float gg = std::tanh(gates[static_cast<size_t>(2 * H + h)]);
+                            const float og = sigmoid_f(gates[static_cast<size_t>(3 * H + h)]);
+                            cb[h] = fg * cb[h] + ig * gg;
+                            hb[h] = og * std::tanh(cb[h]);
+                        }
+                        matvec(blk.trnn_proj_w, hb, blk.trnn_proj_b.data(), xbt, use_simd, /*add=*/true);
+                    }
+                });
+            }
 
             // 4B. band_comm: bidirectional LSTM across the 32 bands, independent per frame t=0..K-1!
-            parallel_for(K, cpu_threads, [&](int t) {
-                // GroupNorm(1, 128, eps=1e-5) across all 32 * 128 elements of frame t
-                double sum = 0.0;
-                for (int b = 0; b < kNBand; ++b) {
-                    const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
-                    for (int c = 0; c < 128; ++c) sum += xbt[c];
-                }
-                const float mu = static_cast<float>(sum / static_cast<double>(kNBand * 128));
-                double var = 0.0;
-                for (int b = 0; b < kNBand; ++b) {
-                    const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
-                    for (int c = 0; c < 128; ++c) {
-                        const float d = xbt[c] - mu;
-                        var += static_cast<double>(d) * static_cast<double>(d);
+            if (use_opt) {
+                const int n_tiles = (K + 7) >> 3;
+                run_for(n_tiles, [&](int ti) {
+                    const int t0 = ti << 3;
+                    const int M  = std::min(8, K - t0);
+                    // x_gn_b[b][m][128], bi_out_b[b][m][512]
+                    std::vector<float> x_gn_buf(static_cast<size_t>(kNBand) * 8u * 128u);
+                    std::vector<float> bi_out_buf(static_cast<size_t>(kNBand) * 8u * 2u * H);
+                    for (int m = 0; m < M; ++m) {
+                        const int t = t0 + m;
+                        double sum = 0.0;
+                        for (int b = 0; b < kNBand; ++b) {
+                            const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                            for (int c = 0; c < 128; ++c) sum += xbt[c];
+                        }
+                        const float mu = static_cast<float>(sum / static_cast<double>(kNBand * 128));
+                        double var = 0.0;
+                        for (int b = 0; b < kNBand; ++b) {
+                            const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                            for (int c = 0; c < 128; ++c) {
+                                const float d = xbt[c] - mu;
+                                var += static_cast<double>(d) * static_cast<double>(d);
+                            }
+                        }
+                        const float inv = 1.0f / std::sqrt(static_cast<float>(var / static_cast<double>(kNBand * 128)) + cfg.norm_eps);
+                        for (int b = 0; b < kNBand; ++b) {
+                            const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                            float * dst = x_gn_buf.data() + (static_cast<size_t>(b) * 8u + static_cast<size_t>(m)) * 128u;
+                            for (int c = 0; c < 128; ++c) {
+                                dst[c] = (xbt[c] - mu) * inv * blk.frnn_norm_w[static_cast<size_t>(c)] + blk.frnn_norm_b[static_cast<size_t>(c)];
+                            }
+                        }
                     }
-                }
-                const float inv = 1.0f / std::sqrt(static_cast<float>(var / static_cast<double>(kNBand * 128)) + cfg.norm_eps);
 
-                std::array<std::array<float, 128>, kNBand> x_gn{};
-                for (int b = 0; b < kNBand; ++b) {
-                    const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
-                    for (int c = 0; c < 128; ++c) {
-                        x_gn[static_cast<size_t>(b)][static_cast<size_t>(c)] =
-                            (xbt[c] - mu) * inv * blk.frnn_norm_w[static_cast<size_t>(c)] + blk.frnn_norm_b[static_cast<size_t>(c)];
+                    alignas(64) float hf[8][H]{};
+                    alignas(64) float cf[8][H]{};
+                    alignas(64) float hr[8][H]{};
+                    alignas(64) float cr[8][H]{};
+                    alignas(64) float gates[8][4 * H];
+                    const float * hf_ptrs[8];
+                    const float * hr_ptrs[8];
+                    float * gate_ptrs[8];
+                    for (int m = 0; m < M; ++m) {
+                        hf_ptrs[m]   = hf[m];
+                        hr_ptrs[m]   = hr[m];
+                        gate_ptrs[m] = gates[m];
                     }
-                }
 
-                // Store concatenated [fwd(256), rev(256)] per band
-                std::array<std::array<float, 2 * H>, kNBand> bi_out{};
-                std::array<float, H> hf{}, cf{}, hr{}, cr{};
-                std::array<float, 4 * H> gates{};
-
-                // Forward b = 0..31
-                for (int b = 0; b < kNBand; ++b) {
-                    matvec(blk.frnn_fwd_w_ih, x_gn[static_cast<size_t>(b)].data(), blk.frnn_fwd_b.data(), gates.data(), use_simd, false);
-                    matvec(blk.frnn_fwd_w_hh, hf.data(), nullptr, gates.data(), use_simd, true);
-                    for (int h = 0; h < H; ++h) {
-                        const float ig = sigmoid_f(gates[static_cast<size_t>(h)]);
-                        const float fg = sigmoid_f(gates[static_cast<size_t>(H + h)]);
-                        const float gg = std::tanh(gates[static_cast<size_t>(2 * H + h)]);
-                        const float og = sigmoid_f(gates[static_cast<size_t>(3 * H + h)]);
-                        cf[static_cast<size_t>(h)] = fg * cf[static_cast<size_t>(h)] + ig * gg;
-                        hf[static_cast<size_t>(h)] = og * std::tanh(cf[static_cast<size_t>(h)]);
+                    // Forward b = 0..31 (batched across M frames!)
+                    for (int b = 0; b < kNBand; ++b) {
+                        const float * x_ptrs[8];
+                        for (int m = 0; m < M; ++m) {
+                            x_ptrs[m] = x_gn_buf.data() + (static_cast<size_t>(b) * 8u + static_cast<size_t>(m)) * 128u;
+                        }
+                        matmat(blk.frnn_fwd_w_ih, M, x_ptrs, blk.frnn_fwd_b.data(), gate_ptrs, use_simd, false);
+                        if (b > 0) {
+                            matmat(blk.frnn_fwd_w_hh, M, hf_ptrs, nullptr, gate_ptrs, use_simd, true);
+                        }
+                        for (int m = 0; m < M; ++m) {
+                            lstm_step_fast(gates[m], cf[m], hf[m], H, use_simd);
+                            std::memcpy(bi_out_buf.data() + (static_cast<size_t>(b) * 8u + static_cast<size_t>(m)) * 2u * H,
+                                        hf[m], H * sizeof(float));
+                        }
                     }
-                    std::memcpy(bi_out[static_cast<size_t>(b)].data(), hf.data(), H * sizeof(float));
-                }
-                // Reverse b = 31..0
-                for (int b = kNBand - 1; b >= 0; --b) {
-                    matvec(blk.frnn_rev_w_ih, x_gn[static_cast<size_t>(b)].data(), blk.frnn_rev_b.data(), gates.data(), use_simd, false);
-                    matvec(blk.frnn_rev_w_hh, hr.data(), nullptr, gates.data(), use_simd, true);
-                    for (int h = 0; h < H; ++h) {
-                        const float ig = sigmoid_f(gates[static_cast<size_t>(h)]);
-                        const float fg = sigmoid_f(gates[static_cast<size_t>(H + h)]);
-                        const float gg = std::tanh(gates[static_cast<size_t>(2 * H + h)]);
-                        const float og = sigmoid_f(gates[static_cast<size_t>(3 * H + h)]);
-                        cr[static_cast<size_t>(h)] = fg * cr[static_cast<size_t>(h)] + ig * gg;
-                        hr[static_cast<size_t>(h)] = og * std::tanh(cr[static_cast<size_t>(h)]);
+                    // Reverse b = 31..0 (batched across M frames!)
+                    for (int b = kNBand - 1; b >= 0; --b) {
+                        const float * x_ptrs[8];
+                        for (int m = 0; m < M; ++m) {
+                            x_ptrs[m] = x_gn_buf.data() + (static_cast<size_t>(b) * 8u + static_cast<size_t>(m)) * 128u;
+                        }
+                        matmat(blk.frnn_rev_w_ih, M, x_ptrs, blk.frnn_rev_b.data(), gate_ptrs, use_simd, false);
+                        if (b < kNBand - 1) {
+                            matmat(blk.frnn_rev_w_hh, M, hr_ptrs, nullptr, gate_ptrs, use_simd, true);
+                        }
+                        for (int m = 0; m < M; ++m) {
+                            lstm_step_fast(gates[m], cr[m], hr[m], H, use_simd);
+                            std::memcpy(bi_out_buf.data() + (static_cast<size_t>(b) * 8u + static_cast<size_t>(m)) * 2u * H + H,
+                                        hr[m], H * sizeof(float));
+                        }
                     }
-                    std::memcpy(bi_out[static_cast<size_t>(b)].data() + H, hr.data(), H * sizeof(float));
-                }
+                    // Project 512 -> 128 + residual (batched across M frames!)
+                    for (int b = 0; b < kNBand; ++b) {
+                        const float * bi_ptrs[8];
+                        float * xbt_ptrs[8];
+                        for (int m = 0; m < M; ++m) {
+                            bi_ptrs[m]  = bi_out_buf.data() + (static_cast<size_t>(b) * 8u + static_cast<size_t>(m)) * 2u * H;
+                            xbt_ptrs[m] = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t0 + m)) * 128u;
+                        }
+                        matmat(blk.frnn_proj_w, M, bi_ptrs, blk.frnn_proj_b.data(), xbt_ptrs, use_simd, true);
+                    }
+                });
+            } else {
+                parallel_for(K, cpu_threads, [&](int t) {
+                    double sum = 0.0;
+                    for (int b = 0; b < kNBand; ++b) {
+                        const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                        for (int c = 0; c < 128; ++c) sum += xbt[c];
+                    }
+                    const float mu = static_cast<float>(sum / static_cast<double>(kNBand * 128));
+                    double var = 0.0;
+                    for (int b = 0; b < kNBand; ++b) {
+                        const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                        for (int c = 0; c < 128; ++c) {
+                            const float d = xbt[c] - mu;
+                            var += static_cast<double>(d) * static_cast<double>(d);
+                        }
+                    }
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(var / static_cast<double>(kNBand * 128)) + cfg.norm_eps);
 
-                // Project 512 -> 128 + residual
-                for (int b = 0; b < kNBand; ++b) {
-                    float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
-                    matvec(blk.frnn_proj_w, bi_out[static_cast<size_t>(b)].data(), blk.frnn_proj_b.data(), xbt, use_simd, true);
-                }
-            });
+                    std::array<std::array<float, 128>, kNBand> x_gn{};
+                    for (int b = 0; b < kNBand; ++b) {
+                        const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                        for (int c = 0; c < 128; ++c) {
+                            x_gn[static_cast<size_t>(b)][static_cast<size_t>(c)] =
+                                (xbt[c] - mu) * inv * blk.frnn_norm_w[static_cast<size_t>(c)] + blk.frnn_norm_b[static_cast<size_t>(c)];
+                        }
+                    }
+
+                    std::array<std::array<float, 2 * H>, kNBand> bi_out{};
+                    std::array<float, H> hf{}, cf{}, hr{}, cr{};
+                    std::array<float, 4 * H> gates{};
+
+                    for (int b = 0; b < kNBand; ++b) {
+                        matvec(blk.frnn_fwd_w_ih, x_gn[static_cast<size_t>(b)].data(), blk.frnn_fwd_b.data(), gates.data(), use_simd, false);
+                        matvec(blk.frnn_fwd_w_hh, hf.data(), nullptr, gates.data(), use_simd, true);
+                        for (int h = 0; h < H; ++h) {
+                            const float ig = sigmoid_f(gates[static_cast<size_t>(h)]);
+                            const float fg = sigmoid_f(gates[static_cast<size_t>(H + h)]);
+                            const float gg = std::tanh(gates[static_cast<size_t>(2 * H + h)]);
+                            const float og = sigmoid_f(gates[static_cast<size_t>(3 * H + h)]);
+                            cf[static_cast<size_t>(h)] = fg * cf[static_cast<size_t>(h)] + ig * gg;
+                            hf[static_cast<size_t>(h)] = og * std::tanh(cf[static_cast<size_t>(h)]);
+                        }
+                        std::memcpy(bi_out[static_cast<size_t>(b)].data(), hf.data(), H * sizeof(float));
+                    }
+                    for (int b = kNBand - 1; b >= 0; --b) {
+                        matvec(blk.frnn_rev_w_ih, x_gn[static_cast<size_t>(b)].data(), blk.frnn_rev_b.data(), gates.data(), use_simd, false);
+                        matvec(blk.frnn_rev_w_hh, hr.data(), nullptr, gates.data(), use_simd, true);
+                        for (int h = 0; h < H; ++h) {
+                            const float ig = sigmoid_f(gates[static_cast<size_t>(h)]);
+                            const float fg = sigmoid_f(gates[static_cast<size_t>(H + h)]);
+                            const float gg = std::tanh(gates[static_cast<size_t>(2 * H + h)]);
+                            const float og = sigmoid_f(gates[static_cast<size_t>(3 * H + h)]);
+                            cr[static_cast<size_t>(h)] = fg * cr[static_cast<size_t>(h)] + ig * gg;
+                            hr[static_cast<size_t>(h)] = og * std::tanh(cr[static_cast<size_t>(h)]);
+                        }
+                        std::memcpy(bi_out[static_cast<size_t>(b)].data() + H, hr.data(), H * sizeof(float));
+                    }
+                    for (int b = 0; b < kNBand; ++b) {
+                        float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                        matvec(blk.frnn_proj_w, bi_out[static_cast<size_t>(b)].data(), blk.frnn_proj_b.data(), xbt, use_simd, true);
+                    }
+                });
+            }
         }
 
         // 5. BandMasker -> complex masked spectrum [257, K]
         std::vector<float> est_re(static_cast<size_t>(kNFreq) * static_cast<size_t>(K));
         std::vector<float> est_im(static_cast<size_t>(kNFreq) * static_cast<size_t>(K));
-        parallel_for(kNBand, cpu_threads, [&](int b) {
-            const int bw = kBandWidths[static_cast<size_t>(b)];
-            const int f0 = band_off[static_cast<size_t>(b)];
-            const float * ln_w = mask_ln_w.data() + static_cast<size_t>(b) * 128u;
-            const float * ln_b = mask_ln_b.data() + static_cast<size_t>(b) * 128u;
-            const float * c1_b = mask_c1.data() + static_cast<size_t>(b) * 512u;
-            const float * c3_b = mask_c3.data() + static_cast<size_t>(b) * 512u;
-            const auto & w5    = mask_w5[static_cast<size_t>(b)];
-            const auto & c5    = mask_c5[static_cast<size_t>(b)];
+        if (use_opt) {
+            run_for(kNBand, [&](int b) {
+                const int bw = kBandWidths[static_cast<size_t>(b)];
+                const int f0 = band_off[static_cast<size_t>(b)];
+                const float * ln_w = mask_ln_w.data() + static_cast<size_t>(b) * 128u;
+                const float * ln_b = mask_ln_b.data() + static_cast<size_t>(b) * 128u;
+                const float * c1_b = mask_c1.data() + static_cast<size_t>(b) * 512u;
+                const float * c3_b = mask_c3.data() + static_cast<size_t>(b) * 512u;
+                const auto & w5    = mask_w5[static_cast<size_t>(b)];
+                const auto & c5    = mask_c5[static_cast<size_t>(b)];
 
-            std::array<float, 128> xn{};
-            std::array<float, 512> y1{};
-            std::array<float, 512> y2{};
-            std::vector<float> o(static_cast<size_t>(4 * bw));
+                alignas(64) float xn[8][128];
+                alignas(64) float y1[8][512];
+                alignas(64) float y2[8][512];
+                std::vector<float> o_buf(8u * static_cast<size_t>(4 * bw));
 
-            for (int t = 0; t < K; ++t) {
-                const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
-                layer_norm_vec(xbt, xn.data(), ln_w, ln_b, 128, cfg.subband_eps);
-                matvec_band(mask_w1, b, 512, xn.data(), c1_b, y1.data(), use_simd);
-                for (float & v : y1) v = std::tanh(v);
-                matvec_band(mask_w3, b, 512, y1.data(), c3_b, y2.data(), use_simd);
-                for (float & v : y2) v = std::tanh(v);
-                matvec(w5, y2.data(), c5.data(), o.data(), use_simd);
+                for (int t0 = 0; t0 < K; t0 += 8) {
+                    const int M = std::min(8, K - t0);
+                    const float * xn_ptrs[8];
+                    float * y1_ptrs[8];
+                    const float * y1_in[8];
+                    float * y2_ptrs[8];
+                    const float * y2_in[8];
+                    float * o_ptrs[8];
+                    for (int m = 0; m < M; ++m) {
+                        const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t0 + m)) * 128u;
+                        layer_norm_vec(xbt, xn[m], ln_w, ln_b, 128, cfg.subband_eps);
+                        xn_ptrs[m] = xn[m];
+                        y1_ptrs[m] = y1[m];
+                        y1_in[m]   = y1[m];
+                        y2_ptrs[m] = y2[m];
+                        y2_in[m]   = y2[m];
+                        o_ptrs[m]  = o_buf.data() + static_cast<size_t>(m) * static_cast<size_t>(4 * bw);
+                    }
+                    matmat_band(mask_w1, b, 512, M, xn_ptrs, c1_b, y1_ptrs, use_simd);
+                    for (int m = 0; m < M; ++m) tanh_inplace_fast(y1[m], 512, use_simd);
+                    matmat_band(mask_w3, b, 512, M, y1_in, c3_b, y2_ptrs, use_simd);
+                    for (int m = 0; m < M; ++m) tanh_inplace_fast(y2[m], 512, use_simd);
+                    matmat(w5, M, y2_in, c5.data(), o_ptrs, use_simd, false);
 
-                // o layout: [2 (val/gate), 2 (real/imag), bw]
-                for (int k = 0; k < bw; ++k) {
-                    const float mr = o[static_cast<size_t>(0 * 2 * bw + 0 * bw + k)] *
-                                     sigmoid_f(o[static_cast<size_t>(1 * 2 * bw + 0 * bw + k)]);
-                    const float mi = o[static_cast<size_t>(0 * 2 * bw + 1 * bw + k)] *
-                                     sigmoid_f(o[static_cast<size_t>(1 * 2 * bw + 1 * bw + k)]);
-                    const size_t idx = static_cast<size_t>(f0 + k) * static_cast<size_t>(K) + static_cast<size_t>(t);
-                    const float sr = re[idx];
-                    const float si = im[idx];
-                    est_re[idx] = sr * mr - si * mi;
-                    est_im[idx] = sr * mi + si * mr;
+                    for (int m = 0; m < M; ++m) {
+                        const int t = t0 + m;
+                        const float * o = o_ptrs[m];
+                        for (int k = 0; k < bw; ++k) {
+                            const float mr = o[static_cast<size_t>(0 * 2 * bw + 0 * bw + k)] *
+                                             sigmoid_f(o[static_cast<size_t>(1 * 2 * bw + 0 * bw + k)]);
+                            const float mi = o[static_cast<size_t>(0 * 2 * bw + 1 * bw + k)] *
+                                             sigmoid_f(o[static_cast<size_t>(1 * 2 * bw + 1 * bw + k)]);
+                            const size_t idx = static_cast<size_t>(f0 + k) * static_cast<size_t>(K) + static_cast<size_t>(t);
+                            const float sr = re[idx];
+                            const float si = im[idx];
+                            est_re[idx] = sr * mr - si * mi;
+                            est_im[idx] = sr * mi + si * mr;
+                        }
+                    }
                 }
-            }
-        });
+            });
+        } else {
+            parallel_for(kNBand, cpu_threads, [&](int b) {
+                const int bw = kBandWidths[static_cast<size_t>(b)];
+                const int f0 = band_off[static_cast<size_t>(b)];
+                const float * ln_w = mask_ln_w.data() + static_cast<size_t>(b) * 128u;
+                const float * ln_b = mask_ln_b.data() + static_cast<size_t>(b) * 128u;
+                const float * c1_b = mask_c1.data() + static_cast<size_t>(b) * 512u;
+                const float * c3_b = mask_c3.data() + static_cast<size_t>(b) * 512u;
+                const auto & w5    = mask_w5[static_cast<size_t>(b)];
+                const auto & c5    = mask_c5[static_cast<size_t>(b)];
+
+                std::array<float, 128> xn{};
+                std::array<float, 512> y1{};
+                std::array<float, 512> y2{};
+                std::vector<float> o(static_cast<size_t>(4 * bw));
+
+                for (int t = 0; t < K; ++t) {
+                    const float * xbt = feat.data() + (static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(t)) * 128u;
+                    layer_norm_vec(xbt, xn.data(), ln_w, ln_b, 128, cfg.subband_eps);
+                    matvec_band(mask_w1, b, 512, xn.data(), c1_b, y1.data(), use_simd);
+                    for (float & v : y1) v = std::tanh(v);
+                    matvec_band(mask_w3, b, 512, y1.data(), c3_b, y2.data(), use_simd);
+                    for (float & v : y2) v = std::tanh(v);
+                    matvec(w5, y2.data(), c5.data(), o.data(), use_simd);
+
+                    for (int k = 0; k < bw; ++k) {
+                        const float mr = o[static_cast<size_t>(0 * 2 * bw + 0 * bw + k)] *
+                                         sigmoid_f(o[static_cast<size_t>(1 * 2 * bw + 0 * bw + k)]);
+                        const float mi = o[static_cast<size_t>(0 * 2 * bw + 1 * bw + k)] *
+                                         sigmoid_f(o[static_cast<size_t>(1 * 2 * bw + 1 * bw + k)]);
+                        const size_t idx = static_cast<size_t>(f0 + k) * static_cast<size_t>(K) + static_cast<size_t>(t);
+                        const float sr = re[idx];
+                        const float si = im[idx];
+                        est_re[idx] = sr * mr - si * mi;
+                        est_im[idx] = sr * mi + si * mr;
+                    }
+                }
+            });
+        }
         const auto t_inf = std::chrono::steady_clock::now();
 
         // 6. FrameISTFT -> [K, 512] windowed frames
         std::vector<float> frames(static_cast<size_t>(K) * kNFft);
-        parallel_for(K, cpu_threads, [&](int t) {
+        run_for(K, [&](int t) {
             float cr[kNFreq];
             float ci[kNFreq];
             for (int f = 0; f < kNFreq; ++f) {
@@ -1339,16 +2373,21 @@ bool VoxLockModel::load(const std::string & gguf_path, VoxLockLoadOptions opts, 
     if (const char * ev = std::getenv("GGML_ARIFI_VOXLOCK_SIMD"); ev && ev[0] == '0') {
         impl_->use_simd = false;
     }
+    impl_->use_opt = env_flag_on("GGML_ARIFI_VOXLOCK_OPT", true);
 
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-    impl_->bname = impl_->use_simd ? "CPU-AVX512-VNNI" : "CPU-Scalar";
-#elif defined(__AVX2__)
-    impl_->bname = impl_->use_simd ? "CPU-AVX2" : "CPU-Scalar";
+    if (!impl_->use_simd) {
+        impl_->bname = "CPU-Scalar";
+    } else if (voxlock_has_avx512_vnni()) {
+        impl_->bname = impl_->use_opt ? "CPU-AVX512-VNNI-P16" : "CPU-AVX512-VNNI";
+    } else {
+#if defined(__AVX2__)
+        impl_->bname = impl_->use_opt ? "CPU-AVX2-P16" : "CPU-AVX2";
 #elif defined(__ARM_NEON)
-    impl_->bname = impl_->use_simd ? "CPU-NEON" : "CPU-Scalar";
+        impl_->bname = "CPU-NEON";
 #else
-    impl_->bname = "CPU-Scalar";
+        impl_->bname = "CPU-Scalar";
 #endif
+    }
 
     ggml_context * meta_ctx = nullptr;
     gguf_init_params gp{/*no_alloc=*/true, &meta_ctx};
@@ -1385,7 +2424,7 @@ bool VoxLockModel::load(const std::string & gguf_path, VoxLockLoadOptions opts, 
         const size_t data_off = gguf_get_data_offset(gctx);
 
         auto rf = [&](const std::string & nm) { return read_tensor_f32(ifs, data_off, gctx, meta_ctx, nm); };
-        auto rm = [&](const std::string & nm) { return read_weight_mat(ifs, data_off, gctx, meta_ctx, nm); };
+        auto rm = [&](const std::string & nm) { return read_weight_mat(ifs, data_off, gctx, meta_ctx, nm, impl_->use_opt); };
 
         impl_->fbank_mel = rf("fbank.mel");
         impl_->init_windows();
