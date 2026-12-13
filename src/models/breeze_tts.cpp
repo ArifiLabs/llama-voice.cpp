@@ -2950,7 +2950,13 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
     std::vector<bool> seen_cb0(static_cast<size_t>(V_bb), false);
     std::vector<float> comb_logits(static_cast<size_t>(V_bb));
     std::vector<float> next_frame_emb(static_cast<size_t>(c.bb_hidden_size));
-    const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames > 0;
+    const bool streaming_mode = static_cast<bool>(on_chunk) && first_chunk_frames != 0;
+    // Underrun-proof streaming runway: ensure chunk_frames * RTF < first_chunk_frames so live
+    // speakers (including Bluetooth A2DP) never starve after chunk 1!
+    // Auto (first_chunk_frames < 0): 18 frames (1.44 s) for B=1 clone, 24 frames (1.92 s) for B>=2 CFG,
+    // with compact 8-frame (0.64 s) follow-on chunks (~0.58-0.70 s gen << 1.44-1.92 s buffer runway).
+    const int eff_first_chunk = (first_chunk_frames < 0) ? ((B >= 2) ? 24 : 18) : first_chunk_frames;
+    const int eff_chunk_frames = (chunk_frames > 0) ? chunk_frames : 8;
     int  emitted_frames = 0;
     bool aborted        = false;
 
@@ -3003,14 +3009,23 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
         if (streaming_mode) {
             const int cur_total = static_cast<int>(generated_codes.size()) / c.num_codebooks;
             const int pending   = cur_total - emitted_frames;
-            const int target    = (emitted_frames == 0) ? first_chunk_frames : std::max(1, chunk_frames);
+            const int target    = (emitted_frames == 0) ? eff_first_chunk : eff_chunk_frames;
             if (pending >= target) {
                 double dms = 0.0;
                 auto pcm_chunk = impl_->active_decoder->decode_window(
                     generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
                 res.decode_ms += dms;
+                const bool is_first_emit = (emitted_frames == 0);
                 emitted_frames = cur_total;
                 if (!pcm_chunk.empty()) {
+                    if (is_first_emit) {
+                        // Smooth 6 ms raised-cosine fade-in prevents sample-0 click on streaming playback
+                        const size_t fn = std::min<size_t>(144u, pcm_chunk.size());
+                        for (size_t i = 0; i < fn; ++i) {
+                            const float g = 0.5f - 0.5f * std::cos(3.14159265f * static_cast<float>(i) / static_cast<float>(fn));
+                            pcm_chunk[i] *= g;
+                        }
+                    }
                     if (res.ttfa_ms <= 0.0) {
                         res.ttfa_ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - t_total0).count();

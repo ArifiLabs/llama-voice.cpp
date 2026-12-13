@@ -577,7 +577,8 @@ int main() {
         using Router = llama_voice::BreezeActorRouter;
         CHECK(Router::has_inline_breeze_cue("Well (laugh) that worked."));
         CHECK(Router::has_inline_breeze_cue("(sigh) Rain on the glass."));
-        CHECK(Router::has_inline_breeze_cue("[laugh] Welcome back, sir."));
+        CHECK(!Router::has_inline_breeze_cue("[chuckle] Ladies and gentlemen!")); // Legacy bracket cues stay on OmniVoice/Reverb!
+        CHECK(!Router::has_inline_breeze_cue("[laugh] Welcome back, sir."));
         CHECK(!Router::has_inline_breeze_cue("Turn on the kitchen lights."));
 
         const auto parsed_cue = llama_voice::VoiceDirectives::parse_segments("[mood:whisper] [sigh] All systems nominal.");

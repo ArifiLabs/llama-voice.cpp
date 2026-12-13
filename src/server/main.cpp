@@ -4112,8 +4112,8 @@ struct ServerState {
         const std::string &                        text,
         const llama_voice::BreezeTtsSynthOptions & opts,
         const llama_voice::BreezeTtsModel::StreamCallback & on_chunk,
-        int first_chunk_frames = 10,
-        int chunk_frames       = 16,
+        int first_chunk_frames = -1,
+        int chunk_frames       = 8,
         int left_halo_frames   = 25) {
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string clean;
@@ -4180,8 +4180,8 @@ struct ServerState {
         const std::string &                        text,
         const llama_voice::Qwen3TtsSynthOptions &  opts,
         const llama_voice::Qwen3TtsModel::StreamCallback & on_chunk,
-        int first_chunk_frames = 10,
-        int chunk_frames       = 16,
+        int first_chunk_frames = 12,
+        int chunk_frames       = 10,
         int left_halo_frames   = 25) {
         std::string clean;
         const auto eff = prepare_qwen3_options(text, opts, clean);
@@ -5801,7 +5801,8 @@ void handle_realtime_websocket(
                     llama_voice::BreezeTtsSynthOptions bopts;
                     bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
                     bopts.studio_fx = fx_snap;
-                    auto bres = state.synthesize_breeze_tts_stream_locked(clause, bopts, emit_chunk);
+                    const int breeze_first_cf = (emitted_ms > 0.0) ? 5 : -1;
+                    auto bres = state.synthesize_breeze_tts_stream_locked(clause, bopts, emit_chunk, breeze_first_cf, 8);
                     total_ms += bres.total_ms;
                     total_s  += clause_audio_s;
                 } else {
@@ -5809,7 +5810,8 @@ void handle_realtime_websocket(
                     qopts.speaker   = r_voice.empty() ? "ryan" : r_voice;
                     qopts.language  = rt_active_lang.empty() ? "auto" : rt_active_lang;
                     qopts.studio_fx = fx_snap;
-                    auto qres = state.synthesize_qwen3_tts_stream_locked(clause, qopts, emit_chunk);
+                    const int qwen_first_cf = (emitted_ms > 0.0) ? 6 : 12;
+                    auto qres = state.synthesize_qwen3_tts_stream_locked(clause, qopts, emit_chunk, qwen_first_cf, 10);
                     total_ms += qres.total_ms;
                     total_s  += clause_audio_s;
                 }
@@ -10040,7 +10042,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                                     return false;
                                 }
                                 return true;
-                            });
+                            },
+                            (ci > 0) ? 5 : -1, 8);
                         if (ci == 0) first_ttfa_ms = bres.ttfa_ms;
                         total_ms += bres.total_ms;
                     }
@@ -10123,7 +10126,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                                     return false;
                                 }
                                 return true;
-                            });
+                            },
+                            (ci > 0) ? 6 : 12, 10);
                         if (ci == 0) first_ttfa_ms = qres.ttfa_ms;
                         total_ms += qres.total_ms;
                     }
@@ -10677,6 +10681,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::string                  wyo_active_mood;
     std::string                  wyo_active_expr;
     std::string                  wyo_active_lang;
+    std::string                  wyo_active_instruct;
+    bool                         wyo_reply_breeze = false;
     llama_voice::WyomingTtsState wyo_tts;
 
     // ASR accumulation state (Wyoming Transcribe -> AudioStart -> AudioChunk* -> AudioStop -> Transcript)
@@ -11383,8 +11389,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 if (has_wake_emb && !utt_emb.empty()) {
                     mix_wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(utt_emb, wake_emb);
                 }
+                const bool same_verified_owner = utt_owner_match && !wake_spk_nm.empty() && (wake_spk_nm == utt_spk_name);
                 const bool low_conf     = !state.stt_is_whisper && res.avg_logprob < -0.18f;
-                const bool spk_mismatch = has_wake_emb && mix_wake_cos >= 0.0f && mix_wake_cos < 0.42f;
+                const bool spk_mismatch = has_wake_emb && !same_verified_owner && mix_wake_cos >= 0.0f &&
+                                          (mix_wake_cos < 0.30f || (mix_wake_cos < 0.38f && !state.stt_is_whisper && res.avg_logprob < -0.10f));
                 const bool low_snr      = snr_db < 12.0f;
                 const bool want_vl      = (state.wake_voxlock_mode == "always") ||
                                           transcript.empty() || low_conf || spk_mismatch || low_snr || speaker_blocked;
@@ -11611,11 +11619,25 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             }
             return true;
         };
+        const auto parsed_dir = llama_voice::VoiceDirectives::parse_segments(
+            text, wyo_active_mood, wyo_active_expr, wyo_active_lang, wyo_active_instruct);
+        wyo_active_mood     = parsed_dir.final_mood;
+        wyo_active_expr     = parsed_dir.final_expressiveness;
+        wyo_active_instruct = parsed_dir.final_instruct;
+        if (!parsed_dir.final_language.empty()) wyo_active_lang = parsed_dir.final_language;
         if (engine_id == 1) {
             llama_voice::BreezeTtsSynthOptions bopts;
             bopts.speaker   = voice_name.empty() ? "S0" : voice_name;
+            bopts.instruct  = wyo_active_instruct;
+            if (bopts.instruct.empty() && !wyo_active_mood.empty()) {
+                bopts.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(wyo_active_mood, voice_name);
+            }
             bopts.studio_fx = state.default_reverb_opts.studio_fx;
-            auto bres = state.synthesize_breeze_tts_stream_locked(text, bopts, on_chunk);
+            // Clause 1 builds an underrun-proof runway (-1 -> 18/24 frames); follow-on clauses while
+            // audio is already playing emit their first chunk fast (5 frames, ~550 ms) so the
+            // playback buffer from the previous clause never drains between sentences.
+            const int breeze_first_cf = audio_started ? 5 : -1;
+            auto bres = state.synthesize_breeze_tts_stream_locked(text, bopts, on_chunk, breeze_first_cf, 8);
             const double rtf = (bres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
             std::fprintf(stderr, "[Wyoming TTS breeze-tts-2 stream] voice=%s mode=%s cfg=%dB chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          voice_name.c_str(), bres.mode.c_str(), bres.cfg_branches, text.size(), bres.ttfa_ms, audio_s, bres.total_ms, rtf);
@@ -11623,8 +11645,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             llama_voice::Qwen3TtsSynthOptions qopts;
             qopts.speaker   = voice_name.empty() ? "ryan" : voice_name;
             qopts.language  = wyo_active_lang.empty() ? "auto" : wyo_active_lang;
+            qopts.instruct  = wyo_active_instruct;
             qopts.studio_fx = state.default_reverb_opts.studio_fx;
-            auto qres = state.synthesize_qwen3_tts_stream_locked(text, qopts, on_chunk);
+            const int qwen_first_cf = audio_started ? 6 : 12;
+            auto qres = state.synthesize_qwen3_tts_stream_locked(text, qopts, on_chunk, qwen_first_cf, 10);
             const double rtf = (qres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
             std::fprintf(stderr, "[Wyoming TTS qwen3-tts-12hz stream] voice=%s lang=%s chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          qres.speaker.c_str(), qres.language.c_str(), text.size(), qres.ttfa_ms, audio_s, qres.total_ms, rtf);
@@ -11635,7 +11659,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     auto causal_stream_engine_for = [&](const std::string & text) -> int {
         const bool force_kale = ((role_mask & kWyoKale) != 0) && ((role_mask & kWyoReverb) == 0);
         if (force_kale || !state.has_tts() || !has_speech_chars(text)) return 0;
-        if (state.use_breeze_tts_for(voice_name, "", text, "", wyo_active_lang)) return 1;
+        if (state.use_breeze_tts_for(voice_name, "", text, "", wyo_active_lang) ||
+            (wyo_reply_breeze && state.has_breeze_tts() && llama_voice::BreezeActorRouter::is_breeze_supported_lang(wyo_active_lang))) {
+            wyo_reply_breeze = true;
+            return 1;
+        }
         if (state.use_qwen3_tts_for(voice_name, "", text, "", wyo_active_lang)) return 2;
         return 0;
     };
@@ -12501,6 +12529,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             wyo_active_expr.clear();
+            wyo_active_instruct.clear();
+            wyo_reply_breeze = false;
             // Only lock Wyoming request language when explicitly non-English, since Home Assistant sends
             // "en" by default even when the assistant answers a multilingual question in French/Spanish/Italian.
             wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
@@ -12529,6 +12559,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             voice_name      = req_voice.empty() ? port_def_voice : req_voice;
             wyo_active_mood.clear();
             wyo_active_expr.clear();
+            wyo_active_instruct.clear();
+            wyo_reply_breeze = false;
             wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
             audio_started   = false;
             wyo_tts.on_start();

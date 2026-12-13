@@ -214,8 +214,8 @@ public:
     BreezeTtsResult synthesize_stream(const std::string &          text,
                                       const BreezeTtsSynthOptions & opts,
                                       const StreamCallback &       on_chunk,
-                                      int                          first_chunk_frames = 10,
-                                      int                          chunk_frames       = 16,
+                                      int                          first_chunk_frames = -1,
+                                      int                          chunk_frames       = 8,
                                       int                          left_halo_frames   = 25);
 
 private:

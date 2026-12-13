@@ -75,8 +75,9 @@ struct BreezeActorRouter {
         return false;
     }
 
-    // Detect native Breeze parenthetical vocal cues or bracketed acting cues
-    // that Breeze-TTS-2 renders natively in a single unified speech pass.
+    // Detect native Breeze parenthetical vocal cues (e.g. "(laugh)", "(sigh)", "(clears throat)").
+    // Bracketed cues like "[chuckle]" / "[laugh]" remain on Reverb/OmniVoice cue splicing unless
+    // Breeze-TTS-2 is explicitly selected (via --breeze-voices, voice="breeze:*", or [instruct:...]).
     static bool has_inline_breeze_cue(const std::string & text) {
         const std::string low = to_lower(text);
         static const char * kParenCues[] = {
@@ -84,12 +85,6 @@ struct BreezeActorRouter {
             "(clears throat)", "(gasp)", "(gasps)", "(snicker)", "(cough)", "(giggle)"
         };
         for (const char * c : kParenCues) {
-            if (low.find(c) != std::string::npos) return true;
-        }
-        static const char * kBracketCues[] = {
-            "[laugh]", "[laughs]", "[laughing]", "[chuckle]", "[sigh]", "[sighs]", "[sighing]", "[gasp]", "[giggle]"
-        };
-        for (const char * c : kBracketCues) {
             if (low.find(c) != std::string::npos) return true;
         }
         return false;
