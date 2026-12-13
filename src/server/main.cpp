@@ -763,6 +763,9 @@ struct ServerState {
     bool                                            diarizer_force_cpu   = false;
     std::string                                     diarizer_preset      = "offline";
     std::mutex                                      diarizer_mu;         // CPU-parallel lock when --diarizer-cpu / --aux-cpu
+    mutable std::mutex                              speaker_id_mu;       // CPU-parallel lock when --speaker-id-cpu / --aux-cpu
+    mutable std::mutex                              cohere_stream_mu;    // Lightweight lock for Cohere PCM buffering (never stalls on GPU TTS!)
+    mutable std::mutex                              pronunciations_mu;   // Lightweight lock for pronunciation file mtime / CRUD
     std::atomic<int>                                last_diar_active_speakers{0};
     std::atomic<float>                              last_diar_overlap_ratio{0.0f};
     llama_voice::VoxLockModel                       voxlock;
@@ -928,11 +931,57 @@ struct ServerState {
     void *                             gpu_allocr  = nullptr;
     std::string                        gpu_backend_name;
     std::vector<llama_voice::KokoroVoiceInfo> kokoro_voices_cache;
+    struct VoiceMetaEntry {
+        std::string description;
+        std::string language;
+        std::string source_dir;
+        std::string transcript;
+        int         steps     = 12;
+        bool        studio_fx = false;
+    };
+    struct SpeakerMetaEntry {
+        std::string                    name;
+        size_t                         samples        = 0;
+        float                          mean_intra_cos = 0.0f;
+        float                          min_intra_cos  = 0.0f;
+        float                          threshold      = 0.38f;
+        llama_voice::SpeakerPersonCard card;
+    };
+    mutable std::mutex                 meta_mu; // Lightweight read-only metadata snapshot lock (NEVER held across GPU/disk I/O)
+    std::map<std::string, VoiceMetaEntry> voices_meta;
+    std::string                        default_voice_meta;
+    std::string                        voice_moods_json_meta = "{}";
+    std::string                        voice_cues_json_meta  = "{}";
+    std::vector<SpeakerMetaEntry>      speakers_meta;
+
     std::map<std::string, VoiceEntry>  voices;
     std::atomic<size_t>                voice_count_{0};
     std::string                        default_voice;
     std::string                        kale_default_voice;
     mutable std::mutex                 synth_mu;
+
+    std::mutex & speaker_id_mutex() const noexcept {
+        return use_gpu_for_speaker_id() ? synth_mu : speaker_id_mu;
+    }
+
+    // Mirror lightweight voice/default_voice/moods/cues metadata under meta_mu so Wyoming describe,
+    // /health, /props, and connection setup NEVER block on synth_mu during long TTS runs.
+    // Lock order invariant: if synth_mu is held, acquire meta_mu strictly inside synth_mu.
+    void sync_voices_meta_locked() {
+        std::map<std::string, VoiceMetaEntry> vm;
+        for (const auto & [k, v] : voices) {
+            vm[k] = VoiceMetaEntry{
+                v.description, v.profile.language, v.source_dir,
+                v.profile.transcript, v.defaults.sampler.steps, v.defaults.studio_fx};
+        }
+        const std::string moods_js = voice_moods_summary_json_locked();
+        const std::string cues_js  = cue_lib.summary_json();
+        std::lock_guard<std::mutex> mlk(meta_mu);
+        voices_meta           = std::move(vm);
+        default_voice_meta    = default_voice;
+        voice_moods_json_meta = moods_js;
+        voice_cues_json_meta  = cues_js;
+    }
     std::atomic<int64_t>               last_activity_ms{0};
     std::atomic<bool>                  stt_stream_busy{false};
     std::atomic<bool>                  iso_stream_busy{false};
@@ -1151,6 +1200,7 @@ struct ServerState {
 
         if (default_voice.empty()) default_voice = base_name;
         voice_count_.store(voices.size(), std::memory_order_release);
+        sync_voices_meta_locked();
     }
 
     bool remove_voice_locked(const std::string & base_name, bool * deleted_file = nullptr) {
@@ -1175,6 +1225,7 @@ struct ServerState {
             default_voice = voices.empty() ? std::string{} : voices.begin()->first;
         }
         voice_count_.store(voices.size(), std::memory_order_release);
+        sync_voices_meta_locked();
         return removed;
     }
 
@@ -1321,11 +1372,21 @@ struct ServerState {
 
     void sync_speaker_cards_cache_unlocked() {
         std::unordered_map<std::string, llama_voice::SpeakerPersonCard> fresh;
+        std::vector<SpeakerMetaEntry> smeta;
+        smeta.reserve(speaker_id.profiles().size());
         for (const auto & p : speaker_id.profiles()) {
             if (!p.card.empty()) fresh[p.name] = p.card;
+            smeta.push_back(SpeakerMetaEntry{
+                p.name, p.exemplars.size(), p.mean_intra_cos, p.min_intra_cos, p.threshold, p.card});
         }
-        std::lock_guard<std::mutex> clk(speaker_cards_mu);
-        speaker_cards_cache = std::move(fresh);
+        {
+            std::lock_guard<std::mutex> clk(speaker_cards_mu);
+            speaker_cards_cache = std::move(fresh);
+        }
+        {
+            std::lock_guard<std::mutex> mlk(meta_mu);
+            speakers_meta = std::move(smeta);
+        }
     }
 
     bool get_speaker_card_cached(const std::string & name, llama_voice::SpeakerPersonCard & out) const {
@@ -1752,7 +1813,7 @@ struct ServerState {
                 : std::span<const float>(audio_f32);
             std::vector<float> emb;
             {
-                std::lock_guard<std::mutex> lk(synth_mu);
+                std::lock_guard<std::mutex> lk(speaker_id_mutex());
                 std::string err;
                 if (ensure_speaker_id_loaded_locked(&err)) {
                     auto er = speaker_id.embed(clip, 16000);
@@ -1912,7 +1973,7 @@ struct ServerState {
                     : std::span<const float>(clean_wake_f32);
                 std::vector<float> cemb;
                 {
-                    std::lock_guard<std::mutex> lk(synth_mu);
+                    std::lock_guard<std::mutex> lk(speaker_id_mutex());
                     std::string err;
                     if (ensure_speaker_id_loaded_locked(&err)) {
                         auto er = speaker_id.embed(cclip, 16000);
@@ -3045,8 +3106,8 @@ struct ServerState {
 
     bool has_reverb_voice(const std::string & voice_name) const {
         if (voice_name.empty() || voice_count_.load(std::memory_order_acquire) == 0) return false;
-        std::lock_guard<std::mutex> lk(synth_mu);
-        return voices.find(voice_name) != voices.end();
+        std::lock_guard<std::mutex> mlk(meta_mu);
+        return voices_meta.find(voice_name) != voices_meta.end();
     }
 
     bool has_qwen3_speaker_cached(const std::string & voice_name) const {
@@ -3097,9 +3158,31 @@ struct ServerState {
     }
 
     bool has_breeze_persona_ref(const std::string & voice_name) const {
-        std::lock_guard<std::mutex> lk(synth_mu);
+        std::vector<std::string> dirs;
+        std::string fallback_txt;
+        std::string eff;
+        {
+            std::lock_guard<std::mutex> mlk(meta_mu);
+            eff = voice_name.empty() ? default_voice_meta : voice_name;
+            const std::string stripped = llama_voice::BreezeActorRouter::strip_preset_suffix(eff);
+            auto check_voice = [&](const std::string & key) {
+                if (key.empty()) return;
+                auto it = voices_meta.find(key);
+                if (it != voices_meta.end()) {
+                    if (!it->second.source_dir.empty()) dirs.push_back(it->second.source_dir);
+                    if (fallback_txt.empty() && !it->second.transcript.empty()) {
+                        fallback_txt = it->second.transcript;
+                    }
+                }
+            };
+            check_voice(eff);
+            check_voice(stripped);
+            const std::string root = llama_voice::VoiceDirectives::split_voice_name(stripped).root_base;
+            if (root != stripped) check_voice(root);
+        }
+        if (!voices_dir.empty()) dirs.push_back(voices_dir);
         std::string w, t;
-        return resolve_breeze_persona_ref_locked(voice_name, w, t);
+        return llama_voice::BreezeActorRouter::resolve_persona_ref(eff, dirs, fallback_txt, w, t);
     }
 
     bool use_breeze_tts_for(
@@ -3253,8 +3336,8 @@ struct ServerState {
     }
 
     std::string get_default_voice() const {
-        std::lock_guard<std::mutex> lk(synth_mu);
-        return default_voice;
+        std::lock_guard<std::mutex> mlk(meta_mu);
+        return default_voice_meta;
     }
 
     // Fine-grained per-engine lazy GPU wake: reloads ONLY the specific GPU engine requested
@@ -3511,6 +3594,7 @@ struct ServerState {
 
     void refresh_pronunciations_locked(bool force = false) {
         if (pronunciations_file.empty()) return;
+        std::lock_guard<std::mutex> plk(pronunciations_mu);
         std::error_code ec;
         const auto mt = std::filesystem::last_write_time(pronunciations_file, ec);
         if (ec) return;
@@ -4799,36 +4883,54 @@ struct ServerState {
         if (!stt_is_moonshine() && !stt_is_cohere) return false;
         bool expected = false;
         if (!stt_stream_busy.compare_exchange_strong(expected, true)) return false;
+        if (stt_is_cohere) {
+            // Fast path: when Cohere is already loaded, acquiring the audio buffer requires ZERO
+            // GPU work so live barge-in STT on :10301 never stalls behind active TTS synthesis!
+            if (!cohere_stt.is_loaded()) {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                std::string err;
+                if (!ensure_stt_loaded_locked(&err)) {
+                    stt_stream_busy.store(false);
+                    return false;
+                }
+            }
+            std::lock_guard<std::mutex> clk(cohere_stream_mu);
+            cohere_stream_pcm.clear();
+            cohere_stream_pcm.reserve(16000 * 8);
+            return true;
+        }
         std::lock_guard<std::mutex> lk(synth_mu);
         std::string err;
         if (!ensure_stt_loaded_locked(&err)) {
             stt_stream_busy.store(false);
             return false;
         }
-        if (stt_is_cohere) {
-            cohere_stream_pcm.clear();
-            cohere_stream_pcm.reserve(16000 * 8);
-        } else {
-            stt.stream_reset();
-        }
+        stt.stream_reset();
         return true;
     }
 
     void stt_stream_push_locked(std::span<const float> audio_16k) {
-        std::lock_guard<std::mutex> lk(synth_mu);
         if (stt_is_cohere) {
+            std::lock_guard<std::mutex> clk(cohere_stream_mu);
             if (cohere_stream_pcm.size() + audio_16k.size() <= 16000u * 35u) {
                 cohere_stream_pcm.insert(cohere_stream_pcm.end(), audio_16k.begin(), audio_16k.end());
             }
             return;
         }
+        std::lock_guard<std::mutex> lk(synth_mu);
         if (stt.is_loaded()) (void) stt.stream_push(audio_16k);
     }
 
     llama_voice::MoonshineResult stt_stream_peek_locked(int max_tokens = 32) {
-        std::lock_guard<std::mutex> lk(synth_mu);
         if (stt_is_cohere) {
-            if (!cohere_stt.is_loaded() || cohere_stream_pcm.size() < 320) return {};
+            std::vector<float> snap;
+            {
+                std::lock_guard<std::mutex> clk(cohere_stream_mu);
+                if (cohere_stream_pcm.size() < 320) return {};
+                snap = cohere_stream_pcm;
+            }
+            std::lock_guard<std::mutex> lk(synth_mu);
+            if (!cohere_stt.is_loaded()) return {};
             llama_voice::CohereAsrDecodeOptions dopts;
             dopts.language       = stt_lang;
             dopts.clean_mode     = stt_clean_mode;
@@ -4836,7 +4938,7 @@ struct ServerState {
             dopts.beam_size      = stt_decode_opts.beam_size;
             dopts.hotword_boost  = stt_decode_opts.hotword_boost;
             dopts.trailing_pad_s = 0.32f; // prevents non-causal Conformer right-edge syllable corruption on partial peeks
-            auto cr = cohere_stt.transcribe(cohere_stream_pcm, 16000, dopts);
+            auto cr = cohere_stt.transcribe(snap, 16000, dopts);
             last_activity_ms.store(now_ms());
             llama_voice::MoonshineResult res;
             res.text        = std::move(cr.text);
@@ -4850,6 +4952,7 @@ struct ServerState {
             res.avg_prob    = cr.avg_prob;
             return res;
         }
+        std::lock_guard<std::mutex> lk(synth_mu);
         if (!stt.is_loaded()) return {};
         auto res = stt.stream_peek(max_tokens);
         last_activity_ms.store(now_ms());
@@ -4897,10 +5000,15 @@ struct ServerState {
     }
 
     llama_voice::MoonshineResult stt_stream_finish_locked(const std::string & lang_override = "") {
-        std::lock_guard<std::mutex> lk(synth_mu);
         if (stt_is_cohere) {
+            std::vector<float> snap;
+            {
+                std::lock_guard<std::mutex> clk(cohere_stream_mu);
+                snap.swap(cohere_stream_pcm);
+            }
+            std::lock_guard<std::mutex> lk(synth_mu);
             llama_voice::MoonshineResult res;
-            if (cohere_stt.is_loaded() && cohere_stream_pcm.size() >= 320) {
+            if (cohere_stt.is_loaded() && snap.size() >= 320) {
                 const std::string req_lang = !lang_override.empty() ? lang_override : stt_lang;
                 if (should_use_lazy_whisper_for_lang(req_lang)) {
                     std::string werr;
@@ -4910,14 +5018,13 @@ struct ServerState {
                         wopts.translate     = stt_translate;
                         wopts.beam_size     = stt_decode_opts.beam_size;
                         wopts.hotword_boost = stt_decode_opts.hotword_boost;
-                        auto wr = lazy_whisper_stt.transcribe(cohere_stream_pcm, 16000, wopts);
+                        auto wr = lazy_whisper_stt.transcribe(snap, 16000, wopts);
                         res.text      = std::move(wr.text);
                         res.tokens    = std::move(wr.tokens);
                         res.audio_s   = wr.audio_s;
                         res.encode_ms = wr.mel_ms + wr.encode_ms;
                         res.decode_ms = wr.decode_ms;
                         res.total_ms  = wr.total_ms;
-                        cohere_stream_pcm.clear();
                         stt_stream_busy.store(false);
                         const int64_t tnow = now_ms();
                         lazy_whisper_last_used_ms.store(tnow);
@@ -4931,7 +5038,7 @@ struct ServerState {
                 dopts.clean_mode    = stt_clean_mode;
                 dopts.beam_size     = stt_decode_opts.beam_size;
                 dopts.hotword_boost = stt_decode_opts.hotword_boost;
-                auto cr = cohere_stt.transcribe(cohere_stream_pcm, 16000, dopts);
+                auto cr = cohere_stt.transcribe(snap, 16000, dopts);
                 res.text        = std::move(cr.text);
                 res.tokens      = std::move(cr.tokens);
                 res.audio_s     = cr.audio_s;
@@ -4942,12 +5049,12 @@ struct ServerState {
                 res.avg_logprob = cr.avg_logprob;
                 res.avg_prob    = cr.avg_prob;
             }
-            cohere_stream_pcm.clear();
             maybe_shrink_gpu_scratch_locked();
             last_activity_ms.store(now_ms());
             stt_stream_busy.store(false);
             return res;
         }
+        std::lock_guard<std::mutex> lk(synth_mu);
         auto res = stt.stream_finish();
         maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
@@ -4957,7 +5064,7 @@ struct ServerState {
 
     void stt_stream_release() {
         {
-            std::lock_guard<std::mutex> lk(synth_mu);
+            std::lock_guard<std::mutex> clk(cohere_stream_mu);
             cohere_stream_pcm.clear();
         }
         stt_stream_busy.store(false);
@@ -5036,7 +5143,7 @@ struct ServerState {
         uint32_t               sample_rate,
         const std::string &    enroll_name,
         llama_voice::SpeakerMatch & out_match) {
-        std::lock_guard<std::mutex> lk(synth_mu);
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
         std::string err;
         if (!ensure_speaker_id_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Speaker ID after idle sleep: " + err);
@@ -5045,6 +5152,7 @@ struct ServerState {
         if (!enroll_name.empty()) {
             speaker_id.enroll(enroll_name, res.embedding);
             if (!speaker_dir.empty()) (void) speaker_id.save_gallery_dir(speaker_dir);
+            sync_speaker_cards_cache_unlocked();
             out_match = {enroll_name, 1.0f, 1.0f, {}, -1.0f};
         } else if (speaker_id.gallery_size() > 0) {
             out_match = speaker_id.identify(res.embedding, 0.38f, 0.06f);
@@ -5075,7 +5183,7 @@ struct ServerState {
             out_reason = out_q.tip;
             return false;
         }
-        std::lock_guard<std::mutex> lk(synth_mu);
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
         std::string err;
         if (!ensure_speaker_id_loaded_locked(&err)) {
             out_reason = "Failed to load Speaker ID: " + err;
@@ -5089,12 +5197,13 @@ struct ServerState {
             if (p.name == name) { out_samples = p.exemplars.size(); break; }
         }
         if (!ok) {
-            out_reason = "Voice sample sounded different from earlier prompts (possible background voice or noise) — please retry this prompt.";
+            out_reason = "Voice sample sounded different from earlier prompts (possible background voice or noise), please retry this prompt.";
             return false;
         }
         if (!speaker_dir.empty()) {
             (void) speaker_id.save_gallery_dir(speaker_dir);
         }
+        sync_speaker_cards_cache_unlocked();
         out_reason = (out_samples >= 5)
             ? "Enrollment complete! Try the live verification test."
             : "Great capture! Move to the next prompt.";
@@ -5112,7 +5221,7 @@ struct ServerState {
         out_q = llama_voice::SpeakerIdModel::prepare_speech_clip(
             audio, sample_rate, has_vad() ? &vad : nullptr, vad_threshold, 0.50);
         if (out_q.active_16k.empty()) return false;
-        std::lock_guard<std::mutex> lk(synth_mu);
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
         std::string err;
         if (!ensure_speaker_id_loaded_locked(&err)) return false;
         auto er = speaker_id.embed(out_q.active_16k, 16000);
@@ -5139,7 +5248,7 @@ struct ServerState {
             audio, sample_rate, has_vad() ? &vad : nullptr, vad_threshold, 0.45);
         std::span<const float> clip = !q.active_16k.empty() ? std::span<const float>(q.active_16k) : audio;
         const uint32_t clip_sr      = !q.active_16k.empty() ? 16000u : sample_rate;
-        std::lock_guard<std::mutex> lk(synth_mu);
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
         std::string err;
         if (!ensure_speaker_id_loaded_locked(&err)) return false;
         auto er = speaker_id.embed(clip, clip_sr);
@@ -5191,13 +5300,10 @@ struct ServerState {
     }
 
     bool remove_speaker_locked(const std::string & name) {
-        std::lock_guard<std::mutex> lk(synth_mu);
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
         const bool removed = speaker_id.remove_speaker(name);
         if (removed) {
-            {
-                std::lock_guard<std::mutex> clk(speaker_cards_mu);
-                speaker_cards_cache.erase(name);
-            }
+            sync_speaker_cards_cache_unlocked();
             if (!speaker_dir.empty()) {
                 std::string safe;
                 for (unsigned char c : name) {
@@ -5218,7 +5324,7 @@ struct ServerState {
         std::string *                          err = nullptr) {
         bool ok = false;
         {
-            std::lock_guard<std::mutex> lk(synth_mu);
+            std::lock_guard<std::mutex> lk(speaker_id_mutex());
             ok = speaker_id.set_person_card(name, card);
             if (ok) {
                 if (!speaker_dir.empty()) {
@@ -5238,7 +5344,7 @@ struct ServerState {
         std::span<const float> audio,
         uint32_t               sample_rate,
         const std::vector<std::tuple<double, double, std::string>> & segments) {
-        std::lock_guard<std::mutex> lk(synth_mu);
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
         std::string err;
         if (!ensure_speaker_id_loaded_locked(&err)) {
             throw std::runtime_error("Failed to reload Speaker ID after idle sleep: " + err);
@@ -7507,12 +7613,12 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"pronunciation_rules\":" << llama_voice::PronunciationLexicon::global().size()
            << ",\"enrolled_speakers\":[";
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
+            std::lock_guard<std::mutex> mlk(state.meta_mu);
             bool sf = true;
-            for (const auto & p : state.speaker_id.profiles()) {
+            for (const auto & p : state.speakers_meta) {
                 if (!sf) js << ",";
                 sf = false;
-                js << "{\"name\":\"" << json_escape(p.name) << "\",\"samples\":" << p.exemplars.size()
+                js << "{\"name\":\"" << json_escape(p.name) << "\",\"samples\":" << p.samples
                    << ",\"consistency\":" << p.mean_intra_cos;
                 if (!p.card.empty()) {
                     js << ",\"card\":" << ServerState::speaker_card_to_json(p.card);
@@ -7546,17 +7652,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         bool first = true;
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
-            js << "],\"voice_moods\":" << state.voice_moods_summary_json_locked()
-               << ",\"voice_cues\":" << state.cue_lib.summary_json()
+            std::lock_guard<std::mutex> mlk(state.meta_mu);
+            js << "],\"voice_moods\":" << state.voice_moods_json_meta
+               << ",\"voice_cues\":" << state.voice_cues_json_meta
                << ",\"voices\":[";
-            for (const auto & [k, v] : state.voices) {
+            for (const auto & [k, v] : state.voices_meta) {
                 if (llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) continue;
                 if (!first) js << ",";
                 first = false;
-                js << "{\"name\":\"" << json_escape(k) << "\",\"engine\":\"reverb-tts\",\"language\":\"" << json_escape(v.profile.language)
-                   << "\",\"steps\":" << v.defaults.sampler.steps
-                   << ",\"studio_fx\":" << (v.defaults.studio_fx ? "true" : "false") << "}";
+                js << "{\"name\":\"" << json_escape(k) << "\",\"engine\":\"reverb-tts\",\"language\":\"" << json_escape(v.language)
+                   << "\",\"steps\":" << v.steps
+                   << ",\"studio_fx\":" << (v.studio_fx ? "true" : "false") << "}";
             }
         }
         if (state.has_kale() && state.kale.is_loaded()) {
@@ -7644,8 +7750,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             }
             if (state.has_breeze_tts()) add_v("breeze:S0");
             {
-                std::lock_guard<std::mutex> lk(state.synth_mu);
-                for (const auto & [k, _] : state.voices) {
+                std::lock_guard<std::mutex> mlk(state.meta_mu);
+                for (const auto & [k, _] : state.voices_meta) {
                     if (!llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) add_v(k);
                 }
             }
@@ -7744,16 +7850,16 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         js << "],\"speakers\":[";
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
-            const auto & profs = state.speaker_id.profiles();
-            for (size_t i = 0; i < profs.size(); ++i) {
+            std::lock_guard<std::mutex> mlk(state.meta_mu);
+            for (size_t i = 0; i < state.speakers_meta.size(); ++i) {
+                const auto & p = state.speakers_meta[i];
                 if (i) js << ",";
-                js << "{\"name\":\"" << json_escape(profs[i].name) << "\""
-                   << ",\"samples\":" << profs[i].exemplars.size()
-                   << ",\"mean_consistency\":" << profs[i].mean_intra_cos
-                   << ",\"min_consistency\":" << profs[i].min_intra_cos
-                   << ",\"threshold\":" << profs[i].threshold
-                   << ",\"card\":" << ServerState::speaker_card_to_json(profs[i].card) << "}";
+                js << "{\"name\":\"" << json_escape(p.name) << "\""
+                   << ",\"samples\":" << p.samples
+                   << ",\"mean_consistency\":" << p.mean_intra_cos
+                   << ",\"min_consistency\":" << p.min_intra_cos
+                   << ",\"threshold\":" << p.threshold
+                   << ",\"card\":" << ServerState::speaker_card_to_json(p.card) << "}";
             }
         }
         js << "]}";
@@ -7792,8 +7898,14 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         llama_voice::SpeakerPersonCard card;
         bool found = false;
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
-            found = state.speaker_id.get_person_card(name, card);
+            std::lock_guard<std::mutex> mlk(state.meta_mu);
+            for (const auto & p : state.speakers_meta) {
+                if (p.name == name) {
+                    card  = p.card;
+                    found = true;
+                    break;
+                }
+            }
         }
         if (!found) {
             const std::string e = "{\"error\":{\"message\":\"speaker not found\"}}";
@@ -7820,7 +7932,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         llama_voice::SpeakerPersonCard card;
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
+            std::lock_guard<std::mutex> lk(state.speaker_id_mutex());
             (void) state.speaker_id.get_person_card(name, card);
         }
         std::string v;
@@ -7864,10 +7976,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
     };
 
     if (method == "GET" && path == "/v1/pronunciations") {
-        {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
-            state.refresh_pronunciations_locked(false);
-        }
+        state.refresh_pronunciations_locked(false);
         const std::string s = serialize_pronunciations_json();
         send_http_response(fd, 200, "OK", "application/json", s.data(), s.size());
         close_socket(fd);
@@ -7893,9 +8002,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
+        state.refresh_pronunciations_locked(false);
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
-            state.refresh_pronunciations_locked(false);
+            std::lock_guard<std::mutex> plk(state.pronunciations_mu);
             if (!del_word.empty()) {
                 llama_voice::PronunciationLexicon::global().remove(del_word);
             } else {
@@ -7927,9 +8036,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
         bool removed = false;
+        state.refresh_pronunciations_locked(false);
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
-            state.refresh_pronunciations_locked(false);
+            std::lock_guard<std::mutex> plk(state.pronunciations_mu);
             removed = llama_voice::PronunciationLexicon::global().remove(word);
             if (removed && !state.pronunciations_file.empty()) {
                 std::string serr;
@@ -8394,7 +8503,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             }
         }
         {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
+            std::lock_guard<std::mutex> lk(state.speaker_id_mutex());
             // Bridge clusters onto enrolled WeSpeaker Person Cards if available
             std::string spk_err;
             if (state.has_speaker_id() && state.ensure_speaker_id_loaded_locked(&spk_err) &&
@@ -10808,14 +10917,14 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
            << "\"installed\":true,\"version\":\"0.6.1\",\"supports_synthesize_streaming\":true,\"voices\":[";
         bool first = true;
         if (show_reverb) {
-            std::lock_guard<std::mutex> lk(state.synth_mu);
-            for (const auto & [k, v] : state.voices) {
+            std::lock_guard<std::mutex> mlk(state.meta_mu);
+            for (const auto & [k, v] : state.voices_meta) {
                 if (llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) continue;
                 if (!first) js << ",";
                 first = false;
                 js << "{\"name\":\"" << json_escape(k) << "\",\"description\":\"" << json_escape(v.description)
                    << "\",\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
-                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(v.profile.language)
+                   << "\"installed\":true,\"version\":\"1.0\",\"languages\":[\"" << json_escape(v.language)
                    << "\",\"en-us\",\"en-gb\",\"fr\",\"fr-fr\",\"es\",\"it\",\"de\",\"pl\",\"pt\"";
                 if (state.has_omnivoice()) {
                     js << ",\"bs\",\"hr\",\"sr\",\"ar\",\"arb\",\"ro\",\"ru\",\"uk\",\"tr\",\"el\",\"nl\",\"he\",\"fa\",\"hi\",\"ja\",\"ko\",\"zh\",\"vi\",\"th\"";
@@ -10933,10 +11042,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::vector<int16_t> wyo_tail_hold;
 
     bool                         audio_started = false;
-    const std::string            port_def_voice =
-        ((role_mask & kWyoKale) != 0 && (role_mask & kWyoReverb) == 0 && state.has_kale() && !state.kale.voices().empty())
-            ? (!state.kale_default_voice.empty() ? state.kale_default_voice : state.kale.voices()[0].name)
-            : state.get_default_voice();
+    const bool                   wyo_has_tts   = (role_mask & (kWyoReverb | kWyoKale)) != 0;
+    const std::string            port_def_voice = !wyo_has_tts
+        ? std::string{}
+        : (((role_mask & kWyoKale) != 0 && (role_mask & kWyoReverb) == 0 && state.has_kale() && !state.kale.voices().empty())
+               ? (!state.kale_default_voice.empty() ? state.kale_default_voice : state.kale.voices()[0].name)
+               : state.get_default_voice());
     std::string                  voice_name    = port_def_voice;
     std::string                  wyo_active_mood;
     std::string                  wyo_active_expr;
@@ -14266,6 +14377,8 @@ int main(int argc, char ** argv) {
     if (!kale_default_voice_arg.empty() && want_kale && state.kale.has_voice(kale_default_voice_arg)) {
         state.kale_default_voice = kale_default_voice_arg;
     }
+    state.sync_voices_meta_locked();
+    if (want_spkid) state.sync_speaker_cards_cache_unlocked();
 
     // Warmup GPU shaders before opening sockets so first live request has zero lazy-compile latency
     const auto t_warm0 = std::chrono::steady_clock::now();
