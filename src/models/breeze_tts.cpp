@@ -1053,6 +1053,7 @@ struct BreezeTtsModel::Impl {
     bool                  use_fused     = true; // GGML_ARIFI_BREEZE_FUSE=0|1
     bool                  use_dd_chain  = true; // GGML_ARIFI_BREEZE_DD_CHAIN=0|1
     bool                  use_dd_4d     = true; // GGML_ARIFI_BREEZE_DD_4D=0|1 (batched 3D SET_ROWS + 4D FlashAttn!)
+    int                   dd_cfg_cutoff = 15;   // GGML_ARIFI_BREEZE_DD_CFG_CUTOFF=1..15 (default 15 = full CFG across all 15 depth steps)
 
     // Lazy disk-seek parameters for te.emb.w [262158, 1152] Q8_0 (0 MiB VRAM & 0 MiB RAM!)
     size_t                te_emb_file_off  = 0;
@@ -1142,16 +1143,17 @@ struct BreezeTtsModel::Impl {
         ggml_context *        ctx      = nullptr;
         ggml_cgraph *         gf       = nullptr;
         ggml_gallocr_t        allocr   = nullptr;
-        ggml_tensor *         t_emb0   = nullptr; // [1024, 2*B] F32
-        ggml_tensor *         t_cfg_w  = nullptr; // [B] F32
-        ggml_tensor *         t_gumbel = nullptr; // [2048, 15] F32
-        ggml_tensor *         t_out    = nullptr; // [15] I32
-        int                   B        = 0;
-        int                   top_k    = -1;
+        ggml_tensor *         t_emb0     = nullptr; // [1024, 2*B] F32
+        ggml_tensor *         t_cfg_w    = nullptr; // [B] F32
+        ggml_tensor *         t_inv_temp = nullptr; // [1, 1] F32
+        ggml_tensor *         t_gumbel   = nullptr; // [2048, 15] F32
+        ggml_tensor *         t_out      = nullptr; // [15] I32
+        int                   B          = 0;
+        int                   top_k      = -1;
         void free_all() {
             if (allocr) { ggml_gallocr_free(allocr); allocr = nullptr; }
             if (ctx) { ggml_free(ctx); ctx = nullptr; }
-            gf = nullptr; t_emb0 = t_cfg_w = t_gumbel = t_out = nullptr;
+            gf = nullptr; t_emb0 = t_cfg_w = t_inv_temp = t_gumbel = t_out = nullptr;
             B = 0; top_k = -1;
         }
     };
@@ -1723,7 +1725,8 @@ struct BreezeTtsModel::Impl {
 
     // Append ONE batched 12-layer Llama3 Depth Decoder step (head_idx 0..14) across B branches -> logits [2048, B].
     ggml_tensor * append_dd_step_ops(ggml_context * ctx, ggml_cgraph * gf,
-                                     ggml_tensor * x_in, int B, int head_idx) const {
+                                     ggml_tensor * x_in, int B, int head_idx,
+                                     bool use_batched_slice0 = false) const {
         const int n_tok_b   = (head_idx == 0) ? 2 : 1;
         const int n_tok_tot = n_tok_b * B;
         const int n_past    = (head_idx == 0) ? 2 : (head_idx + 2);
@@ -1773,9 +1776,18 @@ struct BreezeTtsModel::Impl {
 
             ggml_tensor * ao = nullptr;
             if (B == 1) {
-                const auto & kv = kv_branches[0];
-                ggml_tensor * kc = kv.dd_k[static_cast<size_t>(l)];
-                ggml_tensor * vc = kv.dd_v[static_cast<size_t>(l)];
+                ggml_tensor * kc = nullptr;
+                ggml_tensor * vc = nullptr;
+                if (use_batched_slice0 && !dd_k_batched.empty()) {
+                    ggml_tensor * kc0 = dd_k_batched[static_cast<size_t>(l)];
+                    ggml_tensor * vc0 = dd_v_batched[static_cast<size_t>(l)];
+                    kc = ggml_view_2d(ctx, kc0, nk * hd, kMaxDepthSeq, kc0->nb[1], 0);
+                    vc = ggml_view_2d(ctx, vc0, nk * hd, kMaxDepthSeq, vc0->nb[1], 0);
+                } else {
+                    const auto & kv = kv_branches[0];
+                    kc = kv.dd_k[static_cast<size_t>(l)];
+                    vc = kv.dd_v[static_cast<size_t>(l)];
+                }
                 ggml_tensor * vf = (v_col_off > 0)
                     ? ggml_view_2d(ctx, v_src, nk * hd, n_tok_b, v_src->nb[1], v_col_off)
                     : v_src;
@@ -1895,12 +1907,15 @@ struct BreezeTtsModel::Impl {
         dd_chain.ctx = ggml_init({gmem_sz, nullptr, true});
         if (!dd_chain.ctx) return false;
 
-        dd_chain.gf       = ggml_new_graph_custom(dd_chain.ctx, max_nodes, false);
-        dd_chain.t_emb0   = ggml_new_tensor_2d(dd_chain.ctx, GGML_TYPE_F32, cfg.dd_hidden_size, 2 * B);
-        dd_chain.t_cfg_w  = ggml_new_tensor_1d(dd_chain.ctx, GGML_TYPE_F32, B);
-        dd_chain.t_gumbel = ggml_new_tensor_2d(dd_chain.ctx, GGML_TYPE_F32, cfg.codebook_size, n_heads_dd);
+        dd_chain.gf         = ggml_new_graph_custom(dd_chain.ctx, max_nodes, false);
+        dd_chain.t_emb0     = ggml_new_tensor_2d(dd_chain.ctx, GGML_TYPE_F32, cfg.dd_hidden_size, 2 * B);
+        dd_chain.t_cfg_w    = ggml_new_tensor_1d(dd_chain.ctx, GGML_TYPE_F32, B);
+        dd_chain.t_inv_temp = (B > 1 && dd_cfg_cutoff < n_heads_dd)
+            ? ggml_new_tensor_2d(dd_chain.ctx, GGML_TYPE_F32, 1, 1) : nullptr;
+        dd_chain.t_gumbel   = ggml_new_tensor_2d(dd_chain.ctx, GGML_TYPE_F32, cfg.codebook_size, n_heads_dd);
         ggml_set_input(dd_chain.t_emb0);
         ggml_set_input(dd_chain.t_cfg_w);
+        if (dd_chain.t_inv_temp) ggml_set_input(dd_chain.t_inv_temp);
         ggml_set_input(dd_chain.t_gumbel);
 
         std::array<ggml_tensor *, 3> cw = {nullptr, nullptr, nullptr};
@@ -1912,17 +1927,20 @@ struct BreezeTtsModel::Impl {
         std::vector<ggml_tensor *> toks(static_cast<size_t>(n_heads_dd), nullptr);
         ggml_tensor * cur_x = dd_chain.t_emb0;
         for (int head_idx = 0; head_idx < n_heads_dd; ++head_idx) {
-            ggml_tensor * logits = append_dd_step_ops(dd_chain.ctx, dd_chain.gf, cur_x, B, head_idx); // [2048, B]
+            const int eff_B = (B > 1 && head_idx > 0 && head_idx >= dd_cfg_cutoff) ? 1 : B;
+            const bool slice0 = (eff_B == 1 && B > 1 && use_dd_4d && !dd_k_batched.empty());
+            ggml_tensor * logits = append_dd_step_ops(dd_chain.ctx, dd_chain.gf, cur_x, eff_B, head_idx, slice0); // [2048, eff_B]
 
             // In-graph CFG logit combination + 1/temperature scaling -> l2d [2048, 1]
             ggml_tensor * l2d = nullptr;
-            if (B == 1) {
-                l2d = ggml_mul(dd_chain.ctx, ggml_reshape_2d(dd_chain.ctx, logits, cfg.codebook_size, 1), cw[0]);
+            if (eff_B == 1) {
+                ggml_tensor * sc = (B > 1) ? dd_chain.t_inv_temp : cw[0];
+                l2d = ggml_mul(dd_chain.ctx, ggml_reshape_2d(dd_chain.ctx, logits, cfg.codebook_size, 1), sc);
             } else {
                 ggml_tensor * l0 = ggml_view_2d(dd_chain.ctx, logits, cfg.codebook_size, 1, logits->nb[1], 0);
                 ggml_tensor * l1 = ggml_view_2d(dd_chain.ctx, logits, cfg.codebook_size, 1, logits->nb[1], logits->nb[1]);
                 l2d = ggml_add(dd_chain.ctx, ggml_mul(dd_chain.ctx, l0, cw[0]), ggml_mul(dd_chain.ctx, l1, cw[1]));
-                if (B == 3) {
+                if (eff_B == 3) {
                     ggml_tensor * l2 = ggml_view_2d(dd_chain.ctx, logits, cfg.codebook_size, 1, logits->nb[1], 2 * logits->nb[1]);
                     l2d = ggml_add(dd_chain.ctx, l2d, ggml_mul(dd_chain.ctx, l2, cw[2]));
                 }
@@ -1940,10 +1958,11 @@ struct BreezeTtsModel::Impl {
             toks[static_cast<size_t>(head_idx)] = tok;
 
             if (head_idx + 1 < n_heads_dd) {
+                const int next_B = (B > 1 && (head_idx + 1) >= dd_cfg_cutoff) ? 1 : B;
                 ggml_tensor * emb1 = ggml_get_rows(dd_chain.ctx, dd_emb_gpu[static_cast<size_t>(head_idx + 1)], tok); // [1024, 1]
-                if (B == 1) {
+                if (next_B == 1) {
                     cur_x = emb1;
-                } else if (B == 2) {
+                } else if (next_B == 2) {
                     cur_x = ggml_concat(dd_chain.ctx, emb1, emb1, 1);
                 } else {
                     cur_x = ggml_concat(dd_chain.ctx, ggml_concat(dd_chain.ctx, emb1, emb1, 1), emb1, 1);
@@ -2004,6 +2023,9 @@ struct BreezeTtsModel::Impl {
             const float inv_t = (depth_temp > 1e-6f) ? (1.0f / depth_temp) : 1.0f;
             for (int b = 0; b < B; ++b) cw[static_cast<size_t>(b)] = cfg_weights_raw[b] * inv_t;
             ggml_backend_tensor_set(dd_chain.t_cfg_w, cw.data(), 0, static_cast<size_t>(B) * sizeof(float));
+            if (dd_chain.t_inv_temp && dd_chain.t_inv_temp->buffer) {
+                ggml_backend_tensor_set(dd_chain.t_inv_temp, &inv_t, 0, sizeof(float));
+            }
 
             const int n_heads_dd = cfg.num_codebooks - 1;
             std::vector<float> gumbel(static_cast<size_t>(n_heads_dd) * static_cast<size_t>(cfg.codebook_size), 0.0f);
@@ -2240,6 +2262,10 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
     if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_DD_4D")) {
         if (ev[0] == '0') impl_->use_dd_4d = false;
         else if (ev[0] == '1') impl_->use_dd_4d = true;
+    }
+    impl_->dd_cfg_cutoff = 15;
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_DD_CFG_CUTOFF")) {
+        impl_->dd_cfg_cutoff = std::clamp(std::atoi(ev), 1, 15);
     }
     bool bb_split_gu = false;
     bool dd_split_gu = false;

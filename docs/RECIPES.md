@@ -178,9 +178,8 @@ Run natural-language directed voices (`whisper`, `excited`, `gritty noir`, `chil
 llama-voice-cli --download qwen3-tts-pack --models-dir models
 llama-voice-cli --download actor-tts-pack --models-dir models
 
-# On AMD Linux APUs (Radeon 780M / 890M) sharing a 4 GiB VRAM carveout with a large local LLM (:8080),
-# set GGML_VK_UMA_PLACEMENT=table to prevent TTM eviction thrashing (measured 2.51x speedup on Breeze-TTS-2):
-GGML_VK_UMA_PLACEMENT=table llama-voice-server --profile smart-home --models-dir models \
+# Launch with hybrid actor auto-routing (default Vulkan UMA placement co-exists cleanly alongside :8080 LLM):
+llama-voice-server --profile smart-home --models-dir models \
   --voices-dir ./voices \
   --breeze-tts models/breeze-tts-2-q4_k.gguf --breeze-dec models/qwen3-tts-decoder-12hz-f16.gguf \
   --breeze-actor-auto \

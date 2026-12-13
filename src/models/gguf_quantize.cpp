@@ -33,6 +33,8 @@ bool parse_target_type(const std::string & name, ggml_type & out) {
     if (t == "q5_k") { out = GGML_TYPE_Q5_K; return true; }
     if (t == "q4_k") { out = GGML_TYPE_Q4_K; return true; }
     if (t == "q4_0") { out = GGML_TYPE_Q4_0; return true; }
+    if (t == "iq4_xs") { out = GGML_TYPE_IQ4_XS; return true; }
+    if (t == "q3_k") { out = GGML_TYPE_Q3_K; return true; }
     if (t == "f16")  { out = GGML_TYPE_F16;  return true; }
     return false;
 }
@@ -157,7 +159,7 @@ GgufQuantizeResult quantize_gguf_file(
     }
     ggml_type cp_dst_type = GGML_TYPE_COUNT;
     if (!opts.cp_target_type.empty() && !parse_target_type(opts.cp_target_type, cp_dst_type)) {
-        res.error = "Unsupported cp_target_type: " + opts.cp_target_type + " (expected q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16)";
+        res.error = "Unsupported cp_target_type: " + opts.cp_target_type + " (expected q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, iq4_xs, q3_k, f16)";
         return res;
     }
 
