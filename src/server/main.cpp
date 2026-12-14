@@ -8126,7 +8126,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (i) js << ",";
             js << "{\"word\":\"" << json_escape(rows[i].first)
                << "\",\"ipa\":\"" << json_escape(rows[i].second.ipa)
-               << "\",\"say\":\"" << json_escape(rows[i].second.say) << "\"}";
+               << "\",\"say\":\"" << json_escape(rows[i].second.say)
+               << "\",\"native\":\"" << json_escape(rows[i].second.native) << "\"}";
         }
         js << "]}";
         return js.str();
@@ -8141,20 +8142,22 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
     }
 
     if (method == "POST" && path == "/v1/pronunciations") {
-        std::string word, ipa, say, del_word;
+        std::string word, ipa, say, native_s, del_word;
         (void) json_get_string(body, "word", word);
         (void) json_get_string(body, "ipa", ipa);
         (void) json_get_string(body, "say", say);
+        (void) json_get_string(body, "native", native_s);
         (void) json_get_string(body, "delete", del_word);
-        word = llama_voice::PronunciationLexicon::trim(word);
-        ipa  = llama_voice::PronunciationLexicon::trim(ipa);
-        say  = llama_voice::PronunciationLexicon::trim(say);
+        word     = llama_voice::PronunciationLexicon::trim(word);
+        ipa      = llama_voice::PronunciationLexicon::trim(ipa);
+        say      = llama_voice::PronunciationLexicon::trim(say);
+        native_s = llama_voice::PronunciationLexicon::trim(native_s);
         del_word = llama_voice::PronunciationLexicon::trim(del_word);
         if (!ipa.empty() && ipa.size() >= 3 && ipa.front() == '/' && ipa.back() == '/') {
             ipa = llama_voice::PronunciationLexicon::trim(ipa.substr(1, ipa.size() - 2));
         }
-        if (del_word.empty() && (word.empty() || (ipa.empty() && say.empty()))) {
-            const std::string e = "{\"error\":{\"message\":\"provide {word, ipa, say} (at least ipa or say) or {delete}\"}}";
+        if (del_word.empty() && (word.empty() || (ipa.empty() && say.empty() && native_s.empty()))) {
+            const std::string e = "{\"error\":{\"message\":\"provide {word, ipa, say, native} (at least one) or {delete}\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
             close_socket(fd);
             return;
@@ -8165,7 +8168,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (!del_word.empty()) {
                 llama_voice::PronunciationLexicon::global().remove(del_word);
             } else {
-                llama_voice::PronunciationLexicon::global().set(word, {ipa, say});
+                llama_voice::PronunciationLexicon::global().set(word, {ipa, say, native_s});
             }
             if (!state.pronunciations_file.empty()) {
                 std::string serr;

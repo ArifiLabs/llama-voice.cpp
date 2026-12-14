@@ -190,6 +190,33 @@ int main() {
             std::fprintf(stderr, "FAIL: pronunciation snapshot/remove mismatch\n");
             return EXIT_FAILURE;
         }
+        // Optional 3rd native-script slot (word = /ipa/ | latin_say | native_script)
+        if (!lex.load_from_string("Salaam = /sɑːlˈɑːm/ | Salaam | سَلَام\n") || lex.size() != 1) {
+            std::fprintf(stderr, "FAIL: 3-slot native-script parse failed\n");
+            return EXIT_FAILURE;
+        }
+        if (!lex.lookup("salaam", e) || e.ipa != "sɑːlˈɑːm" || e.say != "Salaam" || e.native != "سَلَام") {
+            std::fprintf(stderr, "FAIL: 3-slot lookup mismatch\n");
+            return EXIT_FAILURE;
+        }
+        if (lex.apply_text_respellings("Say Salaam now.", /*allow_native_script=*/false) != "Say Salaam now.") {
+            std::fprintf(stderr, "FAIL: Latin-only engine should select say slot\n");
+            return EXIT_FAILURE;
+        }
+        if (lex.apply_text_respellings("Say Salaam now.", /*allow_native_script=*/true) != "Say سَلَام now.") {
+            std::fprintf(stderr, "FAIL: Multilingual engine should select native script slot\n");
+            return EXIT_FAILURE;
+        }
+        if (llama_voice::TextNormalizer::normalize("Say سَلَام now.", "en").find("سَلَام") == std::string::npos) {
+            std::fprintf(stderr, "FAIL: TextNormalizer dropped inline native UTF-8 script\n");
+            return EXIT_FAILURE;
+        }
+        if (!lex.load_from_string("{\"Tokyo\":{\"ipa\":\"tˈoʊkjoʊ\",\"say\":\"Tokyo\",\"native\":\"東京\"}}") ||
+            lex.apply_text_respellings("Visit Tokyo.", true) != "Visit 東京." ||
+            lex.apply_text_respellings("Visit Tokyo.", false) != "Visit Tokyo.") {
+            std::fprintf(stderr, "FAIL: JSON native-script slot mismatch\n");
+            return EXIT_FAILURE;
+        }
     }
 
     // Productive English OOV prefix decomposition + modern stem IPA checks

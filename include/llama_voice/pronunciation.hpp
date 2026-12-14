@@ -16,8 +16,9 @@
 namespace llama_voice {
 
 struct PronunciationEntry {
-    std::string ipa; // Exact IPA override for phoneme-driven engines (Kokoro-82M, Kale-Nano)
-    std::string say; // Phonetic respelling for text-token engines (Reverb-TTS) or fallback
+    std::string ipa;    // Exact IPA override for phoneme-driven engines (Kokoro-82M, Kale-Nano)
+    std::string say;    // Latin phonetic respelling for text-token engines (Reverb-TTS, Qwen3-TTS, fallback)
+    std::string native; // Optional native-script form (e.g. Arabic/Japanese/Cyrillic) for multilingual script-aware engines (OmniVoice, Breeze-TTS-2)
 };
 
 struct InlinePronunciationResult {
@@ -70,7 +71,7 @@ public:
 
     void set(const std::string & word, PronunciationEntry entry) {
         const std::string key = to_lower_ascii(trim(word));
-        if (key.empty() || (entry.ipa.empty() && entry.say.empty())) return;
+        if (key.empty() || (entry.ipa.empty() && entry.say.empty() && entry.native.empty())) return;
         std::unique_lock<std::shared_mutex> lk(mu_);
         entries_[key] = std::move(entry);
         has_entries_.store(true, std::memory_order_relaxed);
@@ -107,15 +108,19 @@ public:
             if (err) *err = "Cannot write pronunciations file: " + path;
             return false;
         }
-        ofs << "# llama-voice.cpp custom pronunciations (word = /ipa/ | respelling)\n";
+        ofs << "# llama-voice.cpp custom pronunciations (word = /ipa/ | respelling [| native_script])\n";
         for (const auto & [word, e] : rows) {
             ofs << word << " = ";
-            if (!e.ipa.empty() && !e.say.empty()) {
-                ofs << "/" << e.ipa << "/ | " << e.say << "\n";
+            if (!e.ipa.empty() && (!e.say.empty() || !e.native.empty())) {
+                ofs << "/" << e.ipa << "/ | " << (e.say.empty() ? word : e.say);
+                if (!e.native.empty()) ofs << " | " << e.native;
+                ofs << "\n";
             } else if (!e.ipa.empty()) {
                 ofs << "/" << e.ipa << "/\n";
             } else {
-                ofs << e.say << "\n";
+                ofs << (e.say.empty() ? word : e.say);
+                if (!e.native.empty()) ofs << " | " << e.native;
+                ofs << "\n";
             }
         }
         return static_cast<bool>(ofs);
@@ -236,11 +241,19 @@ public:
         return res;
     }
 
-    // Apply whole-word phonetic respellings (`entry.say`) for text-token engines like Reverb-TTS.
-    std::string apply_text_respellings(const std::string & text) const {
+    // Apply whole-word phonetic respellings (`entry.say`, or `entry.native` when allow_native_script=true)
+    // for text-token engines. Latin-only engines (Reverb-TTS, Qwen3-TTS) pass allow_native_script=false
+    // so non-Latin native script overrides never break them; multilingual engines (OmniVoice, Breeze-TTS-2)
+    // pass allow_native_script=true to unlock true native-script code-switching inside English prose.
+    std::string apply_text_respellings(const std::string & text, bool allow_native_script = false) const {
         if (!has_entries_.load(std::memory_order_relaxed) || text.empty()) return text;
         std::shared_lock<std::shared_mutex> lk(mu_);
         if (entries_.empty()) return text;
+
+        auto pick_form = [allow_native_script](const PronunciationEntry & e) -> const std::string & {
+            if (allow_native_script && !e.native.empty()) return e.native;
+            return e.say;
+        };
 
         std::string out;
         out.reserve(text.size() + 32);
@@ -256,12 +269,12 @@ public:
                 const std::string tok = text.substr(i, j - i);
                 const std::string low = to_lower_ascii(tok);
                 auto it = entries_.find(low);
-                if (it != entries_.end() && !it->second.say.empty()) {
-                    out += it->second.say;
+                if (it != entries_.end() && !pick_form(it->second).empty()) {
+                    out += pick_form(it->second);
                 } else if (low.size() > 2 && low.compare(low.size() - 2, 2, "'s") == 0) {
                     auto pit = entries_.find(low.substr(0, low.size() - 2));
-                    if (pit != entries_.end() && !pit->second.say.empty()) {
-                        out += pit->second.say;
+                    if (pit != entries_.end() && !pick_form(pit->second).empty()) {
+                        out += pick_form(pit->second);
                         out += tok.substr(tok.size() - 2);
                     } else {
                         out += tok;
@@ -299,7 +312,16 @@ private:
                 if (close_sl != std::string::npos) {
                     e.ipa = trim(val.substr(1, close_sl - 1));
                     const size_t bar = val.find('|', close_sl + 1);
-                    if (bar != std::string::npos) e.say = trim(val.substr(bar + 1));
+                    if (bar != std::string::npos) {
+                        const std::string rest = trim(val.substr(bar + 1));
+                        const size_t bar2 = rest.find('|');
+                        if (bar2 != std::string::npos) {
+                            e.say    = trim(rest.substr(0, bar2));
+                            e.native = trim(rest.substr(bar2 + 1));
+                        } else {
+                            e.say = rest;
+                        }
+                    }
                 }
             } else {
                 const size_t bar = val.find('|');
@@ -308,18 +330,25 @@ private:
                     const std::string p2 = trim(val.substr(bar + 1));
                     if (!p1.empty() && p1.front() == '/' && p1.back() == '/' && p1.size() >= 3) {
                         e.ipa = trim(p1.substr(1, p1.size() - 2));
-                        e.say = p2;
+                        const size_t bar2 = p2.find('|');
+                        if (bar2 != std::string::npos) {
+                            e.say    = trim(p2.substr(0, bar2));
+                            e.native = trim(p2.substr(bar2 + 1));
+                        } else {
+                            e.say = p2;
+                        }
                     } else if (!p2.empty() && p2.front() == '/' && p2.back() == '/' && p2.size() >= 3) {
                         e.say = p1;
                         e.ipa = trim(p2.substr(1, p2.size() - 2));
                     } else {
-                        e.say = p1;
+                        e.say    = p1;
+                        e.native = p2;
                     }
                 } else {
                     e.say = val;
                 }
             }
-            if (!e.ipa.empty() || !e.say.empty()) out[key] = std::move(e);
+            if (!e.ipa.empty() || !e.say.empty() || !e.native.empty()) out[key] = std::move(e);
         }
     }
 
@@ -394,13 +423,14 @@ private:
                     const std::string fl = to_lower_ascii(fk);
                     if (fl == "ipa" || fl == "phonemes") e.ipa = trim(fv);
                     else if (fl == "say" || fl == "respell" || fl == "text") e.say = trim(fv);
+                    else if (fl == "native" || fl == "script") e.native = trim(fv);
                 }
             } else {
                 if (err) *err = "Unexpected JSON value in pronunciations file";
                 return false;
             }
             const std::string klow = to_lower_ascii(trim(key));
-            if (!klow.empty() && (!e.ipa.empty() || !e.say.empty())) {
+            if (!klow.empty() && (!e.ipa.empty() || !e.say.empty() || !e.native.empty())) {
                 out[klow] = std::move(e);
             }
         }

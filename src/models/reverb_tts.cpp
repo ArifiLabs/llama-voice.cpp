@@ -2385,8 +2385,8 @@ SynthesisResult ReverbTtsModel::synthesize_with_dac(
     }
     const auto pre = PronunciationLexicon::preprocess_inline(effective_text, /*for_phoneme_engine=*/false);
     const std::string no_breeze_cues = VoiceDirectives::strip_breeze_parenthetical_cues(pre.text);
-    const std::string respelled = PronunciationLexicon::global().apply_text_respellings(no_breeze_cues);
-    const std::string target_lang = resolve_target_language(respelled, voice.language, effective_lang, is_omni);
+    const std::string target_lang = resolve_target_language(no_breeze_cues, voice.language, effective_lang, is_omni);
+    const std::string respelled = PronunciationLexicon::global().apply_text_respellings(no_breeze_cues, /*allow_native_script=*/is_omni);
     // Keep OmniVoice native tags ([laughter], [sigh], etc.) intact through piece splitting;
     // generate_codes() runs tag-preserving normalization cleanly per piece.
     const std::string cleaned = is_omni
@@ -2482,8 +2482,8 @@ bool ReverbTtsModel::synthesize_streaming_with_dac(
     const bool is_omni = model.is_omnivoice();
     const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
     const std::string no_breeze_cues = VoiceDirectives::strip_breeze_parenthetical_cues(pre.text);
-    const std::string respelled = PronunciationLexicon::global().apply_text_respellings(no_breeze_cues);
-    const std::string target_lang = resolve_target_language(respelled, voice.language, opts.language, is_omni);
+    const std::string target_lang = resolve_target_language(no_breeze_cues, voice.language, opts.language, is_omni);
+    const std::string respelled = PronunciationLexicon::global().apply_text_respellings(no_breeze_cues, /*allow_native_script=*/is_omni);
     const std::string cleaned = (is_omni && !VoiceDirectives::is_reverb_native_language(target_lang))
         ? BpeTokenizer::clean_text(respelled, /*keep_brackets=*/true)
         : TextNormalizer::normalize(respelled, target_lang);
