@@ -139,6 +139,39 @@ struct BreezeActorRouter {
                 return "Speak with cold, clipped, condescending bureaucratic precision, deliberate pauses, low menacing baritone, icy disdain.";
             }
         }
+        if (root == "joker") {
+            if (m == "manic" || m == "unhinged" || m == "chaotic" || m == "angry") {
+                return "Speak with a gravelly, hoarse, raspy theatrical growl, creepy deliberate pauses, mocking cadence, and sinister unhinged amusement without shouting.";
+            }
+            if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
+                return "Speak in a low, gravelly, menacing rasp with unsettling pauses and dark mocking menace.";
+            }
+            if (m == "amused" || m == "wry" || m == "dry" || m == "sarcastic") {
+                return "Speak with a raspy, teasing, darkly amused drawl and sharp mocking timing.";
+            }
+        }
+        if (root == "jarvis") {
+            if (m == "amused" || m == "wry" || m == "dry" || m == "sarcastic") {
+                return "Speak with crisp British RP enunciation, poised aristocratic butler calm, and dry understated amusement.";
+            }
+            if (m == "calm" || m == "composed" || m == "steady" || m == "warm" || m == "friendly") {
+                return "Speak with polished British RP diction, calm aristocratic poise, and attentive warmth.";
+            }
+            if (m == "whisper" || m == "hushed" || m == "quiet") {
+                return "Speak in a hushed, discreet British RP whisper with calm composure.";
+            }
+        }
+        if (root == "hal9000" || root == "hal") {
+            if (m == "calm" || m == "composed" || m == "steady" || m == "cold" || m == "chilling" ||
+                m == "dark" || m == "ominous" || m == "dry" || m == "amused") {
+                return "Speak in an eerily calm, soft, polite, unhurried clinical monotone with quiet chilling precision.";
+            }
+        }
+        if (root == "noir") {
+            if (m == "dark" || m == "gritty" || m == "brooding" || m == "noir" || m == "dry" || m == "calm") {
+                return "Speak in a low, gravelly, smoky, world-weary hardboiled detective deadpan with deliberate pauses.";
+            }
+        }
         if (m == "whisper" || m == "hushed" || m == "quiet") {
             return "Speak in a hushed, intimate whisper.";
         }

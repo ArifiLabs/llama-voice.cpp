@@ -592,6 +592,10 @@ int main() {
         CHECK(smith_dark.find("contempt") != std::string::npos);
         const std::string smith_dry = Router::mood_to_breeze_instruct("dry", "smith__dry");
         CHECK(smith_dry.find("clinical") != std::string::npos);
+        CHECK(Router::mood_to_breeze_instruct("manic", "joker_studio").find("without shouting") != std::string::npos);
+        CHECK(Router::mood_to_breeze_instruct("dry", "jarvis_studio").find("British RP") != std::string::npos);
+        CHECK(Router::mood_to_breeze_instruct("calm", "hal9000_studio").find("clinical monotone") != std::string::npos);
+        CHECK(Router::mood_to_breeze_instruct("dark", "noir_studio").find("hardboiled") != std::string::npos);
         CHECK(Router::has_inline_breeze_cue("Mr. Anderson... (clears throat) forgive me."));
 
         // Language guard: EN/FR/ZH/JA/KO allowed; Bosnian/Arabic/Romanian stay on OmniVoice
