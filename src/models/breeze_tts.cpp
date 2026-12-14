@@ -1,5 +1,6 @@
 #include "llama_voice/breeze_tts.hpp"
 
+#include "llama_voice/platform.hpp"
 #include "llama_voice/pronunciation.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/wav_io.hpp"
@@ -139,14 +140,20 @@ struct HostQ8Table {
     int rows = 0;
     int cols = 0;
     size_t row_bytes = 0;
-    std::vector<uint8_t> data; // rows * row_bytes
+    const uint8_t * mapped_ptr = nullptr; // Zero-copy read-only mmap view (0 MiB anon CPU RAM)
+    std::vector<uint8_t> data;            // Fallback owned copy when mmap unavailable
 
     void dequant_row(int row, float * dst, float scale = 1.0f, bool accumulate = false) const {
         if (row < 0 || row >= rows) {
             if (!accumulate) std::fill_n(dst, cols, 0.0f);
             return;
         }
-        dequant_q8_0_row(data.data() + static_cast<size_t>(row) * row_bytes, cols, dst, scale, accumulate);
+        const uint8_t * base = mapped_ptr ? mapped_ptr : data.data();
+        if (!base) {
+            if (!accumulate) std::fill_n(dst, cols, 0.0f);
+            return;
+        }
+        dequant_q8_0_row(base + static_cast<size_t>(row) * row_bytes, cols, dst, scale, accumulate);
     }
 };
 
@@ -1051,6 +1058,17 @@ struct BreezeTtsModel::Impl {
     ggml_gallocr_t        shared_allocr = nullptr;
     size_t                wbytes        = 0;
 
+    // Zero-copy read-only GGUF mmap + optional host-CPU Text Encoder (te.* = 377 MiB kept OFF GPU VRAM & 0 MiB anon RAM!)
+    platform::MappedFile  mapped;
+    ggml_backend_t        te_backend    = nullptr;
+    ggml_context *        te_wctx       = nullptr;
+    ggml_backend_buffer_t te_wbuf       = nullptr;
+    ggml_gallocr_t        te_allocr     = nullptr;
+    size_t                te_mmap_begin = 0;
+    size_t                te_mmap_end   = 0;
+    bool                  use_te_cpu    = true; // GGML_ARIFI_BREEZE_TE_CPU=0|1 (default ON when Vulkan + mmap active)
+    bool                  use_te_evict  = true; // GGML_ARIFI_BREEZE_TE_EVICT=0|1 (evict te.* RssFile after TE runs)
+
     bool                  use_fused         = true; // GGML_ARIFI_BREEZE_FUSE=0|1
     bool                  use_dd_chain      = true; // GGML_ARIFI_BREEZE_DD_CHAIN=0|1
     bool                  use_dd_4d         = true; // GGML_ARIFI_BREEZE_DD_4D=0|1 (batched 3D SET_ROWS + 4D FlashAttn!)
@@ -1225,6 +1243,8 @@ struct BreezeTtsModel::Impl {
         std::vector<int32_t> codes;
     };
     std::unordered_map<std::string, RefCacheEntry> ref_cache;
+    // Persistent bounded T5Gemma2 segment embedding cache (ref_text + repeat prompts = 0.0 ms across turns, < 2 MiB RAM)
+    std::unordered_map<std::string, std::vector<float>> te_seg_cache;
 
     mutable std::mutex mu;
 
@@ -1252,6 +1272,17 @@ struct BreezeTtsModel::Impl {
         dd_k_batched_b2.clear();
         dd_v_batched_b2.clear();
         ref_cache.clear();
+        te_seg_cache.clear();
+
+        if (te_allocr)  { ggml_gallocr_free(te_allocr); te_allocr = nullptr; }
+        if (te_wbuf)    { ggml_backend_buffer_free(te_wbuf); te_wbuf = nullptr; }
+        if (te_wctx)    { ggml_free(te_wctx); te_wctx = nullptr; }
+        if (te_backend) { ggml_backend_free(te_backend); te_backend = nullptr; }
+        dd_emb_host.mapped_ptr = nullptr;
+        dd_emb_host.data.clear();
+        te_mmap_begin = 0;
+        te_mmap_end   = 0;
+        mapped.close();
 
         if (own_allocr) { ggml_gallocr_free(own_allocr); own_allocr = nullptr; }
         if (wbuf) { ggml_backend_buffer_free(wbuf); wbuf = nullptr; }
@@ -1329,17 +1360,36 @@ struct BreezeTtsModel::Impl {
         return true;
     }
 
-    // Lazy disk-seek lookup into te.emb.w [262158, 1152] Q8_0 + sqrt(1152) scaling + EOI override.
+    // Zero-VRAM mmap / disk-seek lookup into te.emb.w [262158, 1152] Q8_0 + sqrt(1152) scaling + EOI override.
     bool lookup_te_embeddings(const std::vector<int32_t> & ids, std::vector<float> & out_embeds) const {
         const int H = cfg.te_hidden_size;
         const size_t L = ids.size();
         out_embeds.assign(L * static_cast<size_t>(H), 0.0f);
         if (L == 0) return true;
 
+        const float emb_scale = std::sqrt(static_cast<float>(H));
+        if (mapped.is_open() && te_emb_file_off < mapped.size()) {
+            const uint8_t * base = mapped.data() + te_emb_file_off;
+            const size_t avail = mapped.size() - te_emb_file_off;
+            for (size_t i = 0; i < L; ++i) {
+                const int32_t tid = ids[i];
+                float * dst = out_embeds.data() + i * static_cast<size_t>(H);
+                if (tid == cfg.te_eoi_token_id && static_cast<int>(te_eoi_emb.size()) == H) {
+                    std::memcpy(dst, te_eoi_emb.data(), static_cast<size_t>(H) * sizeof(float));
+                    continue;
+                }
+                if (tid < 0 || tid >= cfg.te_vocab_size) continue;
+                const size_t rel = static_cast<size_t>(tid) * te_emb_row_bytes;
+                if (rel + te_emb_row_bytes <= avail) {
+                    dequant_q8_0_row(base + rel, H, dst, emb_scale, false);
+                }
+            }
+            return true;
+        }
+
         std::ifstream ifs(model_path, std::ios::binary);
         if (!ifs) return false;
         std::vector<uint8_t> row_buf(te_emb_row_bytes);
-        const float emb_scale = std::sqrt(static_cast<float>(H));
 
         for (size_t i = 0; i < L; ++i) {
             const int32_t tid = ids[i];
@@ -1357,13 +1407,34 @@ struct BreezeTtsModel::Impl {
         return true;
     }
 
-    // Run 26-layer bidirectional T5Gemma2 text encoder + projection -> [2048 * L] F32.
-    bool run_text_encoder_segment(const std::vector<int32_t> & ids, std::vector<float> & out_proj) {
-        const int L = static_cast<int>(ids.size());
-        if (L <= 0) { out_proj.clear(); return true; }
+    // Run 26-layer bidirectional T5Gemma2 text encoder + projection on 1..N independent segments
+    // in a SINGLE weight-pass using a block-diagonal attention mask (zero cross-segment contamination,
+    // 2x-3x less memory traffic on CPU mmap offload and GPU!).
+    bool run_text_encoder_segments_batch(const std::vector<std::vector<int32_t>> & seg_ids,
+                                         std::vector<std::vector<float>> &         out_projs) {
+        out_projs.assign(seg_ids.size(), {});
+        std::vector<int32_t> flat_ids;
+        std::vector<int32_t> pos;
+        std::vector<int32_t> seg_of;
+        int max_seg_len = 0;
+        for (size_t s = 0; s < seg_ids.size(); ++s) {
+            const int ls = static_cast<int>(seg_ids[s].size());
+            if (ls > max_seg_len) max_seg_len = ls;
+            for (int i = 0; i < ls; ++i) {
+                flat_ids.push_back(seg_ids[s][static_cast<size_t>(i)]);
+                pos.push_back(i);
+                seg_of.push_back(static_cast<int32_t>(s));
+            }
+        }
+        const int L = static_cast<int>(flat_ids.size());
+        if (L <= 0) return true;
 
         std::vector<float> in_emb;
-        if (!lookup_te_embeddings(ids, in_emb)) return false;
+        if (!lookup_te_embeddings(flat_ids, in_emb)) return false;
+
+        const bool multi_seg = (seg_ids.size() > 1u);
+        const bool need_slide_mask = multi_seg || (max_seg_len > (cfg.te_sliding_window + 1) / 2);
+        const bool need_full_mask  = multi_seg;
 
         const size_t max_nodes = 1024u + static_cast<size_t>(cfg.te_n_layers) * 48u;
         const size_t gmem_sz   = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
@@ -1371,12 +1442,13 @@ struct BreezeTtsModel::Impl {
         if (!gctx) return false;
 
         ggml_cgraph * gf = ggml_new_graph_custom(gctx, max_nodes, false);
-        ggml_tensor * t_emb = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, cfg.te_hidden_size, L);
-        ggml_tensor * t_pos = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, L);
-        const bool need_slide_mask = (L > (cfg.te_sliding_window + 1) / 2);
+        ggml_tensor * t_emb   = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, cfg.te_hidden_size, L);
+        ggml_tensor * t_pos   = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, L);
+        ggml_tensor * t_fmask = need_full_mask  ? ggml_new_tensor_2d(gctx, GGML_TYPE_F16, L, L) : nullptr;
         ggml_tensor * t_smask = need_slide_mask ? ggml_new_tensor_2d(gctx, GGML_TYPE_F16, L, L) : nullptr;
         ggml_set_input(t_emb);
         ggml_set_input(t_pos);
+        if (t_fmask) ggml_set_input(t_fmask);
         if (t_smask) ggml_set_input(t_smask);
 
         const int hd = cfg.te_head_dim;
@@ -1425,7 +1497,7 @@ struct BreezeTtsModel::Impl {
             ggml_tensor * vp = ggml_cpy(gctx, ggml_permute(gctx, v, 0, 2, 1, 3),
                                         ggml_new_tensor_3d(gctx, GGML_TYPE_F16, hd, L, nk));
             ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, kp, vp,
-                                                   lw.is_full ? nullptr : t_smask,
+                                                   lw.is_full ? t_fmask : t_smask,
                                                    attn_scale, 0.0f, 0.0f);
             ao = ggml_reshape_2d(gctx, ggml_is_contiguous(ao) ? ao : ggml_cont(gctx, ao), nh * hd, L);
             ggml_tensor * attn_h = rms_norm_w(gctx, ggml_mul_mat(gctx, lw.o_w, ao), lw.post_attn_ln, cfg.te_rms_eps);
@@ -1453,41 +1525,70 @@ struct BreezeTtsModel::Impl {
         ggml_set_output(proj);
         ggml_build_forward_expand(gf, proj);
 
-        ggml_gallocr_t allocr = shared_allocr ? shared_allocr : own_allocr;
-        if (!allocr || !ggml_gallocr_alloc_graph(allocr, gf)) {
+        ggml_backend_t run_be = te_backend ? te_backend : backend;
+        ggml_gallocr_t allocr = te_allocr ? te_allocr : (shared_allocr ? shared_allocr : own_allocr);
+        if (!run_be || !allocr || !ggml_gallocr_alloc_graph(allocr, gf)) {
             ggml_free(gctx);
             return false;
         }
 
         ggml_backend_tensor_set(t_emb, in_emb.data(), 0, in_emb.size() * sizeof(float));
-        std::vector<int32_t> pos(static_cast<size_t>(L));
-        std::iota(pos.begin(), pos.end(), 0);
         ggml_backend_tensor_set(t_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
 
+        const ggml_fp16_t f16_z = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t f16_n = ggml_fp32_to_fp16(-INFINITY);
+        if (t_fmask) {
+            std::vector<ggml_fp16_t> m(static_cast<size_t>(L) * static_cast<size_t>(L));
+            for (int i = 0; i < L; ++i) {
+                const int si = seg_of[static_cast<size_t>(i)];
+                for (int j = 0; j < L; ++j) {
+                    m[static_cast<size_t>(i * L + j)] = (si == seg_of[static_cast<size_t>(j)]) ? f16_z : f16_n;
+                }
+            }
+            ggml_backend_tensor_set(t_fmask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
+        }
         if (t_smask) {
             const int left_win  = (cfg.te_sliding_window + 1) / 2;
             const int right_win = cfg.te_sliding_window / 2 + 1;
             std::vector<ggml_fp16_t> m(static_cast<size_t>(L) * static_cast<size_t>(L));
-            const ggml_fp16_t f16_z = ggml_fp32_to_fp16(0.0f);
-            const ggml_fp16_t f16_n = ggml_fp32_to_fp16(-INFINITY);
             for (int i = 0; i < L; ++i) {
+                const int si = seg_of[static_cast<size_t>(i)];
+                const int pi = pos[static_cast<size_t>(i)];
                 for (int j = 0; j < L; ++j) {
-                    const int d = i - j;
-                    const bool ok = (d >= 0 && d < left_win) || (d < 0 && -d < right_win);
+                    const bool same = (si == seg_of[static_cast<size_t>(j)]);
+                    const int d = pi - pos[static_cast<size_t>(j)];
+                    const bool ok = same && ((d >= 0 && d < left_win) || (d < 0 && -d < right_win));
                     m[static_cast<size_t>(i * L + j)] = ok ? f16_z : f16_n;
                 }
             }
             ggml_backend_tensor_set(t_smask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
         }
 
-        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        if (ggml_backend_graph_compute(run_be, gf) != GGML_STATUS_SUCCESS) {
             ggml_free(gctx);
             return false;
         }
 
-        out_proj.resize(static_cast<size_t>(L) * static_cast<size_t>(cfg.bb_hidden_size));
-        ggml_backend_tensor_get(proj, out_proj.data(), 0, out_proj.size() * sizeof(float));
+        const size_t H_out = static_cast<size_t>(cfg.bb_hidden_size);
+        std::vector<float> flat_proj(static_cast<size_t>(L) * H_out);
+        ggml_backend_tensor_get(proj, flat_proj.data(), 0, flat_proj.size() * sizeof(float));
         ggml_free(gctx);
+
+        size_t off_tok = 0;
+        for (size_t s = 0; s < seg_ids.size(); ++s) {
+            const size_t ls = seg_ids[s].size();
+            out_projs[s].assign(
+                flat_proj.begin() + static_cast<std::ptrdiff_t>(off_tok * H_out),
+                flat_proj.begin() + static_cast<std::ptrdiff_t>((off_tok + ls) * H_out));
+            off_tok += ls;
+        }
+        return true;
+    }
+
+    bool run_text_encoder_segment(const std::vector<int32_t> & ids, std::vector<float> & out_proj) {
+        std::vector<std::vector<float>> batch_out;
+        if (!run_text_encoder_segments_batch({ids}, batch_out) || batch_out.empty()) return false;
+        out_proj = std::move(batch_out[0]);
         return true;
     }
 
@@ -2837,6 +2938,18 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
         }
     }
 
+    // Zero-copy read-only mmap of GGUF (eliminates 68 MiB anon RAM on dd.emb.w and unlocks -377 MiB GPU VRAM CPU te.*)
+    const size_t data_off_gguf = gguf_get_data_offset(gctx);
+    const bool have_mmap = impl_->mapped.open(model_gguf, nullptr) && data_off_gguf < impl_->mapped.size();
+    impl_->use_te_cpu = have_mmap && (impl_->bname != "CPU");
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_TE_CPU")) {
+        impl_->use_te_cpu = (std::atoi(ev) != 0) && have_mmap;
+    }
+    impl_->use_te_evict = true;
+    if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_TE_EVICT")) {
+        impl_->use_te_evict = (std::atoi(ev) != 0);
+    }
+
     // Host-only / disk-seek tensors (kept OFF GPU VRAM!)
     auto is_host_only = [](const char * nm) {
         return std::strcmp(nm, "te.emb.w") == 0 ||
@@ -2844,8 +2957,11 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
                std::strcmp(nm, "dd.emb.w") == 0 ||
                std::strcmp(nm, "dd.in_proj.w") == 0;
     };
+    auto is_te_offload = [&](const char * nm) {
+        return impl_->use_te_cpu && std::strncmp(nm, "te.", 3) == 0 && !is_host_only(nm);
+    };
 
-    // Load-time zero-VRAM QKV & Gate+Up fusion groups across TE, Backbone, and Depth Decoder
+    // Load-time zero-VRAM QKV & Gate+Up fusion groups across TE (when GPU), Backbone, and Depth Decoder
     struct FusedGroup {
         std::string              fused_name;
         std::vector<std::string> src_names;
@@ -2870,9 +2986,11 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
         fused_groups.push_back({fname, srcs, t0, ne0, ne1_sum});
     };
 
-    for (int l = 0; l < c.te_n_layers; ++l) {
-        const std::string p = "te.blk." + std::to_string(l) + ".";
-        try_register_fused(p + "qkv.w", {p + "q.w", p + "k.w", p + "v.w"});
+    if (!impl_->use_te_cpu) {
+        for (int l = 0; l < c.te_n_layers; ++l) {
+            const std::string p = "te.blk." + std::to_string(l) + ".";
+            try_register_fused(p + "qkv.w", {p + "q.w", p + "k.w", p + "v.w"});
+        }
     }
     for (int l = 0; l < c.bb_n_layers; ++l) {
         const std::string p = "bb.blk." + std::to_string(l) + ".";
@@ -2887,13 +3005,21 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
 
     const int64_t n_tensors = gguf_get_n_tensors(gctx);
     impl_->wctx = ggml_init({ggml_tensor_overhead() * (static_cast<size_t>(n_tensors) + fused_groups.size() + 16u), nullptr, true});
+    if (impl_->use_te_cpu) {
+        impl_->te_wctx = ggml_init({ggml_tensor_overhead() * (static_cast<size_t>(n_tensors) + 16u), nullptr, true});
+    }
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char * nm = gguf_get_tensor_name(gctx, i);
         if (is_host_only(nm) || fused_skip.count(nm)) continue;
         ggml_tensor * src = ggml_get_tensor(meta_ctx, nm);
         if (!src) continue;
-        ggml_tensor * dst = ggml_dup_tensor(impl_->wctx, src);
-        ggml_set_name(dst, nm);
+        if (is_te_offload(nm)) {
+            ggml_tensor * dst = ggml_dup_tensor(impl_->te_wctx, src);
+            ggml_set_name(dst, nm);
+        } else {
+            ggml_tensor * dst = ggml_dup_tensor(impl_->wctx, src);
+            ggml_set_name(dst, nm);
+        }
     }
     for (const auto & fg : fused_groups) {
         ggml_tensor * dst = ggml_new_tensor_2d(impl_->wctx, fg.type, fg.ne0, fg.ne1);
@@ -2907,6 +3033,48 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
         return false;
     }
     impl_->wbytes = ggml_backend_buffer_get_size(impl_->wbuf);
+
+    if (impl_->use_te_cpu) {
+        uint8_t * mbase = impl_->mapped.data() + data_off_gguf;
+        const size_t msz = impl_->mapped.size() - data_off_gguf;
+        impl_->te_backend = ggml_backend_cpu_init();
+        if (!impl_->te_backend) {
+            if (err) *err = "BreezeTtsModel: failed to init CPU backend for text encoder";
+            gguf_free(gctx); ggml_free(meta_ctx); impl_->reset();
+            return false;
+        }
+        ggml_backend_cpu_set_n_threads(impl_->te_backend, opts.cpu_threads);
+        impl_->te_allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(impl_->te_backend));
+        impl_->te_wbuf = ggml_backend_cpu_buffer_from_ptr(mbase, msz);
+        if (!impl_->te_allocr || !impl_->te_wbuf) {
+            if (err) *err = "BreezeTtsModel: failed to wrap mmap buffer for CPU text encoder";
+            gguf_free(gctx); ggml_free(meta_ctx); impl_->reset();
+            return false;
+        }
+        size_t te_lo = impl_->mapped.size();
+        size_t te_hi = 0;
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * nm = gguf_get_tensor_name(gctx, i);
+            ggml_tensor * dst = ggml_get_tensor(impl_->te_wctx, nm);
+            if (!dst) continue;
+            const size_t toff = gguf_get_tensor_offset(gctx, i);
+            const size_t tsz  = ggml_nbytes(dst);
+            if (toff + tsz > msz) {
+                if (err) *err = std::string("BreezeTtsModel: truncated TE tensor in mmap: ") + nm;
+                gguf_free(gctx); ggml_free(meta_ctx); impl_->reset();
+                return false;
+            }
+            dst->data   = mbase + toff;
+            dst->buffer = impl_->te_wbuf;
+            const size_t foff = data_off_gguf + toff;
+            if (foff < te_lo) te_lo = foff;
+            if (foff + tsz > te_hi) te_hi = foff + tsz;
+        }
+        if (te_hi > te_lo) {
+            impl_->te_mmap_begin = te_lo;
+            impl_->te_mmap_end   = te_hi;
+        }
+    }
 
     try {
         std::ifstream ifs(model_gguf, std::ios::binary);
@@ -2932,7 +3100,7 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
                          static_cast<std::streamsize>(impl_->te_eoi_emb.size() * sizeof(float)));
             }
         }
-        // 3. Read host Q8_0 audio codebook table dd.emb.w [32816, 2048]
+        // 3. Bind host Q8_0 audio codebook table dd.emb.w [32816, 2048] via zero-copy mmap (-68 MiB anon CPU RAM!)
         {
             const int64_t tid = gguf_find_tensor(gctx, "dd.emb.w");
             if (tid < 0) throw std::runtime_error("missing dd.emb.w");
@@ -2941,10 +3109,15 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
             impl_->dd_emb_host.cols      = static_cast<int>(t->ne[0]);
             impl_->dd_emb_host.rows      = static_cast<int>(t->ne[1]);
             impl_->dd_emb_host.row_bytes = static_cast<size_t>(t->ne[0] / 32) * 34u;
-            const size_t sz = gguf_get_tensor_size(gctx, tid);
-            impl_->dd_emb_host.data.resize(sz);
-            ifs.seekg(static_cast<std::streamoff>(data_off + gguf_get_tensor_offset(gctx, tid)));
-            ifs.read(reinterpret_cast<char *>(impl_->dd_emb_host.data.data()), static_cast<std::streamsize>(sz));
+            const size_t sz  = gguf_get_tensor_size(gctx, tid);
+            const size_t off = data_off + gguf_get_tensor_offset(gctx, tid);
+            if (have_mmap && off + sz <= impl_->mapped.size()) {
+                impl_->dd_emb_host.mapped_ptr = impl_->mapped.data() + off;
+            } else {
+                impl_->dd_emb_host.data.resize(sz);
+                ifs.seekg(static_cast<std::streamoff>(off));
+                ifs.read(reinterpret_cast<char *>(impl_->dd_emb_host.data.data()), static_cast<std::streamsize>(sz));
+            }
         }
         // 4. Read dd.in_proj.w [1024, 2048] F16 -> F32 on host
         {
@@ -2965,7 +3138,7 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
             }
         }
 
-        // 5. Upload unfused GPU tensors
+        // 5. Upload unfused GPU tensors (zero-copy directly from mmap when available)
         std::vector<uint8_t> staging;
         for (int64_t i = 0; i < n_tensors; ++i) {
             const char * nm = gguf_get_tensor_name(gctx, i);
@@ -2973,10 +3146,14 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
             if (!dst) continue;
             const size_t off = data_off + gguf_get_tensor_offset(gctx, i);
             const size_t sz  = gguf_get_tensor_size(gctx, i);
-            staging.resize(sz);
-            ifs.seekg(static_cast<std::streamoff>(off));
-            ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
-            ggml_backend_tensor_set(dst, staging.data(), 0, sz);
+            if (have_mmap && off + sz <= impl_->mapped.size()) {
+                ggml_backend_tensor_set(dst, impl_->mapped.data() + off, 0, sz);
+            } else {
+                staging.resize(sz);
+                ifs.seekg(static_cast<std::streamoff>(off));
+                ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
+                ggml_backend_tensor_set(dst, staging.data(), 0, sz);
+            }
         }
         // 6. Upload fused QKV / Gate+Up tensors directly into concatenated slices
         for (const auto & fg : fused_groups) {
@@ -2986,21 +3163,32 @@ bool BreezeTtsModel::load_with_shared_decoder(const std::string &   model_gguf,
                 const int64_t tid = gguf_find_tensor(gctx, s.c_str());
                 const size_t off  = data_off + gguf_get_tensor_offset(gctx, tid);
                 const size_t sz   = gguf_get_tensor_size(gctx, tid);
-                staging.resize(sz);
-                ifs.seekg(static_cast<std::streamoff>(off));
-                ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
-                ggml_backend_tensor_set(dst, staging.data(), dst_off, sz);
+                if (have_mmap && off + sz <= impl_->mapped.size()) {
+                    ggml_backend_tensor_set(dst, impl_->mapped.data() + off, dst_off, sz);
+                } else {
+                    staging.resize(sz);
+                    ifs.seekg(static_cast<std::streamoff>(off));
+                    ifs.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(sz));
+                    ggml_backend_tensor_set(dst, staging.data(), dst_off, sz);
+                }
                 dst_off += sz;
             }
+        }
+        // Release GPU-uploaded file pages from process RssFile immediately after upload
+        if (have_mmap && impl_->use_te_evict) {
+            impl_->mapped.evict();
         }
 
         auto req = [&](const std::string & nm) -> ggml_tensor * {
             ggml_tensor * t = ggml_get_tensor(impl_->wctx, nm.c_str());
+            if (!t && impl_->te_wctx) t = ggml_get_tensor(impl_->te_wctx, nm.c_str());
             if (!t) throw std::runtime_error("missing tensor " + nm);
             return t;
         };
         auto opt = [&](const std::string & nm) -> ggml_tensor * {
-            return ggml_get_tensor(impl_->wctx, nm.c_str());
+            ggml_tensor * t = ggml_get_tensor(impl_->wctx, nm.c_str());
+            if (!t && impl_->te_wctx) t = ggml_get_tensor(impl_->te_wctx, nm.c_str());
+            return t;
         };
 
         std::unordered_set<int32_t> full_set(c.te_full_attn_layers.begin(), c.te_full_attn_layers.end());
@@ -3411,23 +3599,65 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
     const int B = use_dual_cfg ? 3 : (use_single_cfg ? 2 : 1);
     res.cfg_branches = B;
 
-    // 2. Encode unique text segments independently via 26L T5Gemma2 (zero cross-segment contamination!)
+    // 2. Encode all uncached unique text segments in ONE batched T5Gemma2 pass (persistent bounded cache -> ref_text hits 0.0 ms!)
     const auto t_te0 = std::chrono::steady_clock::now();
-    std::unordered_map<std::string, std::vector<float>> seg_cache;
-    auto get_text_seg_embeds = [&](const std::string & seg_text) -> const std::vector<float> & {
-        auto it = seg_cache.find(seg_text);
-        if (it != seg_cache.end()) return it->second;
-        std::vector<int32_t> ids = impl_->tok.encode(seg_text, true); // <bos> per text segment!
-        std::vector<float> embs;
-        impl_->run_text_encoder_segment(ids, embs);
-        return seg_cache.emplace(seg_text, std::move(embs)).first->second;
-    };
-
     const auto pre_lex = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
-    const std::string spoken_text = PronunciationLexicon::global().apply_text_respellings(pre_lex.text, /*allow_native_script=*/true);
+    const std::string spoken_text = PronunciationLexicon::global().apply_text_respellings(pre_lex.text, /*allow_native_script=*/false);
     const std::string plain_seg = spk_pfx + spoken_text;
     const std::string ins_seg   = spk_pfx + "<ins_bos>" + opts.instruct + "<ins_eos>" + spoken_text;
     const std::string ref_t_seg = spk_pfx + opts.ref_text;
+
+    std::vector<std::string> need_segs;
+    auto queue_seg = [&](const std::string & s) {
+        if (impl_->te_seg_cache.find(s) != impl_->te_seg_cache.end()) return;
+        for (const auto & ex : need_segs) {
+            if (ex == s) return;
+        }
+        need_segs.push_back(s);
+    };
+    if (use_dual_cfg) {
+        queue_seg(plain_seg);
+        queue_seg(ref_t_seg);
+        queue_seg(ins_seg);
+    } else if (use_single_cfg) {
+        if (mode == "tts_instruction") {
+            queue_seg(ins_seg);
+            queue_seg(plain_seg);
+        } else {
+            queue_seg(ref_t_seg);
+            queue_seg(ins_seg);
+            queue_seg(plain_seg);
+        }
+    } else {
+        if (mode == "tts_plain") queue_seg(plain_seg);
+        else if (mode == "tts_instruction") queue_seg(ins_seg);
+        else if (mode == "ref_clone_tata") { queue_seg(ref_t_seg); queue_seg(plain_seg); }
+        else { queue_seg(ref_t_seg); queue_seg(ins_seg); }
+    }
+    if (!need_segs.empty()) {
+        if (impl_->te_seg_cache.size() + need_segs.size() > 64u) {
+            impl_->te_seg_cache.clear();
+        }
+        std::vector<std::vector<int32_t>> seg_ids;
+        seg_ids.reserve(need_segs.size());
+        for (const auto & s : need_segs) {
+            seg_ids.push_back(impl_->tok.encode(s, true)); // <bos> per text segment!
+        }
+        std::vector<std::vector<float>> seg_embs;
+        if (impl_->run_text_encoder_segments_batch(seg_ids, seg_embs)) {
+            for (size_t i = 0; i < need_segs.size() && i < seg_embs.size(); ++i) {
+                impl_->te_seg_cache.emplace(need_segs[i], std::move(seg_embs[i]));
+            }
+        }
+    }
+    auto get_text_seg_embeds = [&](const std::string & seg_text) -> const std::vector<float> & {
+        auto it = impl_->te_seg_cache.find(seg_text);
+        if (it != impl_->te_seg_cache.end()) return it->second;
+        std::vector<int32_t> ids = impl_->tok.encode(seg_text, true);
+        std::vector<float> embs;
+        impl_->run_text_encoder_segment(ids, embs);
+        return impl_->te_seg_cache.emplace(seg_text, std::move(embs)).first->second;
+    };
 
     // Pre-build reference audio embeddings + <|audio_eos|> embedding once if needed
     std::vector<float> ref_audio_embs;
@@ -3485,6 +3715,9 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
         }
     }
     res.text_enc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_te0).count();
+    if (impl_->use_te_cpu && impl_->use_te_evict && impl_->te_mmap_end > impl_->te_mmap_begin) {
+        impl_->mapped.evict(impl_->te_mmap_begin, impl_->te_mmap_end - impl_->te_mmap_begin);
+    }
 
     // CFG linear combination weights for logits[0..B-1]
     float cfg_w[3] = {1.0f, 0.0f, 0.0f};

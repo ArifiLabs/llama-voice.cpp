@@ -141,6 +141,8 @@ public:
         size_ = 0;
     }
 
+    void evict(size_t /*off*/ = 0, size_t /*len*/ = 0) const noexcept {}
+
     uint8_t * data() const noexcept { return ptr_; }
     size_t    size() const noexcept { return size_; }
     bool      is_open() const noexcept { return ptr_ != nullptr; }
@@ -272,6 +274,20 @@ public:
         }
         ptr_  = nullptr;
         size_ = 0;
+    }
+
+    void evict(size_t off = 0, size_t len = 0) const noexcept {
+        if (!ptr_ || size_ == 0) return;
+        if (off >= size_) return;
+        const size_t end = (len == 0 || off + len > size_) ? size_ : (off + len);
+        if (end <= off) return;
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        const size_t pg = (ps > 0) ? static_cast<size_t>(ps) : 4096u;
+        const size_t a_off = (off / pg) * pg;
+        const size_t a_end = std::min(size_, ((end + pg - 1u) / pg) * pg);
+        if (a_end > a_off) {
+            (void)::madvise(ptr_ + a_off, a_end - a_off, MADV_DONTNEED);
+        }
     }
 
     uint8_t * data() const noexcept { return ptr_; }
