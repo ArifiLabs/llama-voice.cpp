@@ -131,14 +131,16 @@ bool match_contraction(const std::string & s, size_t pos, size_t & out_len) {
 }
 
 // Matches OmniVoice's RuleDurationEstimator character weights across 600+ languages.
-double char_weight(uint32_t cp) {
+double char_weight(uint32_t cp, double arabic_weight = 1.65) {
     if (is_cp_mark(cp)) return 0.0;
     if (is_cp_space(cp)) return 0.2;
     if (is_cp_digit_any(cp)) return 3.5;
-    // Arabic / Hebrew (abjad: unwritten short vowels need ~10% extra duration over consonant count)
+    // Arabic / Hebrew (abjad: unwritten short vowels need extra duration on native Arabic sentences;
+    // inline vowelized proper nouns embedded inside Latin prose use compact weight so excess frames
+    // never bleed into adjacent English words).
     if ((cp >= 0x0590 && cp <= 0x05FF) || (cp >= 0x0600 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF)) {
         if (cp == 0x060C || cp == 0x061B || cp == 0x061F) return 0.5; // Arabic comma/semicolon/question
-        return 1.65;
+        return arabic_weight;
     }
     // Indic / Khmer / Myanmar / Tibetan (abugida)
     if ((cp >= 0x0900 && cp <= 0x0DFF) || (cp >= 0x0F00 && cp <= 0x109F)) return 1.8;
@@ -179,6 +181,8 @@ bool is_clause_pause_cp(uint32_t cp) {
 double string_weight(const std::string & s, bool punct_pause = true) {
     size_t last_spoken = 0;
     bool has_spoken = false;
+    int latin_letters = 0;
+    int arabic_letters = 0;
     {
         bool in_br = false;
         size_t p = 0;
@@ -189,10 +193,16 @@ double string_weight(const std::string & s, bool punct_pause = true) {
             else if (!in_br && (is_cp_letter(cp) || is_cp_digit_any(cp))) {
                 last_spoken = p;
                 has_spoken = true;
+                if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0x00C0 && cp <= 0x02AF)) {
+                    ++latin_letters;
+                } else if ((cp >= 0x0600 && cp <= 0x077F) || (cp >= 0x08A0 && cp <= 0x08FF)) {
+                    ++arabic_letters;
+                }
             }
             p += len;
         }
     }
+    const double arabic_w = (latin_letters > arabic_letters && arabic_letters > 0) ? 1.20 : 1.65;
 
     double w = 0.0;
     size_t i = 0;
@@ -204,7 +214,7 @@ double string_weight(const std::string & s, bool punct_pause = true) {
         if (cp == '[') {
             in_br = true;
             in_punct_run = false;
-            w += char_weight(cp);
+            w += char_weight(cp, arabic_w);
             prev_digit = false;
             i += len;
             continue;
@@ -212,7 +222,7 @@ double string_weight(const std::string & s, bool punct_pause = true) {
         if (cp == ']') {
             in_br = false;
             in_punct_run = false;
-            w += char_weight(cp);
+            w += char_weight(cp, arabic_w);
             prev_digit = false;
             i += len;
             continue;
@@ -242,7 +252,7 @@ double string_weight(const std::string & s, bool punct_pause = true) {
         if (!is_cp_space(cp)) {
             in_punct_run = false;
         }
-        w += char_weight(cp);
+        w += char_weight(cp, arabic_w);
         prev_digit = is_cp_digit_any(cp);
         i += len;
     }
@@ -593,11 +603,11 @@ int BpeTokenizer::estimate_frames(
     const double ref_w = std::max(string_weight(reference_text, punct_pause), 1e-6);
     const double txt_w = string_weight(text, punct_pause);
     double w_per_frame = ref_w / static_cast<double>(std::max(reference_frames, 1));
-    // Guard against hurried short reference clips (e.g. >17.5 chars/s forcing rushed speech) or
+    // Guard against hurried short reference clips (e.g. >16 chars/s forcing rushed speech) or
     // overly sparse dramatic pauses (<12 chars/s stretching short replies) on real >=30-frame voices.
     const char * env_pc = std::getenv("GGML_ARIFI_PACE_CLAMP");
     if (reference_frames >= 30 && !(env_pc && env_pc[0] == '0')) {
-        w_per_frame = std::clamp(w_per_frame, 0.44, 0.62);
+        w_per_frame = std::clamp(w_per_frame, 0.44, 0.55);
     }
     double frames = txt_w / w_per_frame;
     if (frames < 50.0) {

@@ -600,6 +600,31 @@ int main() {
         CHECK(Router::mood_to_breeze_instruct("dark", "noir_studio").find("hardboiled") != std::string::npos);
         CHECK(Router::has_inline_breeze_cue("Mr. Anderson... (clears throat) forgive me."));
 
+        // L-097 Multi-beat Breeze acting split (single-beat stays 1 pass; mid-line mood/instruct switch splits cleanly)
+        {
+            const std::string single_line = "[mood:dark] Good evening. (clears throat) All systems online.";
+            const auto p_single = llama_voice::VoiceDirectives::parse_segments(single_line);
+            const auto b_single = Router::split_breeze_beats(single_line, p_single, "smith_studio");
+            CHECK(b_single.size() == 1);
+            CHECK(b_single[0].text == "Good evening. (clears throat) All systems online.");
+            CHECK(b_single[0].instruct.find("contempt") != std::string::npos);
+
+            const std::string multi_line =
+                "[mood:dark] Good evening, Mr. Anderson. "
+                "[mood:amused] (clears throat) Forgive me, sir. "
+                "[pause:180] [instruct:Speak with icy calm precision.] All systems are online.";
+            const auto p_multi = llama_voice::VoiceDirectives::parse_segments(multi_line);
+            const auto b_multi = Router::split_breeze_beats(multi_line, p_multi, "smith_studio");
+            CHECK(b_multi.size() == 3);
+            CHECK(b_multi[0].text == "Good evening, Mr. Anderson.");
+            CHECK(b_multi[0].instruct.find("contempt") != std::string::npos);
+            CHECK(b_multi[1].text == "(clears throat) Forgive me, sir.");
+            CHECK(b_multi[1].instruct.find("clinical") != std::string::npos);
+            CHECK(b_multi[2].text == "All systems are online.");
+            CHECK(b_multi[2].pause_before_ms == 180);
+            CHECK(b_multi[2].instruct == "Speak with icy calm precision.");
+        }
+
         // Language guard: EN/FR/ZH/JA/KO allowed; Bosnian/Arabic/Romanian stay on OmniVoice
         CHECK(Router::is_breeze_supported_lang("en"));
         CHECK(Router::is_breeze_supported_lang("fr-FR"));

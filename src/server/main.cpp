@@ -1271,10 +1271,10 @@ struct ServerState {
         voices[base_name] = VoiceEntry{base_name, base_name + " (default)", vp, def_sopts, src_dir};
 
         auto fast_opts = def_sopts;
-        fast_opts.sampler.steps = 10;
-        fast_opts.sampler.speed = 1.04f;
+        fast_opts.sampler.steps = 12;
+        fast_opts.sampler.speed = 1.00f;
         fast_opts.studio_fx     = true;
-        voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (10-step fast studio)", vp, fast_opts, src_dir};
+        voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (12-step fast studio)", vp, fast_opts, src_dir};
 
         auto studio_opts = def_sopts;
         studio_opts.sampler.steps = 16;
@@ -3588,11 +3588,8 @@ struct ServerState {
         return false;
     }
 
-    // Apply Engine #15 LavaSR v2 neural studio mastering (~12-28 ms on Vulkan0, 0 MiB extra scratch)
-    // to eliminate 24 kHz RVQ codec grain while preserving actor timbre below restorer_cutoff_hz!
-    void apply_tts_restore_locked(std::vector<float> & audio_f32, uint32_t & sample_rate,
-                                  int restore_override = -1, bool keep_48k = false) {
-        if (audio_f32.empty() || sample_rate == 0 || !has_restorer()) return;
+    bool is_tts_restore_active(int restore_override = -1) const {
+        if (!has_restorer()) return false;
         bool enable = tts_restore_enabled;
         if (restore_override == 0) enable = false;
         else if (restore_override == 1) enable = true;
@@ -3600,7 +3597,14 @@ struct ServerState {
             if (ev[0] == '0') enable = false;
             else if (ev[0] == '1') enable = true;
         }
-        if (!enable) return;
+        return enable;
+    }
+
+    // Apply Engine #15 LavaSR v2 neural studio mastering (~12-28 ms on Vulkan0, 0 MiB extra scratch)
+    // to eliminate 24 kHz RVQ codec grain while preserving actor timbre below restorer_cutoff_hz!
+    void apply_tts_restore_locked(std::vector<float> & audio_f32, uint32_t & sample_rate,
+                                  int restore_override = -1, bool keep_48k = false) {
+        if (audio_f32.empty() || sample_rate == 0 || !is_tts_restore_active(restore_override)) return;
         llama_voice::SpeechRestoreOptions ropts;
         // Preserve full 0..8.5 kHz actor voice harmonics on >= 22 kHz clean TTS (4 kHz is only for narrowband 8/16 kHz mics!)
         ropts.lr_cutoff_hz = (sample_rate >= 22050) ? tts_restorer_cutoff_hz : restorer_cutoff_hz;
@@ -4362,17 +4366,80 @@ struct ServerState {
 
     llama_voice::BreezeTtsResult synthesize_breeze_tts_locked(
         const std::string & text,
-        const llama_voice::BreezeTtsSynthOptions & opts) {
+        const llama_voice::BreezeTtsSynthOptions & opts,
+        bool keep_48k = false) {
         std::lock_guard<std::mutex> lk(synth_mu);
-        std::string clean;
-        const auto eff = prepare_breeze_options_locked(text, opts, clean);
-        if (clean.empty()) return {};
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", "", "");
+        const auto beats  = llama_voice::BreezeActorRouter::split_breeze_beats(text, parsed, opts.speaker, opts.instruct);
+        if (beats.empty()) return {};
         std::string err;
         if (!ensure_breeze_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Breeze-TTS-2: " + err);
         }
         refresh_pronunciations_locked(false);
-        auto res = breeze_tts.synthesize(clean, eff);
+
+        llama_voice::BreezeTtsResult res;
+        if (beats.size() == 1) {
+            std::string clean;
+            const auto eff = prepare_breeze_options_locked(text, opts, clean);
+            if (clean.empty()) return {};
+            res = breeze_tts.synthesize(clean, eff);
+        } else {
+            const auto t_all0 = std::chrono::steady_clock::now();
+            const uint32_t base_seed = (opts.seed == 0)
+                ? static_cast<uint32_t>(resolve_sampler_seed(0))
+                : opts.seed;
+            for (size_t bi = 0; bi < beats.size(); ++bi) {
+                llama_voice::BreezeTtsSynthOptions b_in = opts;
+                b_in.instruct = beats[bi].instruct;
+                b_in.seed     = base_seed + static_cast<uint32_t>(bi);
+                std::string b_clean;
+                const auto eff = prepare_breeze_options_locked(beats[bi].text, b_in, b_clean);
+                if (b_clean.empty()) continue;
+                auto sub = breeze_tts.synthesize(b_clean, eff);
+                if (sub.audio.empty()) continue;
+                res.sample_rate   = sub.sample_rate;
+                res.mode          = sub.mode;
+                res.cfg_branches  = std::max(res.cfg_branches, sub.cfg_branches);
+                res.n_frames     += sub.n_frames;
+                res.text_enc_ms  += sub.text_enc_ms;
+                res.ref_enc_ms   += sub.ref_enc_ms;
+                res.backbone_ms  += sub.backbone_ms;
+                res.depth_ms     += sub.depth_ms;
+                res.decode_ms    += sub.decode_ms;
+                if (bi == 0) res.ttfa_ms = sub.ttfa_ms;
+
+                const bool is_last = (bi + 1 == beats.size());
+                llama_voice::dsp::StudioFxChain::trim_edge_silence(
+                    sub.audio, static_cast<float>(sub.sample_rate), 0.005f, 20.0f, is_last ? 180.0f : 55.0f);
+                if (res.audio.empty()) {
+                    res.audio = std::move(sub.audio);
+                } else {
+                    if (beats[bi].pause_before_ms > 0) {
+                        const size_t n_pad = static_cast<size_t>(
+                            (static_cast<double>(beats[bi].pause_before_ms) * 0.001) * static_cast<double>(res.sample_rate));
+                        if (n_pad > 0) {
+                            std::vector<float> pbuf(n_pad, 0.0f);
+                            llama_voice::dsp::StudioFxChain::join_with_room_air(
+                                res.audio, pbuf, static_cast<float>(res.sample_rate), 0.0f, 18.0f);
+                        }
+                    }
+                    llama_voice::dsp::StudioFxChain::join_with_room_air(
+                        res.audio, sub.audio, static_cast<float>(res.sample_rate),
+                        beats[bi].pause_before_ms > 0 ? 0.0f : 35.0f, 26.0f);
+                }
+            }
+            res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
+        }
+        if (!res.audio.empty()) {
+            llama_voice::dsp::StudioFxChain::trim_edge_silence(
+                res.audio, static_cast<float>(res.sample_rate), 0.005f, 20.0f, 180.0f);
+            apply_tts_restore_locked(res.audio, res.sample_rate, -1, keep_48k);
+            llama_voice::dsp::StudioFxChain::level_speech_rms(
+                res.audio, 0.105f, 6.0f, -5.0f, 0.85f);
+            llama_voice::dsp::StudioFxChain::apply_smooth_tail_fade(
+                res.audio, static_cast<float>(res.sample_rate), 6.0f, 120.0f, 200.0f);
+        }
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
         breeze_tts_last_used_ms.store(tnow);
@@ -4386,17 +4453,97 @@ struct ServerState {
         const llama_voice::BreezeTtsModel::StreamCallback & on_chunk,
         int first_chunk_frames = -1,
         int chunk_frames       = 16,
-        int left_halo_frames   = 25) {
+        int left_halo_frames   = 25,
+        bool restore_48k       = false) {
         std::lock_guard<std::mutex> lk(synth_mu);
-        std::string clean;
-        const auto eff = prepare_breeze_options_locked(text, opts, clean);
-        if (clean.empty()) return {};
+        const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", "", "");
+        const auto beats  = llama_voice::BreezeActorRouter::split_breeze_beats(text, parsed, opts.speaker, opts.instruct);
+        if (beats.empty()) return {};
         std::string err;
         if (!ensure_breeze_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Breeze-TTS-2: " + err);
         }
         refresh_pronunciations_locked(false);
-        auto res = breeze_tts.synthesize_stream(clean, eff, on_chunk, first_chunk_frames, chunk_frames, left_halo_frames);
+
+        const bool do_stream_48k = restore_48k && is_tts_restore_active();
+        constexpr size_t kHalo24k = 960; // 40 ms @ 24 kHz warms Vocos depthwise convs + 1024-pt STFT
+        std::vector<float> prev_tail_24k;
+        llama_voice::BreezeTtsModel::StreamCallback eff_cb = on_chunk;
+        if (do_stream_48k && on_chunk) {
+            eff_cb = [&](std::span<const float> chunk_24k, bool is_final) -> bool {
+                if (chunk_24k.empty()) return true;
+                std::vector<float> padded;
+                padded.reserve(prev_tail_24k.size() + chunk_24k.size());
+                padded.insert(padded.end(), prev_tail_24k.begin(), prev_tail_24k.end());
+                padded.insert(padded.end(), chunk_24k.begin(), chunk_24k.end());
+                llama_voice::SpeechRestoreOptions ropts;
+                ropts.lr_cutoff_hz = tts_restorer_cutoff_hz;
+                ropts.soft_limit   = true;
+                auto rr = restorer.restore(padded, 24000u, ropts);
+                const size_t drop_48k = prev_tail_24k.size() * 2u;
+                // Update left halo for next chunk from raw 24 kHz audio
+                if (chunk_24k.size() >= kHalo24k) {
+                    prev_tail_24k.assign(chunk_24k.end() - static_cast<std::ptrdiff_t>(kHalo24k), chunk_24k.end());
+                } else {
+                    prev_tail_24k.insert(prev_tail_24k.end(), chunk_24k.begin(), chunk_24k.end());
+                    if (prev_tail_24k.size() > kHalo24k) {
+                        prev_tail_24k.erase(prev_tail_24k.begin(),
+                                            prev_tail_24k.begin() + static_cast<std::ptrdiff_t>(prev_tail_24k.size() - kHalo24k));
+                    }
+                }
+                if (rr.audio_48k.size() > drop_48k) {
+                    std::span<const float> out_span(rr.audio_48k.data() + drop_48k, rr.audio_48k.size() - drop_48k);
+                    return on_chunk(out_span, is_final);
+                }
+                std::vector<float> tmp(chunk_24k.begin(), chunk_24k.end());
+                auto up = llama_voice::dsp::resample_sinc(tmp, 24000u, 48000u);
+                return on_chunk(up, is_final);
+            };
+        }
+
+        llama_voice::BreezeTtsResult res;
+        if (beats.size() == 1) {
+            std::string clean;
+            const auto eff = prepare_breeze_options_locked(text, opts, clean);
+            if (clean.empty()) return {};
+            res = breeze_tts.synthesize_stream(clean, eff, eff_cb, first_chunk_frames, chunk_frames, left_halo_frames);
+        } else {
+            const auto t_all0 = std::chrono::steady_clock::now();
+            const uint32_t base_seed = (opts.seed == 0)
+                ? static_cast<uint32_t>(resolve_sampler_seed(0))
+                : opts.seed;
+            for (size_t bi = 0; bi < beats.size(); ++bi) {
+                if (bi > 0 && beats[bi].pause_before_ms > 0 && on_chunk) {
+                    const uint32_t out_sr = do_stream_48k ? 48000u : 24000u;
+                    const size_t n_pad = static_cast<size_t>(
+                        (static_cast<double>(beats[bi].pause_before_ms) * 0.001) * static_cast<double>(out_sr));
+                    if (n_pad > 0) {
+                        std::vector<float> zbuf(n_pad, 0.0f);
+                        prev_tail_24k.clear();
+                        if (!on_chunk(zbuf, false)) break;
+                    }
+                }
+                llama_voice::BreezeTtsSynthOptions b_in = opts;
+                b_in.instruct = beats[bi].instruct;
+                b_in.seed     = base_seed + static_cast<uint32_t>(bi);
+                std::string b_clean;
+                const auto eff = prepare_breeze_options_locked(beats[bi].text, b_in, b_clean);
+                if (b_clean.empty()) continue;
+                const int b_first_cf = (bi == 0) ? first_chunk_frames : 6;
+                auto sub = breeze_tts.synthesize_stream(b_clean, eff, eff_cb, b_first_cf, chunk_frames, left_halo_frames);
+                res.sample_rate   = do_stream_48k ? 48000u : sub.sample_rate;
+                res.mode          = sub.mode;
+                res.cfg_branches  = std::max(res.cfg_branches, sub.cfg_branches);
+                res.n_frames     += sub.n_frames;
+                res.text_enc_ms  += sub.text_enc_ms;
+                res.ref_enc_ms   += sub.ref_enc_ms;
+                res.backbone_ms  += sub.backbone_ms;
+                res.depth_ms     += sub.depth_ms;
+                res.decode_ms    += sub.decode_ms;
+                if (bi == 0) res.ttfa_ms = sub.ttfa_ms;
+            }
+            res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
+        }
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
         breeze_tts_last_used_ms.store(tnow);
@@ -10683,7 +10830,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 close_socket(fd);
                 return;
             }
-            auto bres = state.synthesize_breeze_tts_locked(input_text, bopts);
+            auto bres = state.synthesize_breeze_tts_locked(input_text, bopts, /*keep_48k=*/true);
             state.tap_playback_ref_f32(bres.audio, bres.sample_rate);
             state.record_agent_turn(input_text);
             std::vector<int16_t> pcm;
@@ -11159,7 +11306,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                     bopts.studio_fx = state.default_reverb_opts.studio_fx;
                     bopts.seed      = has_seed ? static_cast<uint32_t>(seed_d)
                                                : static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
-                    auto bres = state.synthesize_breeze_tts_locked(text_arg, bopts);
+                    auto bres = state.synthesize_breeze_tts_locked(text_arg, bopts, /*keep_48k=*/true);
                     audio_f32 = std::move(bres.audio);
                     out_sr    = bres.sample_rate;
                     synth_ms  = bres.total_ms;
@@ -12740,10 +12887,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         bool first_chunk = true;
         bool write_ok = true;
         double audio_s = 0.0;
+        const bool breeze_neural_48k = (engine_id == 1 && rate == 48000u && state.is_tts_restore_active());
         auto on_chunk = [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
             if (chunk_f32.empty()) return true;
             std::vector<int16_t> pcm;
-            if (rate != 24000u) {
+            if (rate != 24000u && !breeze_neural_48k) {
                 std::vector<float> tmp(chunk_f32.begin(), chunk_f32.end());
                 auto up = llama_voice::dsp::resample_sinc(tmp, 24000u, rate);
                 llama_voice::dsp::StudioFxChain::float_to_pcm16(up, pcm);
@@ -12778,10 +12926,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             // audio is already playing emit their first chunk fast (5 frames, ~550 ms) so the
             // playback buffer from the previous clause never drains between sentences.
             const int breeze_first_cf = audio_started ? 6 : -1;
-            auto bres = state.synthesize_breeze_tts_stream_locked(text, bopts, on_chunk, breeze_first_cf, 16);
+            auto bres = state.synthesize_breeze_tts_stream_locked(
+                text, bopts, on_chunk, breeze_first_cf, 16, 25, /*restore_48k=*/breeze_neural_48k);
             const double rtf = (bres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            std::fprintf(stderr, "[Wyoming TTS breeze-tts-2 stream] voice=%s mode=%s cfg=%dB chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                         voice_name.c_str(), bres.mode.c_str(), bres.cfg_branches, text.size(), bres.ttfa_ms, audio_s, bres.total_ms, rtf);
+            std::fprintf(stderr, "[Wyoming TTS breeze-tts-2 stream] voice=%s mode=%s cfg=%dB sr=%u chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         voice_name.c_str(), bres.mode.c_str(), bres.cfg_branches, rate, text.size(), bres.ttfa_ms, audio_s, bres.total_ms, rtf);
         } else {
             llama_voice::Qwen3TtsSynthOptions qopts;
             qopts.speaker   = voice_name.empty() ? "ryan" : voice_name;

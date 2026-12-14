@@ -347,6 +347,24 @@ int main() {
             return EXIT_FAILURE;
         }
 
+        // 5. L-097 natural pace clamp [0.44, 0.55] on >=30-frame fast refs + inline Arabic proper noun weight
+        {
+            const std::string fast_ref = "As you wish, sir. I've also prepared a safety briefing for you to entirely ignore.";
+            const int fast_ref_frames = 100; // 20.6 chars/s hurried reference clip
+            const int f_clamped = BpeTokenizer::estimate_frames("Good evening, sir. All systems are nominal.", fast_ref, fast_ref_frames, 1.0f);
+            // At w_per_frame clamped <= 0.55, 43 chars -> >= 68 frames (natural pace, not hurried < 60 frames)
+            if (f_clamped < 68) {
+                std::fprintf(stderr, "FAIL: fast-ref pace clamp too high (%d frames < 68)\n", f_clamped);
+                return EXIT_FAILURE;
+            }
+            const int f_latin_name  = BpeTokenizer::estimate_frames("Good evening, Mr. Tariq. All systems online.", fast_ref, fast_ref_frames, 1.0f);
+            const int f_inline_arab = BpeTokenizer::estimate_frames("Good evening, Mr. \xD8\xB7\xD9\x8E\xD8\xA7\xD8\xB1\xD9\x90\xD9\x82. All systems online.", fast_ref, fast_ref_frames, 1.0f);
+            if (std::abs(f_inline_arab - f_latin_name) > 2) {
+                std::fprintf(stderr, "FAIL: inline Arabic name duration drift (latin=%d arab=%d)\n", f_latin_name, f_inline_arab);
+                return EXIT_FAILURE;
+            }
+        }
+
 #ifdef _WIN32
         _putenv_s("GGML_ARIFI_PUNCT_PAUSE", "");
 #else

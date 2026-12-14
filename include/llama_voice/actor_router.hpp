@@ -117,6 +117,61 @@ struct BreezeActorRouter {
         return trim(out);
     }
 
+    struct BreezeBeat {
+        std::string text;
+        std::string instruct;
+        int         pause_before_ms = 0;
+    };
+
+    // Split a Breeze-TTS-2 script into acting beats ONLY when directives actually change
+    // mood or instruct mid-utterance (or insert an explicit [pause:NNN]). Single-beat lines
+    // collapse into 1 beat so normal replies pay zero extra prefill/stitching overhead.
+    static std::vector<BreezeBeat> split_breeze_beats(
+        const std::string &              raw_text,
+        const VoiceDirectiveParseResult & parsed,
+        const std::string &              voice_name        = {},
+        const std::string &              explicit_instruct = {}) {
+        std::vector<BreezeBeat> beats;
+        if (!parsed.had_directives) {
+            const std::string t = trim(raw_text);
+            if (!t.empty()) beats.push_back({t, trim(explicit_instruct), 0});
+            return beats;
+        }
+        auto resolve_seg_instruct = [&](const VoiceSegment & seg) -> std::string {
+            if (!seg.instruct.empty()) return trim(seg.instruct);
+            if (!seg.mood.empty()) return mood_to_breeze_instruct(seg.mood, voice_name);
+            return trim(explicit_instruct);
+        };
+        int pending_pause_ms = 0;
+        for (const auto & seg : parsed.segments) {
+            if (seg.kind == VoiceSegment::Kind::Pause) {
+                pending_pause_ms += std::clamp(seg.pause_ms, 0, 3000);
+                continue;
+            }
+            std::string piece;
+            if (seg.kind == VoiceSegment::Kind::Text) {
+                piece = trim(seg.text);
+            } else if (seg.kind == VoiceSegment::Kind::Cue) {
+                const std::string c = to_lower(seg.text);
+                if (c == "laugh" || c == "cackle" || c == "giggle") piece = "(laugh)";
+                else if (c == "chuckle") piece = "(chuckle)";
+                else if (c == "sigh") piece = "(sigh)";
+                else if (c == "gasp") piece = "(gasp)";
+                else if (c == "ahem" || c == "clears throat") piece = "(clears throat)";
+            }
+            if (piece.empty()) continue;
+            const std::string seg_ins = resolve_seg_instruct(seg);
+            if (!beats.empty() && pending_pause_ms == 0 &&
+                (seg.kind == VoiceSegment::Kind::Cue || beats.back().instruct == seg_ins)) {
+                beats.back().text += " " + piece;
+            } else {
+                beats.push_back({piece, seg_ins, pending_pause_ms});
+                pending_pause_ms = 0;
+            }
+        }
+        return beats;
+    }
+
     // Map short [mood:...] tags to crisp Breeze-TTS-2 natural-language acting instructions.
     static std::string mood_to_breeze_instruct(const std::string & mood, const std::string & voice_name = "") {
         const std::string m = to_lower(trim(mood));
@@ -130,13 +185,13 @@ struct BreezeActorRouter {
                 return "Speak with cold, sneering amusement and obsessive theatrical intensity, clipped consonants, building into dark mocking contempt.";
             }
             if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
-                return "Speak in a low, menacing, icy baritone with slow deliberate pauses and cold simmering contempt.";
+                return "Speak in a menacing, icy baritone with crisp bureaucratic precision, sharp consonants, and simmering cold contempt at a commanding natural pace.";
             }
             if (m == "amused" || m == "wry" || m == "dry" || m == "sarcastic") {
-                return "Speak with clinical, icy deadpan superiority, clipped enunciation, and dry condescending amusement.";
+                return "Speak with clinical, sly deadpan superiority, wry theatrical self-amusement, and crisp clipped enunciation.";
             }
             if (m == "calm" || m == "composed" || m == "steady" || m == "cold" || m == "chilling") {
-                return "Speak with cold, clipped, condescending bureaucratic precision, deliberate pauses, low menacing baritone, icy disdain.";
+                return "Speak with cold, clipped, condescending bureaucratic precision, crisp pauses, and icy baritone composure at a steady commanding pace.";
             }
         }
         if (root == "joker") {
@@ -152,10 +207,10 @@ struct BreezeActorRouter {
         }
         if (root == "jarvis") {
             if (m == "amused" || m == "wry" || m == "dry" || m == "sarcastic") {
-                return "Speak with crisp British RP enunciation, poised aristocratic butler calm, and dry understated amusement.";
+                return "Speak with cheerful, playful British RP butler wit, warm aristocratic poise, and dry understated amusement.";
             }
             if (m == "calm" || m == "composed" || m == "steady" || m == "warm" || m == "friendly") {
-                return "Speak with polished British RP diction, calm aristocratic poise, and attentive warmth.";
+                return "Speak with bright, cheerful, attentive British RP butler warmth, crisp aristocratic diction, and friendly understated wit.";
             }
             if (m == "whisper" || m == "hushed" || m == "quiet") {
                 return "Speak in a hushed, discreet British RP whisper with calm composure.";
@@ -169,7 +224,7 @@ struct BreezeActorRouter {
         }
         if (root == "noir") {
             if (m == "dark" || m == "gritty" || m == "brooding" || m == "noir" || m == "dry" || m == "calm") {
-                return "Speak in a low, gravelly, smoky, world-weary hardboiled detective deadpan with deliberate pauses.";
+                return "Speak in a deep, smoky, gravelly, world-weary 1940s hardboiled detective low baritone with cynical measured cadence and shadowy film-noir grit.";
             }
         }
         if (m == "whisper" || m == "hushed" || m == "quiet") {
