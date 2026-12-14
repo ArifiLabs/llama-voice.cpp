@@ -4,7 +4,16 @@ All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
 ## Unreleased (v0.6.1-dev)
 
-**21 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-091`, `40/40` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` verified on `arifi-v127-dev-dd8cf2e741`):**
+**21 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-092`, `40/40` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` verified on `arifi-v127-dev-2885ffb94b`):**
+
+- **`ArifiLabs/llama.cpp v1.2.7-dev (2885ffb94b)` Bonus P Relink, 4-Pass ABBA & Live SER7 Promotion (`L-092`, LIVE on SER7):**
+  - **Relink & Tests:** Relinked native (`build/`, single `RUNPATH = arifi-v127-dev-2885ffb94b`) and portable `-march=x86-64-v3` (`build-portable/`, `$ORIGIN`, `0` unexpected `%zmm`) builds; verified **`40/40` native (`44.86 s`) + `40/40` portable (`43.35 s`) `ctest` PASS**, **`0` AMDGPU resets**.
+  - **4-Pass Warm ABBA (`dd8cf2e741 -> 2885ffb94b`, `0` manual env vars):**
+    - `Breeze-TTS-2 Dual-CFG (B=3)`: `SMALLM_LARGE_WG` `num_cols <= 4` cap delivered a full **2.0x recovery** on `MUL_MAT_VEC q4_K m=1024 n=6 k=8192 (12x)` (`168.79 -> 87.63 us`, `596 -> 1,194 GFLOPS/s`), cutting `dd` **`49.13 -> 47.80 ms/f` (`-2.71%`, STRICT 4/4 WIN)** while keeping `n=3` at `650 GFLOPS/s`.
+    - `OmniVoice Q5_0 Med (n=407/258)`: `QUANT_TILE_OCC` `bad_n_pad` accelerated `m=1024 n=258 k=3072` **`-21.0%` (`416.7 -> 329.4 us`, `3,894 -> 4,926 GFLOPS/s`)**, `m=1024 n=407 k=3072` `-7.0%` (`4,877 GFLOPS/s`), and `m=1024 n=407 k=2048` to `5,336 GFLOPS/s`; end-to-end **`main 915.1 -> 866.2 ms` (`-5.34%`, STRICT 4/4 WIN, `5.00x -> 5.28x RT`, bit-exact `corr=1.000000`, `sha=EQ`)**.
+    - `OmniVoice Q5_0 Long (n=567/406)`: `m=1024 n=406 k=3072` accelerated **`-15.0%` (`561.9 -> 477.6 us`, `4,545 -> 5,347 GFLOPS/s`)** and `m=1024 n=406 k=2048` hit `5,366 GFLOPS/s`; end-to-end **`main 1,292.2 -> 1,228.5 ms` (`-4.92%`, STRICT 4/4 WIN, `5.53x -> 5.83x RT`, bit-exact `corr=1.000000`, `sha=EQ`)**.
+    - `Reverb-TTS Q8_0 (138f)`: `main 196.45 -> 193.19 ms` (`-1.66%`, STRICT 4/4 WIN, bit-exact `corr=1.000000`, `sha=EQ`).
+  - **Live Promotion:** Reloaded SER7 `voice-unified.service` (`PID 2983706`, `/proc/$PID/maps` confirmed `arifi-v127-dev-2885ffb94b`): live `wyoming_tts_ttfa` broke sub-second (**`1,091 -> 1,018 -> 982 ms`**, total `6,722 -> 6,551 -> 6,393 ms`), `check_jarvis_e2e.py` `11/11 PASS` (`0` warnings, `:10400 ESTAB`, `0` AMDGPU resets).
 
 - **`ArifiLabs/llama.cpp v1.2.7-dev (dd8cf2e741)` Voice Hot-Shape Wave Relink, 4-Pass ABBA & `PERF_LOGGER` Audit (`L-091`, LIVE on SER7):**
   - **Relink & Tests:** Relinked both native (`build/`, single `RUNPATH = arifi-v127-dev-dd8cf2e741`) and portable `-march=x86-64-v3` (`build-portable/`, `$ORIGIN`, `0` unexpected `%zmm`) builds against `arifi-v127-dev-dd8cf2e741`; verified **`40/40` native (`43.20 s`) + `40/40` portable (`40.69 s`) `ctest` PASS** with **`0` AMDGPU resets**.
