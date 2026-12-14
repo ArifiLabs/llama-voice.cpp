@@ -69,6 +69,15 @@ int main() {
         CHECK(VoiceDirectives::strip_directives(pron) ==
                   "Checking [ecobee](ee co bee) and [Arifi](/a/) right now.",
               "strip_directives should preserve pronunciation syntax");
+        // Breeze parenthetical vocal cues stripped on non-Breeze engines while preserving [word](...) and normal prose
+        CHECK(VoiceDirectives::strip_breeze_parenthetical_cues(
+                  "Good evening, Mr. Anderson. (clears throat) Forgive me, [Arifi](Ah reef ee). (chuckle)") ==
+                  "Good evening, Mr. Anderson. Forgive me, [Arifi](Ah reef ee).",
+              "strip_breeze_parenthetical_cues should strip vocal cues without touching inline pronunciations");
+        CHECK(VoiceDirectives::strip_breeze_parenthetical_cues(
+                  "(sigh) Turn off the light (upstairs) now.") ==
+                  "Turn off the light (upstairs) now.",
+              "strip_breeze_parenthetical_cues should preserve ordinary parenthetical prose");
     }
 
     // 4. Plain text fast-path (no directives) + numeric brackets untouched

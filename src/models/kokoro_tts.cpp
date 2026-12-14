@@ -6,6 +6,7 @@
 #include "llama_voice/stream_chunker.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/text_normalizer.hpp"
+#include "llama_voice/voice_directives.hpp"
 
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
@@ -2500,8 +2501,9 @@ bool KokoroTtsModel::load(const std::string & gguf_path, KokoroLoadOptions opts,
 std::string KokoroTtsModel::text_to_ipa(const std::string & sentence, const std::string & lang) const {
     if (!impl_) return {};
     const auto pre = PronunciationLexicon::preprocess_inline(sentence, /*for_phoneme_engine=*/true);
+    const std::string clean_sent = VoiceDirectives::strip_breeze_parenthetical_cues(pre.text);
     if (g2p::is_romance_lang(lang)) {
-        const std::string norm = TextNormalizer::normalize(pre.text, lang);
+        const std::string norm = TextNormalizer::normalize(clean_sent, lang);
         std::string ipa = g2p::romance_sentence_to_ipa(norm, lang);
         for (const auto & [slot, exact] : pre.ipa_slots) {
             size_t pos = 0;
@@ -2512,7 +2514,7 @@ std::string KokoroTtsModel::text_to_ipa(const std::string & sentence, const std:
         }
         return ipa;
     }
-    const std::string norm = TextNormalizer::normalize(pre.text, lang);
+    const std::string norm = TextNormalizer::normalize(clean_sent, lang);
     const auto * slots = pre.ipa_slots.empty() ? nullptr : &pre.ipa_slots;
     if (lang == "en-gb" && !impl_->fe_gb.empty()) return impl_->fe_gb.sentence_to_ipa(norm, /*is_gb=*/true, slots);
     if (!impl_->fe_us.empty()) return impl_->fe_us.sentence_to_ipa(norm, /*is_gb=*/false, slots);

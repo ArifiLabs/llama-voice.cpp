@@ -1,5 +1,6 @@
 #include "llama_voice/breeze_tts.hpp"
 
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/wav_io.hpp"
 
@@ -2939,8 +2940,10 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
         return seg_cache.emplace(seg_text, std::move(embs)).first->second;
     };
 
-    const std::string plain_seg = spk_pfx + text;
-    const std::string ins_seg   = spk_pfx + "<ins_bos>" + opts.instruct + "<ins_eos>" + text;
+    const auto pre_lex = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
+    const std::string spoken_text = PronunciationLexicon::global().apply_text_respellings(pre_lex.text);
+    const std::string plain_seg = spk_pfx + spoken_text;
+    const std::string ins_seg   = spk_pfx + "<ins_bos>" + opts.instruct + "<ins_eos>" + spoken_text;
     const std::string ref_t_seg = spk_pfx + opts.ref_text;
 
     // Pre-build reference audio embeddings + <|audio_eos|> embedding once if needed

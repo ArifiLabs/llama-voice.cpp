@@ -611,8 +611,11 @@ int main() {
 
         // Dual-CFG defaults engage only when BOTH ref and instruct are present
         float gs = 2.0f, gs_ref = 0.0f, gs_ins = 0.0f;
-        Router::apply_dual_cfg_defaults(gs, gs_ref, gs_ins, true, true);
+        Router::apply_dual_cfg_defaults(gs, gs_ref, gs_ins, true, true, "noir_studio");
         CHECK(gs_ref > 2.2f && gs_ref < 2.4f && gs_ins > 1.4f && gs_ins < 1.6f);
+        float gs_ref_s = 0.0f, gs_ins_s = 0.0f;
+        Router::apply_dual_cfg_defaults(gs, gs_ref_s, gs_ins_s, true, true, "smith_studio");
+        CHECK(gs_ref_s > 1.85f && gs_ref_s < 1.95f && gs_ins_s > 1.55f && gs_ins_s < 1.65f);
         float gs_ref2 = 0.0f, gs_ins2 = 0.0f;
         Router::apply_dual_cfg_defaults(gs, gs_ref2, gs_ins2, true, false);
         CHECK(gs_ref2 == 0.0f && gs_ins2 == 0.0f);

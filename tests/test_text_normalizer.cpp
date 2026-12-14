@@ -175,6 +175,12 @@ int main() {
             std::fprintf(stderr, "FAIL: apply_text_respellings mismatch\n");
             return EXIT_FAILURE;
         }
+        // Possessive + Breeze parenthetical cues must remain intact
+        if (lex.apply_text_respellings("(clears throat) Ask Arifi's Qwen team.") !=
+            "(clears throat) Ask Ah reef ee's chwen team.") {
+            std::fprintf(stderr, "FAIL: possessive/cue respelling mismatch\n");
+            return EXIT_FAILURE;
+        }
         if (!lex.load_from_string("{\"ecobee\":{\"ipa\":\"ˈiːkoʊbiː\",\"say\":\"ee co bee\"},\"ReSpeaker\":\"ree speaker\"}") ||
             lex.size() != 2 || lex.apply_text_respellings("Check ecobee and ReSpeaker.") != "Check ee co bee and ree speaker.") {
             std::fprintf(stderr, "FAIL: JSON pronunciation parse failed\n");

@@ -258,6 +258,14 @@ public:
                 auto it = entries_.find(low);
                 if (it != entries_.end() && !it->second.say.empty()) {
                     out += it->second.say;
+                } else if (low.size() > 2 && low.compare(low.size() - 2, 2, "'s") == 0) {
+                    auto pit = entries_.find(low.substr(0, low.size() - 2));
+                    if (pit != entries_.end() && !pit->second.say.empty()) {
+                        out += pit->second.say;
+                        out += tok.substr(tok.size() - 2);
+                    } else {
+                        out += tok;
+                    }
                 } else {
                     out += tok;
                 }

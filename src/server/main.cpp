@@ -4164,7 +4164,7 @@ struct ServerState {
     llama_voice::BreezeTtsSynthOptions prepare_breeze_options_locked(
         const std::string &                   text,
         const llama_voice::BreezeTtsSynthOptions & opts,
-        std::string &                         out_clean) const {
+        std::string &                         out_clean) {
         const auto parsed = llama_voice::VoiceDirectives::parse_segments(text, "", "", "", opts.instruct);
         out_clean = llama_voice::BreezeActorRouter::prepare_breeze_text(text, parsed);
         llama_voice::BreezeTtsSynthOptions eff = opts;
@@ -4190,9 +4190,32 @@ struct ServerState {
             eff.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(parsed.final_mood, raw_voice);
         }
         const bool has_ref = (!eff.ref_wav_path.empty() || !eff.ref_codes.empty()) && !eff.ref_text.empty();
+        // Preset parity for _studio / _brisk / _mild + --seed 0 variation on Breeze-TTS-2
+        const std::string low_raw = llama_voice::BreezeActorRouter::to_lower(llama_voice::BreezeActorRouter::trim(raw_voice));
+        auto vit = voices.find(raw_voice);
+        if (vit != voices.end() && vit->second.defaults.studio_fx) {
+            eff.studio_fx = true;
+        }
+        const bool is_brisk = low_raw.size() > 6 && low_raw.compare(low_raw.size() - 6, 6, "_brisk") == 0;
+        const bool is_mild  = low_raw.size() > 5 && low_raw.compare(low_raw.size() - 5, 5, "_mild") == 0;
+        if (is_brisk) {
+            eff.temperature = std::min(eff.temperature, 0.82f);
+            if (eff.instruct.empty()) {
+                eff.instruct = "Speak at a crisp, brisk, efficient pace.";
+            } else if (eff.instruct.find("brisk") == std::string::npos) {
+                eff.instruct += " Keep a crisp, brisk pace.";
+            }
+        }
         llama_voice::BreezeActorRouter::apply_dual_cfg_defaults(
             eff.guidance_scale, eff.guidance_scale_ref, eff.guidance_scale_ins,
-            has_ref, !eff.instruct.empty());
+            has_ref, !eff.instruct.empty(), raw_voice);
+        if (is_mild) {
+            eff.temperature = std::min(eff.temperature, 0.85f);
+            if (eff.guidance_scale_ins > 0.0f) eff.guidance_scale_ins *= 0.85f;
+        }
+        if (eff.seed == 0) {
+            eff.seed = static_cast<uint32_t>(resolve_sampler_seed(0));
+        }
         return eff;
     }
 
@@ -4207,6 +4230,7 @@ struct ServerState {
         if (!ensure_breeze_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Breeze-TTS-2: " + err);
         }
+        refresh_pronunciations_locked(false);
         auto res = breeze_tts.synthesize(clean, eff);
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
@@ -4230,6 +4254,7 @@ struct ServerState {
         if (!ensure_breeze_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Breeze-TTS-2: " + err);
         }
+        refresh_pronunciations_locked(false);
         auto res = breeze_tts.synthesize_stream(clean, eff, on_chunk, first_chunk_frames, chunk_frames, left_halo_frames);
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
@@ -4275,6 +4300,7 @@ struct ServerState {
         if (!ensure_qwen3_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Qwen3-TTS-12Hz: " + err);
         }
+        refresh_pronunciations_locked(false);
         auto res = qwen3_tts.synthesize(clean, eff);
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
@@ -4298,6 +4324,7 @@ struct ServerState {
         if (!ensure_qwen3_tts_loaded_locked(&err)) {
             throw std::runtime_error("Failed to load Qwen3-TTS-12Hz: " + err);
         }
+        refresh_pronunciations_locked(false);
         auto res = qwen3_tts.synthesize_stream(clean, eff, on_chunk, first_chunk_frames, chunk_frames, left_halo_frames);
         maybe_shrink_gpu_scratch_locked();
         const int64_t tnow = now_ms();
@@ -5957,6 +5984,7 @@ void handle_realtime_websocket(
                     llama_voice::BreezeTtsSynthOptions bopts;
                     bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
                     bopts.studio_fx = fx_snap;
+                    bopts.seed      = static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
                     const int breeze_first_cf = (emitted_ms > 0.0) ? 6 : -1;
                     auto bres = state.synthesize_breeze_tts_stream_locked(clause, bopts, emit_chunk, breeze_first_cf, 16);
                     total_ms += bres.total_ms;
@@ -5983,6 +6011,7 @@ void handle_realtime_websocket(
                     llama_voice::BreezeTtsSynthOptions bopts;
                     bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
                     bopts.studio_fx = fx_snap;
+                    bopts.seed      = static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
                     auto bres = state.synthesize_breeze_tts_locked(clause, bopts);
                     llama_voice::dsp::StudioFxChain::float_to_pcm16(bres.audio, item.pcm);
                     item.synth_ms = bres.total_ms;
@@ -10359,6 +10388,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             llama_voice::BreezeTtsSynthOptions bopts;
             bopts.speaker   = voice_name.empty() ? "S0" : voice_name;
             bopts.studio_fx = state.default_reverb_opts.studio_fx;
+            bopts.seed      = static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
             std::string sval;
             double dval = 0.0;
             bool bval = false;
@@ -12076,6 +12106,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 bopts.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(wyo_active_mood, voice_name);
             }
             bopts.studio_fx = state.default_reverb_opts.studio_fx;
+            bopts.seed      = static_cast<uint32_t>(wyo_reply_seed);
             // Clause 1 builds an underrun-proof runway (-1 -> 18/24 frames); follow-on clauses while
             // audio is already playing emit their first chunk fast (5 frames, ~550 ms) so the
             // playback buffer from the previous clause never drains between sentences.
@@ -12984,10 +13015,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             audio_started   = false;
             const auto probe_dir = llama_voice::VoiceDirectives::parse_segments(text);
             const size_t spoken_n = llama_voice::StreamChunker::spoken_char_count(text);
-            // Keep short directed previews (<= 160 spoken chars) cohesive in one pass while
-            // splitting longer directed paragraphs at natural sentence boundaries (~155 chars).
+            // Breeze-TTS-2 is causal streaming with constant KV memory: keep cohesive multi-sentence replies
+            // up to 240 spoken chars in one continuous pass so emotion/cadence never jumps mid-reply.
+            // OmniVoice/Reverb stays capped at max_oneshot_chars (155) for bounded diffusion scratch.
+            const bool breeze_cohesive = (causal_stream_engine_for(text) == 1) && (spoken_n <= 240u);
             const bool use_low_ttfa = spoken_n > (probe_dir.had_directives ? 160u : 115u);
-            const auto clauses = llama_voice::StreamChunker::split_for_synthesis(text, {}, use_low_ttfa);
+            const std::vector<std::string> clauses = breeze_cohesive
+                ? std::vector<std::string>{text}
+                : llama_voice::StreamChunker::split_for_synthesis(text, {}, use_low_ttfa);
             if (!speak_clauses_pipelined(clauses)) break;
             if (!flush_wyo_tail()) break;
             if (!text.empty()) state.record_agent_turn(llama_voice::VoiceDirectives::strip_directives(text));

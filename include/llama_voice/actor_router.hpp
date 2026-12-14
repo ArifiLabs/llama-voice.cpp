@@ -127,7 +127,7 @@ struct BreezeActorRouter {
                 return "Speak in a cold, sinister, hushed whisper with clipped bureaucratic precision.";
             }
             if (m == "manic" || m == "unhinged" || m == "chaotic" || m == "angry") {
-                return "Speak with visceral, simmering disgust and obsessive theatrical intensity, clipped consonants, building into dark sneering amusement.";
+                return "Speak with cold, sneering amusement and obsessive theatrical intensity, clipped consonants, building into dark mocking contempt.";
             }
             if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
                 return "Speak in a low, menacing, icy baritone with slow deliberate pauses and cold simmering contempt.";
@@ -251,14 +251,22 @@ struct BreezeActorRouter {
 
     // Apply ear-verified Dual-CFG defaults when both reference clone and direction prompt are active.
     static void apply_dual_cfg_defaults(
-        float & guidance_scale,
-        float & guidance_scale_ref,
-        float & guidance_scale_ins,
-        bool    has_ref,
-        bool    has_instruct) {
+        float &             guidance_scale,
+        float &             guidance_scale_ref,
+        float &             guidance_scale_ins,
+        bool                has_ref,
+        bool                has_instruct,
+        const std::string & voice_name = {}) {
         if (has_ref && has_instruct && guidance_scale_ref <= 0.0f && guidance_scale_ins <= 0.0f) {
-            guidance_scale_ref = 2.3f;
-            guidance_scale_ins = 1.5f;
+            const std::string root = to_lower(VoiceDirectives::split_voice_name(strip_preset_suffix(voice_name)).root_base);
+            if (root == "smith" || root == "agent_smith") {
+                // Close-mic baritone refs over-saturate at ref=2.3; 1.9/1.6 boosts both WeSpeaker cosine and DNSMOS.
+                guidance_scale_ref = 1.9f;
+                guidance_scale_ins = 1.6f;
+            } else {
+                guidance_scale_ref = 2.3f;
+                guidance_scale_ins = 1.5f;
+            }
         }
         (void) guidance_scale;
     }

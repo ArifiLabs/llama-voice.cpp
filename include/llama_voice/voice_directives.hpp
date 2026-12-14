@@ -1205,6 +1205,54 @@ public:
         return res;
     }
 
+    static bool is_breeze_parenthetical_cue(const std::string & raw) {
+        const std::string c = to_lower_ascii(trim(raw));
+        return c == "laugh" || c == "laughs" || c == "laughter" ||
+               c == "chuckle" || c == "chuckles" ||
+               c == "sigh" || c == "sighs" ||
+               c == "clears throat" || c == "clear throat" ||
+               c == "gasp" || c == "gasps" ||
+               c == "snicker" || c == "snickers" ||
+               c == "cough" || c == "coughs" ||
+               c == "giggle" || c == "giggles";
+    }
+
+    // Strip Breeze-TTS-2 parenthetical vocal cues (e.g. "(clears throat)", "(chuckle)") on non-Breeze
+    // engines (Reverb-TTS, OmniVoice, Kale, Kokoro, Qwen3-TTS) so stage directions are never spoken
+    // aloud. Preserves PronunciationLexicon inline [word](...) syntax and ordinary parenthetical prose.
+    static std::string strip_breeze_parenthetical_cues(const std::string & text) {
+        if (text.find('(') == std::string::npos) return text;
+        std::string out;
+        out.reserve(text.size());
+        size_t i = 0;
+        const size_t n = text.size();
+        while (i < n) {
+            if (text[i] == '(' && (i == 0 || text[i - 1] != ']')) {
+                const size_t close = text.find(')', i + 1);
+                if (close != std::string::npos && close > i + 1 && close - i <= 32) {
+                    const std::string inner = text.substr(i + 1, close - i - 1);
+                    if (is_breeze_parenthetical_cue(inner)) {
+                        // Collapse any redundant space around the removed stage cue cleanly
+                        while (!out.empty() && std::isspace(static_cast<unsigned char>(out.back()))) {
+                            out.pop_back();
+                        }
+                        i = close + 1;
+                        while (i < n && std::isspace(static_cast<unsigned char>(text[i]))) ++i;
+                        if (!out.empty() && i < n) {
+                            const char nxt = text[i];
+                            if (nxt != '.' && nxt != ',' && nxt != '!' && nxt != '?' && nxt != ';' && nxt != ':') {
+                                out.push_back(' ');
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            out.push_back(text[i++]);
+        }
+        return trim(out);
+    }
+
     static std::string strip_directives(const std::string & text) {
         const auto parsed = parse_segments(text);
         if (!parsed.had_directives) return text;

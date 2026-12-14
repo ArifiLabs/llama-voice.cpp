@@ -1,6 +1,7 @@
 #include "llama_voice/qwen3_tts.hpp"
 
 #include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/pronunciation.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/voice_directives.hpp"
 
@@ -2210,8 +2211,11 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_stream(const std::string &          tex
         }
     }
 
-    // 2. Assistant prompt tokenization
-    const std::string asst_str = "<|im_start|>assistant\n" + text + "<|im_end|>\n<|im_start|>assistant\n";
+    // 2. Assistant prompt tokenization (apply live PronunciationLexicon inline + whole-word respellings, strip Breeze stage cues)
+    const auto pre_lex = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/false);
+    const std::string no_breeze_cues = VoiceDirectives::strip_breeze_parenthetical_cues(pre_lex.text);
+    const std::string spoken_text = PronunciationLexicon::global().apply_text_respellings(no_breeze_cues);
+    const std::string asst_str = "<|im_start|>assistant\n" + spoken_text + "<|im_end|>\n<|im_start|>assistant\n";
     const auto input_ids = impl_->tokenizer.encode(asst_str);
     if (input_ids.size() < 9) return res;
 

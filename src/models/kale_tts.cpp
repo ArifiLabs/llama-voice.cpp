@@ -5,6 +5,7 @@
 #include "llama_voice/stream_chunker.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/text_normalizer.hpp"
+#include "llama_voice/voice_directives.hpp"
 
 #include <ggml-alloc.h>
 #include <ggml-backend.h>
@@ -1855,8 +1856,9 @@ std::string KaleTtsModel::text_to_ipa(const std::string & sentence, const std::s
                           ? impl_->frontend_gb
                           : impl_->frontend_us;
     const auto pre = PronunciationLexicon::preprocess_inline(sentence, /*for_phoneme_engine=*/true);
+    const std::string clean_sent = VoiceDirectives::strip_breeze_parenthetical_cues(pre.text);
     const auto * slots = pre.ipa_slots.empty() ? nullptr : &pre.ipa_slots;
-    return fe.sentence_to_ipa(pre.text, is_gb, slots);
+    return fe.sentence_to_ipa(clean_sent, is_gb, slots);
 }
 
 std::vector<int32_t> KaleTtsModel::ipa_to_ids(const std::string & ipa, const std::string & accent) const {
@@ -1886,7 +1888,8 @@ KaleSynthResult KaleTtsModel::synthesize(const std::string & text, const KaleSyn
     const std::string vid = resolve_voice(opts.voice);
     const VoiceData & v = impl_->voices_by_id.at(vid);
     const auto pre = PronunciationLexicon::preprocess_inline(text, /*for_phoneme_engine=*/true);
-    const std::string norm = TextNormalizer::normalize(pre.text);
+    const std::string clean_txt = VoiceDirectives::strip_breeze_parenthetical_cues(pre.text);
+    const std::string norm = TextNormalizer::normalize(clean_txt);
     const auto sents = split_sentences(norm);
     const bool is_gb = (v.info.accent == "en-gb");
     const auto & fe = (is_gb && !impl_->frontend_gb.empty()) ? impl_->frontend_gb : impl_->frontend_us;
