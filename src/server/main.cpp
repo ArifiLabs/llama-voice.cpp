@@ -5326,6 +5326,37 @@ struct ServerState {
         return false;
     }
 
+    // Score a 16 kHz audio window against the waking speaker's embedding and (when matched) their
+    // enrolled gallery profile. Runs on CPU via speaker_id_mutex() when --aux-cpu is set (0 VRAM, 0 synth_mu lock).
+    float score_audio_against_wake_speaker_locked(
+        std::span<const float>     audio_16k,
+        const std::vector<float> & wake_emb,
+        const std::string &        wake_spk_name) {
+        if (audio_16k.size() < 4800 || (wake_emb.empty() && wake_spk_name.empty())) return -1.0f;
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
+        std::string err;
+        if (!ensure_speaker_id_loaded_locked(&err)) return -1.0f;
+        auto er = speaker_id.embed(audio_16k, 16000);
+        if (er.embedding.empty()) return -1.0f;
+        float best = wake_emb.empty()
+            ? -1.0f
+            : llama_voice::SpeakerIdModel::cosine_similarity(er.embedding, wake_emb);
+        if (!wake_spk_name.empty()) {
+            for (const auto & p : speaker_id.profiles()) {
+                if (p.name != wake_spk_name) continue;
+                const float c_sim = llama_voice::SpeakerIdModel::cosine_similarity(er.embedding, p.centroid);
+                float max_ex = c_sim;
+                for (const auto & ex : p.exemplars) {
+                    max_ex = std::max(max_ex, llama_voice::SpeakerIdModel::cosine_similarity(er.embedding, ex));
+                }
+                const float s = 0.65f * c_sim + 0.35f * max_ex;
+                if (s > best) best = s;
+                break;
+            }
+        }
+        return best;
+    }
+
     bool remove_speaker_locked(const std::string & name) {
         std::lock_guard<std::mutex> lk(speaker_id_mutex());
         const bool removed = speaker_id.remove_speaker(name);
@@ -11127,6 +11158,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     int                  asr_handoff_ms_cur       = 0;
     bool                 asr_has_cmd_cur          = false;
     std::string          asr_req_lang;
+    llama_voice::SpeakerLeaveTracker asr_spk_leave;
+    std::vector<float>   asr_wake_ref_emb;
+    std::string          asr_wake_ref_name;
+    size_t               asr_spk_leave_next_check = 0;
+    bool                 asr_spk_leave_trimmed    = false;
 
     // Wake-word streaming state (Wyoming Detect -> AudioStart -> AudioChunk* -> Detection / NotDetected)
     bool                                          wake_active          = false;
@@ -11565,17 +11601,23 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 used_smart_peek = true;
                 res             = std::move(smart_peek_res);
             } else if (dpdf_coupled) {
-                llama_voice::DpdfNetStats dp_st{};
-                auto tail = state.dpdfnet.stream_finish_pop_f32(*wyo_dpdf_state, state.audio_filter_blend, &dp_st);
+                if (!asr_spk_leave_trimmed) {
+                    llama_voice::DpdfNetStats dp_st{};
+                    auto tail = state.dpdfnet.stream_finish_pop_f32(*wyo_dpdf_state, state.audio_filter_blend, &dp_st);
+                    filter_ms = dp_st.total_ms;
+                    feed_coupled_asr_audio(tail);
+                    if (stt_stream_acq && asr_vad_in_speech && !asr_vad_buf.empty()) {
+                        state.stt_stream_push_locked(asr_vad_buf);
+                        asr_stt_pushed += asr_vad_buf.size();
+                        asr_vad_buf.clear();
+                    }
+                } else if (stt_stream_acq) {
+                    // Streaming buffer already ingested non-speaker background tail; release & batch-transcribe trimmed clip.
+                    state.stt_stream_release();
+                    stt_stream_acq = false;
+                }
                 dpdf_coupled = false;
                 used_filter  = true;
-                filter_ms    = dp_st.total_ms;
-                feed_coupled_asr_audio(tail);
-                if (stt_stream_acq && asr_vad_in_speech && !asr_vad_buf.empty()) {
-                    state.stt_stream_push_locked(asr_vad_buf);
-                    asr_stt_pushed += asr_vad_buf.size();
-                    asr_vad_buf.clear();
-                }
                 if ((state.audio_filter_adaptive || state.wake_voxlock_active()) &&
                     state.isolator_is_dpdfnet && state.dpdfnet.is_loaded() &&
                     asr_rate == 16000 && asr_samples.size() >= 4800) {
@@ -11665,6 +11707,64 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
                 if (!vad_no_speech) {
                     res = state.transcribe_locked(asr_samples, asr_rate, 0, true, asr_req_lang);
+                }
+            }
+            // Post-EOS Speaker-Leave background-dialogue tail trim (INC-039):
+            // Catches >= 4.0 s clips where background TV/YouTube continued after the waking speaker
+            // finished (e.g., batch/client-stop or smart-eos before live speaker-leave fired).
+            static const bool asr_spk_leave_enabled = []() {
+                const char * e = std::getenv("GGML_ARIFI_ASR_SPEAKER_LEAVE");
+                return !(e && std::strcmp(e, "0") == 0);
+            }();
+            if (asr_spk_leave_enabled && !vad_no_speech && !asr_spk_leave_trimmed &&
+                state.has_speaker_id() && (!asr_wake_ref_emb.empty() || !asr_wake_ref_name.empty()) &&
+                asr_rate == 16000) {
+                const std::vector<float> & probe_audio = !raw_asr_backup.empty() ? raw_asr_backup : asr_samples;
+                const auto & scfg = asr_spk_leave.config();
+                if (probe_audio.size() >= std::max<size_t>(64000u, scfg.min_arm_samples)) {
+                    auto calc_rms = [](std::span<const float> s) -> float {
+                        if (s.empty()) return 0.0f;
+                        double sq = 0.0;
+                        for (float x : s) sq += static_cast<double>(x) * static_cast<double>(x);
+                        return static_cast<float>(std::sqrt(sq / static_cast<double>(s.size())));
+                    };
+                    const size_t tail_off = probe_audio.size() - scfg.window_samples;
+                    std::span<const float> tail_sp(probe_audio.data() + tail_off, scfg.window_samples);
+                    const float tail_rms = calc_rms(tail_sp);
+                    if (tail_rms >= scfg.min_window_rms) {
+                        const float tail_cos = state.score_audio_against_wake_speaker_locked(
+                            tail_sp, asr_wake_ref_emb, asr_wake_ref_name);
+                        if (tail_cos >= -0.99f && tail_cos < scfg.leave_cos_thresh) {
+                            const size_t head_n = std::min(probe_audio.size(), scfg.head_samples);
+                            const float head_cos = state.score_audio_against_wake_speaker_locked(
+                                std::span<const float>(probe_audio.data(), head_n), asr_wake_ref_emb, asr_wake_ref_name);
+                            llama_voice::SpeakerLeaveTracker scan(scfg);
+                            scan.set_head_cos(head_cos);
+                            if (scan.head_confirmed()) {
+                                for (size_t ws = scfg.step_samples * 3u; ws + scfg.window_samples <= probe_audio.size(); ws += scfg.step_samples) {
+                                    std::span<const float> wsp(probe_audio.data() + ws, scfg.window_samples);
+                                    const float wrms = calc_rms(wsp);
+                                    if (wrms < scfg.min_window_rms) continue;
+                                    const float wcos = state.score_audio_against_wake_speaker_locked(
+                                        wsp, asr_wake_ref_emb, asr_wake_ref_name);
+                                    if (scan.observe_window(ws, probe_audio.size(), wrms, wcos)) break;
+                                }
+                                if (scan.triggered() && scan.trim_end_sample() < asr_samples.size()) {
+                                    const double old_s = static_cast<double>(asr_samples.size()) / 16000.0;
+                                    const size_t cut   = std::min(scan.trim_end_sample(), asr_samples.size());
+                                    asr_samples.resize(cut);
+                                    if (!raw_asr_backup.empty() && raw_asr_backup.size() > cut) {
+                                        raw_asr_backup.resize(cut);
+                                    }
+                                    asr_spk_leave_trimmed = true;
+                                    res = state.transcribe_locked(asr_samples, 16000, 0, true, asr_req_lang);
+                                    std::fprintf(stderr,
+                                                 "[Wyoming ASR] Speaker-leave tail trim (%.2fs->%.2fs, head=%.2f, tail=%.2f) -> %s\n",
+                                                 old_s, static_cast<double>(cut) / 16000.0, head_cos, tail_cos, res.text.c_str());
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // Symmetric adaptive filter rescue (--audio-filter-adaptive):
@@ -12860,6 +12960,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_post_preroll_speech  = false;
             asr_handoff_ms_cur       = 0;
             asr_has_cmd_cur          = false;
+            asr_spk_leave.reset();
+            asr_wake_ref_emb.clear();
+            asr_wake_ref_name.clear();
+            asr_spk_leave_trimmed    = false;
+            if (state.has_speaker_id()) {
+                (void) state.get_recent_wake_speaker_emb(15.0, asr_wake_ref_emb, asr_wake_ref_name);
+            }
+            asr_spk_leave_next_check = asr_spk_leave.config().min_arm_samples;
             pending_wake_handoff_text.clear();
             pending_wake_handoff_lp      = -10.0f;
             pending_wake_handoff_has_cmd = false;
@@ -12992,6 +13100,52 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                            (asr_vad_max_prob < 0.20f ||
                                             (asr_vad_speech_cnt < 3 && asr_vad_soft_cnt < 5));
                     if (!finalize_wyoming_asr(llama_voice::WyomingEosTracker::decision_name(dec), no_speech)) break;
+                } else if (state.wyoming_server_vad_active() && asr_eos.in_command() &&
+                           state.has_speaker_id() && (!asr_wake_ref_emb.empty() || !asr_wake_ref_name.empty()) &&
+                           asr_rate == 16000 && asr_samples.size() >= asr_spk_leave_next_check) {
+                    static const bool live_spk_leave_enabled = []() {
+                        const char * e = std::getenv("GGML_ARIFI_ASR_SPEAKER_LEAVE");
+                        return !(e && std::strcmp(e, "0") == 0);
+                    }();
+                    const auto & scfg = asr_spk_leave.config();
+                    asr_spk_leave_next_check = asr_samples.size() + scfg.step_samples;
+                    if (live_spk_leave_enabled && asr_samples.size() >= scfg.min_arm_samples) {
+                        auto calc_rms = [](std::span<const float> s) -> float {
+                            if (s.empty()) return 0.0f;
+                            double sq = 0.0;
+                            for (float x : s) sq += static_cast<double>(x) * static_cast<double>(x);
+                            return static_cast<float>(std::sqrt(sq / static_cast<double>(s.size())));
+                        };
+                        if (!asr_spk_leave.head_checked()) {
+                            const size_t head_n = std::min(asr_samples.size(), scfg.head_samples);
+                            const float hcos = state.score_audio_against_wake_speaker_locked(
+                                std::span<const float>(asr_samples.data(), head_n), asr_wake_ref_emb, asr_wake_ref_name);
+                            asr_spk_leave.set_head_cos(hcos);
+                        }
+                        if (asr_spk_leave.head_confirmed() && asr_samples.size() >= scfg.window_samples) {
+                            const size_t wstart = asr_samples.size() - scfg.window_samples;
+                            std::span<const float> wsp(asr_samples.data() + wstart, scfg.window_samples);
+                            const float wrms = calc_rms(wsp);
+                            if (wrms >= scfg.min_window_rms) {
+                                const float wcos = state.score_audio_against_wake_speaker_locked(
+                                    wsp, asr_wake_ref_emb, asr_wake_ref_name);
+                                if (asr_spk_leave.observe_window(wstart, asr_samples.size(), wrms, wcos)) {
+                                    const size_t cut = std::min(asr_spk_leave.trim_end_sample(), asr_samples.size());
+                                    std::fprintf(stderr,
+                                                 "[Wyoming ASR] Live speaker-leave EOS (%.2fs->%.2fs, head=%.2f, tail=%.2f)\n",
+                                                 static_cast<double>(asr_samples.size()) / 16000.0,
+                                                 static_cast<double>(cut) / 16000.0,
+                                                 asr_spk_leave.head_cos(), wcos);
+                                    asr_samples.resize(cut);
+                                    if (asr_clean_samples.size() > cut) asr_clean_samples.resize(cut);
+                                    if (asr_pcm16.size() > cut) asr_pcm16.resize(cut);
+                                    has_smart_peek_res    = false;
+                                    asr_spk_leave_trimmed = true;
+                                    if (!finalize_wyoming_asr("server-vad:speaker-leave", false)) break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else if (ev.type == "audio-stop" && asr_active) {

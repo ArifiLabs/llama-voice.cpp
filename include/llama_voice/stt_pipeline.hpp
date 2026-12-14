@@ -441,6 +441,98 @@ inline VadSpeechTrimBounds compute_vad_speech_trim_bounds(
     return out;
 }
 
+// Speaker-aware End-of-Speech & background-dialogue tail trimmer (INC-039).
+// Detects when the waking speaker finishes their command while a TV / YouTube video
+// or another person keeps talking on the microphone (which keeps speaker-blind VAD
+// open for 10+ seconds and causes Sidechat to drop the concatenated transcript).
+// 100% speaker-agnostic: compares trailing active-speech 1.5 s windows against the
+// waking speaker's embedding (plus enrolled gallery profile when available).
+struct SpeakerLeaveConfig {
+    size_t window_samples          = 24000; // 1.5 s @ 16 kHz
+    size_t step_samples            = 8000;  // 0.5 s stride between checks
+    size_t min_arm_samples         = 56000; // 3.5 s minimum clip before first check (0 ms cost on 1-3 s commands)
+    size_t head_samples            = 40000; // 2.5 s opening command window to confirm wake speaker actually spoke
+    size_t tail_keep_pad_samples   = 8000;  // 0.5 s cushion past first non-speaker window start to keep final syllable
+    size_t min_trim_end_samples    = 24000; // Never trim below 1.5 s
+    size_t min_trim_savings        = 16000; // Require >= 1.0 s removed to trim
+    float  min_window_rms          = 0.008f; // Ignore quiet/silent pauses (never mistake silence for speaker change)
+    float  min_head_cos            = 0.30f; // Opening command must genuinely match the waking speaker
+    float  leave_cos_thresh        = 0.20f; // Active window below this counts as non-wake speaker (TV / other talker)
+    float  rejoin_cos_thresh       = 0.26f; // Active window at/above this resets consecutive non-speaker count
+    int    required_consec_non_spk = 2;     // Require 2 consecutive active non-speaker windows (2.0 s continuous)
+};
+
+class SpeakerLeaveTracker {
+public:
+    explicit SpeakerLeaveTracker(SpeakerLeaveConfig cfg = {}) : cfg_(cfg) {}
+
+    void reset() {
+        head_checked_    = false;
+        head_confirmed_  = false;
+        head_cos_        = -1.0f;
+        consec_non_spk_  = 0;
+        first_bad_start_ = 0;
+        triggered_       = false;
+        trim_end_sample_ = 0;
+        last_cos_        = -1.0f;
+    }
+
+    const SpeakerLeaveConfig & config() const noexcept { return cfg_; }
+    bool   head_checked() const noexcept { return head_checked_; }
+    bool   head_confirmed() const noexcept { return head_confirmed_; }
+    float  head_cos() const noexcept { return head_cos_; }
+    float  last_cos() const noexcept { return last_cos_; }
+    bool   triggered() const noexcept { return triggered_; }
+    size_t trim_end_sample() const noexcept { return trim_end_sample_; }
+
+    // Record the opening [0..head_samples] similarity to the waking speaker.
+    void set_head_cos(float cos_sim) {
+        head_checked_   = true;
+        head_cos_       = cos_sim;
+        head_confirmed_ = (cos_sim >= cfg_.min_head_cos);
+    }
+
+    // Observe one trailing [window_start, window_start + window_samples) audio window.
+    // Returns true on the transition that confirms the waking speaker has left.
+    bool observe_window(size_t window_start, size_t total_samples, float window_rms, float cos_sim) {
+        if (triggered_ || !head_confirmed_) return false;
+        if (window_rms < cfg_.min_window_rms) {
+            return false; // Quiet pause: do not count as another speaker
+        }
+        last_cos_ = cos_sim;
+        if (cos_sim < cfg_.leave_cos_thresh) {
+            if (consec_non_spk_ == 0) {
+                first_bad_start_ = window_start;
+            }
+            ++consec_non_spk_;
+            if (consec_non_spk_ >= cfg_.required_consec_non_spk) {
+                const size_t cand_end = std::max(cfg_.min_trim_end_samples,
+                                                 std::min(total_samples, first_bad_start_ + cfg_.tail_keep_pad_samples));
+                if (total_samples > cand_end && (total_samples - cand_end) >= cfg_.min_trim_savings) {
+                    triggered_       = true;
+                    trim_end_sample_ = cand_end;
+                    return true;
+                }
+            }
+        } else if (cos_sim >= cfg_.rejoin_cos_thresh) {
+            consec_non_spk_  = 0;
+            first_bad_start_ = 0;
+        }
+        return false;
+    }
+
+private:
+    SpeakerLeaveConfig cfg_;
+    bool               head_checked_    = false;
+    bool               head_confirmed_  = false;
+    float              head_cos_        = -1.0f;
+    int                consec_non_spk_  = 0;
+    size_t             first_bad_start_ = 0;
+    bool               triggered_       = false;
+    size_t             trim_end_sample_ = 0;
+    float              last_cos_        = -1.0f;
+};
+
 // Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:
 //   stdin:  {"text":"..."}\n
 //   stdout: {"decision":"ignore|respond","respond":0.05,"open":0.02,"ms":4.2}\n

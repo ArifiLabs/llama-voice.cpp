@@ -784,6 +784,51 @@ int main() {
         CHECK(p_done.find("Option B is faster.") != std::string::npos);
     }
 
+    // 13. L-089 (INC-039): SpeakerLeaveTracker background TV/YouTube EOS & tail trim
+    {
+        // Case 1: Real INC-039 curve (owner spoke 0..2.1 s, YouTube narrator 2.0..4.0 s -> trims to 2.5 s)
+        llama_voice::SpeakerLeaveTracker tr;
+        tr.set_head_cos(0.42f);
+        CHECK(tr.head_confirmed());
+        CHECK(!tr.observe_window(24000, 48000, 0.05f, 0.39f)); // [1.5..3.0s] still owner
+        CHECK(!tr.observe_window(32000, 56000, 0.06f, -0.03f)); // [2.0..3.5s] 1st non-speaker window
+        CHECK(!tr.triggered());
+        CHECK(tr.observe_window(40000, 64000, 0.06f, 0.06f));   // [2.5..4.0s] 2nd consecutive -> fires!
+        CHECK(tr.triggered());
+        CHECK(tr.trim_end_sample() == 40000u);                  // 2.0s + 0.5s cushion = 2.5s
+
+        // Case 2: Quiet pause never counts as non-speaker
+        llama_voice::SpeakerLeaveTracker tr_pause;
+        tr_pause.set_head_cos(0.48f);
+        CHECK(!tr_pause.observe_window(32000, 56000, 0.003f, 0.01f)); // silence skipped
+        CHECK(!tr_pause.observe_window(40000, 64000, 0.004f, 0.02f)); // silence skipped
+        CHECK(!tr_pause.triggered());
+
+        // Case 3: Single brief dip recovers cleanly when speaker resumes
+        llama_voice::SpeakerLeaveTracker tr_dip;
+        tr_dip.set_head_cos(0.45f);
+        CHECK(!tr_dip.observe_window(32000, 56000, 0.04f, 0.14f)); // brief dip (1)
+        CHECK(!tr_dip.observe_window(40000, 64000, 0.05f, 0.38f)); // speaker resumes -> reset!
+        CHECK(!tr_dip.observe_window(48000, 72000, 0.04f, 0.15f)); // another single dip (1, not 2)
+        CHECK(!tr_dip.triggered());
+
+        // Case 4: Unconfirmed head (cos < 0.30) stays disarmed
+        llama_voice::SpeakerLeaveTracker tr_unconf;
+        tr_unconf.set_head_cos(0.18f);
+        CHECK(!tr_unconf.head_confirmed());
+        CHECK(!tr_unconf.observe_window(32000, 56000, 0.06f, 0.02f));
+        CHECK(!tr_unconf.observe_window(40000, 64000, 0.06f, 0.03f));
+        CHECK(!tr_unconf.triggered());
+
+        // Case 5: Long 10 s single-speaker question never triggers
+        llama_voice::SpeakerLeaveTracker tr_long;
+        tr_long.set_head_cos(0.55f);
+        for (size_t ws = 32000; ws <= 136000; ws += 8000) {
+            CHECK(!tr_long.observe_window(ws, ws + 24000, 0.05f, 0.44f));
+        }
+        CHECK(!tr_long.triggered());
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }
