@@ -351,6 +351,10 @@ struct BreezeActorRouter {
                 // Close-mic baritone refs over-saturate at ref=2.3; 1.9/1.6 boosts both WeSpeaker cosine and DNSMOS.
                 guidance_scale_ref = 1.9f;
                 guidance_scale_ins = 1.6f;
+            } else if (root == "hal9000" || root == "hal") {
+                // Steady clinical monotone across multi-sentence replies without mid-utterance delivery shift.
+                guidance_scale_ref = 2.5f;
+                guidance_scale_ins = 1.0f;
             } else {
                 guidance_scale_ref = 2.3f;
                 guidance_scale_ins = 1.5f;

@@ -647,6 +647,9 @@ int main() {
         float gs_ref_s = 0.0f, gs_ins_s = 0.0f;
         Router::apply_dual_cfg_defaults(gs, gs_ref_s, gs_ins_s, true, true, "smith_studio");
         CHECK(gs_ref_s > 1.85f && gs_ref_s < 1.95f && gs_ins_s > 1.55f && gs_ins_s < 1.65f);
+        float gs_ref_h = 0.0f, gs_ins_h = 0.0f;
+        Router::apply_dual_cfg_defaults(gs, gs_ref_h, gs_ins_h, true, true, "hal9000_studio");
+        CHECK(gs_ref_h > 2.45f && gs_ref_h < 2.55f && gs_ins_h > 0.95f && gs_ins_h < 1.05f);
         float gs_ref2 = 0.0f, gs_ins2 = 0.0f;
         Router::apply_dual_cfg_defaults(gs, gs_ref2, gs_ins2, true, false);
         CHECK(gs_ref2 == 0.0f && gs_ins2 == 0.0f);
