@@ -27,6 +27,8 @@
 #include "llama_voice/qwen3_tts.hpp"
 #include "llama_voice/breeze_tts.hpp"
 #include "llama_voice/model_hub.hpp"
+#include "llama_voice/audiobook.hpp"
+#include "llama_voice/stream_chunker.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +37,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -139,6 +142,10 @@ void print_usage(const char * prog) {
         "  --polish-guidance <f>    Polish guidance scale for codebooks 4-7 (default: 0.3)\n"
         "  --no-fx                  Disable StudioFxChain post-processing\n"
         "  --pronunciations-file <p> Custom TTS pronunciation lexicon ('word = /ipa/ | respelling' or JSON)\n"
+        "  --batch-chapters <txt|md> Audiobook batch synthesis from chapterized .txt/.md (outputs WAV + .chapters.json)\n"
+        "  --wav-format <fmt>       WAV bit depth for TTS export: pcm16 (default), pcm24 (24-bit studio), or f32 (32-bit float)\n"
+        "  --chapter-pause-ms <int> Silence pause between audiobook chapters in ms (default: 650)\n"
+        "  --para-pause-ms <int>    Silence pause between audiobook paragraphs in ms (default: 280)\n"
         "  --no-trim                Disable silence trimming\n"
         "  --cpu                    Force CPU backend instead of Vulkan\n"
         "  --device <int>           Vulkan GPU device index (default: 0)\n"
@@ -228,6 +235,10 @@ int main(int argc, char ** argv) {
     float       stt_stream_pad_s   = 0.32f;
     std::string response_fmt   = "text";
     std::string pronunciations_file;
+    std::string batch_chapters_path;
+    std::string wav_format_str = "pcm16";
+    int         chapter_pause_ms = 650;
+    int         para_pause_ms    = 280;
     std::string text;
     std::string out_path;
     std::string download_preset;
@@ -361,6 +372,10 @@ int main(int argc, char ** argv) {
         else if (a == "--polish-guidance" && i + 1 < argc) sopts.sampler.polish_guidance = std::strtof(argv[++i], nullptr);
         else if (a == "--no-fx") sopts.studio_fx = false;
         else if (a == "--pronunciations-file" && i + 1 < argc) pronunciations_file = argv[++i];
+        else if (a == "--batch-chapters" && i + 1 < argc) batch_chapters_path = argv[++i];
+        else if (a == "--wav-format" && i + 1 < argc) wav_format_str = argv[++i];
+        else if (a == "--chapter-pause-ms" && i + 1 < argc) chapter_pause_ms = std::clamp(std::atoi(argv[++i]), 0, 10000);
+        else if (a == "--para-pause-ms" && i + 1 < argc) para_pause_ms = std::clamp(std::atoi(argv[++i]), 0, 5000);
         else if (a == "--no-trim") sopts.trim_silence = false;
         else if (a == "--cpu") lopts.use_vulkan = false;
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
@@ -584,7 +599,7 @@ int main(int argc, char ** argv) {
     }
 
     // Engine #15: Generative 48 kHz Studio Speech Restoration (standalone OR coupled DPDFNet -> LavaSR v2)
-    if (!restore_path.empty()) {
+    if (!restore_path.empty() && batch_chapters_path.empty()) {
         if (in_wav_path.empty() || out_path.empty()) {
             std::fprintf(stderr, "Error: --restore requires --in <audio> and --out <restored_48k.wav>\n");
             return EXIT_FAILURE;
@@ -701,6 +716,298 @@ int main(int argc, char ** argv) {
         std::ostringstream ss;
         ss << std::cin.rdbuf();
         text = ss.str();
+    }
+
+    const int cli_wav_bits = llama_voice::io::parse_wav_bit_depth(wav_format_str);
+    auto write_cli_tts_audio = [&](const std::string & dst_path,
+                                   std::span<const float> audio_f32,
+                                   uint32_t sr) -> bool {
+        if (cli_wav_bits == 24) {
+            return llama_voice::io::write_wav_pcm24(dst_path, audio_f32, sr);
+        }
+        if (cli_wav_bits == 32) {
+            return llama_voice::io::write_wav_f32(dst_path, audio_f32, sr);
+        }
+        std::vector<int16_t> pcm;
+        llama_voice::dsp::StudioFxChain::float_to_pcm16(audio_f32, pcm);
+        return llama_voice::io::write_audio_file(dst_path, pcm, sr);
+    };
+
+    // 0a-ab. Native Audiobook Chapter Batch Mode (--batch-chapters <file.txt|md>)
+    if (!batch_chapters_path.empty()) {
+        std::ifstream ifs(batch_chapters_path);
+        if (!ifs) {
+            std::fprintf(stderr, "Error reading chapter file: %s\n", batch_chapters_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::ostringstream raw_ss;
+        raw_ss << ifs.rdbuf();
+        const auto chapters = llama_voice::parse_audiobook_chapters(raw_ss.str());
+        if (chapters.empty()) {
+            std::fprintf(stderr, "Error: no spoken paragraphs found in %s\n", batch_chapters_path.c_str());
+            return EXIT_FAILURE;
+        }
+        if (out_path.empty()) out_path = "audiobook.wav";
+
+        std::string err;
+        std::string eng_name;
+        uint32_t base_sr = 24000;
+        std::function<bool(const std::string &, std::vector<float> &, uint32_t &)> synth_clause;
+
+        llama_voice::KaleTtsModel kale_ab;
+        llama_voice::KaleSynthOptions kale_ab_opts;
+        llama_voice::KokoroTtsModel kokoro_ab;
+        llama_voice::KokoroSynthOptions kokoro_ab_opts;
+        llama_voice::Qwen3TtsModel qwen_ab;
+        llama_voice::Qwen3TtsSynthOptions qwen_ab_opts;
+        llama_voice::BreezeTtsModel breeze_ab;
+        llama_voice::BreezeTtsSynthOptions breeze_ab_opts;
+        llama_voice::ReverbPipeline reverb_ab;
+        llama_voice::VoiceProfile reverb_ab_voice;
+
+        if (!kale_path.empty()) {
+            llama_voice::KaleLoadOptions kopts;
+            kopts.cpu_threads = lopts.cpu_threads;
+            if (!kale_ab.load(kale_path, kopts, &err)) {
+                std::fprintf(stderr, "Error loading Kale-TTS Nano: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            kale_ab_opts.voice     = voice_path.empty() ? "kenzie" : voice_path;
+            kale_ab_opts.speed     = speed_set ? sopts.sampler.speed : 1.16f;
+            kale_ab_opts.rng_seed  = static_cast<uint64_t>(sopts.sampler.seed);
+            kale_ab_opts.studio_fx = sopts.studio_fx;
+            eng_name = "kale-nano";
+            synth_clause = [&](const std::string & clause, std::vector<float> & out_f32, uint32_t & out_sr) -> bool {
+                auto r = kale_ab.synthesize(clause, kale_ab_opts);
+                out_f32 = std::move(r.audio);
+                out_sr  = r.sample_rate;
+                return !out_f32.empty();
+            };
+        } else if (!kokoro_path.empty()) {
+            llama_voice::KokoroLoadOptions kopts;
+            kopts.use_vulkan  = lopts.use_vulkan;
+            kopts.gpu_device  = lopts.gpu_device;
+            kopts.cpu_threads = lopts.cpu_threads;
+            if (!kokoro_ab.load(kokoro_path, kopts, &err)) {
+                std::fprintf(stderr, "Error loading Kokoro-82M: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            kokoro_ab_opts.voice       = voice_path.empty() ? "af_heart" : voice_path;
+            kokoro_ab_opts.speed       = speed_set ? sopts.sampler.speed : 1.0f;
+            kokoro_ab_opts.rng_seed    = static_cast<uint64_t>(sopts.sampler.seed);
+            kokoro_ab_opts.is_phonemes = is_ipa;
+            kokoro_ab_opts.studio_fx   = sopts.studio_fx;
+            eng_name = "kokoro-82m";
+            synth_clause = [&](const std::string & clause, std::vector<float> & out_f32, uint32_t & out_sr) -> bool {
+                auto r = kokoro_ab.synthesize(clause, kokoro_ab_opts);
+                out_f32 = std::move(r.audio);
+                out_sr  = r.sample_rate;
+                return !out_f32.empty();
+            };
+        } else if (!qwen3_tts_path.empty()) {
+            if (qwen3_dec_path.empty()) {
+                const auto parent = std::filesystem::path(qwen3_tts_path).parent_path();
+                for (const char * cand : {"qwen3-tts-decoder-12hz-f16.gguf", "qwen3-tts-decoder-12hz-q8_0.gguf", "qwen3-tts-decoder-12hz-f32.gguf"}) {
+                    const auto p = parent / cand;
+                    if (std::filesystem::exists(p)) { qwen3_dec_path = p.string(); break; }
+                }
+            }
+            llama_voice::Qwen3TtsLoadOptions qopts;
+            qopts.use_vulkan  = lopts.use_vulkan;
+            qopts.gpu_device  = lopts.gpu_device;
+            qopts.cpu_threads = lopts.cpu_threads;
+            if (qwen3_dec_path.empty() || !qwen_ab.load(qwen3_tts_path, qwen3_dec_path, qopts, &err)) {
+                std::fprintf(stderr, "Error loading Qwen3-TTS: %s\n", err.empty() ? "missing --qwen3-dec" : err.c_str());
+                return EXIT_FAILURE;
+            }
+            qwen_ab_opts.speaker            = voice_path.empty() ? "ryan" : voice_path;
+            qwen_ab_opts.language           = lang_set ? lang : "auto";
+            qwen_ab_opts.instruct           = qwen3_instruct;
+            qwen_ab_opts.non_streaming_mode = !qwen3_text_stream;
+            qwen_ab_opts.seed               = sopts.sampler.seed;
+            qwen_ab_opts.studio_fx          = sopts.studio_fx;
+            eng_name = "qwen3-tts-12hz";
+            synth_clause = [&](const std::string & clause, std::vector<float> & out_f32, uint32_t & out_sr) -> bool {
+                auto r = qwen_ab.synthesize(clause, qwen_ab_opts);
+                out_f32 = std::move(r.audio);
+                out_sr  = r.sample_rate;
+                return !out_f32.empty();
+            };
+        } else if (!breeze_tts_path.empty()) {
+            const auto parent = std::filesystem::path(breeze_tts_path).parent_path();
+            if (breeze_dec_path.empty()) {
+                for (const auto & p : {parent / "qwen3-tts-decoder-12hz-f16.gguf",
+                                       parent / "breeze-tts-2-decoder-12hz-f16.gguf",
+                                       parent.parent_path() / "qwen3-tts" / "qwen3-tts-decoder-12hz-f16.gguf"}) {
+                    if (std::filesystem::exists(p)) { breeze_dec_path = p.string(); break; }
+                }
+            }
+            const std::string eff_ref_wav  = !ref_wav_path.empty() ? ref_wav_path : clone_wav_path;
+            const std::string eff_ref_text = !ref_text.empty() ? ref_text : clone_text;
+            if (breeze_enc_path.empty() && !eff_ref_wav.empty()) {
+                for (const char * cand : {"breeze-tts-2-encoder-12hz-f16.gguf", "qwen3-tts-encoder-12hz-f16.gguf"}) {
+                    const auto p = parent / cand;
+                    if (std::filesystem::exists(p)) { breeze_enc_path = p.string(); break; }
+                }
+            }
+            llama_voice::BreezeTtsLoadOptions bopts;
+            bopts.use_vulkan  = lopts.use_vulkan;
+            bopts.gpu_device  = lopts.gpu_device;
+            bopts.cpu_threads = lopts.cpu_threads;
+            if (breeze_dec_path.empty() || !breeze_ab.load(breeze_tts_path, breeze_dec_path, breeze_enc_path, bopts, &err)) {
+                std::fprintf(stderr, "Error loading Breeze-TTS-2: %s\n", err.empty() ? "missing --breeze-dec" : err.c_str());
+                return EXIT_FAILURE;
+            }
+            breeze_ab_opts.speaker            = voice_path.empty() ? "S0" : voice_path;
+            breeze_ab_opts.instruct           = qwen3_instruct;
+            breeze_ab_opts.ref_wav_path       = eff_ref_wav;
+            breeze_ab_opts.ref_text           = eff_ref_text;
+            breeze_ab_opts.guidance_scale     = guidance_set ? sopts.sampler.guidance_scale : 2.0f;
+            breeze_ab_opts.guidance_scale_ref = guidance_ref;
+            breeze_ab_opts.guidance_scale_ins = guidance_ins;
+            breeze_ab_opts.seed               = static_cast<uint32_t>(sopts.sampler.seed);
+            breeze_ab_opts.studio_fx          = sopts.studio_fx;
+            eng_name = "breeze-tts-2";
+            synth_clause = [&](const std::string & clause, std::vector<float> & out_f32, uint32_t & out_sr) -> bool {
+                auto r = breeze_ab.synthesize(clause, breeze_ab_opts);
+                out_f32 = std::move(r.audio);
+                out_sr  = r.sample_rate;
+                return !out_f32.empty();
+            };
+        } else if (!reverb_path.empty() && !dac_path.empty()) {
+            const bool zero_ref = (voice_path.empty() || voice_path == "none" || voice_path == "auto" || voice_path == "design");
+            if (!zero_ref) {
+                if (!reverb_ab_voice.load_auto(voice_path, &err)) {
+                    std::fprintf(stderr, "Error loading voice: %s\n", err.c_str());
+                    return EXIT_FAILURE;
+                }
+            } else {
+                reverb_ab_voice.name     = voice_path.empty() ? "voice_design" : voice_path;
+                reverb_ab_voice.language = lang_set ? lang : "en";
+            }
+            if (lang_set) sopts.language = lang;
+            if (!reverb_ab.load(reverb_path, dac_path, lopts, &err)) {
+                std::fprintf(stderr, "Error loading Reverb/OmniVoice pipeline: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            eng_name = reverb_ab.acoustic_model().is_omnivoice() ? "omnivoice" : "reverb-tts";
+            synth_clause = [&](const std::string & clause, std::vector<float> & out_f32, uint32_t & out_sr) -> bool {
+                auto r = reverb_ab.synthesize(clause, reverb_ab_voice, sopts);
+                out_f32 = std::move(r.audio_f32);
+                out_sr  = r.sample_rate;
+                return !out_f32.empty();
+            };
+        } else {
+            std::fprintf(stderr, "Error: --batch-chapters requires a TTS model (--kale, --kokoro, --qwen3-tts, --breeze-tts, or --reverb/--omnivoice + --dac)\n");
+            return EXIT_FAILURE;
+        }
+
+        llama_voice::SpeechRestorerModel ab_restorer;
+        bool use_ab_restore = false;
+        if (!restore_path.empty()) {
+            llama_voice::SpeechRestorerLoadOptions ropts;
+            ropts.use_vulkan  = lopts.use_vulkan;
+            ropts.gpu_device  = lopts.gpu_device;
+            ropts.cpu_threads = lopts.cpu_threads;
+            if (!ab_restorer.load(restore_path, ropts, &err)) {
+                std::fprintf(stderr, "Error loading LavaSR v2 restorer: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            use_ab_restore = true;
+        }
+
+        const auto t_ab0 = std::chrono::steady_clock::now();
+        std::vector<float> full_audio;
+        uint32_t final_sr = 0;
+        std::vector<llama_voice::AudiobookChapterTiming> timings;
+        timings.reserve(chapters.size());
+
+        for (size_t ci = 0; ci < chapters.size(); ++ci) {
+            const auto & ch = chapters[ci];
+            std::vector<float> ch_audio;
+            uint32_t ch_sr = base_sr;
+            size_t ch_chars = 0;
+            for (size_t pi = 0; pi < ch.paragraphs.size(); ++pi) {
+                const auto clauses = llama_voice::StreamChunker::split_for_synthesis(ch.paragraphs[pi], {}, false);
+                for (size_t ki = 0; ki < clauses.size(); ++ki) {
+                    if (clauses[ki].empty()) continue;
+                    ch_chars += clauses[ki].size();
+                    std::vector<float> seg;
+                    uint32_t seg_sr = 24000;
+                    if (!synth_clause(clauses[ki], seg, seg_sr)) continue;
+                    ch_sr = seg_sr;
+                    if (!ch_audio.empty()) {
+                        // Gentle 80 ms inter-clause pause inside a paragraph
+                        ch_audio.insert(ch_audio.end(), static_cast<size_t>(ch_sr * 80 / 1000), 0.0f);
+                    }
+                    ch_audio.insert(ch_audio.end(), seg.begin(), seg.end());
+                }
+                if (pi + 1 < ch.paragraphs.size() && !ch_audio.empty() && para_pause_ms > 0) {
+                    ch_audio.insert(ch_audio.end(), static_cast<size_t>(ch_sr * para_pause_ms / 1000), 0.0f);
+                }
+            }
+            if (use_ab_restore && !ch_audio.empty()) {
+                llama_voice::SpeechRestoreOptions ro;
+                ro.lr_cutoff_hz = restore_cutoff_hz;
+                auto rr = ab_restorer.restore(ch_audio, ch_sr, ro);
+                if (!rr.audio_48k.empty()) {
+                    ch_audio = std::move(rr.audio_48k);
+                    ch_sr    = rr.sample_rate;
+                }
+            }
+            if (final_sr == 0) final_sr = ch_sr;
+            if (ci > 0 && !full_audio.empty() && chapter_pause_ms > 0) {
+                full_audio.insert(full_audio.end(), static_cast<size_t>(final_sr * chapter_pause_ms / 1000), 0.0f);
+            }
+            const double start_s = static_cast<double>(full_audio.size()) / std::max<uint32_t>(1, final_sr);
+            full_audio.insert(full_audio.end(), ch_audio.begin(), ch_audio.end());
+            const double end_s = static_cast<double>(full_audio.size()) / std::max<uint32_t>(1, final_sr);
+            llama_voice::AudiobookChapterTiming tm;
+            tm.index      = ch.index;
+            tm.title      = ch.title;
+            tm.start_s    = start_s;
+            tm.end_s      = end_s;
+            tm.duration_s = end_s - start_s;
+            tm.char_count = ch_chars;
+            timings.push_back(std::move(tm));
+            std::fprintf(stderr, "[Audiobook] Chapter %d/%zu \"%s\": %.2fs (%.2f..%.2fs, %zu chars)\n",
+                         ch.index, chapters.size(), ch.title.c_str(),
+                         timings.back().duration_s, start_s, end_s, ch_chars);
+        }
+
+        if (full_audio.empty() || final_sr == 0) {
+            std::fprintf(stderr, "Error: audiobook synthesis produced empty audio\n");
+            return EXIT_FAILURE;
+        }
+        if (!write_cli_tts_audio(out_path, full_audio, final_sr)) {
+            std::fprintf(stderr, "Error writing audiobook audio: %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        const double total_s = static_cast<double>(full_audio.size()) / final_sr;
+        const std::string chapters_json_path = out_path + ".chapters.json";
+        const std::string chapters_json = llama_voice::format_audiobook_chapters_json(
+            timings, total_s, final_sr, std::filesystem::path(out_path).filename().string());
+        {
+            std::ofstream ofs(chapters_json_path, std::ios::binary);
+            if (!ofs || !(ofs << chapters_json)) {
+                std::fprintf(stderr, "Error writing chapters JSON: %s\n", chapters_json_path.c_str());
+                return EXIT_FAILURE;
+            }
+        }
+        const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ab0).count();
+        const double rtf = (wall_ms / 1000.0) / std::max(1e-6, total_s);
+        if (json_stats) {
+            std::printf("{\"engine\":\"%s\",\"mode\":\"batch-chapters\",\"chapters\":%zu,\"wav_bits\":%d,\"sample_rate\":%u,\"restored\":%s,\"audio_s\":%.4f,\"total_ms\":%.2f,\"rtf\":%.4f,\"out\":\"%s\",\"chapters_json\":\"%s\",\"peak_rss_mb\":%.1f}\n",
+                        eng_name.c_str(), timings.size(), cli_wav_bits, final_sr,
+                        use_ab_restore ? "true" : "false", total_s, wall_ms, rtf,
+                        out_path.c_str(), chapters_json_path.c_str(), max_rss_mb());
+        } else {
+            std::printf("Audiobook synthesized %s + %s (%zu chapters, %.2fs @ %uHz %d-bit, engine=%s%s, %.1f ms, RTF=%.4f, %.1fx RT)\n",
+                        out_path.c_str(), chapters_json_path.c_str(), timings.size(),
+                        total_s, final_sr, cli_wav_bits, eng_name.c_str(),
+                        use_ab_restore ? "+lavasr" : "", wall_ms, rtf, 1.0 / std::max(1e-6, rtf));
+        }
+        return EXIT_SUCCESS;
     }
 
     // 0a-q. Native Zero-Python GGUF Quantizer (--quantize <in.gguf> <out.gguf> <type>)
@@ -1457,9 +1764,7 @@ int main(int argc, char ** argv) {
         ks.studio_fx = sopts.studio_fx;
         if (warmup) (void) kale.synthesize("Ready.", ks);
         auto res = kale.synthesize(text, ks);
-        std::vector<int16_t> pcm;
-        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
-        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
+        if (!write_cli_tts_audio(out_path, res.audio, res.sample_rate)) {
             std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
             return EXIT_FAILURE;
         }
@@ -1501,9 +1806,7 @@ int main(int argc, char ** argv) {
         ks.studio_fx   = sopts.studio_fx;
         if (warmup) (void) kokoro.synthesize("Ready.", ks);
         auto res = kokoro.synthesize(text, ks);
-        std::vector<int16_t> pcm;
-        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
-        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
+        if (!write_cli_tts_audio(out_path, res.audio, res.sample_rate)) {
             std::fprintf(stderr, "Error writing audio file: %s\n", out_path.c_str());
             return EXIT_FAILURE;
         }
@@ -1558,9 +1861,7 @@ int main(int argc, char ** argv) {
         qs.studio_fx          = sopts.studio_fx;
         if (warmup) (void) qwen.synthesize("Ready.", qs);
         auto res = qwen.synthesize(text, qs);
-        std::vector<int16_t> pcm;
-        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
-        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
+        if (!write_cli_tts_audio(out_path, res.audio, res.sample_rate)) {
             std::fprintf(stderr, "Error writing audio file: %s\n", out_path.c_str());
             return EXIT_FAILURE;
         }
@@ -1641,9 +1942,7 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "Error: Breeze-TTS-2 produced empty audio (mode=%s)\n", res.mode.c_str());
             return EXIT_FAILURE;
         }
-        std::vector<int16_t> pcm;
-        llama_voice::dsp::StudioFxChain::float_to_pcm16(res.audio, pcm);
-        if (!llama_voice::io::write_audio_file(out_path, pcm, res.sample_rate)) {
+        if (!write_cli_tts_audio(out_path, res.audio, res.sample_rate)) {
             std::fprintf(stderr, "Error writing audio file: %s\n", out_path.c_str());
             return EXIT_FAILURE;
         }
@@ -1781,7 +2080,7 @@ int main(int argc, char ** argv) {
     }
 
     auto res = pipe.synthesize(text, voice, sopts);
-    if (!llama_voice::io::write_audio_file(out_path, res.audio_pcm16, res.sample_rate)) {
+    if (!write_cli_tts_audio(out_path, res.audio_f32, res.sample_rate)) {
         std::fprintf(stderr, "Error writing WAV: %s\n", out_path.c_str());
         return EXIT_FAILURE;
     }

@@ -277,7 +277,9 @@ audio{width:100%;margin-top:10px}
         <div>
           <label>Format</label>
           <select id="ttsFmt">
-            <option value="wav">WAV (PCM16)</option>
+            <option value="wav">WAV (16-bit PCM)</option>
+            <option value="wav24">WAV (24-bit Studio)</option>
+            <option value="wav32">WAV (32-bit Float)</option>
             <option value="flac">FLAC (Lossless)</option>
             <option value="opus">Opus (Ogg)</option>
           </select>
@@ -285,6 +287,14 @@ audio{width:100%;margin-top:10px}
         <div>
           <label>Speed (<span id="ttsSpeedVal">1.00</span>x)</label>
           <input id="ttsSpeed" type="range" min="0.7" max="1.4" step="0.05" value="1.0" style="width:100%">
+        </div>
+        <div>
+          <label>Steps (<span id="ttsStepsVal">12</span>)</label>
+          <input id="ttsSteps" type="range" min="8" max="32" step="1" value="12" style="width:100%">
+        </div>
+        <div style="max-width:100px">
+          <label>Seed</label>
+          <input id="ttsSeed" type="number" step="1" min="0" placeholder="auto">
         </div>
       </div>
 
@@ -295,7 +305,7 @@ audio{width:100%;margin-top:10px}
         </div>
         <div>
           <label>Clone Persona Ref (optional)</label>
-          <input id="ttsRefVoice" type="text" placeholder="e.g. jarvis, noir, hal9000">
+          <input id="ttsRefVoice" type="text" placeholder="e.g. jarvis, noir, hal9000, smith">
         </div>
         <div style="max-width:110px">
           <label>CFG Ref</label>
@@ -307,6 +317,12 @@ audio{width:100%;margin-top:10px}
         </div>
       </div>
 
+      <div class="row" style="margin-top:8px">
+        <input id="vdPresetName" type="text" placeholder="Save current Voice Design preset (e.g. Noir Narrator, Warm Host)">
+        <button class="sec fit" id="btnVdSave">Save Preset</button>
+      </div>
+      <div class="chips" id="vdPresetList"></div>
+
       <label>Text to Synthesize</label>
       <textarea id="ttsText">Welcome to llama-voice.cpp. Everything you hear is running locally on your own GPU with zero Python dependencies.</textarea>
       <div class="chips">
@@ -314,6 +330,7 @@ audio{width:100%;margin-top:10px}
         <span class="chip" data-cue="(sigh)">+ (sigh)</span>
         <span class="chip" data-cue="(clears throat)">+ (clears throat)</span>
         <span class="chip" data-cue="(chuckle)">+ (chuckle)</span>
+        <span class="chip" data-preset="smith_breeze">Agent Smith</span>
         <span class="chip" data-preset="breeze_laugh">Breeze Laugh</span>
         <span class="chip" data-preset="breeze_whisper">Breeze Whisper</span>
         <span class="chip" data-preset="qwen_inst">Qwen3 Instruct</span>
@@ -1141,6 +1158,7 @@ audio{width:100%;margin-top:10px}
     if (healthData) populateVoices(healthData.voices || [], healthData.default_voice);
   });
   const presets = {
+    smith_breeze: ['smith_studio', 'Good evening, Mr. Anderson. (clears throat) All house systems are operating with inevitable precision.', 'Cold, clinical, menacing baritone with deliberate pauses.'],
     breeze_laugh: ['breeze:S0', '(laugh) Everything you are hearing right now is running locally on your own GPU with zero Python.', 'Speak with warm, playful British wit and natural conversational pacing.'],
     breeze_whisper: ['breeze:S0', '(sigh) All house systems are quiet for the night. Should I dim the hallway lights?', 'Speak in a hushed, intimate whisper with soft, calm warmth.'],
     qwen_inst: ['qwen:ryan', 'Attention: the storm system has cleared the ridge and skies are open.', 'Speak with urgent, crisp, excited energy.'],
@@ -1151,6 +1169,71 @@ audio{width:100%;margin-top:10px}
     it: ['if_sara', 'Ciao a tutti! Questo è un test vocale completamente locale senza connessione internet.', ''],
     pt: ['pf_dora', 'Olá, bom dia! A síntese de voz em português está funcionando localmente na sua GPU.', '']
   };
+  const VD_KEY = 'lv_voice_presets_v1';
+  function loadVdPresets() {
+    try { return JSON.parse(localStorage.getItem(VD_KEY) || '[]') || []; } catch { return []; }
+  }
+  function saveVdPresets(arr) {
+    try { localStorage.setItem(VD_KEY, JSON.stringify(arr)); } catch {}
+  }
+  function renderVdPresets() {
+    const host = $('vdPresetList');
+    if (!host) return;
+    host.innerHTML = '';
+    const arr = loadVdPresets();
+    arr.forEach((p, idx) => {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      chip.textContent = p.name + ' ';
+      chip.title = (p.voice || 'default') + (p.instruct ? ': ' + p.instruct : '');
+      chip.onclick = () => {
+        if (p.voice && $('ttsVoice')) $('ttsVoice').value = p.voice;
+        if ($('ttsInstruct')) $('ttsInstruct').value = p.instruct || '';
+        if ($('ttsRefVoice')) $('ttsRefVoice').value = p.ref_voice || '';
+        if ($('ttsCfgRef')) $('ttsCfgRef').value = p.cfg_ref || '';
+        if ($('ttsCfgIns')) $('ttsCfgIns').value = p.cfg_ins || '';
+        if (p.steps && $('ttsSteps')) { $('ttsSteps').value = p.steps; $('ttsStepsVal').textContent = String(p.steps); }
+        if ($('ttsSeed')) $('ttsSeed').value = p.seed || '';
+        if (p.text && $('ttsText')) $('ttsText').value = p.text;
+        $('ttsStats').textContent = `Loaded preset "${p.name}"`;
+      };
+      const del = document.createElement('b');
+      del.textContent = '×';
+      del.style.marginLeft = '4px';
+      del.onclick = ev => {
+        ev.stopPropagation();
+        const cur = loadVdPresets();
+        cur.splice(idx, 1);
+        saveVdPresets(cur);
+        renderVdPresets();
+      };
+      chip.appendChild(del);
+      host.appendChild(chip);
+    });
+  }
+  if ($('btnVdSave')) {
+    $('btnVdSave').onclick = () => {
+      const nm = $('vdPresetName').value.trim();
+      if (!nm) { $('ttsStats').textContent = 'Enter a preset name first'; return; }
+      const arr = loadVdPresets().filter(x => x.name !== nm);
+      arr.unshift({
+        name: nm,
+        voice: $('ttsVoice').value,
+        instruct: $('ttsInstruct') ? $('ttsInstruct').value.trim() : '',
+        ref_voice: $('ttsRefVoice') ? $('ttsRefVoice').value.trim() : '',
+        cfg_ref: $('ttsCfgRef') ? $('ttsCfgRef').value.trim() : '',
+        cfg_ins: $('ttsCfgIns') ? $('ttsCfgIns').value.trim() : '',
+        steps: $('ttsSteps') ? parseInt($('ttsSteps').value, 10) : 12,
+        seed: $('ttsSeed') ? $('ttsSeed').value.trim() : '',
+        text: $('ttsText').value
+      });
+      saveVdPresets(arr.slice(0, 24));
+      $('vdPresetName').value = '';
+      renderVdPresets();
+      $('ttsStats').textContent = `Saved preset "${nm}"`;
+    };
+    renderVdPresets();
+  }
   document.querySelectorAll('[data-cue]').forEach(c => c.onclick = () => {
     const ta = $('ttsText');
     const cue = c.dataset.cue;
@@ -1171,16 +1254,24 @@ audio{width:100%;margin-top:10px}
     }
   });
   $('ttsSpeed').oninput = e => { $('ttsSpeedVal').textContent = parseFloat(e.target.value).toFixed(2); };
+  if ($('ttsSteps')) $('ttsSteps').oninput = e => { $('ttsStepsVal').textContent = String(parseInt(e.target.value, 10)); };
   $('btnSynth').onclick = async () => {
     const btn = $('btnSynth'); btn.disabled = true; $('ttsStats').textContent = 'Synthesizing...';
     try {
       const t0 = performance.now();
+      const rawFmt = $('ttsFmt').value;
       const payload = {
         input: $('ttsText').value,
         voice: $('ttsVoice').value,
-        response_format: $('ttsFmt').value,
+        response_format: (rawFmt === 'wav24' || rawFmt === 'wav32') ? 'wav' : rawFmt,
         speed: parseFloat($('ttsSpeed').value)
       };
+      if (rawFmt === 'wav24') payload.wav_format = 'pcm24';
+      else if (rawFmt === 'wav32') payload.wav_format = 'f32';
+      const stepsVal = $('ttsSteps') ? parseInt($('ttsSteps').value, 10) : NaN;
+      const seedStr = $('ttsSeed') ? $('ttsSeed').value.trim() : '';
+      if (!isNaN(stepsVal) && stepsVal >= 8 && stepsVal <= 32) payload.steps = stepsVal;
+      if (seedStr !== '' && !isNaN(parseInt(seedStr, 10))) payload.seed = parseInt(seedStr, 10);
       const inst = $('ttsInstruct') ? $('ttsInstruct').value.trim() : '';
       const rv = $('ttsRefVoice') ? $('ttsRefVoice').value.trim() : '';
       const cr = $('ttsCfgRef') ? parseFloat($('ttsCfgRef').value) : NaN;

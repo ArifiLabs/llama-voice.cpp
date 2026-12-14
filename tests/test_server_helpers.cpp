@@ -7,6 +7,8 @@
 #include "llama_voice/stt_pipeline.hpp"
 #include "llama_voice/actor_router.hpp"
 #include "llama_voice/think_while_talking.hpp"
+#include "llama_voice/wav_io.hpp"
+#include "llama_voice/audiobook.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -827,6 +829,87 @@ int main() {
             CHECK(!tr_long.observe_window(ws, ws + 24000, 0.05f, 0.44f));
         }
         CHECK(!tr_long.triggered());
+    }
+
+    // 14. L-090: High-bit-depth WAV export (24-bit PCM + 32-bit float) and Audiobook chapter parser
+    {
+        CHECK(llama_voice::io::parse_wav_bit_depth("wav") == 16);
+        CHECK(llama_voice::io::parse_wav_bit_depth("pcm16") == 16);
+        CHECK(llama_voice::io::parse_wav_bit_depth("wav24") == 24);
+        CHECK(llama_voice::io::parse_wav_bit_depth("pcm24") == 24);
+        CHECK(llama_voice::io::parse_wav_bit_depth("wav32") == 32);
+        CHECK(llama_voice::io::parse_wav_bit_depth("f32") == 32);
+        CHECK(llama_voice::io::parse_wav_bit_depth("FLOAT32") == 32);
+
+        const std::vector<float> sig = {0.0f, 0.25f, -0.5f, 0.999f, -0.999f, 0.123456f, -0.654321f};
+
+        // 24-bit signed PCM WAV encode -> RIFF header check -> decode round-trip
+        const auto wav24 = llama_voice::io::encode_wav_pcm24(sig, 48000);
+        CHECK(wav24.size() == 44 + sig.size() * 3);
+        uint16_t fmt24 = 0, bits24 = 0;
+        uint32_t sr24 = 0;
+        std::memcpy(&fmt24, wav24.data() + 20, 2);
+        std::memcpy(&sr24, wav24.data() + 24, 4);
+        std::memcpy(&bits24, wav24.data() + 34, 2);
+        CHECK(fmt24 == 1 && bits24 == 24 && sr24 == 48000);
+        std::vector<float> dec24;
+        uint32_t dec24_sr = 0;
+        CHECK(llama_voice::io::decode_wav_bytes(wav24, dec24, dec24_sr));
+        CHECK(dec24_sr == 48000 && dec24.size() == sig.size());
+        for (size_t i = 0; i < sig.size(); ++i) {
+            CHECK(std::fabs(dec24[i] - sig[i]) < 1e-5f);
+        }
+
+        // 32-bit IEEE float WAV encode -> RIFF header check -> exact decode round-trip
+        const auto wav32 = llama_voice::io::encode_wav_f32(sig, 24000);
+        CHECK(wav32.size() == 44 + sig.size() * 4);
+        uint16_t fmt32 = 0, bits32 = 0;
+        uint32_t sr32 = 0;
+        std::memcpy(&fmt32, wav32.data() + 20, 2);
+        std::memcpy(&sr32, wav32.data() + 24, 4);
+        std::memcpy(&bits32, wav32.data() + 34, 2);
+        CHECK(fmt32 == 3 && bits32 == 32 && sr32 == 24000);
+        std::vector<float> dec32;
+        uint32_t dec32_sr = 0;
+        CHECK(llama_voice::io::decode_wav_bytes(wav32, dec32, dec32_sr));
+        CHECK(dec32_sr == 24000 && dec32.size() == sig.size());
+        for (size_t i = 0; i < sig.size(); ++i) {
+            CHECK(std::fabs(dec32[i] - sig[i]) < 1e-7f);
+        }
+
+        // Audiobook Markdown + plain-text chapter parsing
+        const std::string md =
+            "# Book Title\n\n"
+            "## Chapter 1: Arrival\n"
+            "The rain hammered against the glass.\n"
+            "He stepped inside.\n\n"
+            "Second paragraph here.\n\n"
+            "Chapter 2: The Signal\n"
+            "Chapter one of his life ended.\n\n"
+            "Epilogue\n"
+            "All systems stood quiet.\n";
+        const auto chs = llama_voice::parse_audiobook_chapters(md);
+        CHECK(chs.size() == 3);
+        CHECK(chs[0].index == 1 && chs[0].title == "Chapter 1: Arrival");
+        CHECK(chs[0].paragraphs.size() == 2);
+        CHECK(chs[0].paragraphs[0] == "The rain hammered against the glass. He stepped inside.");
+        CHECK(chs[0].paragraphs[1] == "Second paragraph here.");
+        CHECK(chs[1].index == 2 && chs[1].title == "Chapter 2: The Signal");
+        CHECK(chs[1].paragraphs.size() == 1);
+        CHECK(chs[1].paragraphs[0] == "Chapter one of his life ended.");
+        CHECK(chs[2].index == 3 && chs[2].title == "Epilogue");
+        CHECK(chs[2].paragraphs.size() == 1);
+
+        // Chapter JSON formatter
+        std::vector<llama_voice::AudiobookChapterTiming> tms = {
+            {1, "Chapter 1: \"Arrival\"", 0.0, 4.25, 4.25, 74},
+            {2, "Chapter 2: The Signal", 4.90, 8.10, 3.20, 30},
+        };
+        const std::string j = llama_voice::format_audiobook_chapters_json(tms, 8.10, 48000, "book.wav");
+        CHECK(j.find("\"audio_file\": \"book.wav\"") != std::string::npos);
+        CHECK(j.find("\"sample_rate\": 48000") != std::string::npos);
+        CHECK(j.find("\"chapter_count\": 2") != std::string::npos);
+        CHECK(j.find("Chapter 1: \\\"Arrival\\\"") != std::string::npos);
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

@@ -45,6 +45,98 @@ inline std::vector<uint8_t> encode_wav_pcm16(std::span<const int16_t> pcm, uint3
     return out;
 }
 
+// Write mono 24-bit signed little-endian PCM WAV to a byte buffer (studio mastering export).
+inline std::vector<uint8_t> encode_wav_pcm24(std::span<const float> samples, uint32_t sample_rate) {
+    const uint32_t data_bytes = static_cast<uint32_t>(samples.size() * 3u);
+    const uint32_t riff_size  = 36u + data_bytes;
+    const uint16_t audio_fmt  = 1; // PCM
+    const uint16_t channels   = 1;
+    const uint16_t bits       = 24;
+    const uint32_t byte_rate  = sample_rate * channels * 3u;
+    const uint16_t block_aln  = static_cast<uint16_t>(channels * 3u);
+
+    std::vector<uint8_t> out(44u + data_bytes);
+    auto put_u32 = [&](size_t off, uint32_t v) { std::memcpy(out.data() + off, &v, 4); };
+    auto put_u16 = [&](size_t off, uint16_t v) { std::memcpy(out.data() + off, &v, 2); };
+
+    std::memcpy(out.data() + 0, "RIFF", 4);
+    put_u32(4, riff_size);
+    std::memcpy(out.data() + 8, "WAVE", 4);
+    std::memcpy(out.data() + 12, "fmt ", 4);
+    put_u32(16, 16);
+    put_u16(20, audio_fmt);
+    put_u16(22, channels);
+    put_u32(24, sample_rate);
+    put_u32(28, byte_rate);
+    put_u16(32, block_aln);
+    put_u16(34, bits);
+    std::memcpy(out.data() + 36, "data", 4);
+    put_u32(40, data_bytes);
+
+    uint8_t * dst = out.data() + 44;
+    for (size_t i = 0; i < samples.size(); ++i) {
+        const double clamped = std::clamp(static_cast<double>(samples[i]), -1.0, 1.0);
+        int32_t q = static_cast<int32_t>(std::llround(clamped * 8388607.0));
+        q = std::clamp(q, -8388608, 8388607);
+        dst[i * 3 + 0] = static_cast<uint8_t>(q & 0xFF);
+        dst[i * 3 + 1] = static_cast<uint8_t>((q >> 8) & 0xFF);
+        dst[i * 3 + 2] = static_cast<uint8_t>((q >> 16) & 0xFF);
+    }
+    return out;
+}
+
+// Write mono 32-bit IEEE float WAV to a byte buffer (full FP32 mastering export).
+inline std::vector<uint8_t> encode_wav_f32(std::span<const float> samples, uint32_t sample_rate) {
+    const uint32_t data_bytes = static_cast<uint32_t>(samples.size() * sizeof(float));
+    const uint32_t riff_size  = 36u + data_bytes;
+    const uint16_t audio_fmt  = 3; // IEEE float
+    const uint16_t channels   = 1;
+    const uint16_t bits       = 32;
+    const uint32_t byte_rate  = sample_rate * channels * 4u;
+    const uint16_t block_aln  = static_cast<uint16_t>(channels * 4u);
+
+    std::vector<uint8_t> out(44u + data_bytes);
+    auto put_u32 = [&](size_t off, uint32_t v) { std::memcpy(out.data() + off, &v, 4); };
+    auto put_u16 = [&](size_t off, uint16_t v) { std::memcpy(out.data() + off, &v, 2); };
+
+    std::memcpy(out.data() + 0, "RIFF", 4);
+    put_u32(4, riff_size);
+    std::memcpy(out.data() + 8, "WAVE", 4);
+    std::memcpy(out.data() + 12, "fmt ", 4);
+    put_u32(16, 16);
+    put_u16(20, audio_fmt);
+    put_u16(22, channels);
+    put_u32(24, sample_rate);
+    put_u32(28, byte_rate);
+    put_u16(32, block_aln);
+    put_u16(34, bits);
+    std::memcpy(out.data() + 36, "data", 4);
+    put_u32(40, data_bytes);
+    if (data_bytes > 0) {
+        std::memcpy(out.data() + 44, samples.data(), data_bytes);
+    }
+    return out;
+}
+
+inline bool write_wav_pcm24(const std::string & path, std::span<const float> samples, uint32_t sample_rate) {
+    auto bytes = encode_wav_pcm24(samples, sample_rate);
+    std::FILE * f = std::fopen(path.c_str(), "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    std::fclose(f);
+    return ok;
+}
+
+// Parse high-bit-depth WAV subtype ("pcm24"/"wav24" -> 24, "f32"/"wav32"/"wav_f32" -> 32, else 16).
+inline int parse_wav_bit_depth(const std::string & fmt) {
+    std::string lo;
+    lo.reserve(fmt.size());
+    for (unsigned char c : fmt) lo.push_back(static_cast<char>(std::tolower(c)));
+    if (lo == "wav24" || lo == "wav_24" || lo == "pcm24" || lo == "wav_pcm24" || lo == "24") return 24;
+    if (lo == "wav32" || lo == "wav_32" || lo == "wav_f32" || lo == "f32" || lo == "float32" || lo == "32") return 32;
+    return 16;
+}
+
 // Write mono 32-bit IEEE float WAV to a file (exact FP32 parity testing).
 inline bool write_wav_f32(const std::string & path, std::span<const float> samples, uint32_t sample_rate) {
     const uint32_t data_bytes = static_cast<uint32_t>(samples.size() * sizeof(float));
@@ -129,6 +221,24 @@ inline bool decode_wav_bytes(std::span<const uint8_t> bytes, std::vector<float> 
         for (size_t i = 0; i < n; ++i) {
             float acc = 0.0f;
             for (uint16_t c = 0; c < ch; ++c) acc += static_cast<float>(p[i * ch + c]) / 32768.0f;
+            out[i] = acc / ch;
+        }
+        return true;
+    }
+    if (fmt == 1 && bits == 24) {
+        const size_t n = data_sz / (3u * ch);
+        out.resize(n);
+        const uint8_t * p = bytes.data() + data_off;
+        for (size_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (uint16_t c = 0; c < ch; ++c) {
+                const size_t off = (i * ch + c) * 3u;
+                int32_t v = static_cast<int32_t>(p[off]) |
+                            (static_cast<int32_t>(p[off + 1]) << 8) |
+                            (static_cast<int32_t>(p[off + 2]) << 16);
+                if (v & 0x800000) v |= ~0xFFFFFF;
+                acc += static_cast<float>(v) / 8388608.0f;
+            }
             out[i] = acc / ch;
         }
         return true;

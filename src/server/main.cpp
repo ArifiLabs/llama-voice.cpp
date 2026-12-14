@@ -248,6 +248,103 @@ bool json_get_string_array(const std::string & src, const std::string & key, std
     return false;
 }
 
+// Find a key at top-level depth (depth == 1 inside the outer JSON object) and return value start index.
+bool json_find_top_key_val(const std::string & src, const std::string & key, size_t & val_pos) {
+    int depth = 0;
+    bool in_str = false;
+    for (size_t i = 0; i < src.size(); ++i) {
+        const char c = src[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < src.size()) { ++i; continue; }
+            if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '{' || c == '[') { ++depth; continue; }
+        if (c == '}' || c == ']') { --depth; continue; }
+        if (c == '"') {
+            if (depth == 1) {
+                std::string k;
+                size_t j = i + 1;
+                while (j < src.size()) {
+                    if (src[j] == '\\' && j + 1 < src.size()) { k.push_back(src[j + 1]); j += 2; continue; }
+                    if (src[j] == '"') break;
+                    k.push_back(src[j++]);
+                }
+                if (j < src.size() && src[j] == '"') {
+                    size_t p = j + 1;
+                    while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+                    if (p < src.size() && src[p] == ':') {
+                        ++p;
+                        while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+                        if (k == key && p < src.size()) {
+                            val_pos = p;
+                            return true;
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+            in_str = true;
+        }
+    }
+    return false;
+}
+
+bool json_get_object(const std::string & src, const std::string & key, std::string & out) {
+    size_t pos = 0;
+    if (!json_find_top_key_val(src, key, pos) || pos >= src.size() || src[pos] != '{') return false;
+    const size_t start = pos;
+    int depth = 0;
+    bool in_str = false;
+    for (size_t i = start; i < src.size(); ++i) {
+        const char c = src[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < src.size()) { ++i; continue; }
+            if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == '{') ++depth;
+        else if (c == '}') {
+            --depth;
+            if (depth == 0) {
+                out = src.substr(start, i - start + 1);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool json_get_top_string(const std::string & src, const std::string & key, std::string & out) {
+    size_t pos = 0;
+    if (!json_find_top_key_val(src, key, pos) || pos >= src.size() || src[pos] != '"') return false;
+    const std::string slice = "\"" + key + "\":" + src.substr(pos);
+    return json_get_string(slice, key, out);
+}
+
+std::string json_get_id_raw(const std::string & src) {
+    size_t pos = 0;
+    if (!json_find_top_key_val(src, "id", pos) || pos >= src.size()) return "null";
+    if (src[pos] == '"') {
+        size_t i = pos + 1;
+        while (i < src.size()) {
+            if (src[i] == '\\' && i + 1 < src.size()) { i += 2; continue; }
+            if (src[i] == '"') return src.substr(pos, i - pos + 1);
+            ++i;
+        }
+        return "null";
+    }
+    size_t i = pos;
+    while (i < src.size() && src[i] != ',' && src[i] != '}' &&
+           !std::isspace(static_cast<unsigned char>(src[i]))) {
+        ++i;
+    }
+    const std::string tok = src.substr(pos, i - pos);
+    return tok.empty() ? "null" : tok;
+}
+
 bool send_all(SocketHandle fd, const void * buf, size_t n) {
     const char * p = static_cast<const char *>(buf);
     size_t sent = 0;
@@ -7634,7 +7731,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 return s;
             }()))
            << ",\"npu\":" << state.npu.health_json()
-           << ",\"realtime_ws\":true,\"webrtc_signaling\":true,\"batch_transcriptions\":true"
+           << ",\"realtime_ws\":true,\"webrtc_signaling\":true,\"batch_transcriptions\":true,\"mcp_endpoint\":true"
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.get_default_voice())
            << "\",\"rss_mb\":" << cur_rss_mb()
@@ -10376,6 +10473,11 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         (void) json_get_string(body, "voice", voice_name);
         (void) json_get_string(body, "model", model_name);
         (void) json_get_string(body, "response_format", resp_fmt);
+        std::string wav_fmt;
+        (void) json_get_string(body, "wav_format", wav_fmt);
+        const int wav_bits = std::max(
+            llama_voice::io::parse_wav_bit_depth(resp_fmt),
+            llama_voice::io::parse_wav_bit_depth(wav_fmt));
         if (state.has_kokoro() && !voice_name.empty() && !state.has_reverb_voice(voice_name) &&
             !(state.has_kale() && state.kale.has_voice(voice_name))) {
             const std::string_view alias = llama_voice::resolve_voice_preset_alias(voice_name);
@@ -10383,6 +10485,42 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         bool want_stream = false;
         (void) json_get_bool(body, "stream", want_stream);
+
+        auto send_encoded_speech = [&](const char * engine_name,
+                                       std::span<const float> audio_f32,
+                                       std::span<const int16_t> pcm16,
+                                       uint32_t sr,
+                                       double total_ms,
+                                       double audio_s,
+                                       double rtf) {
+            char xhdr[384];
+            std::snprintf(xhdr, sizeof(xhdr),
+                          "X-Engine: %s\r\nX-Sample-Rate: %u\r\nX-Wav-Bit-Depth: %d\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
+                          engine_name, sr, wav_bits, total_ms, total_ms, total_ms, audio_s, rtf);
+            std::vector<uint8_t> encoded;
+            if (wav_bits == 24) {
+                encoded = llama_voice::io::encode_wav_pcm24(audio_f32, sr);
+                send_http_response(fd, 200, "OK", "audio/wav", encoded.data(), encoded.size(), xhdr);
+                return;
+            }
+            if (wav_bits == 32) {
+                encoded = llama_voice::io::encode_wav_f32(audio_f32, sr);
+                send_http_response(fd, 200, "OK", "audio/wav", encoded.data(), encoded.size(), xhdr);
+                return;
+            }
+            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
+            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
+            std::string enc_err;
+            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm16, sr, encoded, &enc_err)) {
+                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            } else {
+                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
+                    ? ("audio/pcm; rate=" + std::to_string(sr) + "; channels=1")
+                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
+                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
+            }
+        };
 
         auto send_chunked_pcm_header = [&](const char * engine_name) -> bool {
             std::ostringstream hdr;
@@ -10487,25 +10625,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             llama_voice::dsp::StudioFxChain::float_to_pcm16(bres.audio, pcm);
             const double audio_s = static_cast<double>(bres.audio.size()) / bres.sample_rate;
             const double rtf     = (bres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            char xhdr[320];
-            std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Engine: breeze-tts-2\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          bres.sample_rate, bres.total_ms, bres.total_ms, bres.total_ms, audio_s, rtf);
-            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
-            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
-            std::vector<uint8_t> encoded;
-            std::string enc_err;
-            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, bres.sample_rate, encoded, &enc_err)) {
-                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
-                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
-            } else {
-                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
-                    ? ("audio/pcm; rate=" + std::to_string(bres.sample_rate) + "; channels=1")
-                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
-                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
-            }
-            std::fprintf(stderr, "[HTTP] /v1/audio/speech (breeze-tts-2) mode=%s cfg=%dB fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                         bres.mode.c_str(), bres.cfg_branches, resp_fmt.c_str(), audio_s, bres.total_ms, rtf);
+            send_encoded_speech("breeze-tts-2", bres.audio, pcm, bres.sample_rate, bres.total_ms, audio_s, rtf);
+            std::fprintf(stderr, "[HTTP] /v1/audio/speech (breeze-tts-2) mode=%s cfg=%dB fmt=%s bits=%d audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         bres.mode.c_str(), bres.cfg_branches, resp_fmt.c_str(), wav_bits, audio_s, bres.total_ms, rtf);
             close_socket(fd);
             return;
         }
@@ -10571,25 +10693,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             llama_voice::dsp::StudioFxChain::float_to_pcm16(qres.audio, pcm);
             const double audio_s = static_cast<double>(qres.audio.size()) / qres.sample_rate;
             const double rtf     = (qres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            char xhdr[320];
-            std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Engine: qwen3-tts-12hz\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          qres.sample_rate, qres.total_ms, qres.total_ms, qres.total_ms, audio_s, rtf);
-            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
-            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
-            std::vector<uint8_t> encoded;
-            std::string enc_err;
-            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, qres.sample_rate, encoded, &enc_err)) {
-                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
-                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
-            } else {
-                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
-                    ? ("audio/pcm; rate=" + std::to_string(qres.sample_rate) + "; channels=1")
-                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
-                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
-            }
-            std::fprintf(stderr, "[HTTP] /v1/audio/speech (qwen3-tts-12hz) voice=%s lang=%s fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                         qres.speaker.c_str(), qres.language.c_str(), resp_fmt.c_str(), audio_s, qres.total_ms, rtf);
+            send_encoded_speech("qwen3-tts-12hz", qres.audio, pcm, qres.sample_rate, qres.total_ms, audio_s, rtf);
+            std::fprintf(stderr, "[HTTP] /v1/audio/speech (qwen3-tts-12hz) voice=%s lang=%s fmt=%s bits=%d audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         qres.speaker.c_str(), qres.language.c_str(), resp_fmt.c_str(), wav_bits, audio_s, qres.total_ms, rtf);
             close_socket(fd);
             return;
         }
@@ -10642,25 +10748,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
             const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
             const double rtf     = (kres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            char xhdr[320];
-            std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Engine: kokoro-82m\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          kres.sample_rate, kres.total_ms, kres.total_ms, kres.total_ms, audio_s, rtf);
-            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
-            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
-            std::vector<uint8_t> encoded;
-            std::string enc_err;
-            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, kres.sample_rate, encoded, &enc_err)) {
-                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
-                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
-            } else {
-                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
-                    ? ("audio/pcm; rate=" + std::to_string(kres.sample_rate) + "; channels=1")
-                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
-                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
-            }
-            std::fprintf(stderr, "[HTTP] /v1/audio/speech (kokoro-82m) voice=%s fmt=%s audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                         kopts.voice.c_str(), resp_fmt.c_str(), audio_s, kres.total_ms, rtf);
+            send_encoded_speech("kokoro-82m", kres.audio, pcm, kres.sample_rate, kres.total_ms, audio_s, rtf);
+            std::fprintf(stderr, "[HTTP] /v1/audio/speech (kokoro-82m) voice=%s fmt=%s bits=%d audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         kopts.voice.c_str(), resp_fmt.c_str(), wav_bits, audio_s, kres.total_ms, rtf);
             close_socket(fd);
             return;
         }
@@ -10718,25 +10808,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, pcm);
             const double audio_s = static_cast<double>(kres.audio.size()) / kres.sample_rate;
             const double rtf     = (kres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
-            char xhdr[320];
-            std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Engine: kale-nano\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          kres.sample_rate, kres.total_ms, kres.total_ms, audio_s, rtf);
-            const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
-            const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
-            std::vector<uint8_t> encoded;
-            std::string enc_err;
-            if (!llama_voice::io::encode_audio_pcm16(out_fmt, pcm, kres.sample_rate, encoded, &enc_err)) {
-                const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
-                send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
-            } else {
-                const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
-                    ? ("audio/pcm; rate=" + std::to_string(kres.sample_rate) + "; channels=1")
-                    : std::string(llama_voice::io::audio_format_mime(out_fmt));
-                send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
-            }
-            std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=kale-nano voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                         kopts.voice.c_str(), input_text.size(), audio_s, kres.total_ms, rtf);
+            send_encoded_speech("kale-nano", kres.audio, pcm, kres.sample_rate, kres.total_ms, audio_s, rtf);
+            std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=kale-nano voice=%s bits=%d chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                         kopts.voice.c_str(), wav_bits, input_text.size(), audio_s, kres.total_ms, rtf);
             close_socket(fd);
             return;
         }
@@ -10823,28 +10897,448 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         state.record_agent_turn(input_text);
         const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+        send_encoded_speech("reverb-tts", res.audio_f32, res.audio_pcm16, res.sample_rate, res.total_ms, audio_s, rtf);
 
-        char xhdr[320];
-        std::snprintf(xhdr, sizeof(xhdr),
-                      "X-Engine: reverb-tts\r\nX-Sample-Rate: %u\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                      res.sample_rate, res.total_ms, res.total_ms, audio_s, rtf);
+        std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=reverb-tts voice=%s bits=%d chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
+                     entry.name.c_str(), wav_bits, input_text.size(), audio_s, res.total_ms, rtf);
+        close_socket(fd);
+        return;
+    }
 
-        const auto afmt = llama_voice::io::parse_audio_format(resp_fmt);
-        const auto out_fmt = (afmt == llama_voice::io::AudioFormat::Unknown) ? llama_voice::io::AudioFormat::Wav : afmt;
-        std::vector<uint8_t> encoded;
-        std::string enc_err;
-        if (!llama_voice::io::encode_audio_pcm16(out_fmt, res.audio_pcm16, res.sample_rate, encoded, &enc_err)) {
-            const std::string e = "{\"error\":{\"message\":\"" + json_escape(enc_err) + "\"}}";
+    // Native lightweight MCP JSON-RPC 2.0 endpoint (POST /mcp)
+    if (method == "POST" && path == "/mcp") {
+        std::string rpc_method;
+        const std::string id_raw = json_get_id_raw(body);
+        if (!json_get_top_string(body, "method", rpc_method)) {
+            const std::string e = "{\"jsonrpc\":\"2.0\",\"id\":" + id_raw +
+                                  ",\"error\":{\"code\":-32600,\"message\":\"invalid JSON-RPC 2.0 request: missing method\"}}";
             send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
-        } else {
-            const std::string mime = (out_fmt == llama_voice::io::AudioFormat::Pcm)
-                ? ("audio/pcm; rate=" + std::to_string(res.sample_rate) + "; channels=1")
-                : std::string(llama_voice::io::audio_format_mime(out_fmt));
-            send_http_response(fd, 200, "OK", mime.c_str(), encoded.data(), encoded.size(), xhdr);
+            close_socket(fd);
+            return;
         }
 
-        std::fprintf(stderr, "[HTTP] /v1/audio/speech engine=reverb-tts voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)\n",
-                     entry.name.c_str(), input_text.size(), audio_s, res.total_ms, rtf);
+        auto send_mcp_result = [&](const std::string & result_json) {
+            const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + id_raw + ",\"result\":" + result_json + "}";
+            send_http_response(fd, 200, "OK", "application/json", resp.data(), resp.size());
+        };
+        auto send_mcp_error = [&](int code, const std::string & msg) {
+            const std::string resp = "{\"jsonrpc\":\"2.0\",\"id\":" + id_raw +
+                                     ",\"error\":{\"code\":" + std::to_string(code) +
+                                     ",\"message\":\"" + json_escape(msg) + "\"}}";
+            send_http_response(fd, 200, "OK", "application/json", resp.data(), resp.size());
+        };
+        auto send_mcp_tool_json = [&](const std::string & payload_json, bool is_error = false) {
+            const std::string res = "{\"content\":[{\"type\":\"text\",\"text\":\"" +
+                                    json_escape(payload_json) + "\"}],\"isError\":" +
+                                    (is_error ? "true" : "false") + "}";
+            send_mcp_result(res);
+        };
+
+        if (rpc_method.rfind("notifications/", 0) == 0) {
+            send_http_response(fd, 202, "Accepted", "application/json", "", 0);
+            close_socket(fd);
+            return;
+        }
+        if (rpc_method == "initialize") {
+            send_mcp_result(
+                "{\"protocolVersion\":\"2024-11-05\","
+                "\"capabilities\":{\"tools\":{\"listChanged\":false}},"
+                "\"serverInfo\":{\"name\":\"llama-voice.cpp\",\"version\":\"0.6.1\"}}");
+            close_socket(fd);
+            return;
+        }
+        if (rpc_method == "ping") {
+            send_mcp_result("{}");
+            close_socket(fd);
+            return;
+        }
+        if (rpc_method == "tools/list") {
+            static const std::string kMcpTools =
+                "{\"tools\":["
+                "{\"name\":\"server_status\",\"description\":\"Return live llama-voice.cpp server capabilities, backend, default voice, RSS memory, and loaded engines.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                "{\"name\":\"list_voices\",\"description\":\"List available TTS voices across Reverb/OmniVoice, Kale, Kokoro, Qwen3-TTS, and Breeze-TTS-2.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},"
+                "{\"name\":\"synthesize_speech\",\"description\":\"Synthesize speech from text using the configured TTS engine and return WAV audio (16-bit, 24-bit, or 32-bit float) to output_path or as base64.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"Text to speak\"},\"voice\":{\"type\":\"string\",\"description\":\"Voice name\"},\"model\":{\"type\":\"string\",\"description\":\"Optional engine override\"},\"instructions\":{\"type\":\"string\",\"description\":\"Optional acting/voice direction prompt\"},\"language\":{\"type\":\"string\",\"description\":\"Optional language code (e.g. en, fr, bs, ar)\"},\"steps\":{\"type\":\"integer\",\"description\":\"Diffusion refinement steps (Reverb/OmniVoice)\"},\"seed\":{\"type\":\"integer\",\"description\":\"RNG seed\"},\"wav_format\":{\"type\":\"string\",\"description\":\"pcm16, pcm24, or f32\"},\"output_path\":{\"type\":\"string\",\"description\":\"Optional local output WAV path\"}},\"required\":[\"text\"]}},"
+                "{\"name\":\"transcribe_audio\",\"description\":\"Transcribe WAV/MP3/FLAC/Opus audio from audio_path or audio_base64 via the configured STT engine.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"audio_path\":{\"type\":\"string\",\"description\":\"Path to local audio file\"},\"audio_base64\":{\"type\":\"string\",\"description\":\"Base64-encoded audio file bytes\"},\"language\":{\"type\":\"string\",\"description\":\"Optional language hint\"}}}},"
+                "{\"name\":\"restore_audio\",\"description\":\"Denoise and/or 48 kHz studio-restore audio from audio_path or audio_base64 via DPDFNet8 and LavaSR v2.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"audio_path\":{\"type\":\"string\",\"description\":\"Path to local audio file\"},\"audio_base64\":{\"type\":\"string\",\"description\":\"Base64-encoded audio file bytes\"},\"mode\":{\"type\":\"string\",\"description\":\"restore, denoise, or upscale\"},\"wav_format\":{\"type\":\"string\",\"description\":\"pcm16, pcm24, or f32\"},\"output_path\":{\"type\":\"string\",\"description\":\"Optional local output WAV path\"}}}}"
+                "]}";
+            send_mcp_result(kMcpTools);
+            close_socket(fd);
+            return;
+        }
+        if (rpc_method == "tools/call") {
+            std::string params_json;
+            (void) json_get_object(body, "params", params_json);
+            std::string tool_name;
+            if (!json_get_top_string(params_json, "name", tool_name) || tool_name.empty()) {
+                send_mcp_error(-32602, "missing params.name");
+                close_socket(fd);
+                return;
+            }
+            std::string args_json = "{}";
+            (void) json_get_object(params_json, "arguments", args_json);
+
+            if (tool_name == "server_status") {
+                const std::string bname = !state.gpu_backend_name.empty()
+                    ? state.gpu_backend_name
+                    : ((state.has_kale() || state.has_wake() || state.dpdfnet.is_loaded()) ? "CPU" : "none");
+                size_t vcount = 0;
+                std::string def_v;
+                {
+                    std::lock_guard<std::mutex> mlk(state.meta_mu);
+                    def_v = state.default_voice_meta;
+                    for (const auto & [k, v] : state.voices_meta) {
+                        if (!llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) ++vcount;
+                    }
+                }
+                if (state.has_kale() && state.kale.is_loaded()) vcount += state.kale.voices().size();
+                if (state.has_kokoro()) vcount += state.kokoro_voices_cache.size();
+                if (state.has_qwen3_tts()) vcount += state.qwen3_tts_speakers_cache.size();
+                if (state.has_breeze_tts()) ++vcount;
+                std::ostringstream js;
+                js << "{\"status\":\"ok\",\"backend\":\"" << json_escape(bname)
+                   << "\",\"default_voice\":\"" << json_escape(def_v)
+                   << "\",\"voice_count\":" << vcount
+                   << ",\"rss_mb\":" << cur_rss_mb()
+                   << ",\"pronunciation_rules\":" << llama_voice::PronunciationLexicon::global().size()
+                   << ",\"tts_enabled\":" << (state.has_tts() ? "true" : "false")
+                   << ",\"stt_enabled\":" << (state.has_stt() ? "true" : "false")
+                   << ",\"denoise_enabled\":" << (state.has_isolator() ? "true" : "false")
+                   << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
+                   << ",\"breeze_tts_enabled\":" << (state.has_breeze_tts() ? "true" : "false")
+                   << ",\"omnivoice_enabled\":" << (state.has_omnivoice() ? "true" : "false")
+                   << ",\"qwen3_tts_enabled\":" << (state.has_qwen3_tts() ? "true" : "false")
+                   << ",\"kokoro_enabled\":" << (state.has_kokoro() ? "true" : "false")
+                   << ",\"kale_enabled\":" << (state.has_kale() ? "true" : "false") << "}";
+                send_mcp_tool_json(js.str(), false);
+                close_socket(fd);
+                return;
+            }
+
+            if (tool_name == "list_voices") {
+                std::ostringstream js;
+                bool first = true;
+                js << "{\"default_voice\":\"" << json_escape(state.get_default_voice()) << "\",\"voices\":[";
+                {
+                    std::lock_guard<std::mutex> mlk(state.meta_mu);
+                    for (const auto & [k, v] : state.voices_meta) {
+                        if (llama_voice::VoiceDirectives::is_mood_subprofile_name(k)) continue;
+                        if (!first) js << ",";
+                        first = false;
+                        js << "{\"name\":\"" << json_escape(k) << "\",\"engine\":\"reverb-tts\",\"language\":\"" << json_escape(v.language) << "\"}";
+                    }
+                }
+                if (state.has_kale() && state.kale.is_loaded()) {
+                    for (const auto & kv : state.kale.voices()) {
+                        if (!first) js << ",";
+                        first = false;
+                        js << "{\"name\":\"" << json_escape(kv.name) << "\",\"engine\":\"kale-nano\",\"language\":\"" << json_escape(kv.accent) << "\"}";
+                    }
+                }
+                if (state.has_kokoro() && !state.kokoro_voices_cache.empty()) {
+                    for (const auto & kv : state.kokoro_voices_cache) {
+                        if (!first) js << ",";
+                        first = false;
+                        js << "{\"name\":\"" << json_escape(kv.id) << "\",\"engine\":\"kokoro-82m\",\"language\":\"" << json_escape(kv.language) << "\"}";
+                    }
+                }
+                if (state.has_qwen3_tts() && !state.qwen3_tts_speakers_cache.empty()) {
+                    for (const auto & spk : state.qwen3_tts_speakers_cache) {
+                        if (!first) js << ",";
+                        first = false;
+                        js << "{\"name\":\"qwen:" << json_escape(spk) << "\",\"engine\":\"qwen3-tts-12hz\",\"language\":\"multilingual\"}";
+                    }
+                }
+                if (state.has_breeze_tts()) {
+                    if (!first) js << ",";
+                    first = false;
+                    js << "{\"name\":\"breeze:S0\",\"engine\":\"breeze-tts-2\",\"language\":\"en\"}";
+                }
+                js << "]}";
+                send_mcp_tool_json(js.str(), false);
+                close_socket(fd);
+                return;
+            }
+
+            if (tool_name == "synthesize_speech") {
+                if (!state.has_tts()) {
+                    send_mcp_tool_json("{\"error\":\"TTS model not configured\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                std::string text_arg, voice_arg, model_arg, instr_arg, lang_arg, wav_fmt_arg, out_path_arg;
+                if (!json_get_string(args_json, "text", text_arg) || text_arg.empty()) {
+                    send_mcp_tool_json("{\"error\":\"missing required argument: text\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                (void) json_get_string(args_json, "voice", voice_arg);
+                (void) json_get_string(args_json, "model", model_arg);
+                (void) json_get_string(args_json, "instructions", instr_arg);
+                (void) json_get_string(args_json, "language", lang_arg);
+                (void) json_get_string(args_json, "wav_format", wav_fmt_arg);
+                (void) json_get_string(args_json, "output_path", out_path_arg);
+                const int bits = llama_voice::io::parse_wav_bit_depth(wav_fmt_arg);
+                double steps_d = 0.0, seed_d = 0.0;
+                const bool has_steps = json_get_number(args_json, "steps", steps_d);
+                const bool has_seed  = json_get_number(args_json, "seed", seed_d);
+
+                std::vector<float> audio_f32;
+                uint32_t out_sr = 24000;
+                double synth_ms = 0.0;
+                std::string eng = "reverb-tts";
+
+                if (state.use_breeze_tts_for(voice_arg, model_arg, text_arg, instr_arg, lang_arg)) {
+                    llama_voice::BreezeTtsSynthOptions bopts;
+                    bopts.speaker   = voice_arg.empty() ? "S0" : voice_arg;
+                    bopts.instruct  = instr_arg;
+                    bopts.studio_fx = state.default_reverb_opts.studio_fx;
+                    bopts.seed      = has_seed ? static_cast<uint32_t>(seed_d)
+                                               : static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
+                    auto bres = state.synthesize_breeze_tts_locked(text_arg, bopts);
+                    audio_f32 = std::move(bres.audio);
+                    out_sr    = bres.sample_rate;
+                    synth_ms  = bres.total_ms;
+                    eng       = "breeze-tts-2";
+                } else if (state.use_qwen3_tts_for(voice_arg, model_arg, text_arg, instr_arg, lang_arg)) {
+                    llama_voice::Qwen3TtsSynthOptions qopts;
+                    qopts.speaker   = voice_arg.empty() ? "ryan" : voice_arg;
+                    qopts.language  = lang_arg.empty() ? "auto" : lang_arg;
+                    qopts.instruct  = instr_arg;
+                    qopts.studio_fx = state.default_reverb_opts.studio_fx;
+                    if (has_seed) qopts.seed = static_cast<uint32_t>(seed_d);
+                    auto qres = state.synthesize_qwen3_tts_locked(text_arg, qopts);
+                    audio_f32 = std::move(qres.audio);
+                    out_sr    = qres.sample_rate;
+                    synth_ms  = qres.total_ms;
+                    eng       = "qwen3-tts-12hz";
+                } else if (state.use_kokoro_for(voice_arg, model_arg)) {
+                    llama_voice::KokoroSynthOptions kopts;
+                    kopts.voice     = voice_arg.empty() ? "af_heart" : voice_arg;
+                    kopts.studio_fx = state.default_reverb_opts.studio_fx;
+                    if (has_seed) kopts.rng_seed = static_cast<uint64_t>(seed_d);
+                    auto kres = state.synthesize_kokoro_locked(text_arg, kopts);
+                    audio_f32 = std::move(kres.audio);
+                    out_sr    = kres.sample_rate;
+                    synth_ms  = kres.total_ms;
+                    eng       = "kokoro-82m";
+                } else if (state.use_kale_for(voice_arg, model_arg)) {
+                    llama_voice::KaleSynthOptions kopts;
+                    kopts.voice     = voice_arg.empty() ? "kenzie" : voice_arg;
+                    kopts.speed     = 1.16f;
+                    kopts.studio_fx = state.default_reverb_opts.studio_fx;
+                    if (has_seed) kopts.rng_seed = static_cast<uint64_t>(seed_d);
+                    auto kres = state.synthesize_kale_locked(text_arg, kopts);
+                    audio_f32 = std::move(kres.audio);
+                    out_sr    = kres.sample_rate;
+                    synth_ms  = kres.total_ms;
+                    eng       = "kale-nano";
+                } else {
+                    VoiceEntry entry;
+                    if (!state.try_resolve_voice(voice_arg, entry)) {
+                        send_mcp_tool_json("{\"error\":\"no Reverb/OmniVoice voices loaded\"}", true);
+                        close_socket(fd);
+                        return;
+                    }
+                    llama_voice::SynthesisOptions opts = entry.defaults;
+                    if (has_steps && steps_d >= 1 && steps_d <= 64) opts.sampler.steps = static_cast<int>(steps_d);
+                    if (has_seed) opts.sampler.seed = static_cast<int>(seed_d);
+                    if (!lang_arg.empty()) opts.language = llama_voice::VoiceDirectives::normalize_tts_language(lang_arg);
+                    auto res = state.synthesize_locked(text_arg, voice_arg, &opts);
+                    audio_f32 = std::move(res.audio_f32);
+                    out_sr    = res.sample_rate;
+                    synth_ms  = res.total_ms;
+                    eng       = "reverb-tts";
+                }
+
+                std::vector<uint8_t> wav_bytes;
+                if (bits == 24) {
+                    wav_bytes = llama_voice::io::encode_wav_pcm24(audio_f32, out_sr);
+                } else if (bits == 32) {
+                    wav_bytes = llama_voice::io::encode_wav_f32(audio_f32, out_sr);
+                } else {
+                    std::vector<int16_t> pcm16;
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(audio_f32, pcm16);
+                    wav_bytes = llama_voice::io::encode_wav_pcm16(pcm16, out_sr);
+                }
+                const double audio_s = static_cast<double>(audio_f32.size()) / std::max<uint32_t>(1, out_sr);
+                const double rtf = (synth_ms / 1000.0) / std::max(1e-6, audio_s);
+
+                std::ostringstream js;
+                js << "{\"ok\":true,\"engine\":\"" << json_escape(eng)
+                   << "\",\"sample_rate\":" << out_sr
+                   << ",\"wav_bits\":" << bits
+                   << ",\"audio_s\":" << audio_s
+                   << ",\"synth_ms\":" << synth_ms
+                   << ",\"rtf\":" << rtf
+                   << ",\"bytes\":" << wav_bytes.size();
+                if (!out_path_arg.empty()) {
+                    std::FILE * wf = std::fopen(out_path_arg.c_str(), "wb");
+                    if (!wf || std::fwrite(wav_bytes.data(), 1, wav_bytes.size(), wf) != wav_bytes.size()) {
+                        if (wf) std::fclose(wf);
+                        send_mcp_tool_json("{\"error\":\"failed to write output_path\"}", true);
+                        close_socket(fd);
+                        return;
+                    }
+                    std::fclose(wf);
+                    js << ",\"output_path\":\"" << json_escape(out_path_arg) << "\"}";
+                } else {
+                    const std::string b64 = llama_voice::ws::base64_encode(wav_bytes.data(), wav_bytes.size());
+                    js << ",\"audio_base64\":\"" << b64 << "\"}";
+                }
+                send_mcp_tool_json(js.str(), false);
+                std::fprintf(stderr, "[MCP] synthesize_speech engine=%s bits=%d audio=%.2fs in %.1f ms\n",
+                             eng.c_str(), bits, audio_s, synth_ms);
+                close_socket(fd);
+                return;
+            }
+
+            if (tool_name == "transcribe_audio") {
+                if (!state.has_stt()) {
+                    send_mcp_tool_json("{\"error\":\"STT model not configured\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                std::string audio_path_arg, audio_b64_arg, lang_arg;
+                (void) json_get_string(args_json, "audio_path", audio_path_arg);
+                (void) json_get_string(args_json, "audio_base64", audio_b64_arg);
+                (void) json_get_string(args_json, "language", lang_arg);
+                std::vector<float> samples;
+                uint32_t sr = 16000;
+                std::string derr;
+                bool decoded_ok = false;
+                if (!audio_path_arg.empty()) {
+                    decoded_ok = llama_voice::io::read_audio_file(audio_path_arg, samples, sr, &derr);
+                } else if (!audio_b64_arg.empty()) {
+                    const auto raw = llama_voice::ws::base64_decode(audio_b64_arg);
+                    decoded_ok = llama_voice::io::decode_audio_bytes(raw, samples, sr, &derr);
+                } else {
+                    send_mcp_tool_json("{\"error\":\"provide audio_path or audio_base64\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                if (!decoded_ok || samples.empty()) {
+                    send_mcp_tool_json("{\"error\":\"failed to decode audio: " + json_escape(derr) + "\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                auto stt_res = state.transcribe_locked(samples, sr, 0, true, lang_arg);
+                const double audio_s = static_cast<double>(samples.size()) / std::max<uint32_t>(1, sr);
+                std::ostringstream js;
+                js << "{\"ok\":true,\"text\":\"" << json_escape(stt_res.text)
+                   << "\",\"avg_logprob\":" << stt_res.avg_logprob
+                   << ",\"audio_s\":" << audio_s
+                   << ",\"total_ms\":" << stt_res.total_ms
+                   << ",\"language\":\"" << json_escape(lang_arg) << "\"}";
+                send_mcp_tool_json(js.str(), false);
+                std::fprintf(stderr, "[MCP] transcribe_audio audio=%.2fs in %.1f ms -> %s\n",
+                             audio_s, stt_res.total_ms, stt_res.text.c_str());
+                close_socket(fd);
+                return;
+            }
+
+            if (tool_name == "restore_audio") {
+                if (!state.has_isolator() && !state.has_restorer()) {
+                    send_mcp_tool_json("{\"error\":\"no denoiser or speech restorer configured\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                std::string audio_path_arg, audio_b64_arg, mode_arg = "restore", wav_fmt_arg, out_path_arg;
+                (void) json_get_string(args_json, "audio_path", audio_path_arg);
+                (void) json_get_string(args_json, "audio_base64", audio_b64_arg);
+                (void) json_get_string(args_json, "mode", mode_arg);
+                (void) json_get_string(args_json, "wav_format", wav_fmt_arg);
+                (void) json_get_string(args_json, "output_path", out_path_arg);
+                const int bits = llama_voice::io::parse_wav_bit_depth(wav_fmt_arg);
+
+                std::vector<float> samples;
+                uint32_t sr = 16000;
+                std::string derr;
+                bool decoded_ok = false;
+                if (!audio_path_arg.empty()) {
+                    decoded_ok = llama_voice::io::read_audio_file(audio_path_arg, samples, sr, &derr);
+                } else if (!audio_b64_arg.empty()) {
+                    const auto raw = llama_voice::ws::base64_decode(audio_b64_arg);
+                    decoded_ok = llama_voice::io::decode_audio_bytes(raw, samples, sr, &derr);
+                } else {
+                    send_mcp_tool_json("{\"error\":\"provide audio_path or audio_base64\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                if (!decoded_ok || samples.empty()) {
+                    send_mcp_tool_json("{\"error\":\"failed to decode audio: " + json_escape(derr) + "\"}", true);
+                    close_socket(fd);
+                    return;
+                }
+                std::vector<float> stage_f = std::move(samples);
+                uint32_t out_sr = sr;
+                double infer_ms = 0.0;
+                const bool want_denoise = (mode_arg != "upscale") && state.has_isolator();
+                const bool want_restore = (mode_arg == "restore" || mode_arg == "upscale") && state.has_restorer();
+                if (want_denoise && state.isolator_is_dpdfnet) {
+                    llama_voice::DpdfNetStats dst{};
+                    stage_f = state.dpdfnet.denoise(stage_f, static_cast<int>(out_sr),
+                                                    state.audio_filter_attn_limit_db,
+                                                    state.audio_filter_natural, &dst);
+                    infer_ms += dst.total_ms;
+                }
+                if (want_restore) {
+                    llama_voice::SpeechRestoreOptions ropts;
+                    ropts.lr_cutoff_hz = state.restorer_cutoff_hz;
+                    llama_voice::SpeechRestoreResult rres;
+                    {
+                        std::lock_guard<std::mutex> lk(state.synth_mu);
+                        rres = state.restorer.restore(stage_f, out_sr, ropts);
+                        state.last_activity_ms.store(ServerState::now_ms());
+                    }
+                    stage_f = std::move(rres.audio_48k);
+                    out_sr  = rres.sample_rate;
+                    infer_ms += rres.total_ms;
+                }
+                std::vector<uint8_t> wav_bytes;
+                if (bits == 24) {
+                    wav_bytes = llama_voice::io::encode_wav_pcm24(stage_f, out_sr);
+                } else if (bits == 32) {
+                    wav_bytes = llama_voice::io::encode_wav_f32(stage_f, out_sr);
+                } else {
+                    std::vector<int16_t> pcm16;
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(stage_f, pcm16);
+                    wav_bytes = llama_voice::io::encode_wav_pcm16(pcm16, out_sr);
+                }
+                const double audio_s = static_cast<double>(stage_f.size()) / std::max<uint32_t>(1, out_sr);
+                std::ostringstream js;
+                js << "{\"ok\":true,\"mode\":\"" << json_escape(mode_arg)
+                   << "\",\"sample_rate\":" << out_sr
+                   << ",\"wav_bits\":" << bits
+                   << ",\"audio_s\":" << audio_s
+                   << ",\"infer_ms\":" << infer_ms
+                   << ",\"bytes\":" << wav_bytes.size();
+                if (!out_path_arg.empty()) {
+                    std::FILE * wf = std::fopen(out_path_arg.c_str(), "wb");
+                    if (!wf || std::fwrite(wav_bytes.data(), 1, wav_bytes.size(), wf) != wav_bytes.size()) {
+                        if (wf) std::fclose(wf);
+                        send_mcp_tool_json("{\"error\":\"failed to write output_path\"}", true);
+                        close_socket(fd);
+                        return;
+                    }
+                    std::fclose(wf);
+                    js << ",\"output_path\":\"" << json_escape(out_path_arg) << "\"}";
+                } else {
+                    const std::string b64 = llama_voice::ws::base64_encode(wav_bytes.data(), wav_bytes.size());
+                    js << ",\"audio_base64\":\"" << b64 << "\"}";
+                }
+                send_mcp_tool_json(js.str(), false);
+                std::fprintf(stderr, "[MCP] restore_audio mode=%s sr=%u->%u bits=%d audio=%.2fs in %.1f ms\n",
+                             mode_arg.c_str(), sr, out_sr, bits, audio_s, infer_ms);
+                close_socket(fd);
+                return;
+            }
+
+            send_mcp_error(-32601, "unknown MCP tool: " + tool_name);
+            close_socket(fd);
+            return;
+        }
+
+        send_mcp_error(-32601, "unknown MCP method: " + rpc_method);
         close_socket(fd);
         return;
     }
