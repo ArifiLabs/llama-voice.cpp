@@ -592,7 +592,14 @@ int BpeTokenizer::estimate_frames(
     const bool punct_pause = !(env_pp && env_pp[0] == '0');
     const double ref_w = std::max(string_weight(reference_text, punct_pause), 1e-6);
     const double txt_w = string_weight(text, punct_pause);
-    double frames = txt_w / (ref_w / static_cast<double>(std::max(reference_frames, 1)));
+    double w_per_frame = ref_w / static_cast<double>(std::max(reference_frames, 1));
+    // Guard against hurried short reference clips (e.g. >17.5 chars/s forcing rushed speech) or
+    // overly sparse dramatic pauses (<12 chars/s stretching short replies) on real >=30-frame voices.
+    const char * env_pc = std::getenv("GGML_ARIFI_PACE_CLAMP");
+    if (reference_frames >= 30 && !(env_pc && env_pc[0] == '0')) {
+        w_per_frame = std::clamp(w_per_frame, 0.44, 0.62);
+    }
+    double frames = txt_w / w_per_frame;
     if (frames < 50.0) {
         frames = 50.0 * std::cbrt(frames / 50.0);
     }

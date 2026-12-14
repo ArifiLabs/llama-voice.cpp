@@ -1728,13 +1728,13 @@ std::vector<int32_t> ReverbTtsModel::generate_codes_from_ids(
     if (impl_->cfg.is_omnivoice) {
         // OmniVoice 8-codebook masked diffusion with Classifier-Free Guidance (CFG).
         // Kill-switches for ABBA tuning:
-        //   GGML_ARIFI_OMNI_STEPS=<int>         override diffusion step count (default: max(scfg.steps, 12))
+        //   GGML_ARIFI_OMNI_STEPS=<int>         override diffusion step count (default: max(scfg.steps, 16))
         //   GGML_ARIFI_OMNI_CFG_CUTOFF=<0..1>   skip Uncond pass after fraction of steps (default: 1.0 = full speaker CFG across CB 2..7)
         //   GGML_ARIFI_OMNI_PACKED_CFG=0|1      1 = single-pass packed [Cond, Uncond] + GPU CFG softmax (default: 1)
         //   GGML_ARIFI_OMNI_PREFIX_FREEZE=<int> delayed prefix KV freeze step (dKV-Cache-Decode; default: 3, 0 = full bidir)
         //   GGML_ARIFI_OMNI_CFG_STRIDE=<int>    Uncond refresh stride after prefix_freeze (1 = every CFG step, 2 = alternate, >=9 = reuse step fz-1)
         //   GGML_ARIFI_OMNI_PREFIX_KV=0|1       1 = legacy step-0 prefix KV cache (default: 0)
-        int steps = std::max(scfg.steps, 12);
+        int steps = std::max(scfg.steps, 16);
         if (const char * ev = std::getenv("GGML_ARIFI_OMNI_STEPS")) {
             const int v = std::atoi(ev);
             if (v >= 4 && v <= 64) steps = v;
@@ -2323,13 +2323,17 @@ std::vector<int32_t> ReverbTtsModel::generate_codes(
         eff_speed = scfg.speed * 0.80f;
     }
     const int F = BpeTokenizer::estimate_frames(cleaned, ref_text, ref_pace, eff_speed);
+    bool omni_denoise = (eff_voice.n_frames > 0);
+    if (const char * ev = std::getenv("GGML_ARIFI_OMNI_DENOISE")) {
+        omni_denoise = (ev[0] != '0');
+    }
     const std::string prompt = is_omni
         ? BpeTokenizer::format_omnivoice_prompt(
               cleaned,
               eff_voice.n_frames > 0 ? eff_voice.transcript : std::string{},
               target_lang,
               use_voice_design ? norm_inst : std::string("None"),
-              /*denoise=*/eff_voice.n_frames > 0)
+              /*denoise=*/omni_denoise)
         : BpeTokenizer::format_reverb_prompt(cleaned, voice.transcript, target_lang);
     const auto ids = impl_->tokenizer.encode(prompt);
     const auto t1 = std::chrono::steady_clock::now();
@@ -2562,6 +2566,32 @@ bool ReverbTtsModel::synthesize_streaming_with_dac(
 // End-to-End ReverbPipeline (ReverbTtsModel + HiggsDacDecoder + StudioFxChain)
 // ============================================================================
 
+bool ReverbPipeline::load_dac_only(
+    const std::string & dac_gguf,
+    ReverbLoadOptions   opts,
+    std::string *       err) {
+    if (dac_.is_loaded()) return true;
+    HiggsDacLoadOptions dac_opts;
+    dac_opts.use_vulkan     = opts.use_vulkan;
+    dac_opts.gpu_device     = opts.gpu_device;
+    dac_opts.cpu_threads    = opts.cpu_threads;
+    dac_opts.shared_backend = opts.shared_backend ? opts.shared_backend : reverb_.raw_backend();
+    dac_opts.shared_allocr  = opts.shared_allocr ? opts.shared_allocr : reverb_.raw_allocr();
+    return dac_.load(dac_gguf, dac_opts, err);
+}
+
+bool ReverbPipeline::load_model_only(
+    const std::string & reverb_gguf,
+    ReverbLoadOptions   opts,
+    std::string *       err) {
+    if (reverb_.is_loaded()) return true;
+    return reverb_.load(reverb_gguf, opts, err);
+}
+
+void ReverbPipeline::unload_model_only() {
+    reverb_.unload();
+}
+
 bool ReverbPipeline::load(
     const std::string & reverb_gguf,
     const std::string & dac_gguf,
@@ -2570,13 +2600,7 @@ bool ReverbPipeline::load(
     if (!reverb_.load(reverb_gguf, opts, err)) {
         return false;
     }
-    HiggsDacLoadOptions dac_opts;
-    dac_opts.use_vulkan     = opts.use_vulkan;
-    dac_opts.gpu_device     = opts.gpu_device;
-    dac_opts.cpu_threads    = opts.cpu_threads;
-    dac_opts.shared_backend = reverb_.raw_backend();
-    dac_opts.shared_allocr  = opts.shared_allocr ? opts.shared_allocr : reverb_.raw_allocr();
-    if (!dac_.load(dac_gguf, dac_opts, err)) {
+    if (!load_dac_only(dac_gguf, opts, err)) {
         return false;
     }
     return true;

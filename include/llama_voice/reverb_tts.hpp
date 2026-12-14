@@ -175,8 +175,17 @@ public:
               const std::string & dac_gguf,
               ReverbLoadOptions   opts = {},
               std::string *       err  = nullptr);
+    bool load_dac_only(const std::string & dac_gguf,
+                       ReverbLoadOptions   opts = {},
+                       std::string *       err  = nullptr);
+    bool load_model_only(const std::string & reverb_gguf,
+                         ReverbLoadOptions   opts = {},
+                         std::string *       err  = nullptr);
+    void unload_model_only();
     void unload();
     bool is_loaded() const noexcept;
+    bool is_model_loaded() const noexcept { return reverb_.is_loaded(); }
+    bool is_dac_loaded() const noexcept   { return dac_.is_loaded(); }
 
     const ReverbTtsModel & acoustic_model() const noexcept { return reverb_; }
     const HiggsDacDecoder & vocoder() const noexcept { return dac_; }

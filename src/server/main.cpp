@@ -843,6 +843,7 @@ struct ServerState {
     float                                           restorer_cutoff_hz     = 4000.0f;
     float                                           tts_restorer_cutoff_hz = 8500.0f; // 8.5 kHz preserves 100% of 24 kHz actor timbre (4 kHz is for 8/16 kHz mics!)
     bool                                            tts_restore_enabled    = false;   // --tts-restore (LavaSR v2 studio mastering on TTS)
+    bool                                            tts_restore_48k        = false;   // --tts-restore-48k (keep true 48 kHz on Wyoming too; HTTP defaults to true!)
     bool                                            omni_voices_all     = false; // --omni-voices all|*
     std::vector<std::string>                        omni_voices_list;            // --omni-voices jarvis,noir,hal9000,joker
     bool                                            breeze_voices_all   = false; // --breeze-voices all|*
@@ -908,6 +909,8 @@ struct ServerState {
     std::unique_ptr<llama_voice::ChatterGate>       chatter_gate;
     std::string                        reverb_path;
     std::string                        dac_path;
+    bool                               reverb_lazy              = false;
+    std::atomic<int64_t>               reverb_last_used_ms{0};
     std::string                        omnivoice_path;
     bool                               omnivoice_lazy           = false;
     bool                               omnivoice_prefer_fr      = true;
@@ -1250,7 +1253,7 @@ struct ServerState {
     }
 
     bool any_gpu_loaded() const noexcept {
-        return (use_gpu_for_tts() && (pipeline.is_loaded() || kokoro.is_loaded() || omnivoice.is_loaded())) ||
+        return (use_gpu_for_tts() && (pipeline.is_model_loaded() || pipeline.is_dac_loaded() || kokoro.is_loaded() || omnivoice.is_loaded())) ||
                (use_gpu_for_qwen3_tts() && qwen3_tts.is_loaded()) ||
                (use_gpu_for_breeze_tts() && breeze_tts.is_loaded()) ||
                (use_gpu_for_stt() && (stt.is_loaded() || whisper_stt.is_loaded() || lazy_whisper_stt.is_loaded() || cohere_stt.is_loaded())) ||
@@ -1268,10 +1271,10 @@ struct ServerState {
         voices[base_name] = VoiceEntry{base_name, base_name + " (default)", vp, def_sopts, src_dir};
 
         auto fast_opts = def_sopts;
-        fast_opts.sampler.steps = 8;
+        fast_opts.sampler.steps = 10;
         fast_opts.sampler.speed = 1.04f;
         fast_opts.studio_fx     = true;
-        voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (8-step fast studio)", vp, fast_opts, src_dir};
+        voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (10-step fast studio)", vp, fast_opts, src_dir};
 
         auto studio_opts = def_sopts;
         studio_opts.sampler.steps = 12;
@@ -1372,7 +1375,7 @@ struct ServerState {
                 m.set_shared_allocr(fresh);
             }
         };
-        if (pipeline.is_loaded() && pipeline.acoustic_model().raw_backend() == gpu_backend) {
+        if (use_gpu_for_tts() && (pipeline.is_model_loaded() || pipeline.is_dac_loaded())) {
             pipeline.set_shared_allocr(fresh);
         }
         rebind_gpu_allocr(omnivoice);
@@ -3439,16 +3442,37 @@ struct ServerState {
 
     // Fine-grained per-engine lazy GPU wake: reloads ONLY the specific GPU engine requested
     // instead of waking all 6+ GPU models at once (cuts idle wake latency 3x & keeps RAM lean!).
-    bool ensure_reverb_loaded_locked(std::string * err = nullptr) {
-        if (!has_reverb() || pipeline.is_loaded()) return true;
+    bool ensure_dac_loaded_locked(std::string * err = nullptr) {
+        if (dac_path.empty() || pipeline.is_dac_loaded()) return true;
         const auto t0 = std::chrono::steady_clock::now();
         auto ropts = load_opts;
         ropts.use_vulkan     = use_gpu_for_tts();
         ropts.shared_backend = ropts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
         ropts.shared_allocr  = ropts.use_vulkan ? shared_gpu_allocr() : nullptr;
-        if (!pipeline.load(reverb_path, dac_path, ropts, err)) return false;
+        if (!pipeline.load_dac_only(dac_path, ropts, err)) return false;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::fprintf(stderr, "[Server] Lazy-woke Reverb+HiggsDAC (%s) in %.0f ms\n",
+        std::fprintf(stderr, "[Server] Loaded shared HiggsDAC (%s, 43 MiB) in %.0f ms\n",
+                     ropts.use_vulkan ? "GPU" : "CPU", ms);
+        return true;
+    }
+
+    bool ensure_reverb_loaded_locked(std::string * err = nullptr) {
+        if (!has_reverb()) return true;
+        if (!ensure_dac_loaded_locked(err)) return false;
+        if (pipeline.is_model_loaded()) {
+            reverb_last_used_ms.store(now_ms());
+            return true;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        auto ropts = load_opts;
+        ropts.use_vulkan     = use_gpu_for_tts();
+        ropts.shared_backend = ropts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
+        ropts.shared_allocr  = ropts.use_vulkan ? shared_gpu_allocr() : nullptr;
+        if (!pipeline.load_model_only(reverb_path, ropts, err)) return false;
+        reverb_last_used_ms.store(now_ms());
+        llama_voice::platform::trim_heap();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke Reverb-TTS (%s) in %.0f ms\n",
                      ropts.use_vulkan ? "GPU" : "CPU", ms);
         return true;
     }
@@ -3514,7 +3538,7 @@ struct ServerState {
 
     bool ensure_omnivoice_loaded_locked(std::string * err = nullptr) {
         if (!has_omnivoice()) return false;
-        if (!ensure_reverb_loaded_locked(err)) return false; // Ensures shared HiggsDAC vocoder is hot
+        if (!ensure_dac_loaded_locked(err)) return false; // Ensures shared 43 MiB HiggsDAC is hot (without waking 311 MiB Reverb!)
         if (omnivoice.is_loaded()) return true;
         const auto t0 = std::chrono::steady_clock::now();
         auto oopts = load_opts;
@@ -3583,7 +3607,11 @@ struct ServerState {
         ropts.soft_limit   = true;
         auto rr = restorer.restore(audio_f32, sample_rate, ropts);
         if (rr.audio_48k.empty()) return;
-        if (keep_48k || sample_rate == rr.sample_rate) {
+        bool eff_keep_48k = keep_48k;
+        if (const char * ev = std::getenv("GGML_ARIFI_TTS_RESTORE_48K")) {
+            eff_keep_48k = (ev[0] != '0');
+        }
+        if (eff_keep_48k || sample_rate == rr.sample_rate) {
             audio_f32   = std::move(rr.audio_48k);
             sample_rate = rr.sample_rate;
         } else {
@@ -3884,7 +3912,8 @@ struct ServerState {
         const std::string &                        voice_name,
         const llama_voice::SynthesisOptions *      override_opts        = nullptr,
         bool                                       skip_final_tail_fade = false,
-        int                                        forced_seed          = 0) {
+        int                                        forced_seed          = 0,
+        bool                                       keep_48k             = false) {
         std::lock_guard<std::mutex> lk(synth_mu);
         const auto t0 = std::chrono::steady_clock::now();
         VoiceEntry base_entry;
@@ -3954,8 +3983,8 @@ struct ServerState {
         }
         if (need_reverb) {
             std::string err;
-            if (!ensure_reverb_loaded_locked(&err)) {
-                throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
+            if (!ensure_dac_loaded_locked(&err)) {
+                throw std::runtime_error("Failed to reload shared HiggsDAC after idle sleep: " + err);
             }
             refresh_pronunciations_locked(false);
             res.sample_rate = pipeline.vocoder().config().sample_rate;
@@ -4040,10 +4069,16 @@ struct ServerState {
                                      sub.total_ms);
                     } else {
                         std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
+                        std::string rerr;
+                        if (!ensure_reverb_loaded_locked(&rerr)) throw std::runtime_error("Reverb-TTS fallback load failed: " + rerr);
                         sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                        reverb_last_used_ms.store(now_ms());
                     }
                 } else {
+                    std::string rerr;
+                    if (!ensure_reverb_loaded_locked(&rerr)) throw std::runtime_error("Reverb-TTS lazy load failed: " + rerr);
                     sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                    reverb_last_used_ms.store(now_ms());
                 }
                 res.sample_rate = sub.sample_rate;
                 if (!sub.audio_f32.empty()) {
@@ -4089,7 +4124,7 @@ struct ServerState {
             }
         }
         if (!res.audio_f32.empty()) {
-            apply_tts_restore_locked(res.audio_f32, res.sample_rate);
+            apply_tts_restore_locked(res.audio_f32, res.sample_rate, -1, keep_48k);
             llama_voice::dsp::StudioFxChain::level_speech_rms(
                 res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
             if (skip_final_tail_fade) {
@@ -4118,7 +4153,8 @@ struct ServerState {
         const std::string *                 active_lang_in       = nullptr,
         std::string *                       active_lang_out      = nullptr,
         bool                                skip_final_tail_fade = false,
-        int                                 forced_seed          = 0) {
+        int                                 forced_seed          = 0,
+        bool                                keep_48k             = false) {
         const std::string init_mood = active_mood_in ? *active_mood_in : std::string{};
         const std::string init_expr = active_expr_in ? *active_expr_in : std::string{};
         const std::string init_lang = (active_lang_in && !active_lang_in->empty())
@@ -4129,7 +4165,7 @@ struct ServerState {
         if (active_expr_out) *active_expr_out = parsed.final_expressiveness;
         if (active_lang_out) *active_lang_out = parsed.final_language;
         if (parsed.had_directives || !init_mood.empty() || !init_expr.empty() || !init_lang.empty()) {
-            return synthesize_segments_locked(parsed.segments, voice_name, override_opts, skip_final_tail_fade, forced_seed);
+            return synthesize_segments_locked(parsed.segments, voice_name, override_opts, skip_final_tail_fade, forced_seed, keep_48k);
         }
         std::lock_guard<std::mutex> lk(synth_mu);
         VoiceEntry entry;
@@ -4139,8 +4175,8 @@ struct ServerState {
         llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
         opts.sampler.seed = (forced_seed > 0) ? forced_seed : resolve_sampler_seed(opts.sampler.seed);
         std::string err;
-        if (!ensure_reverb_loaded_locked(&err)) {
-            throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
+        if (!ensure_dac_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to reload shared HiggsDAC after idle sleep: " + err);
         }
         refresh_pronunciations_locked(false);
         llama_voice::SynthesisResult res;
@@ -4160,15 +4196,19 @@ struct ServerState {
                              res.total_ms);
             } else {
                 std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
+                if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
                 res = pipeline.synthesize(text, entry.profile, opts);
+                reverb_last_used_ms.store(now_ms());
             }
         } else {
+            if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
             res = pipeline.synthesize(text, entry.profile, opts);
+            reverb_last_used_ms.store(now_ms());
         }
         if (!res.audio_f32.empty()) {
             llama_voice::dsp::StudioFxChain::trim_edge_silence(
                 res.audio_f32, static_cast<float>(res.sample_rate), 0.006f, 28.0f, 180.0f);
-            apply_tts_restore_locked(res.audio_f32, res.sample_rate);
+            apply_tts_restore_locked(res.audio_f32, res.sample_rate, -1, keep_48k);
             llama_voice::dsp::StudioFxChain::level_speech_rms(
                 res.audio_f32, 0.105f, 6.0f, -5.0f, 0.85f);
             if (skip_final_tail_fade) {
@@ -4210,8 +4250,8 @@ struct ServerState {
         llama_voice::SynthesisOptions opts = override_opts ? *override_opts : entry.defaults;
         opts.sampler.seed = resolve_sampler_seed(opts.sampler.seed);
         std::string err;
-        if (!ensure_reverb_loaded_locked(&err)) {
-            throw std::runtime_error("Failed to reload Reverb-TTS after idle sleep: " + err);
+        if (!ensure_dac_loaded_locked(&err)) {
+            throw std::runtime_error("Failed to reload shared HiggsDAC after idle sleep: " + err);
         }
         refresh_pronunciations_locked(false);
         bool ok = false;
@@ -4229,10 +4269,14 @@ struct ServerState {
                              voice_name.c_str(), det_l.c_str(), text.size(), ok ? 1 : 0);
             } else {
                 std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
+                if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
                 ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+                reverb_last_used_ms.store(now_ms());
             }
         } else {
+            if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
             ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+            reverb_last_used_ms.store(now_ms());
         }
         maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
@@ -5534,6 +5578,19 @@ struct ServerState {
                     omnivoice.unload();
                     llama_voice::platform::trim_heap();
                     std::fprintf(stderr, "[Server] Lazy engine OmniVoice idle for %ds -> unloaded (rss=%.1fMB)\n",
+                                 lazy_idle_s, cur_rss_mb());
+                }
+            }
+        }
+        if (reverb_lazy && lazy_idle_s > 0 && pipeline.is_model_loaded()) {
+            const int64_t r_idle = now_ms() - reverb_last_used_ms.load();
+            if (r_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                if (pipeline.is_model_loaded() &&
+                    (now_ms() - reverb_last_used_ms.load()) >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                    pipeline.unload_model_only();
+                    llama_voice::platform::trim_heap();
+                    std::fprintf(stderr, "[Server] Lazy engine Reverb-TTS idle for %ds -> unloaded (-311 MiB VRAM; shared HiggsDAC stays hot, rss=%.1fMB)\n",
                                  lazy_idle_s, cur_rss_mb());
                 }
             }
@@ -7719,6 +7776,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
            << ",\"tts_restore_enabled\":" << ((state.tts_restore_enabled && state.has_restorer()) ? "true" : "false")
+           << ",\"tts_restore_48k\":" << (state.tts_restore_48k ? "true" : "false")
+           << ",\"reverb_lazy\":" << (state.reverb_lazy ? "true" : "false")
+           << ",\"reverb_loaded\":" << (state.pipeline.is_model_loaded() ? "true" : "false")
            << ",\"restorer_cutoff_hz\":" << state.restorer_cutoff_hz
            << ",\"tts_restorer_cutoff_hz\":" << state.tts_restorer_cutoff_hz
            << ",\"omni_voices\":" << (state.omni_voices_all ? "\"all\"" : ([&]() {
@@ -7787,7 +7847,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         {
             bool lf = true;
             auto add_le = [&](const char * nm) { if (!lf) js << ","; lf = false; js << "\"" << nm << "\""; };
-            if (state.pipeline.is_loaded()) add_le("reverb");
+            if (state.pipeline.is_model_loaded()) add_le("reverb");
+            if (state.pipeline.is_dac_loaded()) add_le("higgs_dac");
+            if (state.omnivoice.is_loaded()) add_le("omnivoice");
             if (state.kale.is_loaded()) add_le("kale");
             if (state.kokoro.is_loaded()) add_le("kokoro");
             if (state.qwen3_tts.is_loaded()) add_le("qwen3_tts");
@@ -10895,7 +10957,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
 
-        auto res = state.synthesize_locked(input_text, voice_name, &opts);
+        auto res = state.synthesize_locked(input_text, voice_name, &opts, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, 0, /*keep_48k=*/true);
         state.tap_playback_ref_f32(res.audio_f32, res.sample_rate);
         state.record_agent_turn(input_text);
         const double audio_s = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
@@ -11146,7 +11208,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                     if (has_steps && steps_d >= 1 && steps_d <= 64) opts.sampler.steps = static_cast<int>(steps_d);
                     if (has_seed) opts.sampler.seed = static_cast<int>(seed_d);
                     if (!lang_arg.empty()) opts.language = llama_voice::VoiceDirectives::normalize_tts_language(lang_arg);
-                    auto res = state.synthesize_locked(text_arg, voice_arg, &opts);
+                    auto res = state.synthesize_locked(text_arg, voice_arg, &opts, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, 0, /*keep_48k=*/true);
                     audio_f32 = std::move(res.audio_f32);
                     out_sr    = res.sample_rate;
                     synth_ms  = res.total_ms;
@@ -11590,7 +11652,9 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
 }
 
 void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_mask = kWyoAll) {
-    const uint32_t rate  = 24000;
+    const bool wyo_48k   = state.tts_restore_48k && state.tts_restore_enabled && state.has_restorer() &&
+                           ((role_mask & kWyoReverb) != 0);
+    const uint32_t rate  = wyo_48k ? 48000u : 24000u;
     const size_t chunk_b = 4096;
     // Hold 200 ms of trailing audio across Wyoming clauses so inter-clause boundaries crossfade
     // room ambiance seamlessly (40 ms equal-power cosine, zero digital-zero cliff) and only the
@@ -12679,7 +12743,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         auto on_chunk = [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
             if (chunk_f32.empty()) return true;
             std::vector<int16_t> pcm;
-            llama_voice::dsp::StudioFxChain::float_to_pcm16(chunk_f32, pcm);
+            if (rate != 24000u) {
+                std::vector<float> tmp(chunk_f32.begin(), chunk_f32.end());
+                auto up = llama_voice::dsp::resample_sinc(tmp, 24000u, rate);
+                llama_voice::dsp::StudioFxChain::float_to_pcm16(up, pcm);
+            } else {
+                llama_voice::dsp::StudioFxChain::float_to_pcm16(chunk_f32, pcm);
+            }
             audio_s += static_cast<double>(pcm.size()) / static_cast<double>(rate);
             const bool gap = first_chunk;
             first_chunk = false;
@@ -12750,7 +12820,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             kopts.voice     = voice_name.empty() ? "af_heart" : voice_name;
             kopts.studio_fx = state.default_reverb_opts.studio_fx;
             auto kres = state.synthesize_kokoro_locked(text, kopts);
-            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+            if (kres.sample_rate != rate && !kres.audio.empty()) {
+                auto up = llama_voice::dsp::resample_sinc(kres.audio, kres.sample_rate, rate);
+                llama_voice::dsp::StudioFxChain::float_to_pcm16(up, item.pcm);
+            } else {
+                llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+            }
             item.synth_ms = kres.total_ms;
             item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
             const double rtf = (kres.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
@@ -12765,7 +12840,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             kopts.speed     = 1.16f;
             kopts.studio_fx = state.default_reverb_opts.studio_fx;
             auto kres = state.synthesize_kale_locked(text, kopts);
-            llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+            if (kres.sample_rate != rate && !kres.audio.empty()) {
+                auto up = llama_voice::dsp::resample_sinc(kres.audio, kres.sample_rate, rate);
+                llama_voice::dsp::StudioFxChain::float_to_pcm16(up, item.pcm);
+            } else {
+                llama_voice::dsp::StudioFxChain::float_to_pcm16(kres.audio, item.pcm);
+            }
             item.synth_ms = kres.total_ms;
             item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
             const double rtf = (kres.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
@@ -12780,8 +12860,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             &wyo_active_expr, &wyo_active_expr,
             &wyo_active_lang, &wyo_active_lang,
             /*skip_final_tail_fade=*/true,
-            /*forced_seed=*/wyo_reply_seed);
-        item.pcm      = std::move(res.audio_pcm16);
+            /*forced_seed=*/wyo_reply_seed,
+            /*keep_48k=*/wyo_48k);
+        if (res.sample_rate != rate && !res.audio_f32.empty()) {
+            auto up = llama_voice::dsp::resample_sinc(res.audio_f32, res.sample_rate, rate);
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(up, item.pcm);
+        } else {
+            item.pcm = std::move(res.audio_pcm16);
+        }
         item.synth_ms = res.total_ms;
         item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         const double rtf = (res.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
@@ -13878,6 +13964,8 @@ void print_usage(const char * prog) {
         "  --restorer-cpu             Pin Engine #15 speech restorer strictly to CPU (0 MiB VRAM)\n"
         "  --restorer-cutoff-hz <Hz>  FastLRMerge Linkwitz-Riley low-band preservation cutoff (default: 4000)\n"
         "  --tts-restore [gguf]       Apply Engine #15 LavaSR v2 neural studio mastering to TTS output (~12-28 ms, 0 extra scratch)\n"
+        "  --tts-restore-48k          Keep true 48 kHz LavaSR v2 output on Wyoming TTS too (HTTP/MCP always keep 48 kHz when restored)\n"
+        "  --lazy-reverb              Lazy-load Reverb-TTS (311 MiB VRAM) on demand while keeping shared 43 MiB HiggsDAC hot for OmniVoice\n"
         "  --tts-restore-cutoff-hz <Hz> FastLRMerge cutoff Hz for 24 kHz TTS mastering (default: 8500; preserves 100%% actor identity)\n"
         "  --omni-voices <csv|all>    Route listed cloned personas (or 'all') to 613M OmniVoice by default (keeps *_fast on Reverb)\n"
         "  --breeze-voices <csv|all>  Route listed personas (or 'all') with sibling -ref.wav to Engine #21 Breeze-TTS-2 (Dual-CFG + streaming BigVGAN)\n"
@@ -13943,6 +14031,7 @@ int main(int argc, char ** argv) {
 
     std::string reverb_path;
     std::string dac_path;
+    bool        reverb_lazy = false;
     std::string omnivoice_path;
     bool        omnivoice_lazy = true; // default lazy (0 MiB idle RAM/VRAM)
     bool        omnivoice_prefer_fr = true; // route French to OmniVoice (Metropolitan France French) when loaded
@@ -14079,6 +14168,7 @@ int main(int argc, char ** argv) {
     float                          restorer_cutoff_hz     = 4000.0f;
     float                          tts_restorer_cutoff_hz = 8500.0f;
     bool                           tts_restore_enabled    = false;
+    bool                           tts_restore_48k        = false;
     std::string                    omni_voices_spec;
     std::string                    srota_turn_path;
     bool                           srota_turn_force_cpu = false;
@@ -14186,6 +14276,7 @@ int main(int argc, char ** argv) {
         if (a == "--profile" && i + 1 < argc) { ++i; continue; }
         else if (a == "--models-dir" && i + 1 < argc) { ++i; continue; }
         else if (a == "--reverb" && i + 1 < argc) reverb_path = argv[++i];
+        else if (a == "--lazy-reverb") reverb_lazy = true;
         else if (a == "--dac" && i + 1 < argc) dac_path = argv[++i];
         else if (a == "--omnivoice" && i + 1 < argc) omnivoice_path = argv[++i];
         else if (a == "--lazy-omnivoice") omnivoice_lazy = true;
@@ -14390,6 +14481,7 @@ int main(int argc, char ** argv) {
                     restorer_path = argv[++i];
                 }
             }
+            else if (a == "--tts-restore-48k") tts_restore_48k = true;
             else if (a == "--tts-restore-cutoff-hz" && i + 1 < argc) tts_restorer_cutoff_hz = std::strtof(argv[++i], nullptr);
             else if (a == "--omni-voices" && i + 1 < argc) omni_voices_spec = argv[++i];
             else if (a == "--breeze-voices" && i + 1 < argc) breeze_voices_spec = argv[++i];
@@ -14502,6 +14594,7 @@ int main(int argc, char ** argv) {
     }
     state.reverb_path    = reverb_path;
     state.dac_path       = dac_path;
+    state.reverb_lazy    = reverb_lazy;
     state.omnivoice_path      = omnivoice_path;
     state.omnivoice_lazy      = omnivoice_lazy;
     state.omnivoice_prefer_fr = omnivoice_prefer_fr;
@@ -14550,6 +14643,7 @@ int main(int argc, char ** argv) {
     state.restorer_cutoff_hz     = restorer_cutoff_hz;
     state.tts_restorer_cutoff_hz = tts_restorer_cutoff_hz;
     state.tts_restore_enabled    = tts_restore_enabled;
+    state.tts_restore_48k        = tts_restore_48k;
     if (!omni_voices_spec.empty()) {
         std::string cur;
         auto push_ov = [&](std::string tok) {
@@ -14713,9 +14807,19 @@ int main(int argc, char ** argv) {
         ropts.use_vulkan     = state.use_gpu_for_tts();
         ropts.shared_backend = ropts.use_vulkan ? state.shared_gpu_backend() : nullptr;
         ropts.shared_allocr  = ropts.use_vulkan ? state.shared_gpu_allocr() : nullptr;
-        if (!state.pipeline.load(reverb_path, dac_path, ropts, &err)) {
-            std::fprintf(stderr, "Failed to load Reverb TTS pipeline: %s\n", err.c_str());
-            return EXIT_FAILURE;
+        if (state.reverb_lazy) {
+            if (!state.pipeline.load_dac_only(dac_path, ropts, &err)) {
+                std::fprintf(stderr, "Failed to load shared HiggsDAC: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            std::fprintf(stderr, "[Server] Reverb-TTS lazy mode enabled (0 MiB idle VRAM; shared 43 MiB HiggsDAC hot, idle_evict=%ds)\n",
+                         state.lazy_idle_s);
+        } else {
+            if (!state.pipeline.load(reverb_path, dac_path, ropts, &err)) {
+                std::fprintf(stderr, "Failed to load Reverb TTS pipeline: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            state.reverb_last_used_ms.store(ServerState::now_ms());
         }
         llama_voice::platform::trim_heap();
     }
@@ -15071,7 +15175,7 @@ int main(int argc, char ** argv) {
 
     // Warmup GPU shaders before opening sockets so first live request has zero lazy-compile latency
     const auto t_warm0 = std::chrono::steady_clock::now();
-    if (want_reverb && !state.voices.empty()) {
+    if (want_reverb && !state.reverb_lazy && !state.voices.empty()) {
         // Warm all 3 Vulkan Q8_0 GEMM + FlashAttention tile buckets (<=32, 33..47, >=48 coopmat1) in
         // 1-step passes so RADV compiles every masked/unmasked pipeline before the first live utterance
         // (eliminates the +318 ms cold-first-reply stall on mid-short 33..47 frame smart-home replies!).
@@ -15283,7 +15387,7 @@ int main(int argc, char ** argv) {
             }
         });
     }
-    if (idle_sleep_s > 0 || (state.kokoro_lazy && state.lazy_idle_s > 0) || (state.qwen3_tts_lazy && state.lazy_idle_s > 0) || (state.breeze_tts_lazy && state.lazy_idle_s > 0)) {
+    if (idle_sleep_s > 0 || (state.reverb_lazy && state.lazy_idle_s > 0) || (state.kokoro_lazy && state.lazy_idle_s > 0) || (state.qwen3_tts_lazy && state.lazy_idle_s > 0) || (state.breeze_tts_lazy && state.lazy_idle_s > 0)) {
         listeners.emplace_back([&]() {
             while (!g_stop.load()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
