@@ -588,6 +588,11 @@ int main() {
 
         const std::string m_inst = Router::mood_to_breeze_instruct("whisper");
         CHECK(m_inst.find("whisper") != std::string::npos);
+        const std::string smith_dark = Router::mood_to_breeze_instruct("dark", "smith_studio");
+        CHECK(smith_dark.find("contempt") != std::string::npos);
+        const std::string smith_dry = Router::mood_to_breeze_instruct("dry", "smith__dry");
+        CHECK(smith_dry.find("clinical") != std::string::npos);
+        CHECK(Router::has_inline_breeze_cue("Mr. Anderson... (clears throat) forgive me."));
 
         // Language guard: EN/FR/ZH/JA/KO allowed; Bosnian/Arabic/Romanian stay on OmniVoice
         CHECK(Router::is_breeze_supported_lang("en"));
@@ -621,12 +626,24 @@ int main() {
             w << "RIFF";
             std::ofstream t(tmp_dir / "jarvis-ref.txt");
             t << "At your service, sir.\n";
+            std::ofstream sw(tmp_dir / "smith-ref.wav", std::ios::binary);
+            sw << "RIFF";
+            std::ofstream st(tmp_dir / "smith-ref.txt");
+            st << "In one life.\n";
+            std::ofstream sc(tmp_dir / "smith-ref.wav.breeze.codes", std::ios::binary);
+            sc << "BRZC";
+            std::ofstream smw(tmp_dir / "smith__manic-ref.wav", std::ios::binary);
+            smw << "RIFF";
         }
         std::string rwav, rtxt;
         CHECK(Router::resolve_persona_ref("jarvis_studio", {tmp_dir.string()}, "fallback", rwav, rtxt));
         CHECK(rwav.find("jarvis-ref.wav") != std::string::npos);
         CHECK(rtxt == "At your service, sir.");
         CHECK(Router::resolve_persona_ref("breeze:jarvis", {tmp_dir.string()}, "fallback", rwav, rtxt));
+        // Mood stem without .breeze.codes prefers cached root_base .breeze.codes sidecar
+        CHECK(Router::resolve_persona_ref("smith__manic", {tmp_dir.string()}, "fallback", rwav, rtxt));
+        CHECK(rwav.find("smith-ref.wav") != std::string::npos);
+        CHECK(rtxt == "In one life.");
         CHECK(!Router::resolve_persona_ref("breeze:S0", {tmp_dir.string()}, "fallback", rwav, rtxt));
         std::filesystem::remove_all(tmp_dir, ec);
 

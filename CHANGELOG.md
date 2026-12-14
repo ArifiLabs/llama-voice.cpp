@@ -4,7 +4,12 @@ All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
 ## Unreleased (v0.6.1-dev)
 
-**21 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-084`, `40/40` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` verified on `arifi-v127-dev-b27018de99`):**
+**21 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-085`, `40/40` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` verified on `arifi-v127-dev-b27018de99`):**
+
+- **Agent Smith Cinema Voice Pack & Cached `.breeze.codes` Mood Fallback (`L-085`, Installed & Verified on SER7):**
+  - **Router Upgrades (`include/llama_voice/actor_router.hpp`, `tests/test_server_helpers.cpp`):** (1) Added dedicated Agent Smith (`smith` / `agent_smith`) acting prompts in `BreezeActorRouter::mood_to_breeze_instruct()` across `cold`/`calm`, `dry`/`amused`, `dark`/`ominous`, `manic`/`angry`, and `whisper` moods; (2) upgraded `BreezeActorRouter::resolve_persona_ref()` to two-pass resolution preferring stems with a prebuilt `<wav>.breeze.codes` sidecar before uncached mood WAVs so live servers without `--breeze-enc` always hit `0.0 ms` cached Breeze Dual-CFG across every persona mood.
+  - **Installed 48 kHz-HR Voice Pack (`/home/ahmed/ArifiLabs/house/voice/data/reverb-tts/voices/`):** Extracted and 48 kHz-HR `DPDFNet8 Natural` cleaned 4 zero-music Hugo Weaving refs (`smith`, `smith__dry`, `smith__dark`, `smith__manic`, `head50 <= 3.0`, `tail50 = 0.0`), enrolled all 4 `.voice` profiles, and prebuilt `smith-ref.wav.breeze.codes` (`0.82-0.86` WeSpeaker cosine, `DNSMOS 3.50-3.64/3.94-4.16/3.13-3.39 PASS`).
+  - **Verification:** `40/40` native (`34.02 s`) + `40/40` portable `-march=x86-64-v3` (`33.34 s`, `0` `%zmm`) `ctest` PASS; isolated `:18277` Wyoming E2E verified both fast OmniVoice (`smith_studio [mood:dry]` `RTF=0.2642`) and automatic Breeze Dual-CFG (`cfg=3B`, `RTF=0.924-0.927`) on `(clears throat)` and `(chuckle)` (ear-checked); live SER7 `voice-unified.service` (`PID 2056325`) passed `check_jarvis_e2e.py` `11/11 PASS` (`0` resets).
 
 - **`ArifiLabs/llama.cpp v1.2.7-dev (b27018de99)` Relink, 4-Pass TTS ABBA, Top-10 Perf Profiles & Probe 4c (`L-084`, LIVE on SER7):**
   - **Relink & Tests:** Relinked both native (`build/`, single `RUNPATH = arifi-v127-dev-b27018de99`) and portable `-march=x86-64-v3` (`build-portable/`, `$ORIGIN`) builds against `arifi-v127-dev-b27018de99`; verified **`40/40` native (`33.52 s`, `test_breeze_tts` `19.01 -> 13.00 s`) + `40/40` portable (`31.48 s`) `ctest` PASS** with **`0` AMDGPU resets**.

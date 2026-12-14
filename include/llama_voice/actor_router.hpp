@@ -120,7 +120,25 @@ struct BreezeActorRouter {
     // Map short [mood:...] tags to crisp Breeze-TTS-2 natural-language acting instructions.
     static std::string mood_to_breeze_instruct(const std::string & mood, const std::string & voice_name = "") {
         const std::string m = to_lower(trim(mood));
+        const std::string root = to_lower(VoiceDirectives::split_voice_name(strip_preset_suffix(voice_name)).root_base);
         if (m.empty()) return {};
+        if (root == "smith" || root == "agent_smith") {
+            if (m == "whisper" || m == "hushed" || m == "quiet") {
+                return "Speak in a cold, sinister, hushed whisper with clipped bureaucratic precision.";
+            }
+            if (m == "manic" || m == "unhinged" || m == "chaotic" || m == "angry") {
+                return "Speak with visceral, simmering disgust and obsessive theatrical intensity, clipped consonants, building into dark sneering amusement.";
+            }
+            if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
+                return "Speak in a low, menacing, icy baritone with slow deliberate pauses and cold simmering contempt.";
+            }
+            if (m == "amused" || m == "wry" || m == "dry" || m == "sarcastic") {
+                return "Speak with clinical, icy deadpan superiority, clipped enunciation, and dry condescending amusement.";
+            }
+            if (m == "calm" || m == "composed" || m == "steady" || m == "cold" || m == "chilling") {
+                return "Speak with cold, clipped, condescending bureaucratic precision, deliberate pauses, low menacing baritone, icy disdain.";
+            }
+        }
         if (m == "whisper" || m == "hushed" || m == "quiet") {
             return "Speak in a hushed, intimate whisper.";
         }
@@ -192,31 +210,39 @@ struct BreezeActorRouter {
             return trim(ss.str());
         };
 
+        // Pass 0 prefers a stem with a prebuilt <wav>.breeze.codes sidecar (0 ms ref_enc, works
+        // without the Mimi encoder loaded on live servers); Pass 1 falls back to any matching WAV.
         std::error_code ec;
-        for (const auto & dir : search_dirs) {
-            if (dir.empty()) continue;
-            const std::filesystem::path base_dir(dir);
-            for (const auto & stem : stems) {
-                const auto wav1 = base_dir / (stem + "-ref.wav");
-                const auto wav2 = base_dir / (stem + ".wav");
-                std::filesystem::path found_wav;
-                std::filesystem::path txt_cand;
-                if (std::filesystem::exists(wav1, ec) && !ec) {
-                    found_wav = wav1;
-                    txt_cand  = base_dir / (stem + "-ref.txt");
-                } else if (std::filesystem::exists(wav2, ec) && !ec) {
-                    found_wav = wav2;
-                    txt_cand  = base_dir / (stem + ".txt");
-                }
-                if (!found_wav.empty()) {
-                    out_ref_wav = found_wav.string();
-                    if (std::filesystem::exists(txt_cand, ec) && !ec) {
-                        out_ref_text = read_text_file(txt_cand);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto & dir : search_dirs) {
+                if (dir.empty()) continue;
+                const std::filesystem::path base_dir(dir);
+                for (const auto & stem : stems) {
+                    const auto wav1 = base_dir / (stem + "-ref.wav");
+                    const auto wav2 = base_dir / (stem + ".wav");
+                    std::filesystem::path found_wav;
+                    std::filesystem::path txt_cand;
+                    if (std::filesystem::exists(wav1, ec) && !ec) {
+                        found_wav = wav1;
+                        txt_cand  = base_dir / (stem + "-ref.txt");
+                    } else if (std::filesystem::exists(wav2, ec) && !ec) {
+                        found_wav = wav2;
+                        txt_cand  = base_dir / (stem + ".txt");
                     }
-                    if (out_ref_text.empty()) {
-                        out_ref_text = trim(fallback_ref_text);
+                    if (!found_wav.empty()) {
+                        if (pass == 0) {
+                            const auto codes_cand = std::filesystem::path(found_wav.string() + ".breeze.codes");
+                            if (!std::filesystem::exists(codes_cand, ec) || ec) continue;
+                        }
+                        out_ref_wav = found_wav.string();
+                        if (std::filesystem::exists(txt_cand, ec) && !ec) {
+                            out_ref_text = read_text_file(txt_cand);
+                        }
+                        if (out_ref_text.empty()) {
+                            out_ref_text = trim(fallback_ref_text);
+                        }
+                        return !out_ref_wav.empty();
                     }
-                    return !out_ref_wav.empty();
                 }
             }
         }
