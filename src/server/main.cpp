@@ -4335,12 +4335,9 @@ struct ServerState {
             eff.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(parsed.final_mood, raw_voice);
         }
         const bool has_ref = (!eff.ref_wav_path.empty() || !eff.ref_codes.empty()) && !eff.ref_text.empty();
-        // Preset parity for _studio / _brisk / _mild + --seed 0 variation on Breeze-TTS-2
+        // Keep Breeze-TTS-2 BigVGAN audio pure by default (do not force StudioFxChain EQ/compressor
+        // from Reverb voice presets onto theatrical acting dynamics; callers can still pass studio_fx=true).
         const std::string low_raw = llama_voice::BreezeActorRouter::to_lower(llama_voice::BreezeActorRouter::trim(raw_voice));
-        auto vit = voices.find(raw_voice);
-        if (vit != voices.end() && vit->second.defaults.studio_fx) {
-            eff.studio_fx = true;
-        }
         const bool is_brisk = low_raw.size() > 6 && low_raw.compare(low_raw.size() - 6, 6, "_brisk") == 0;
         const bool is_mild  = low_raw.size() > 5 && low_raw.compare(low_raw.size() - 5, 5, "_mild") == 0;
         if (is_brisk) {
@@ -4431,7 +4428,13 @@ struct ServerState {
             }
             res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
         }
-        if (!res.audio.empty()) {
+        // Opt-in only (GGML_ARIFI_BREEZE_RESTORE=1): LavaSR v2 is trained for narrowband restoration and
+        // adds high-frequency hiss over raspy/breathy 24 kHz BigVGAN acting; keep Breeze pure by default.
+        static const bool breeze_restore_opt_in = []() {
+            const char * ev = std::getenv("GGML_ARIFI_BREEZE_RESTORE");
+            return ev && ev[0] == '1';
+        }();
+        if (breeze_restore_opt_in && !res.audio.empty()) {
             llama_voice::dsp::StudioFxChain::trim_edge_silence(
                 res.audio, static_cast<float>(res.sample_rate), 0.005f, 20.0f, 180.0f);
             apply_tts_restore_locked(res.audio, res.sample_rate, -1, keep_48k);
@@ -6315,7 +6318,7 @@ void handle_realtime_websocket(
                 if (engine_id == 1) {
                     llama_voice::BreezeTtsSynthOptions bopts;
                     bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
-                    bopts.studio_fx = fx_snap;
+                    bopts.studio_fx = false;
                     bopts.seed      = static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
                     const int breeze_first_cf = (emitted_ms > 0.0) ? 6 : -1;
                     auto bres = state.synthesize_breeze_tts_stream_locked(clause, bopts, emit_chunk, breeze_first_cf, 16);
@@ -6342,7 +6345,7 @@ void handle_realtime_websocket(
                 if (state.use_breeze_tts_for(r_voice, r_model, clause, "", rt_active_lang)) {
                     llama_voice::BreezeTtsSynthOptions bopts;
                     bopts.speaker   = r_voice.empty() ? "S0" : r_voice;
-                    bopts.studio_fx = fx_snap;
+                    bopts.studio_fx = false;
                     bopts.seed      = static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
                     auto bres = state.synthesize_breeze_tts_locked(clause, bopts);
                     llama_voice::dsp::StudioFxChain::float_to_pcm16(bres.audio, item.pcm);
@@ -10768,7 +10771,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         if (state.use_breeze_tts_for(voice_name, model_name, input_text, req_instruct_probe, req_lang_probe)) {
             llama_voice::BreezeTtsSynthOptions bopts;
             bopts.speaker   = voice_name.empty() ? "S0" : voice_name;
-            bopts.studio_fx = state.default_reverb_opts.studio_fx;
+            bopts.studio_fx = false;
             bopts.seed      = static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
             std::string sval;
             double dval = 0.0;
@@ -11303,7 +11306,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                     llama_voice::BreezeTtsSynthOptions bopts;
                     bopts.speaker   = voice_arg.empty() ? "S0" : voice_arg;
                     bopts.instruct  = instr_arg;
-                    bopts.studio_fx = state.default_reverb_opts.studio_fx;
+                    bopts.studio_fx = false;
                     bopts.seed      = has_seed ? static_cast<uint32_t>(seed_d)
                                                : static_cast<uint32_t>(state.resolve_sampler_seed(state.default_reverb_opts.sampler.seed));
                     auto bres = state.synthesize_breeze_tts_locked(text_arg, bopts, /*keep_48k=*/true);
@@ -12887,7 +12890,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         bool first_chunk = true;
         bool write_ok = true;
         double audio_s = 0.0;
-        const bool breeze_neural_48k = (engine_id == 1 && rate == 48000u && state.is_tts_restore_active());
+        static const bool breeze_restore_opt_in = []() {
+            const char * ev = std::getenv("GGML_ARIFI_BREEZE_RESTORE");
+            return ev && ev[0] == '1';
+        }();
+        const bool breeze_neural_48k = (engine_id == 1 && rate == 48000u && breeze_restore_opt_in && state.is_tts_restore_active());
         auto on_chunk = [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
             if (chunk_f32.empty()) return true;
             std::vector<int16_t> pcm;
@@ -12920,7 +12927,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (bopts.instruct.empty() && !wyo_active_mood.empty()) {
                 bopts.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(wyo_active_mood, voice_name);
             }
-            bopts.studio_fx = state.default_reverb_opts.studio_fx;
+            bopts.studio_fx = false;
             bopts.seed      = static_cast<uint32_t>(wyo_reply_seed);
             // Clause 1 builds an underrun-proof runway (-1 -> 18/24 frames); follow-on clauses while
             // audio is already playing emit their first chunk fast (5 frames, ~550 ms) so the

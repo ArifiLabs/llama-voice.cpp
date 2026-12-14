@@ -4,7 +4,12 @@ All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
 ## Unreleased (v0.6.1-dev)
 
-**21 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-097`, `40/40` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` verified on `arifi-v127-dev-2885ffb94b`):**
+**21 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-098`, `40/40` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` verified on `arifi-v127-dev-2885ffb94b`):**
+
+- **Pure Untouched `Breeze-TTS-2` Server Path & Approved Acting Prompt Restoration (`L-098`, LIVE on SER7):**
+  - **Root-Cause Bisect:** Proved `L-094`/`L-095` `-763 MiB` GPU VRAM slash, `REF_KV_CACHE`, `arifi-q4hq`, and `Q8_0` BigVGAN are zero-loss (indistinguishable from full `Q8_0` + `F16`), while forced `StudioFxChain` EQ/compressor + default `LavaSR v2` upsampling + RMS pumping degraded Breeze's theatrical BigVGAN dynamics.
+  - **Clean Engine-Matched DSP Split (`src/server/main.cpp`, `include/llama_voice/actor_router.hpp`):** Defaulted `bopts.studio_fx = false` across all 5 Breeze server paths (still honoring explicit JSON `"studio_fx": true`), moved Breeze `LavaSR v2` behind opt-in `GGML_ARIFI_BREEZE_RESTORE=1` (keeping `LavaSR v2` for external restoration + `OmniVoice`/`Reverb`, and `StudioFx` for `Kale`/`Kokoro`/`Reverb`), and restored the approved `L-085`/`L-087` Breeze acting prompts.
+  - **Verification:** `40/40` native (`28.09 s`) + `40/40` portable `-march=x86-64-v3` (`28.33 s`, `0` unexpected `%zmm`) `ctest` PASS; live SER7 `voice-unified.service` reloaded & `check_jarvis_e2e.py` `11/11 PASS` (`0` warnings, `0` AMDGPU resets).
 
 - **True 48 kHz `Breeze-TTS-2` (`LavaSR v2` Batch + Streaming), Multi-Beat Acting, Pacing Polish & Automated Acoustic QA Director (`L-097`, LIVE on SER7):**
   - **True 48 kHz `LavaSR v2` on `Breeze-TTS-2` (`src/server/main.cpp`):** Wired `apply_tts_restore_locked()` + `level_speech_rms()` + `apply_smooth_tail_fade()` into `synthesize_breeze_tts_locked()` (HTTP `/v1/audio/speech` and MCP `synthesize_speech` default to true 48 kHz) and added click-free `40 ms` left-halo neural 48 kHz streaming restoration into `synthesize_breeze_tts_stream_locked()` + Wyoming `--tts-restore-48k` (`0 MiB` extra VRAM; Wyoming 48 kHz Breeze stream verified `100.0 PASS`, `OVRL=3.16`, `10-18 kHz` air `-32.4 dB`).
