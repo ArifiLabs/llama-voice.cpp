@@ -1277,26 +1277,26 @@ struct ServerState {
         voices[base_name + "_fast"] = {base_name + "_fast", base_name + " (10-step fast studio)", vp, fast_opts, src_dir};
 
         auto studio_opts = def_sopts;
-        studio_opts.sampler.steps = 12;
+        studio_opts.sampler.steps = 16;
         studio_opts.sampler.speed = 1.00f;
         studio_opts.studio_fx     = true;
-        voices[base_name + "_studio"] = {base_name + "_studio", base_name + " (12-step studio)", vp, studio_opts, src_dir};
+        voices[base_name + "_studio"] = {base_name + "_studio", base_name + " (16-step studio)", vp, studio_opts, src_dir};
 
         auto brisk_opts = def_sopts;
-        brisk_opts.sampler.steps           = 12;
+        brisk_opts.sampler.steps           = 16;
         brisk_opts.sampler.speed           = 1.06f;
         brisk_opts.sampler.polish_bias     = 0.4f;
         brisk_opts.sampler.polish_guidance = 0.2f;
         brisk_opts.studio_fx               = def_sopts.studio_fx;
-        voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (12-step brisk)", vp, brisk_opts, src_dir};
+        voices[base_name + "_brisk"] = {base_name + "_brisk", base_name + " (16-step brisk)", vp, brisk_opts, src_dir};
 
         auto mild_opts = def_sopts;
-        mild_opts.sampler.steps           = 12;
+        mild_opts.sampler.steps           = 16;
         mild_opts.sampler.speed           = 1.00f;
         mild_opts.sampler.polish_bias     = 0.4f;
         mild_opts.sampler.polish_guidance = 0.2f;
         mild_opts.studio_fx               = def_sopts.studio_fx;
-        voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (12-step mild)", vp, mild_opts, src_dir};
+        voices[base_name + "_mild"] = {base_name + "_mild", base_name + " (16-step mild)", vp, mild_opts, src_dir};
 
         if (default_voice.empty()) default_voice = base_name;
         voice_count_.store(voices.size(), std::memory_order_release);
@@ -12854,8 +12854,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             item.log_line = lbuf;
             return item;
         }
+        // For Clause 1 before audio has started on live Wyoming, use 12-step OmniVoice so first-audio
+        // stays sub-second (~900 ms) while Clause 2..N (pipelined during playback) run full 16-step studio!
+        llama_voice::SynthesisOptions wyo_c1_opts;
+        const llama_voice::SynthesisOptions * wyo_override = nullptr;
+        if (!audio_started && ci == 0 && !llama_voice::BreezeActorRouter::is_fast_preset(voice_name)) {
+            VoiceEntry ve;
+            if (state.try_resolve_voice(voice_name, ve) && ve.defaults.sampler.steps > 12) {
+                wyo_c1_opts = ve.defaults;
+                wyo_c1_opts.sampler.steps = 12;
+                wyo_override = &wyo_c1_opts;
+            }
+        }
         auto res = state.synthesize_locked(
-            text, voice_name, nullptr,
+            text, voice_name, wyo_override,
             &wyo_active_mood, &wyo_active_mood,
             &wyo_active_expr, &wyo_active_expr,
             &wyo_active_lang, &wyo_active_lang,
