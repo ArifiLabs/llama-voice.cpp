@@ -33,11 +33,23 @@ bool parse_target_type(const std::string & name, ggml_type & out) {
     if (t == "q5_k") { out = GGML_TYPE_Q5_K; return true; }
     if (t == "q4_k") { out = GGML_TYPE_Q4_K; return true; }
     if (t == "q4_0") { out = GGML_TYPE_Q4_0; return true; }
+    if (t == "iq4_nl") { out = GGML_TYPE_IQ4_NL; return true; }
     if (t == "iq4_xs") { out = GGML_TYPE_IQ4_XS; return true; }
     if (t == "q3_k") { out = GGML_TYPE_Q3_K; return true; }
     if (t == "f16")  { out = GGML_TYPE_F16;  return true; }
     return false;
 }
+
+struct ResolvedQuantTypes {
+    ggml_type base    = GGML_TYPE_Q4_K;
+    ggml_type cp      = GGML_TYPE_COUNT;
+    ggml_type attn    = GGML_TYPE_COUNT;
+    ggml_type ffn     = GGML_TYPE_COUNT;
+    ggml_type cp_attn = GGML_TYPE_COUNT;
+    ggml_type cp_ffn  = GGML_TYPE_COUNT;
+    ggml_type head    = GGML_TYPE_COUNT;
+    ggml_type te      = GGML_TYPE_COUNT;
+};
 
 bool contains_ci(const std::string & hay, const char * needle) {
     const std::string lh = to_lower_str(hay);
@@ -52,8 +64,7 @@ bool ends_with_ci(const std::string & hay, const char * suffix) {
 
 ggml_type resolve_tensor_quant_type(
     const ggml_tensor *         t,
-    ggml_type                   dst_type,
-    ggml_type                   cp_dst_type,
+    const ResolvedQuantTypes &  qt,
     const GgufQuantizeOptions & opts) {
     if (!t) return GGML_TYPE_COUNT;
     const std::string name(t->name);
@@ -65,25 +76,6 @@ ggml_type resolve_tensor_quant_type(
     if (n_dims != 2) return GGML_TYPE_COUNT;
     if (t->ne[0] <= 0 || t->ne[1] <= 0) return GGML_TYPE_COUNT;
     if (ggml_nelements(t) < 4096) return GGML_TYPE_COUNT;
-
-    // Optional mixed-precision depth-decoder / CodePredictor override (e.g., Q5_0 Talker + Q4_K CodePredictor)
-    const bool is_cp_tensor =
-        (name.rfind("cp.", 0) == 0) ||
-        (name.rfind("dd.", 0) == 0) ||
-        (name.rfind("depth_decoder.", 0) == 0) ||
-        contains_ci(name, ".cp.");
-    ggml_type eff_type = (is_cp_tensor && cp_dst_type != GGML_TYPE_COUNT) ? cp_dst_type : dst_type;
-    const int64_t blk = ggml_blck_size(eff_type);
-    if (blk > 1 && (t->ne[0] % blk) != 0) {
-        if ((t->ne[0] % 32) == 0) {
-            if (eff_type == GGML_TYPE_Q4_K)      eff_type = GGML_TYPE_Q4_0;
-            else if (eff_type == GGML_TYPE_Q5_K) eff_type = GGML_TYPE_Q5_0;
-            else if (eff_type == GGML_TYPE_Q6_K) eff_type = GGML_TYPE_Q5_0;
-            else return GGML_TYPE_COUNT;
-        } else {
-            return GGML_TYPE_COUNT;
-        }
-    }
 
     // Preserve norms, biases, scales, mel filterbanks, positional embeddings, and frontend G2P tables.
     // Note: 2D Conformer pointwise 1x1 linear projections (conv_pw1.w / conv_pw2.w) are standard GEMMs
@@ -116,6 +108,7 @@ ggml_type resolve_tensor_quant_type(
                          contains_ci(name, "mtp_proj") ||
                          contains_ci(name, "word_emb") ||
                          contains_ci(name, "dec.emb") ||
+                         contains_ci(name, "dec.rvq") ||
                          contains_ci(name, "te.emb") ||
                          contains_ci(name, "te.proj") ||
                          contains_ci(name, "dd.emb") ||
@@ -125,8 +118,56 @@ ggml_type resolve_tensor_quant_type(
 
     const bool is_head = contains_ci(name, "lm_head") ||
                          contains_ci(name, "codec_head") ||
+                         contains_ci(name, "audio_heads") ||
                          contains_ci(name, "output.weight");
     if (is_head && !opts.quantize_lm_head) return GGML_TYPE_COUNT;
+
+    // Role-aware mixed-precision resolution (backbone / depth-decoder / text-encoder / attn / ffn / head)
+    const bool is_te_tensor = (name.rfind("te.", 0) == 0);
+    const bool is_cp_tensor =
+        (name.rfind("cp.", 0) == 0) ||
+        (name.rfind("dd.", 0) == 0) ||
+        (name.rfind("depth_decoder.", 0) == 0) ||
+        contains_ci(name, ".cp.");
+    const bool is_attn =
+        contains_ci(name, "attn_") ||
+        contains_ci(name, ".q.") || contains_ci(name, ".k.") ||
+        contains_ci(name, ".v.") || contains_ci(name, ".o.") ||
+        contains_ci(name, "q_proj") || contains_ci(name, "k_proj") ||
+        contains_ci(name, "v_proj") || contains_ci(name, "o_proj") ||
+        contains_ci(name, "qkv");
+    const bool is_ffn =
+        contains_ci(name, "ffn_") ||
+        contains_ci(name, ".gate.") || contains_ci(name, ".up.") || contains_ci(name, ".down.") ||
+        contains_ci(name, "gate_proj") || contains_ci(name, "up_proj") || contains_ci(name, "down_proj") ||
+        contains_ci(name, "mlp.");
+
+    ggml_type eff_type = qt.base;
+    if (is_head && qt.head != GGML_TYPE_COUNT) {
+        eff_type = qt.head;
+    } else if (is_te_tensor) {
+        if (qt.te != GGML_TYPE_COUNT) eff_type = qt.te;
+    } else if (is_cp_tensor) {
+        if (is_attn && qt.cp_attn != GGML_TYPE_COUNT) eff_type = qt.cp_attn;
+        else if (is_ffn && qt.cp_ffn != GGML_TYPE_COUNT) eff_type = qt.cp_ffn;
+        else if (qt.cp != GGML_TYPE_COUNT) eff_type = qt.cp;
+    } else {
+        if (is_attn && qt.attn != GGML_TYPE_COUNT) eff_type = qt.attn;
+        else if (is_ffn && qt.ffn != GGML_TYPE_COUNT) eff_type = qt.ffn;
+    }
+
+    const int64_t blk = ggml_blck_size(eff_type);
+    if (blk > 1 && (t->ne[0] % blk) != 0) {
+        if ((t->ne[0] % 32) == 0) {
+            if (eff_type == GGML_TYPE_Q4_K || eff_type == GGML_TYPE_IQ4_XS) eff_type = GGML_TYPE_Q4_0;
+            else if (eff_type == GGML_TYPE_Q5_K) eff_type = GGML_TYPE_Q5_0;
+            else if (eff_type == GGML_TYPE_Q6_K) eff_type = GGML_TYPE_Q5_0;
+            else if (eff_type == GGML_TYPE_Q3_K) eff_type = GGML_TYPE_Q4_0;
+            else return GGML_TYPE_COUNT;
+        } else {
+            return GGML_TYPE_COUNT;
+        }
+    }
 
     // Only quantize if target actually shrinks or changes dtype from F32/F16/Q8_0
     if (t->type == eff_type) return GGML_TYPE_COUNT;
@@ -145,6 +186,49 @@ ggml_type resolve_tensor_quant_type(
 
 } // namespace
 
+bool apply_quantize_recipe(const std::string & recipe, GgufQuantizeOptions & opts, std::string * err) {
+    size_t pos = 0;
+    while (pos < recipe.size()) {
+        size_t comma = recipe.find(',', pos);
+        if (comma == std::string::npos) comma = recipe.size();
+        std::string item = recipe.substr(pos, comma - pos);
+        pos = comma + 1;
+        auto trim_s = [](std::string s) {
+            size_t b = 0, e = s.size();
+            while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+            while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+            return s.substr(b, e - b);
+        };
+        item = trim_s(item);
+        if (item.empty()) continue;
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= item.size()) {
+            if (err) *err = "Invalid quantize recipe token (expected key=type): " + item;
+            return false;
+        }
+        const std::string key = to_lower_str(trim_s(item.substr(0, eq)));
+        const std::string val = to_lower_str(trim_s(item.substr(eq + 1)));
+        ggml_type dummy = GGML_TYPE_COUNT;
+        if (!parse_target_type(val, dummy)) {
+            if (err) *err = "Unsupported quant type in recipe '" + item + "'";
+            return false;
+        }
+        if (key == "base" || key == "default") opts.target_type = val;
+        else if (key == "cp" || key == "dd") opts.cp_target_type = val;
+        else if (key == "attn" || key == "bb_attn") opts.attn_target_type = val;
+        else if (key == "ffn" || key == "bb_ffn") opts.ffn_target_type = val;
+        else if (key == "cp_attn" || key == "dd_attn") opts.cp_attn_target_type = val;
+        else if (key == "cp_ffn" || key == "dd_ffn") opts.cp_ffn_target_type = val;
+        else if (key == "head" || key == "lm_head") opts.head_target_type = val;
+        else if (key == "te") opts.te_target_type = val;
+        else {
+            if (err) *err = "Unknown quantize recipe key: " + key + " (expected base,cp,attn,ffn,cp_attn,cp_ffn,head,te)";
+            return false;
+        }
+    }
+    return true;
+}
+
 GgufQuantizeResult quantize_gguf_file(
     const std::string &         in_path,
     const std::string &         out_path,
@@ -152,14 +236,26 @@ GgufQuantizeResult quantize_gguf_file(
     const auto t0 = std::chrono::steady_clock::now();
     GgufQuantizeResult res;
 
-    ggml_type dst_type = GGML_TYPE_Q4_K;
-    if (!parse_target_type(opts.target_type, dst_type)) {
-        res.error = "Unsupported target quant type: " + opts.target_type + " (expected q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16)";
+    ResolvedQuantTypes qt;
+    if (!parse_target_type(opts.target_type, qt.base)) {
+        res.error = "Unsupported target quant type: " + opts.target_type + " (expected q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, iq4_nl, iq4_xs, q3_k, f16)";
         return res;
     }
-    ggml_type cp_dst_type = GGML_TYPE_COUNT;
-    if (!opts.cp_target_type.empty() && !parse_target_type(opts.cp_target_type, cp_dst_type)) {
-        res.error = "Unsupported cp_target_type: " + opts.cp_target_type + " (expected q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, iq4_xs, q3_k, f16)";
+    auto parse_opt = [&](const std::string & s, const char * label, ggml_type & out) -> bool {
+        if (s.empty()) return true;
+        if (!parse_target_type(s, out)) {
+            res.error = std::string("Unsupported ") + label + ": " + s;
+            return false;
+        }
+        return true;
+    };
+    if (!parse_opt(opts.cp_target_type,      "cp_target_type",      qt.cp) ||
+        !parse_opt(opts.attn_target_type,    "attn_target_type",    qt.attn) ||
+        !parse_opt(opts.ffn_target_type,     "ffn_target_type",     qt.ffn) ||
+        !parse_opt(opts.cp_attn_target_type, "cp_attn_target_type", qt.cp_attn) ||
+        !parse_opt(opts.cp_ffn_target_type,  "cp_ffn_target_type",  qt.cp_ffn) ||
+        !parse_opt(opts.head_target_type,    "head_target_type",    qt.head) ||
+        !parse_opt(opts.te_target_type,      "te_target_type",      qt.te)) {
         return res;
     }
 
@@ -234,7 +330,7 @@ GgufQuantizeResult quantize_gguf_file(
             return res;
         }
 
-        const ggml_type resolved = resolve_tensor_quant_type(t_in, dst_type, cp_dst_type, opts);
+        const ggml_type resolved = resolve_tensor_quant_type(t_in, qt, opts);
         const bool do_quant      = (resolved != GGML_TYPE_COUNT);
         auto & job               = jobs[static_cast<size_t>(i)];
         job.idx                  = i;

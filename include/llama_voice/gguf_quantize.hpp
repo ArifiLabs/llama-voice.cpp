@@ -6,12 +6,21 @@
 namespace llama_voice {
 
 struct GgufQuantizeOptions {
-    std::string target_type    = "q4_k"; // q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16
-    std::string cp_target_type;          // optional mixed-precision override for cp.*/depth_decoder.* (e.g. "q4_k")
+    std::string target_type    = "q4_k"; // q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, iq4_nl, iq4_xs, q3_k, f16
+    std::string cp_target_type;          // optional mixed-precision override for cp.*/dd.*/depth_decoder.*
+    std::string attn_target_type;        // optional role override for backbone attention (q/k/v/o)
+    std::string ffn_target_type;         // optional role override for backbone FFN (gate/up/down)
+    std::string cp_attn_target_type;     // optional role override for depth-decoder / CP attention
+    std::string cp_ffn_target_type;      // optional role override for depth-decoder / CP FFN
+    std::string head_target_type;        // optional role override for lm_head / codec_head / audio_heads
+    std::string te_target_type;          // optional role override for text encoder (te.*)
     bool        quantize_lm_head    = true;
     bool        quantize_embeddings = false; // keep token/audio embeddings >= Q8_0 for quality
     int         n_threads           = 0;     // 0 = auto (parallel per-tensor quantization)
 };
+
+// Parse comma-separated mixed-precision recipe string (e.g. "attn=q6_k,cp_attn=q6_k,cp_ffn=iq4_xs,head=q8_0").
+bool apply_quantize_recipe(const std::string & recipe, GgufQuantizeOptions & opts, std::string * err = nullptr);
 
 struct GgufQuantizeResult {
     bool        ok              = false;

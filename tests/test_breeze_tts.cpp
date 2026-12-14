@@ -155,6 +155,7 @@ int main(int argc, char ** argv) {
             o3.instruct = "Cold, clinical, menacing baritone with deliberate pauses";
             o3.guidance_scale_ref = 1.9f; o3.guidance_scale_ins = 1.6f;
             run_case("b3", "Good evening, Mr. Anderson. All systems are online.", o3);
+            run_case("b3_turn2", "The closet light is now off.", o3);
         }
         return 0;
     }

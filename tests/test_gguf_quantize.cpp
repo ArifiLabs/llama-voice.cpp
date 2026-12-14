@@ -204,6 +204,53 @@ int main() {
                     ggml_type_name(tk_tp), ggml_type_name(cp_tp), ggml_type_name(hd_tp));
     }
 
+    // Verify role-aware recipe overrides (attn/ffn/cp_attn/cp_ffn/head) and dec.rvq protection
+    {
+        const std::string rec_in  = (tmp_dir / "rec_in.gguf").string();
+        const std::string rec_out = (tmp_dir / "rec_out.gguf").string();
+        gguf_context * gctx = gguf_init_empty();
+        gguf_set_val_str(gctx, "general.architecture", "breeze_tts");
+        ggml_context * ctx = ggml_init({ggml_tensor_overhead() * 16, nullptr, true});
+        auto add_t = [&](const char * nm) {
+            ggml_tensor * t = ggml_new_tensor(ctx, GGML_TYPE_F32, 2, ne_u);
+            ggml_set_name(t, nm); t->data = w_u.data();
+            gguf_add_tensor(gctx, t);
+        };
+        add_t("bb.blk.0.q.w");
+        add_t("bb.blk.0.gate.w");
+        add_t("dd.blk.0.q.w");
+        add_t("dd.blk.0.gate.w");
+        add_t("dd.lm_head.0.w");
+        add_t("dec.rvq.0");
+        if (!check(gguf_write_to_file(gctx, rec_in.c_str(), false), "write rec_in.gguf")) {
+            gguf_free(gctx); ggml_free(ctx); return EXIT_FAILURE;
+        }
+        gguf_free(gctx); ggml_free(ctx);
+
+        llama_voice::GgufQuantizeOptions ropts;
+        ropts.target_type = "q4_k";
+        std::string rerr;
+        if (!check(llama_voice::apply_quantize_recipe("attn=q5_0,cp_attn=q6_k,cp_ffn=iq4_xs,head=q8_0", ropts, &rerr),
+                   rerr.c_str())) return EXIT_FAILURE;
+        const auto rres = llama_voice::quantize_gguf_file(rec_in, rec_out, ropts);
+        if (!check(rres.ok && rres.quant_tensors == 5 && rres.total_tensors == 6, "role recipe quantize count")) return EXIT_FAILURE;
+        ggml_type tp_bq = GGML_TYPE_COUNT, tp_bg = GGML_TYPE_COUNT, tp_dq = GGML_TYPE_COUNT,
+                  tp_dg = GGML_TYPE_COUNT, tp_hd = GGML_TYPE_COUNT, tp_rv = GGML_TYPE_COUNT;
+        (void) read_tensor_as_f32(rec_out, "bb.blk.0.q.w",    &tp_bq);
+        (void) read_tensor_as_f32(rec_out, "bb.blk.0.gate.w", &tp_bg);
+        (void) read_tensor_as_f32(rec_out, "dd.blk.0.q.w",    &tp_dq);
+        (void) read_tensor_as_f32(rec_out, "dd.blk.0.gate.w", &tp_dg);
+        (void) read_tensor_as_f32(rec_out, "dd.lm_head.0.w",  &tp_hd);
+        (void) read_tensor_as_f32(rec_out, "dec.rvq.0",       &tp_rv);
+        if (!check(tp_bq == GGML_TYPE_Q5_0 && tp_bg == GGML_TYPE_Q4_K &&
+                   tp_dq == GGML_TYPE_Q6_K && tp_dg == GGML_TYPE_IQ4_XS &&
+                   tp_hd == GGML_TYPE_Q8_0 && tp_rv == GGML_TYPE_F32,
+                   "role recipe tensor dtypes mismatch")) return EXIT_FAILURE;
+        std::printf("[PASS] role recipe -> types=(bb_q:%s, bb_g:%s, dd_q:%s, dd_g:%s, head:%s, rvq:%s)\n",
+                    ggml_type_name(tp_bq), ggml_type_name(tp_bg), ggml_type_name(tp_dq),
+                    ggml_type_name(tp_dg), ggml_type_name(tp_hd), ggml_type_name(tp_rv));
+    }
+
     // Verify invalid target returns clean error
     {
         llama_voice::GgufQuantizeOptions bad;

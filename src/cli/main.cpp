@@ -117,8 +117,9 @@ void print_usage(const char * prog) {
         "  --aec-ref <ref.wav>      Far-end playback reference audio for --aec\n"
         "  --aec-tail-ms <int>      AEC filter tail length in ms (default: 160)\n"
         "  --aec-delay-ms <int>     Fixed playback-to-mic delay in ms (default: 0 = auto GCC-PHAT lock)\n"
-        "  --quantize <in> <out> <t> Zero-Python native GGUF weight quantizer (q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, f16)\n"
+        "  --quantize <in> <out> <t> Zero-Python native GGUF weight quantizer (q8_0, q6_k, q5_0, q5_k, q4_k, q4_0, iq4_nl, iq4_xs, q3_k, f16)\n"
         "  --quantize-cp <type>     Optional mixed-precision quant override for CodePredictor/depth-decoder tensors (e.g. q4_k)\n"
+        "  --quantize-recipe <spec> Role-aware mixed-precision overrides (e.g. attn=q6_k,cp_attn=q6_k,cp_ffn=iq4_xs,head=q8_0)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
         "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
         "  --speaker-id <gguf>      Native C++20/ggml Wespeaker ResNet34-LM speaker embedding & diarization\n"
@@ -200,6 +201,7 @@ int main(int argc, char ** argv) {
     std::string quant_out_path;
     std::string quant_type;
     std::string quant_cp_type;
+    std::string quant_recipe;
     std::string omni_path;
     std::string wake_path;
     std::string wake_word;
@@ -336,6 +338,7 @@ int main(int argc, char ** argv) {
             quant_type     = argv[++i];
         }
         else if (a == "--quantize-cp" && i + 1 < argc) quant_cp_type = argv[++i];
+        else if (a == "--quantize-recipe" && i + 1 < argc) quant_recipe = argv[++i];
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
         else if (a == "--speaker-id" && i + 1 < argc) speaker_id_path = argv[++i];
@@ -1016,6 +1019,13 @@ int main(int argc, char ** argv) {
         qopts.target_type    = quant_type;
         qopts.cp_target_type = quant_cp_type;
         qopts.n_threads      = lopts.cpu_threads;
+        if (!quant_recipe.empty()) {
+            std::string rerr;
+            if (!llama_voice::apply_quantize_recipe(quant_recipe, qopts, &rerr)) {
+                std::fprintf(stderr, "Error parsing --quantize-recipe: %s\n", rerr.c_str());
+                return EXIT_FAILURE;
+            }
+        }
         auto qres = llama_voice::quantize_gguf_file(quant_in_path, quant_out_path, qopts);
         if (!qres.ok) {
             std::fprintf(stderr, "Error quantizing GGUF: %s\n", qres.error.c_str());
@@ -1024,7 +1034,8 @@ int main(int argc, char ** argv) {
         const double in_mb  = static_cast<double>(qres.input_bytes) / (1024.0 * 1024.0);
         const double out_mb = static_cast<double>(qres.output_bytes) / (1024.0 * 1024.0);
         const double pct    = (in_mb > 0.0) ? ((1.0 - out_mb / in_mb) * 100.0) : 0.0;
-        const std::string tlabel = quant_cp_type.empty() ? quant_type : (quant_type + "+cp:" + quant_cp_type);
+        std::string tlabel = quant_cp_type.empty() ? quant_type : (quant_type + "+cp:" + quant_cp_type);
+        if (!quant_recipe.empty()) tlabel += "[" + quant_recipe + "]";
         if (json_stats) {
             std::printf("{\"ok\":true,\"type\":\"%s\",\"total_tensors\":%d,\"quant_tensors\":%d,\"in_mib\":%.2f,\"out_mib\":%.2f,\"reduction_pct\":%.1f,\"elapsed_ms\":%.1f}\n",
                         tlabel.c_str(), qres.total_tensors, qres.quant_tensors, in_mb, out_mb, pct, qres.elapsed_ms);
