@@ -65,11 +65,14 @@ AudioStats analyze_audio(const std::vector<float> & x, uint32_t sr) {
 int main(int argc, char ** argv) {
     bool use_cpu = false;
     std::string custom_model;
+    std::string greedy_dump;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpu") == 0) {
             use_cpu = true;
         } else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             custom_model = argv[++i];
+        } else if (std::strcmp(argv[i], "--greedy-dump") == 0 && i + 1 < argc) {
+            greedy_dump = argv[++i];
         }
     }
 
@@ -122,6 +125,39 @@ int main(int argc, char ** argv) {
               << ", enc=" << (model.has_encoder() ? "yes" : "no")
               << ") on " << model.backend_name()
               << " (" << (model.weight_bytes() / (1024.0 * 1024.0)) << " MiB weights)\n";
+
+    if (!greedy_dump.empty()) {
+        auto run_case = [&](const std::string & tag, const std::string & txt, const BreezeTtsSynthOptions & o) {
+            auto r = model.synthesize(txt, o);
+            write_wav_pcm16_file(greedy_dump + "_" + tag + ".wav", r.audio, r.sample_rate);
+            std::cout << "[GREEDY] " << tag << " cfg=" << r.cfg_branches << "B frames=" << r.n_frames
+                      << " pf=" << r.prefill_ms << " bb=" << r.backbone_ms << " dd=" << r.depth_ms
+                      << " total=" << r.total_ms << "\n";
+        };
+        BreezeTtsSynthOptions o1;
+        o1.speaker = "S0"; o1.guidance_scale = 1.0f; o1.temperature = 0.0f; o1.depth_temperature = 0.0f;
+        o1.max_new_tokens = 24; o1.seed = 42;
+        run_case("b1", "Good evening. All systems are online.", o1);
+
+        BreezeTtsSynthOptions o2 = o1;
+        o2.instruct = "A warm, articulate British male voice speaking calmly and clearly.";
+        o2.guidance_scale = 2.0f;
+        run_case("b2", "Good evening. All systems are online.", o2);
+
+        const std::string ref_wav = "/home/ahmed/ArifiLabs/house/voice/data/reverb-tts/voices/smith-ref.wav";
+        const std::string ref_txt_p = "/home/ahmed/ArifiLabs/house/voice/data/reverb-tts/voices/smith-ref.txt";
+        if (fs::exists(ref_wav) && fs::exists(ref_txt_p)) {
+            std::ifstream ifs(ref_txt_p);
+            std::string ref_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            while (!ref_txt.empty() && (ref_txt.back() == '\n' || ref_txt.back() == '\r')) ref_txt.pop_back();
+            BreezeTtsSynthOptions o3 = o1;
+            o3.ref_wav_path = ref_wav; o3.ref_text = ref_txt;
+            o3.instruct = "Cold, clinical, menacing baritone with deliberate pauses";
+            o3.guidance_scale_ref = 1.9f; o3.guidance_scale_ins = 1.6f;
+            run_case("b3", "Good evening, Mr. Anderson. All systems are online.", o3);
+        }
+        return 0;
+    }
 
     // 3. Tokenizer special-token & BPE sanity checks
     {
