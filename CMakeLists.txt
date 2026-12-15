@@ -169,6 +169,7 @@ add_library(llama_voice_models STATIC
     src/models/dpdfnet.cpp
     src/models/srota_turn.cpp
     src/models/speech_restorer.cpp
+    src/models/overtone.cpp
     src/models/nemotron_diarizer.cpp
     src/models/voxlock.cpp
     src/models/qwen3_tts.cpp
@@ -536,4 +537,12 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_breeze_tts COMMAND test_breeze_tts WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_overtone tests/test_overtone.cpp)
+    target_link_libraries(test_overtone PRIVATE llama_voice_models)
+    target_compile_options(test_overtone PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_overtone COMMAND test_overtone WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

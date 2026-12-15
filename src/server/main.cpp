@@ -37,6 +37,7 @@
 #include "llama_voice/breeze_tts.hpp"
 #include "llama_voice/actor_router.hpp"
 #include "llama_voice/speech_restorer.hpp"
+#include "llama_voice/overtone.hpp"
 #include "llama_voice/streaming_stt_stabilizer.hpp"
 #include "llama_voice/prosody_analyzer.hpp"
 #include "llama_voice/npu_backend.hpp"
@@ -844,6 +845,13 @@ struct ServerState {
     float                                           tts_restorer_cutoff_hz = 8500.0f; // 8.5 kHz preserves 100% of 24 kHz actor timbre (4 kHz is for 8/16 kHz mics!)
     bool                                            tts_restore_enabled    = false;   // --tts-restore (LavaSR v2 studio mastering on TTS)
     bool                                            tts_restore_48k        = false;   // --tts-restore-48k (keep true 48 kHz on Wyoming too; HTTP defaults to true!)
+    llama_voice::OvertoneModel                      overtone;
+    std::string                                     overtone_path;
+    bool                                            overtone_lazy          = true;    // Lazy-loaded by default (0 MiB idle VRAM; evicted after --lazy-idle-s)
+    bool                                            overtone_force_cpu     = false;
+    bool                                            overtone_pause_gate    = false;
+    bool                                            tts_overtone_enabled   = false;   // --tts-overtone (opt-in 48 kHz Overtone finisher on /v1/audio/speech)
+    std::atomic<int64_t>                            overtone_last_used_ms{0};
     bool                                            omni_voices_all     = false; // --omni-voices all|*
     std::vector<std::string>                        omni_voices_list;            // --omni-voices jarvis,noir,hal9000,joker
     bool                                            breeze_voices_all   = false; // --breeze-voices all|*
@@ -1147,6 +1155,7 @@ struct ServerState {
 
     ~ServerState() {
         // Release ALL GPU model borrowers BEFORE freeing the shared GPU allocator & backend
+        overtone.unload();
         restorer.unload();
         srota_turn.unload();
         diarizer.unload();
@@ -1210,6 +1219,7 @@ struct ServerState {
     }
     bool has_any_audio_filter() const noexcept { return has_isolator() || audio_filter != nullptr; }
     bool has_restorer() const noexcept         { return !restorer_path.empty() && restorer.is_loaded(); }
+    bool has_overtone() const noexcept         { return !overtone_path.empty(); }
     bool has_srota_turn() const noexcept       { return !srota_turn_path.empty() && srota_turn.is_loaded(); }
     bool has_diarizer() const noexcept         { return !diarizer_path.empty() && diarizer.is_loaded(); }
     bool has_voxlock() const noexcept          { return !voxlock_path.empty() && voxlock.is_loaded(); }
@@ -1221,6 +1231,7 @@ struct ServerState {
         return !env_off && has_voxlock() && wake_voxlock_mode != "off";
     }
     bool use_gpu_for_restorer() const noexcept { return load_opts.use_vulkan && !restorer_force_cpu; }
+    bool use_gpu_for_overtone() const noexcept { return load_opts.use_vulkan && !overtone_force_cpu; }
     bool use_gpu_for_srota_turn() const noexcept { return load_opts.use_vulkan && !srota_turn_force_cpu; }
     bool use_gpu_for_diarizer() const noexcept { return load_opts.use_vulkan && !diarizer_force_cpu; }
     bool has_wake() const noexcept     { return !wake_path.empty() && wake.is_loaded(); }
@@ -1260,6 +1271,7 @@ struct ServerState {
                voice_isolator.is_loaded() || omni.is_loaded() ||
                (use_gpu_for_speaker_id() && speaker_id.is_loaded()) ||
                (use_gpu_for_restorer() && restorer.is_loaded()) ||
+               (use_gpu_for_overtone() && overtone.is_loaded()) ||
                (use_gpu_for_srota_turn() && srota_turn.is_loaded()) ||
                (use_gpu_for_diarizer() && diarizer.is_loaded());
     }
@@ -1386,6 +1398,7 @@ struct ServerState {
         rebind_gpu_allocr(stt);
         rebind_gpu_allocr(speaker_id);
         rebind_gpu_allocr(restorer);
+        rebind_gpu_allocr(overtone);
         rebind_gpu_allocr(srota_turn);
         rebind_gpu_allocr(diarizer);
         llama_voice::free_shared_gpu_allocr(old);
@@ -3494,6 +3507,26 @@ struct ServerState {
         std::fprintf(stderr, "[Server] Lazy-woke Breeze-TTS-2 (%s, quant=%s, enc=%s) in %.0f ms\n",
                      breeze_tts.backend_name().c_str(), breeze_tts.config().quant.c_str(),
                      breeze_tts.has_encoder() ? "yes" : "no", ms);
+        return true;
+    }
+
+    bool ensure_overtone_loaded_locked(std::string * err = nullptr) {
+        if (!has_overtone()) return false;
+        if (overtone.is_loaded()) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        llama_voice::OvertoneLoadOptions oopts;
+        oopts.use_vulkan     = use_gpu_for_overtone();
+        oopts.gpu_device     = load_opts.gpu_device;
+        oopts.cpu_threads    = load_opts.cpu_threads;
+        oopts.shared_backend = oopts.use_vulkan ? ensure_gpu_backend_locked() : nullptr;
+        if (!overtone.load(overtone_path, oopts, err)) return false;
+        if (oopts.use_vulkan) overtone.set_shared_allocr(shared_gpu_allocr());
+        overtone_last_used_ms.store(now_ms());
+        llama_voice::platform::trim_heap();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "[Server] Lazy-woke Engine #22 Overtone (%s, %s, %.1f MiB) in %.0f ms\n",
+                     overtone.config().variant.c_str(), overtone.backend_name().c_str(),
+                     overtone.weight_bytes() / (1024.0 * 1024.0), ms);
         return true;
     }
 
@@ -5758,6 +5791,19 @@ struct ServerState {
                 }
             }
         }
+        if (overtone_lazy && lazy_idle_s > 0 && overtone.is_loaded()) {
+            const int64_t o_idle = now_ms() - overtone_last_used_ms.load();
+            if (o_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                std::lock_guard<std::mutex> lk(synth_mu);
+                if (overtone.is_loaded() &&
+                    (now_ms() - overtone_last_used_ms.load()) >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
+                    overtone.unload();
+                    llama_voice::platform::trim_heap();
+                    std::fprintf(stderr, "[Server] Lazy engine Overtone idle for %ds -> unloaded (rss=%.1fMB)\n",
+                                 lazy_idle_s, cur_rss_mb());
+                }
+            }
+        }
         if (qwen3_tts_lazy && lazy_idle_s > 0 && qwen3_tts.is_loaded()) {
             const int64_t q_idle = now_ms() - qwen3_tts_last_used_ms.load();
             if (q_idle >= static_cast<int64_t>(lazy_idle_s) * 1000LL) {
@@ -5813,6 +5859,9 @@ struct ServerState {
             }
             if (use_gpu_for_breeze_tts()) {
                 breeze_tts.unload();
+            }
+            if (use_gpu_for_overtone()) {
+                overtone.unload();
             }
             const bool aux_gpu_pinned =
                 (use_gpu_for_restorer() && restorer.is_loaded()) ||
@@ -7925,6 +7974,11 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"wake_voxlock_wins\":" << state.wake_voxlock_wins.load()
            << ",\"restorer_enabled\":" << (state.has_restorer() ? "true" : "false")
            << ",\"restorer_backend\":\"" << (state.has_restorer() ? state.restorer.backend_name() : "none") << "\""
+           << ",\"overtone_enabled\":" << (state.has_overtone() ? "true" : "false")
+           << ",\"overtone_loaded\":" << (state.overtone.is_loaded() ? "true" : "false")
+           << ",\"overtone_lazy\":" << (state.overtone_lazy ? "true" : "false")
+           << ",\"overtone_backend\":\"" << (state.overtone.is_loaded() ? state.overtone.backend_name() : (state.has_overtone() ? "lazy" : "none")) << "\""
+           << ",\"tts_overtone_enabled\":" << ((state.tts_overtone_enabled && state.has_overtone()) ? "true" : "false")
            << ",\"tts_restore_enabled\":" << ((state.tts_restore_enabled && state.has_restorer()) ? "true" : "false")
            << ",\"tts_restore_48k\":" << (state.tts_restore_48k ? "true" : "false")
            << ",\"reverb_lazy\":" << (state.reverb_lazy ? "true" : "false")
@@ -10035,30 +10089,9 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return;
     }
 
-    if (method == "POST" && (path == "/v1/audio/denoise" || path == "/v1/audio/restore")) {
-        const bool is_restore_ep = (path == "/v1/audio/restore");
-        if (!state.has_isolator() && !(is_restore_ep && state.has_restorer())) {
-            const std::string e = "{\"error\":{\"message\":\"Audio denoiser/restorer not configured (pass --audio-filter-model or --restorer)\"}}";
-            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
-            close_socket(fd);
-            return;
-        }
-        uint32_t def_sr = 16000;
-        const std::string sr_q = get_query_param("sample_rate");
-        if (!sr_q.empty()) {
-            try {
-                const int v = std::stoi(sr_q);
-                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
-            } catch (...) {}
-        }
-        std::vector<float> samples;
-        uint32_t sr = def_sr;
-        if (!extract_audio_payload(samples, sr, def_sr)) {
-            const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
-            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
-            close_socket(fd);
-            return;
-        }
+    if (method == "POST" && (path == "/v1/audio/denoise" || path == "/v1/audio/restore" || path == "/v1/audio/overtone")) {
+        const bool is_overtone_ep = (path == "/v1/audio/overtone");
+        const bool is_restore_ep  = (path == "/v1/audio/restore");
         auto get_param = [&](const std::string & key) -> std::string {
             const std::string qk = key + "=";
             const size_t qp = query.find(qk);
@@ -10082,6 +10115,144 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             }
             return {};
         };
+        const std::string req_engine = to_lower_ascii(get_param("engine"));
+        const bool want_overtone_ep = is_overtone_ep || (is_restore_ep && req_engine == "overtone") ||
+                                      (is_restore_ep && !state.has_restorer() && state.has_overtone());
+
+        if (want_overtone_ep) {
+            if (!state.has_overtone()) {
+                const std::string e = "{\"error\":{\"message\":\"Overtone not configured (pass --overtone <overtone.gguf>)\"}}";
+                send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            // Decode stereo WAV directly when raw audio/wav body is provided; fall back to universal mono decoder.
+            std::vector<float> left, right;
+            uint32_t sr = 48000;
+            int in_ch = 1;
+            const auto raw_span = std::span<const uint8_t>(reinterpret_cast<const uint8_t *>(body.data()), body.size());
+            if (!llama_voice::io::decode_wav_stereo_bytes(raw_span, left, right, sr, in_ch)) {
+                uint32_t def_sr = 48000;
+                const std::string sr_q = get_query_param("sample_rate");
+                if (!sr_q.empty()) {
+                    try {
+                        const int v = std::stoi(sr_q);
+                        if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+                    } catch (...) {}
+                }
+                if (!extract_audio_payload(left, sr, def_sr)) {
+                    const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
+                    send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+                    close_socket(fd);
+                    return;
+                }
+                right = left;
+                in_ch = 1;
+            }
+            const std::string ch_q = to_lower_ascii(get_param("channels"));
+            const bool keep_stereo = (ch_q == "stereo") || (ch_q != "mono" && in_ch >= 2);
+            const std::string req_denoise = to_lower_ascii(get_param("denoise"));
+            const bool pre_denoise = (req_denoise == "1" || req_denoise == "true" || req_denoise == "yes") &&
+                                     state.has_isolator() && state.isolator_is_dpdfnet;
+            double infer_ms = 0.0;
+            if (pre_denoise) {
+                llama_voice::DpdfNetStats dst{};
+                left = state.dpdfnet.denoise(left, static_cast<int>(sr), state.audio_filter_attn_limit_db, state.audio_filter_natural, &dst);
+                infer_ms += dst.total_ms;
+                if (keep_stereo) {
+                    right = state.dpdfnet.denoise(right, static_cast<int>(sr), state.audio_filter_attn_limit_db, state.audio_filter_natural, &dst);
+                    infer_ms += dst.total_ms;
+                } else {
+                    right = left;
+                }
+            }
+            llama_voice::OvertoneOptions oopts;
+            const std::string steps_q = get_param("steps");
+            if (!steps_q.empty()) oopts.steps = std::clamp(std::atoi(steps_q.c_str()), 1, 16);
+            oopts.pause_gate = state.overtone_pause_gate;
+            const std::string pg_q = to_lower_ascii(get_param("pause_gate"));
+            if (pg_q == "1" || pg_q == "true" || pg_q == "yes") oopts.pause_gate = true;
+            else if (pg_q == "0" || pg_q == "false" || pg_q == "no") oopts.pause_gate = false;
+            const std::string seed_q = get_param("seed");
+            if (!seed_q.empty()) oopts.seed = static_cast<uint64_t>(std::strtoull(seed_q.c_str(), nullptr, 10));
+
+            llama_voice::OvertoneResult ores;
+            std::string oerr;
+            {
+                std::lock_guard<std::mutex> lk(state.synth_mu);
+                if (!state.ensure_overtone_loaded_locked(&oerr)) {
+                    const std::string e = "{\"error\":{\"message\":\"failed to load Overtone: " + json_escape(oerr) + "\"}}";
+                    send_http_response(fd, 500, "Internal Server Error", "application/json", e.data(), e.size());
+                    close_socket(fd);
+                    return;
+                }
+                ores = keep_stereo ? state.overtone.enhance_stereo(left, right, sr, oopts)
+                                   : state.overtone.enhance_mono(left, sr, oopts);
+                state.maybe_shrink_gpu_scratch_locked();
+                const int64_t tnow = ServerState::now_ms();
+                state.overtone_last_used_ms.store(tnow);
+                state.last_activity_ms.store(tnow);
+            }
+            if (ores.left_48k.empty()) {
+                const std::string e = "{\"error\":{\"message\":\"Overtone enhancement produced empty audio\"}}";
+                send_http_response(fd, 500, "Internal Server Error", "application/json", e.data(), e.size());
+                close_socket(fd);
+                return;
+            }
+            infer_ms += ores.total_ms;
+            const int bits = std::max(
+                llama_voice::io::parse_wav_bit_depth(get_param("wav_format")),
+                llama_voice::io::parse_wav_bit_depth(get_param("response_format")));
+            std::vector<uint8_t> encoded;
+            if (keep_stereo) {
+                encoded = (bits == 24)
+                    ? llama_voice::io::encode_wav_stereo_pcm24(ores.left_48k, ores.right_48k, ores.sample_rate)
+                    : (bits == 32 ? llama_voice::io::encode_wav_stereo_f32(ores.left_48k, ores.right_48k, ores.sample_rate)
+                                  : llama_voice::io::encode_wav_stereo_pcm16(ores.left_48k, ores.right_48k, ores.sample_rate));
+            } else if (bits == 24) {
+                encoded = llama_voice::io::encode_wav_pcm24(ores.left_48k, ores.sample_rate);
+            } else if (bits == 32) {
+                encoded = llama_voice::io::encode_wav_f32(ores.left_48k, ores.sample_rate);
+            } else {
+                std::vector<int16_t> pcm16;
+                llama_voice::dsp::StudioFxChain::float_to_pcm16(ores.left_48k, pcm16);
+                encoded = llama_voice::io::encode_wav_pcm16(pcm16, ores.sample_rate);
+            }
+            const double audio_s = static_cast<double>(ores.left_48k.size()) / static_cast<double>(ores.sample_rate);
+            const char * eng_lbl = pre_denoise ? "dpdfnet+overtone" : "overtone";
+            std::fprintf(stderr, "[HTTP] %s engine=%s sr=%u->%u ch=%d->%d bits=%d audio=%.2fs in %.1f ms (%.2fx RT)\n",
+                         path.c_str(), eng_lbl, sr, ores.sample_rate, in_ch, ores.channels, bits, audio_s, infer_ms, ores.rtf);
+            char ov_hdr[256];
+            std::snprintf(ov_hdr, sizeof(ov_hdr),
+                          "X-Engine: %s\r\nX-Sample-Rate: %u\r\nX-Channels: %d\r\nX-Wav-Bit-Depth: %d\r\nX-Overtone-Ms: %.1f\r\nX-Overtone-RTF: %.2f\r\n",
+                          eng_lbl, ores.sample_rate, ores.channels, bits, infer_ms, ores.rtf);
+            send_http_response(fd, 200, "OK", "audio/wav", reinterpret_cast<const char *>(encoded.data()), encoded.size(), ov_hdr);
+            close_socket(fd);
+            return;
+        }
+
+        if (!state.has_isolator() && !(is_restore_ep && state.has_restorer())) {
+            const std::string e = "{\"error\":{\"message\":\"Audio denoiser/restorer not configured (pass --audio-filter-model, --restorer, or --overtone)\"}}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
+        std::vector<float> samples;
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr)) {
+            const std::string e = "{\"error\":{\"message\":\"invalid audio payload\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
         const std::string req_fmt = get_param("response_format");
         const std::string out_fmt = req_fmt.empty() ? "wav" : req_fmt;
         const std::string req_blend = get_param("blend");
@@ -10700,6 +10871,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         bool want_stream = false;
         (void) json_get_bool(body, "stream", want_stream);
+        bool want_overtone_finish = state.tts_overtone_enabled;
+        (void) json_get_bool(body, "overtone", want_overtone_finish);
 
         auto send_encoded_speech = [&](const char * engine_name,
                                        std::span<const float> audio_f32,
@@ -10708,10 +10881,40 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                                        double total_ms,
                                        double audio_s,
                                        double rtf) {
+            std::vector<float> ov_f32;
+            std::vector<int16_t> ov_pcm16;
+            std::string eff_engine = engine_name;
+            if (want_overtone_finish && state.has_overtone() && !audio_f32.empty()) {
+                llama_voice::OvertoneResult ores;
+                {
+                    std::lock_guard<std::mutex> lk(state.synth_mu);
+                    std::string oerr;
+                    if (state.ensure_overtone_loaded_locked(&oerr)) {
+                        llama_voice::OvertoneOptions oopts;
+                        oopts.pause_gate = state.overtone_pause_gate;
+                        ores = state.overtone.enhance_mono(audio_f32, sr, oopts);
+                        state.maybe_shrink_gpu_scratch_locked();
+                        const int64_t tnow = ServerState::now_ms();
+                        state.overtone_last_used_ms.store(tnow);
+                        state.last_activity_ms.store(tnow);
+                    }
+                }
+                if (!ores.left_48k.empty()) {
+                    ov_f32 = std::move(ores.left_48k);
+                    llama_voice::dsp::StudioFxChain::float_to_pcm16(ov_f32, ov_pcm16);
+                    audio_f32 = ov_f32;
+                    pcm16     = ov_pcm16;
+                    sr        = ores.sample_rate;
+                    total_ms += ores.total_ms;
+                    audio_s   = static_cast<double>(ov_f32.size()) / static_cast<double>(sr);
+                    rtf       = (total_ms / 1000.0) / std::max(1e-6, audio_s);
+                    eff_engine += "+overtone";
+                }
+            }
             char xhdr[384];
             std::snprintf(xhdr, sizeof(xhdr),
                           "X-Engine: %s\r\nX-Sample-Rate: %u\r\nX-Wav-Bit-Depth: %d\r\nX-Elapsed-Ms: %.2f\r\nX-Synthesis-Ms: %.2f\r\nX-Synth-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\n",
-                          engine_name, sr, wav_bits, total_ms, total_ms, total_ms, audio_s, rtf);
+                          eff_engine.c_str(), sr, wav_bits, total_ms, total_ms, total_ms, audio_s, rtf);
             std::vector<uint8_t> encoded;
             if (wav_bits == 24) {
                 encoded = llama_voice::io::encode_wav_pcm24(audio_f32, sr);
@@ -14129,6 +14332,11 @@ void print_usage(const char * prog) {
         "  --wake-prewarm-url <url>   Non-blocking llama.cpp URL to pre-warm on wake detection (e.g. http://127.0.0.1:8080)\n"
         "  --wake-prewarm-cooldown-s <int> Minimum seconds between wake pre-warm checks (default: 15)\n"
         "  --restorer <gguf>          Engine #15 LavaSR v2 48 kHz neural speech restorer GGUF\n"
+        "  --overtone <gguf>          Engine #22 Overtone 48 kHz stereo/mono bandwidth extender & codec restorer GGUF (lazy GPU by default)\n"
+        "  --hot-overtone             Keep Engine #22 Overtone preloaded at startup instead of lazy-loading on first call\n"
+        "  --overtone-cpu             Pin Engine #22 Overtone strictly to CPU (0 MiB VRAM)\n"
+        "  --overtone-pause-gate      Suppress >8 kHz synthesis in silent pauses (for noisy/vintage clips)\n"
+        "  --tts-overtone [gguf]      Finish HTTP /v1/audio/speech TTS output to 48 kHz via Overtone (0.999+ actor identity lock)\n"
         "  --restorer-cpu             Pin Engine #15 speech restorer strictly to CPU (0 MiB VRAM)\n"
         "  --restorer-cutoff-hz <Hz>  FastLRMerge Linkwitz-Riley low-band preservation cutoff (default: 4000)\n"
         "  --tts-restore [gguf]       Apply Engine #15 LavaSR v2 neural studio mastering to TTS output (~12-28 ms, 0 extra scratch)\n"
@@ -14337,6 +14545,11 @@ int main(int argc, char ** argv) {
     float                          tts_restorer_cutoff_hz = 8500.0f;
     bool                           tts_restore_enabled    = false;
     bool                           tts_restore_48k        = false;
+    std::string                    overtone_path;
+    bool                           overtone_lazy          = true;
+    bool                           overtone_force_cpu     = false;
+    bool                           overtone_pause_gate    = false;
+    bool                           tts_overtone_enabled   = false;
     std::string                    omni_voices_spec;
     std::string                    srota_turn_path;
     bool                           srota_turn_force_cpu = false;
@@ -14651,6 +14864,16 @@ int main(int argc, char ** argv) {
             }
             else if (a == "--tts-restore-48k") tts_restore_48k = true;
             else if (a == "--tts-restore-cutoff-hz" && i + 1 < argc) tts_restorer_cutoff_hz = std::strtof(argv[++i], nullptr);
+            else if (a == "--overtone" && i + 1 < argc) overtone_path = argv[++i];
+            else if (a == "--hot-overtone") overtone_lazy = false;
+            else if (a == "--overtone-cpu") overtone_force_cpu = true;
+            else if (a == "--overtone-pause-gate") overtone_pause_gate = true;
+            else if (a == "--tts-overtone") {
+                tts_overtone_enabled = true;
+                if (i + 1 < argc && argv[i + 1][0] != '-') {
+                    overtone_path = argv[++i];
+                }
+            }
             else if (a == "--omni-voices" && i + 1 < argc) omni_voices_spec = argv[++i];
             else if (a == "--breeze-voices" && i + 1 < argc) breeze_voices_spec = argv[++i];
             else if (a == "--breeze-actor-auto") breeze_actor_auto = true;
@@ -14742,10 +14965,11 @@ int main(int argc, char ** argv) {
     const bool want_spkid  = !speaker_id_path.empty();
     const bool want_wake   = !wake_path.empty();
     const bool want_rest   = !restorer_path.empty();
+    const bool want_over   = !overtone_path.empty();
     const bool want_srota  = !srota_turn_path.empty();
     const bool want_diar   = !diarizer_path.empty();
     const bool want_vox    = !voxlock_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
+    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_over && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -14812,6 +15036,11 @@ int main(int argc, char ** argv) {
     state.tts_restorer_cutoff_hz = tts_restorer_cutoff_hz;
     state.tts_restore_enabled    = tts_restore_enabled;
     state.tts_restore_48k        = tts_restore_48k;
+    state.overtone_path          = overtone_path;
+    state.overtone_lazy          = overtone_lazy;
+    state.overtone_force_cpu     = overtone_force_cpu;
+    state.overtone_pause_gate    = overtone_pause_gate;
+    state.tts_overtone_enabled   = tts_overtone_enabled;
     if (!omni_voices_spec.empty()) {
         std::string cur;
         auto push_ov = [&](std::string tok) {
@@ -15407,6 +15636,18 @@ int main(int argc, char ** argv) {
         (void) state.restorer.restore(z, 48000);
         std::fprintf(stderr, "[Server] Loaded Engine #15 LavaSR v2 Restorer (%s, %.1f MiB, cutoff=%.0f Hz)\n",
                      state.restorer.backend_name().c_str(), state.restorer.weight_bytes() / (1024.0 * 1024.0), restorer_cutoff_hz);
+    }
+    if (want_over) {
+        if (overtone_lazy) {
+            std::fprintf(stderr, "[Server] Engine #22 Overtone configured in lazy mode (0 MiB idle VRAM; wakes on /v1/audio/overtone or overtone=true, unloads after %ds idle)\n",
+                         lazy_idle_s);
+        } else {
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            if (!state.ensure_overtone_loaded_locked(&err)) {
+                std::fprintf(stderr, "Failed to load Overtone (Engine #22): %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+        }
     }
     if (want_srota) {
         const bool sr_gpu = state.use_gpu_for_srota_turn();

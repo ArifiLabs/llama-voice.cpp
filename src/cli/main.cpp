@@ -21,6 +21,7 @@
 #include "llama_voice/pronunciation.hpp"
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/speech_restorer.hpp"
+#include "llama_voice/overtone.hpp"
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
@@ -58,6 +59,7 @@ void print_usage(const char * prog) {
         "  STT:        %s --stt <cohere_or_whisper.gguf> --in <audio.wav> [--in <audio2.wav> ...] [--batch-size 4] [--lang en] [--translate] [--timestamps] [--response-format text|json|srt|vtt|verbose_json]\n"
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
         "  Restore:    %s --restore <lavasr-v2.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio.wav> --out <48k.wav> [--restore-cutoff-hz 4000]\n"
+        "  Overtone:   %s --overtone <overtone.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio> --out <48k.wav> [--overtone-steps 2] [--overtone-pause-gate] [--overtone-mono]\n"
         "  AEC:        %s --aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--aec-tail-ms 160] [--aec-delay-ms 0] [--denoise <dpdfnet.gguf>]\n"
         "  Quantize:   %s --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16> [--quantize-cp <type>]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
@@ -113,6 +115,10 @@ void print_usage(const char * prog) {
         "  --denoise-floor-db <f>   Pink room-air comfort floor dB for --denoise-natural (default: -50.0; -90 disables)\n"
         "  --restore <lavasr.gguf>  Engine #15 LavaSR v2 generative 48 kHz studio speech restorer (standalone or after --denoise)\n"
         "  --restore-cutoff-hz <f>  FastLRMerge Linkwitz-Riley low-band preservation cutoff Hz (default: 4000)\n"
+        "  --overtone <gguf>        Engine #22 Overtone 48 kHz stereo/mono bandwidth extender & codec restorer (standalone, after --denoise, or as 48 kHz TTS finisher)\n"
+        "  --overtone-steps <int>   Overtone flow-matching Euler steps (default: 2)\n"
+        "  --overtone-pause-gate    Suppress >8 kHz synthesis in silent pauses (for noisy/vintage recordings)\n"
+        "  --overtone-mono          Force mono 48 kHz output even when input WAV is stereo\n"
         "  --aec                    Enable native C++20 PBFDAF acoustic echo cancellation (0 VRAM, >100x RT)\n"
         "  --aec-ref <ref.wav>      Far-end playback reference audio for --aec\n"
         "  --aec-tail-ms <int>      AEC filter tail length in ms (default: 160)\n"
@@ -153,7 +159,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -210,6 +216,10 @@ int main(int argc, char ** argv) {
     std::string speaker_id_path;
     std::string restore_path;
     float       restore_cutoff_hz = 4000.0f;
+    std::string overtone_path;
+    int         overtone_steps      = 2;
+    bool        overtone_pause_gate = false;
+    bool        overtone_force_mono = false;
     std::string srota_turn_path;
     std::string agent_wav_path;
     std::string diarizer_path;
@@ -316,6 +326,10 @@ int main(int argc, char ** argv) {
         else if (a == "--denoise-natural") denoise_natural.enabled = true;
         else if (a == "--restore" && i + 1 < argc) restore_path = argv[++i];
         else if ((a == "--restore-cutoff" || a == "--restore-cutoff-hz") && i + 1 < argc) restore_cutoff_hz = std::strtof(argv[++i], nullptr);
+        else if (a == "--overtone" && i + 1 < argc) overtone_path = argv[++i];
+        else if (a == "--overtone-steps" && i + 1 < argc) overtone_steps = std::clamp(std::atoi(argv[++i]), 1, 16);
+        else if (a == "--overtone-pause-gate") overtone_pause_gate = true;
+        else if (a == "--overtone-mono") overtone_force_mono = true;
         else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
         else if (a == "--agent-in" && i + 1 < argc) agent_wav_path = argv[++i];
         else if (a == "--diarizer" && i + 1 < argc) diarizer_path = argv[++i];
@@ -649,6 +663,84 @@ int main(int argc, char ** argv) {
         return EXIT_SUCCESS;
     }
 
+    // Engine #22: Overtone 48 kHz Stereo/Mono Bandwidth Extension & Codec Restoration (standalone or after --denoise)
+    const bool any_tts_mode = !reverb_path.empty() || !kale_path.empty() || !kokoro_path.empty() ||
+                              !qwen3_tts_path.empty() || !breeze_tts_path.empty() || !batch_chapters_path.empty();
+    if (!overtone_path.empty() && !any_tts_mode) {
+        if (in_wav_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "Error: --overtone requires --in <audio> and --out <restored_48k.wav>\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> left, right;
+        uint32_t sr = 0;
+        int in_ch = 1;
+        if (!llama_voice::io::read_wav_stereo_file(in_wav_path, left, right, sr, in_ch)) {
+            if (!llama_voice::io::read_audio_file(in_wav_path, left, sr)) {
+                std::fprintf(stderr, "Error reading audio: %s\n", in_wav_path.c_str());
+                return EXIT_FAILURE;
+            }
+            right = left;
+            in_ch = 1;
+        }
+        std::string err;
+        if (!denoise_path.empty()) {
+            llama_voice::DpdfNetModel dn;
+            if (!dn.load(denoise_path, &err)) {
+                std::fprintf(stderr, "Error loading DPDFNet: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            left = dn.denoise(left, static_cast<int>(sr), denoise_attn_db, denoise_natural);
+            if (in_ch >= 2 && !overtone_force_mono) {
+                right = dn.denoise(right, static_cast<int>(sr), denoise_attn_db, denoise_natural);
+            } else {
+                right = left;
+            }
+        }
+        llama_voice::OvertoneModel ov;
+        llama_voice::OvertoneLoadOptions olo;
+        olo.use_vulkan  = lopts.use_vulkan;
+        olo.gpu_device  = lopts.gpu_device;
+        olo.cpu_threads = lopts.cpu_threads;
+        if (!ov.load(overtone_path, olo, &err)) {
+            std::fprintf(stderr, "Error loading Overtone: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::OvertoneOptions oopts;
+        oopts.steps      = overtone_steps;
+        oopts.seed       = static_cast<uint64_t>(sopts.sampler.seed);
+        oopts.pause_gate = overtone_pause_gate;
+        const bool keep_stereo = (in_ch >= 2) && !overtone_force_mono;
+        const auto r = keep_stereo ? ov.enhance_stereo(left, right, sr, oopts)
+                                   : ov.enhance_mono(left, sr, oopts);
+        if (r.left_48k.empty()) {
+            std::fprintf(stderr, "Error: Overtone enhancement produced empty audio\n");
+            return EXIT_FAILURE;
+        }
+        const int bits = llama_voice::io::parse_wav_bit_depth(wav_format_str);
+        bool ok = false;
+        if (keep_stereo) {
+            ok = llama_voice::io::write_wav_stereo(out_path, r.left_48k, r.right_48k, r.sample_rate, bits);
+        } else if (bits == 24) {
+            ok = llama_voice::io::write_wav_pcm24(out_path, r.left_48k, r.sample_rate);
+        } else if (bits == 32) {
+            ok = llama_voice::io::write_wav_f32(out_path, r.left_48k, r.sample_rate);
+        } else {
+            std::vector<int16_t> pcm;
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(r.left_48k, pcm);
+            ok = llama_voice::io::write_audio_file(out_path, pcm, r.sample_rate);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "Error writing %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::printf("[Overtone %s %s] %u Hz (%dch) -> %u Hz (%dch, %d-bit) | %.2fs in %.1f ms (%.2fx RT, steps=%d, chunks=%d, pause_gate=%d, denoise=%d) -> %s\n",
+                    ov.config().variant.c_str(), ov.backend_name().c_str(), sr, in_ch, r.sample_rate, r.channels, bits,
+                    static_cast<double>(r.left_48k.size()) / r.sample_rate,
+                    r.total_ms, r.rtf, overtone_steps, r.chunks, overtone_pause_gate ? 1 : 0,
+                    denoise_path.empty() ? 0 : 1, out_path.c_str());
+        return EXIT_SUCCESS;
+    }
+
     if (!download_preset.empty() || !hf_spec.empty()) {
         std::string err;
         if (!hf_spec.empty()) {
@@ -725,6 +817,31 @@ int main(int argc, char ** argv) {
     auto write_cli_tts_audio = [&](const std::string & dst_path,
                                    std::span<const float> audio_f32,
                                    uint32_t sr) -> bool {
+        std::vector<float> finished;
+        if (!overtone_path.empty() && !audio_f32.empty()) {
+            llama_voice::OvertoneModel ov;
+            llama_voice::OvertoneLoadOptions olo;
+            olo.use_vulkan  = lopts.use_vulkan;
+            olo.gpu_device  = lopts.gpu_device;
+            olo.cpu_threads = lopts.cpu_threads;
+            std::string oerr;
+            if (!ov.load(overtone_path, olo, &oerr)) {
+                std::fprintf(stderr, "Error loading Overtone TTS finisher: %s\n", oerr.c_str());
+                return false;
+            }
+            llama_voice::OvertoneOptions oopts;
+            oopts.steps      = overtone_steps;
+            oopts.seed       = static_cast<uint64_t>(sopts.sampler.seed);
+            oopts.pause_gate = overtone_pause_gate;
+            auto orr = ov.enhance_mono(audio_f32, sr, oopts);
+            if (!orr.left_48k.empty()) {
+                std::fprintf(stderr, "[Overtone TTS Finisher %s %s] %u->%u Hz in %.1f ms (%.2fx RT)\n",
+                             ov.config().variant.c_str(), ov.backend_name().c_str(), sr, orr.sample_rate, orr.total_ms, orr.rtf);
+                finished  = std::move(orr.left_48k);
+                audio_f32 = finished;
+                sr        = orr.sample_rate;
+            }
+        }
         if (cli_wav_bits == 24) {
             return llama_voice::io::write_wav_pcm24(dst_path, audio_f32, sr);
         }
