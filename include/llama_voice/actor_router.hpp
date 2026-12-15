@@ -243,16 +243,16 @@ struct BreezeActorRouter {
         }
         if (root == "atlas") {
             if (m == "whisper" || m == "hushed" || m == "quiet") {
-                return "Speak in a low, intimate, velvety baritone whisper with calm restraint.";
+                return "Speak softly in a calm, intimate, grounded American mid-baritone whisper with gentle unhurried pauses, warm and reassuring, never strained or booming.";
             }
             if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
-                return "Speak in a low, weighty, cinematic documentary baritone with deliberate pauses and quiet gravitas.";
+                return "Speak like a calm, grounded American storyteller in his forties with a resonant steady mid-baritone voice, quiet reflective gravity, clean unhurried pauses, never overly deep or booming.";
             }
             if (m == "amused" || m == "wry" || m == "dry" || m == "sarc" || m == "sarcastic") {
-                return "Speak in a deep, calm, resonant documentary narrator baritone with dry understated wit and clean pacing.";
+                return "Speak like a calm, grounded American storyteller in his forties with a clear natural mid-baritone voice, gentle dry warmth, clean unhurried pauses, never squeaky and never overly deep or booming.";
             }
             if (m == "calm" || m == "composed" || m == "steady" || m == "warm" || m == "friendly") {
-                return "Speak in a deep, warm, grounded documentary narrator baritone with unhurried poise and quiet authority.";
+                return "Speak like a calm, grounded American storyteller in his forties with a clear natural mid-baritone voice, clean unhurried pauses that make it easy to focus, warm steady presence, never squeaky and never overly deep or booming.";
             }
         }
         if (m == "whisper" || m == "hushed" || m == "quiet") {
@@ -287,6 +287,16 @@ struct BreezeActorRouter {
         }
         (void) voice_name;
         return "Speak with a " + m + " tone.";
+    }
+
+    // Optional persona default instruction when a voice is routed to Breeze-TTS-2 without an
+    // explicit [mood:...] or [instruct:...] tag (keeps Dual-CFG timbre/pacing locked).
+    static std::string default_breeze_instruct(const std::string & voice_name) {
+        const std::string root = to_lower(VoiceDirectives::split_voice_name(strip_preset_suffix(voice_name)).root_base);
+        if (root == "atlas") {
+            return mood_to_breeze_instruct("calm", voice_name);
+        }
+        return {};
     }
 
     // Resolve sibling <persona>-ref.wav and <persona>-ref.txt (auto-paired with <wav>.breeze.codes
@@ -385,9 +395,9 @@ struct BreezeActorRouter {
                 guidance_scale_ref = 2.1f;
                 guidance_scale_ins = 1.6f;
             } else if (root == "atlas") {
-                // Deep studio documentary narrator: preserves warm baritone without low-end boom.
-                guidance_scale_ref = 2.2f;
-                guidance_scale_ins = 1.4f;
+                // Exact 4-part narrator Dual-CFG recipe (anchor_calm_baritone: ref=1.15, ins=2.65).
+                guidance_scale_ref = 1.15f;
+                guidance_scale_ins = 2.65f;
             } else {
                 guidance_scale_ref = 2.3f;
                 guidance_scale_ins = 1.5f;

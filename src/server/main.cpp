@@ -4366,6 +4366,8 @@ struct ServerState {
             eff.instruct = parsed.final_instruct;
         } else if (eff.instruct.empty() && !parsed.final_mood.empty()) {
             eff.instruct = llama_voice::BreezeActorRouter::mood_to_breeze_instruct(parsed.final_mood, raw_voice);
+        } else if (eff.instruct.empty()) {
+            eff.instruct = llama_voice::BreezeActorRouter::default_breeze_instruct(raw_voice);
         }
         const bool has_ref = (!eff.ref_wav_path.empty() || !eff.ref_codes.empty()) && !eff.ref_text.empty();
         // Keep Breeze-TTS-2 BigVGAN audio pure by default (do not force StudioFxChain EQ/compressor
