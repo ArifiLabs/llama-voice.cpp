@@ -227,6 +227,34 @@ struct BreezeActorRouter {
                 return "Speak in a low, gravelly, smoky, world-weary hardboiled detective deadpan with deliberate pauses.";
             }
         }
+        if (root == "dimitri") {
+            if (m == "whisper" || m == "hushed" || m == "quiet") {
+                return "Speak in a hushed, conspiratorial French-accented baritone whisper with sly composure.";
+            }
+            if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
+                return "Speak in a deep, resonant, dramatic French-accented baritone with deliberate documentary pauses and sharp skeptical gravitas.";
+            }
+            if (m == "amused" || m == "wry" || m == "dry" || m == "sarc" || m == "sarcastic") {
+                return "Speak with a dry, sharp, wry French baritone accent, deadpan Parisian wit, and crisp understated amusement.";
+            }
+            if (m == "calm" || m == "composed" || m == "steady" || m == "warm" || m == "friendly") {
+                return "Speak in a calm, cultured, resonant French-accented baritone with composed warmth and measured pacing.";
+            }
+        }
+        if (root == "atlas") {
+            if (m == "whisper" || m == "hushed" || m == "quiet") {
+                return "Speak in a low, intimate, velvety baritone whisper with calm restraint.";
+            }
+            if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
+                return "Speak in a low, weighty, cinematic documentary baritone with deliberate pauses and quiet gravitas.";
+            }
+            if (m == "amused" || m == "wry" || m == "dry" || m == "sarc" || m == "sarcastic") {
+                return "Speak in a deep, calm, resonant documentary narrator baritone with dry understated wit and clean pacing.";
+            }
+            if (m == "calm" || m == "composed" || m == "steady" || m == "warm" || m == "friendly") {
+                return "Speak in a deep, warm, grounded documentary narrator baritone with unhurried poise and quiet authority.";
+            }
+        }
         if (m == "whisper" || m == "hushed" || m == "quiet") {
             return "Speak in a hushed, intimate whisper.";
         }
@@ -300,29 +328,26 @@ struct BreezeActorRouter {
 
         // Pass 0 prefers a stem with a prebuilt <wav>.breeze.codes sidecar (0 ms ref_enc, works
         // without the Mimi encoder loaded on live servers); Pass 1 falls back to any matching WAV.
+        // Optional <stem>-breeze-ref.wav overrides <stem>-ref.wav so non-English voices can pair
+        // native non-English OmniVoice refs with a 2-stage English Breeze acting reference.
         std::error_code ec;
         for (int pass = 0; pass < 2; ++pass) {
             for (const auto & dir : search_dirs) {
                 if (dir.empty()) continue;
                 const std::filesystem::path base_dir(dir);
                 for (const auto & stem : stems) {
-                    const auto wav1 = base_dir / (stem + "-ref.wav");
-                    const auto wav2 = base_dir / (stem + ".wav");
-                    std::filesystem::path found_wav;
-                    std::filesystem::path txt_cand;
-                    if (std::filesystem::exists(wav1, ec) && !ec) {
-                        found_wav = wav1;
-                        txt_cand  = base_dir / (stem + "-ref.txt");
-                    } else if (std::filesystem::exists(wav2, ec) && !ec) {
-                        found_wav = wav2;
-                        txt_cand  = base_dir / (stem + ".txt");
-                    }
-                    if (!found_wav.empty()) {
+                    const std::pair<std::filesystem::path, std::filesystem::path> cands[] = {
+                        { base_dir / (stem + "-breeze-ref.wav"), base_dir / (stem + "-breeze-ref.txt") },
+                        { base_dir / (stem + "-ref.wav"),        base_dir / (stem + "-ref.txt") },
+                        { base_dir / (stem + ".wav"),            base_dir / (stem + ".txt") },
+                    };
+                    for (const auto & [wav_cand, txt_cand] : cands) {
+                        if (!std::filesystem::exists(wav_cand, ec) || ec) continue;
                         if (pass == 0) {
-                            const auto codes_cand = std::filesystem::path(found_wav.string() + ".breeze.codes");
+                            const auto codes_cand = std::filesystem::path(wav_cand.string() + ".breeze.codes");
                             if (!std::filesystem::exists(codes_cand, ec) || ec) continue;
                         }
-                        out_ref_wav = found_wav.string();
+                        out_ref_wav = wav_cand.string();
                         if (std::filesystem::exists(txt_cand, ec) && !ec) {
                             out_ref_text = read_text_file(txt_cand);
                         }
@@ -355,6 +380,14 @@ struct BreezeActorRouter {
                 // Steady clinical monotone across multi-sentence replies without mid-utterance delivery shift.
                 guidance_scale_ref = 2.5f;
                 guidance_scale_ins = 1.0f;
+            } else if (root == "dimitri") {
+                // 2-stage EN French-baritone bridge sweet spot (VOICE-PRODUCTION-PLAYBOOK.md).
+                guidance_scale_ref = 2.1f;
+                guidance_scale_ins = 1.6f;
+            } else if (root == "atlas") {
+                // Deep studio documentary narrator: preserves warm baritone without low-end boom.
+                guidance_scale_ref = 2.2f;
+                guidance_scale_ins = 1.4f;
             } else {
                 guidance_scale_ref = 2.3f;
                 guidance_scale_ins = 1.5f;

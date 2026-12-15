@@ -106,7 +106,7 @@ public:
     static bool is_known_shorthand_mood(const std::string & tok) {
         static const char * const kMoods[] = {
             "default", "normal", "reset", "base",
-            "dry", "smug", "manic", "dark", "calm", "warm",
+            "dry", "smug", "sarc", "manic", "dark", "calm", "warm",
             "dramatic", "playful", "theatrical", "serious",
             "menacing", "cheerful", "intense", "whisper"
         };

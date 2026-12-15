@@ -941,6 +941,41 @@ int main() {
         CHECK(j.find("Chapter 1: \\\"Arrival\\\"") != std::string::npos);
     }
 
+    // 15. L-104: Breeze -breeze-ref.wav override + Dimitri & Atlas Dual-CFG / mood profiles
+    {
+        float g = 2.0f, gref = 0.0f, gins = 0.0f;
+        llama_voice::BreezeActorRouter::apply_dual_cfg_defaults(g, gref, gins, true, true, "dimitri_studio");
+        CHECK(std::fabs(gref - 2.1f) < 1e-4f && std::fabs(gins - 1.6f) < 1e-4f);
+
+        gref = 0.0f; gins = 0.0f;
+        llama_voice::BreezeActorRouter::apply_dual_cfg_defaults(g, gref, gins, true, true, "atlas__calm_studio");
+        CHECK(std::fabs(gref - 2.2f) < 1e-4f && std::fabs(gins - 1.4f) < 1e-4f);
+
+        const std::string di = llama_voice::BreezeActorRouter::mood_to_breeze_instruct("sarc", "dimitri_studio");
+        CHECK(di.find("French") != std::string::npos);
+        const std::string ai = llama_voice::BreezeActorRouter::mood_to_breeze_instruct("calm", "atlas_studio");
+        CHECK(ai.find("documentary") != std::string::npos);
+
+        namespace fs = std::filesystem;
+        const fs::path tmpd = fs::temp_directory_path() / "llama_voice_test_breeze_ref";
+        std::error_code ec;
+        fs::remove_all(tmpd, ec);
+        fs::create_directories(tmpd, ec);
+        {
+            std::ofstream(tmpd / "dimitri-ref.wav") << "fr_wav";
+            std::ofstream(tmpd / "dimitri-ref.txt") << "Bonjour le monde.";
+            std::ofstream(tmpd / "dimitri-breeze-ref.wav") << "en_bridge_wav";
+            std::ofstream(tmpd / "dimitri-breeze-ref.txt") << "Good evening, all systems are online.";
+            std::ofstream(tmpd / "dimitri-breeze-ref.wav.breeze.codes") << "codes";
+        }
+        std::string out_wav, out_txt;
+        CHECK(llama_voice::BreezeActorRouter::resolve_persona_ref(
+            "dimitri__sarc_studio", {tmpd.string()}, "", out_wav, out_txt));
+        CHECK(out_wav.find("dimitri-breeze-ref.wav") != std::string::npos);
+        CHECK(out_txt == "Good evening, all systems are online.");
+        fs::remove_all(tmpd, ec);
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }
