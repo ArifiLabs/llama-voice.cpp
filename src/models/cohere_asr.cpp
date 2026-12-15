@@ -1655,6 +1655,44 @@ struct CohereAsrModel::Impl {
         const int64_t SF  = static_cast<int64_t>(cfg.enc_sub_factor);
         const int64_t M   = static_cast<int64_t>(cfg.n_mels);
 
+        // Sparse CTC alignment projection (WhisperNotesHQ / Viterbi invariance):
+        // Forced CTC Viterbi visits exactly one state per frame, so subtracting the per-frame
+        // logsumexp over the full vocab shifts every path by the exact same constant.
+        // Gathering only the unique transcript labels + blank cuts the CTC matmul, GPU scratch,
+        // host readback, and softmax work by ~200-400x with mathematically identical timestamps.
+        // Kill-switch: GGML_ARIFI_COHERE_SPARSE_ALIGN=0 restores full-vocab projection.
+        bool use_sparse_ctc = true;
+        if (const char * ev = std::getenv("GGML_ARIFI_COHERE_SPARSE_ALIGN")) {
+            if (ev[0] == '0' && ev[1] == '\0') use_sparse_ctc = false;
+        }
+        std::vector<int32_t> unique_ids;
+        std::vector<int32_t> compact_labels;
+        if (use_sparse_ctc && cfg.align_blank_id >= 0 && cfg.align_blank_id < V) {
+            unique_ids.reserve(all_labels.size() + 1);
+            unique_ids.push_back(cfg.align_blank_id); // compact id 0 = blank
+            std::unordered_map<int32_t, int32_t> id_map;
+            id_map.reserve(all_labels.size() * 2 + 2);
+            id_map[cfg.align_blank_id] = 0;
+            compact_labels.reserve(all_labels.size());
+            for (int32_t id : all_labels) {
+                auto it = id_map.find(id);
+                if (it == id_map.end()) {
+                    const int32_t cid = static_cast<int32_t>(unique_ids.size());
+                    unique_ids.push_back(id);
+                    id_map[id] = cid;
+                    compact_labels.push_back(cid);
+                } else {
+                    compact_labels.push_back(it->second);
+                }
+            }
+            if (static_cast<int64_t>(unique_ids.size()) >= V) {
+                use_sparse_ctc = false;
+            }
+        } else {
+            use_sparse_ctc = false;
+        }
+        const int64_t V_eff = use_sparse_ctc ? static_cast<int64_t>(unique_ids.size()) : V;
+
         const size_t max_nodes = 512;
         const size_t ctx_size  = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
         std::vector<uint8_t> ctx_buf(ctx_size);
@@ -1667,7 +1705,21 @@ struct CohereAsrModel::Impl {
         ggml_set_input(t_wb_h);
         ggml_set_input(t_mel);
 
-        ggml_tensor * ctc_logits = lin_bias(ctx, t_ctc_h, align_ctc_w, align_ctc_b);
+        ggml_tensor * t_u_ids    = nullptr;
+        ggml_tensor * ctc_logits = nullptr;
+        if (use_sparse_ctc) {
+            t_u_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, V_eff);
+            ggml_set_input(t_u_ids);
+            ggml_tensor * sub_w = ggml_get_rows(ctx, align_ctc_w, t_u_ids); // [D, V_eff] F32
+            ggml_tensor * sub_b = nullptr;
+            if (align_ctc_b) {
+                ggml_tensor * b2d = ggml_reshape_2d(ctx, align_ctc_b, 1, V);
+                sub_b = ggml_reshape_1d(ctx, ggml_get_rows(ctx, b2d, t_u_ids), V_eff);
+            }
+            ctc_logits = lin_bias(ctx, t_ctc_h, sub_w, sub_b); // [V_eff, L3]
+        } else {
+            ctc_logits = lin_bias(ctx, t_ctc_h, align_ctc_w, align_ctc_b); // [V, L3]
+        }
         ggml_set_output(ctc_logits);
 
         ggml_tensor * ep = lin_bias(ctx, t_wb_h, align_enc_proj_w, align_enc_proj_b);
@@ -1706,6 +1758,9 @@ struct CohereAsrModel::Impl {
 
         if (!ggml_gallocr_alloc_graph(allocr, gf)) { ggml_free(ctx); return {}; }
 
+        if (t_u_ids) {
+            ggml_backend_tensor_set(t_u_ids, unique_ids.data(), 0, unique_ids.size() * sizeof(int32_t));
+        }
         ggml_backend_tensor_set(t_ctc_h, tap_ctc_h.data(), 0, tap_ctc_h.size() * sizeof(float));
         ggml_backend_tensor_set(t_wb_h, tap_wb_h.data(), 0, tap_wb_h.size() * sizeof(float));
         std::vector<float> mel_t(static_cast<size_t>(M) * static_cast<size_t>(L0));
@@ -1719,28 +1774,33 @@ struct CohereAsrModel::Impl {
 
         if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) { ggml_free(ctx); return {}; }
 
-        std::vector<float> ctc_raw(static_cast<size_t>(L3) * static_cast<size_t>(V));
+        std::vector<float> ctc_raw(static_cast<size_t>(L3) * static_cast<size_t>(V_eff));
         std::vector<float> wb_raw(static_cast<size_t>(L0) * 2);
         ggml_backend_tensor_get(ctc_logits, ctc_raw.data(), 0, ctc_raw.size() * sizeof(float));
         ggml_backend_tensor_get(wb_logits, wb_raw.data(), 0, wb_raw.size() * sizeof(float));
         ggml_free(ctx);
 
         const int T_ctc = L3 * split;
-        std::vector<float> ctc_lp(static_cast<size_t>(T_ctc) * static_cast<size_t>(V));
+        std::vector<float> ctc_lp(static_cast<size_t>(T_ctc) * static_cast<size_t>(V_eff));
         for (int t = 0; t < L3; ++t) {
-            const float * src = ctc_raw.data() + static_cast<size_t>(t) * static_cast<size_t>(V);
+            const float * src = ctc_raw.data() + static_cast<size_t>(t) * static_cast<size_t>(V_eff);
             float mx = src[0];
-            for (int64_t v = 1; v < V; ++v) mx = std::max(mx, src[v]);
-            double se = 0.0;
-            for (int64_t v = 0; v < V; ++v) se += std::exp(static_cast<double>(src[v] - mx));
-            const float lse = mx + static_cast<float>(std::log(se));
+            for (int64_t v = 1; v < V_eff; ++v) mx = std::max(mx, src[v]);
+            float shift = mx;
+            if (!use_sparse_ctc) {
+                double se = 0.0;
+                for (int64_t v = 0; v < V_eff; ++v) se += std::exp(static_cast<double>(src[v] - mx));
+                shift = mx + static_cast<float>(std::log(se));
+            }
             for (int r = 0; r < split; ++r) {
-                float * dst = ctc_lp.data() + static_cast<size_t>(t * split + r) * static_cast<size_t>(V);
-                for (int64_t v = 0; v < V; ++v) dst[v] = src[v] - lse;
+                float * dst = ctc_lp.data() + static_cast<size_t>(t * split + r) * static_cast<size_t>(V_eff);
+                for (int64_t v = 0; v < V_eff; ++v) dst[v] = src[v] - shift;
             }
         }
 
-        auto spans = ctc_forced_align(ctc_lp.data(), T_ctc, static_cast<int>(V), all_labels, cfg.align_blank_id);
+        auto spans = use_sparse_ctc
+            ? ctc_forced_align(ctc_lp.data(), T_ctc, static_cast<int>(V_eff), compact_labels, 0)
+            : ctc_forced_align(ctc_lp.data(), T_ctc, static_cast<int>(V), all_labels, cfg.align_blank_id);
         if (spans.size() != all_labels.size()) return {};
 
         const int step = static_cast<int>(cfg.enc_sub_factor) / split;

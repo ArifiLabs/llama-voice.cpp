@@ -155,6 +155,31 @@ int main(int argc, char ** argv) {
                 if (i > 0 && res.words[i].start_s + 1e-6 < res.words[i - 1].end_s) mono = false;
             }
             check(mono, "word timestamps are monotonic and non-overlapping");
+
+            // Sparse vs full-vocab CTC alignment parity check (L-100, skip if env explicitly overridden)
+            if (!std::getenv("GGML_ARIFI_COHERE_SPARSE_ALIGN")) {
+#if defined(_WIN32)
+                _putenv_s("GGML_ARIFI_COHERE_SPARSE_ALIGN", "0");
+#else
+                setenv("GGML_ARIFI_COHERE_SPARSE_ALIGN", "0", 1);
+#endif
+                auto res_full = model.transcribe(audio, sr, dopts);
+#if defined(_WIN32)
+                _putenv_s("GGML_ARIFI_COHERE_SPARSE_ALIGN", "");
+#else
+                unsetenv("GGML_ARIFI_COHERE_SPARSE_ALIGN");
+#endif
+                check(res_full.words.size() == res.words.size(), "sparse vs full CTC alignment word count matches");
+                double max_dt = 0.0;
+                for (size_t i = 0; i < std::min(res.words.size(), res_full.words.size()); ++i) {
+                    check(res.words[i].word == res_full.words[i].word, "sparse vs full aligned word text matches");
+                    max_dt = std::max(max_dt, std::abs(res.words[i].start_s - res_full.words[i].start_s));
+                    max_dt = std::max(max_dt, std::abs(res.words[i].end_s - res_full.words[i].end_s));
+                }
+                check(max_dt <= 0.015, "sparse vs full CTC alignment timestamps match within 1 frame (<= 15 ms)");
+                std::printf("[test_cohere_asr] [sparse align parity] %zu words max_dt=%.4fs (align: full=%.1fms -> sparse=%.1fms)\n",
+                            res.words.size(), max_dt, res_full.align_ms, res.align_ms);
+            }
         }
         if (!wav_path.empty()) {
             check(!res.text.empty(), "verbatim transcription of speech WAV is non-empty");
