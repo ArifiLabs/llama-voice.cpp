@@ -69,9 +69,9 @@ struct BreezeActorRouter {
         const std::string l = to_lower(trim(lang));
         if (l.empty() || l == "auto") return true;
         if (l == "en" || l.rfind("en-", 0) == 0 || l.rfind("en_", 0) == 0 || l == "english") return true;
-        if (l == "fr" || l.rfind("fr-", 0) == 0 || l.rfind("fr_", 0) == 0 || l == "french") return true;
         if (l == "zh" || l.rfind("zh-", 0) == 0 || l == "chinese" || l == "mandarin") return true;
-        if (l == "ja" || l == "japanese" || l == "ko" || l == "korean") return true;
+        // French, Arabic, BCS, Romanian, etc. are NOT natively supported by Breeze-TTS-2
+        // (trained on EN/ZH) and must route to OmniVoice instead.
         return false;
     }
 

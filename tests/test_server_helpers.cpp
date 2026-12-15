@@ -627,7 +627,8 @@ int main() {
 
         // Language guard: EN/FR/ZH/JA/KO allowed; Bosnian/Arabic/Romanian stay on OmniVoice
         CHECK(Router::is_breeze_supported_lang("en"));
-        CHECK(Router::is_breeze_supported_lang("fr-FR"));
+        CHECK(Router::is_breeze_supported_lang("zh"));
+        CHECK(!Router::is_breeze_supported_lang("fr-FR"));
         CHECK(!Router::is_breeze_supported_lang("bs"));
         CHECK(!Router::is_breeze_supported_lang("ar"));
         CHECK(!Router::is_breeze_supported_lang("ro"));
