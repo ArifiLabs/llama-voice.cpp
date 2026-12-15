@@ -415,7 +415,8 @@ struct OvertoneModel::Impl {
         ggml_context * ctx,
         ggml_tensor *  x,
         const Conv2dWeights & c,
-        int s0, int s1, int p0, int p1) const
+        int s0, int s1, int p0, int p1,
+        std::vector<ggml_tensor *> & pre_nodes) const
     {
         ggml_tensor * y = nullptr;
         if (use_conv_direct) {
@@ -435,7 +436,10 @@ struct OvertoneModel::Impl {
             y  = ggml_cont(ctx, ggml_permute(ctx, mm, 2, 0, 1, 3)); // [OW, OH, OC, N]
         }
         if (c.b) {
-            y = ggml_add_inplace(ctx, y, ggml_reshape_4d(ctx, c.b, 1, 1, c.w->ne[3], 1));
+            // Pre-expand 4D bias view so CONV_2D -> ADD stay adjacent for Vulkan CONV_2D_ADD fusion.
+            ggml_tensor * b4 = ggml_reshape_4d(ctx, c.b, 1, 1, c.w->ne[3], 1);
+            pre_nodes.push_back(b4);
+            y = ggml_add(ctx, y, b4);
         }
         return y;
     }
@@ -445,13 +449,21 @@ struct OvertoneModel::Impl {
         ggml_tensor *  x,
         ggml_tensor *  w,
         ggml_tensor *  b,
-        int            groups = 8) const
+        int            groups,
+        std::vector<ggml_tensor *> & pre_nodes) const
     {
         const int g = std::min<int>(groups, static_cast<int>(x->ne[2]));
-        ggml_tensor * y = ggml_group_norm(ctx, x, g, 1e-5f);
         const int64_t C = x->ne[2];
-        y = ggml_mul_inplace(ctx, y, ggml_reshape_4d(ctx, w, 1, 1, C, 1));
-        y = ggml_add_inplace(ctx, y, ggml_reshape_4d(ctx, b, 1, 1, C, 1));
+        // Pre-expand weight/bias views and avoid *_inplace intermediates so Vulkan fuses
+        // GROUP_NORM -> MUL -> ADD -> SILU into a single dispatch (ggml_can_fuse requires
+        // contiguous nodes with view_src == nullptr).
+        ggml_tensor * w4 = ggml_reshape_4d(ctx, w, 1, 1, C, 1);
+        ggml_tensor * b4 = ggml_reshape_4d(ctx, b, 1, 1, C, 1);
+        pre_nodes.push_back(w4);
+        pre_nodes.push_back(b4);
+        ggml_tensor * y = ggml_group_norm(ctx, x, g, 1e-5f);
+        y = ggml_mul(ctx, y, w4);
+        y = ggml_add(ctx, y, b4);
         return y;
     }
 
@@ -460,15 +472,16 @@ struct OvertoneModel::Impl {
         ggml_tensor *  x,
         ggml_tensor *  t_emb_silu,
         ggml_tensor *  t_one,
-        const FiLMResWeights & blk) const
+        const FiLMResWeights & blk,
+        std::vector<ggml_tensor *> & pre_nodes) const
     {
-        ggml_tensor * h = group_norm_affine(ctx, x, blk.norm1_w, blk.norm1_b, 8);
-        h = ggml_silu_inplace(ctx, h);
-        h = conv2d_bias(ctx, h, blk.conv1, 1, 1, 1, 1);
+        ggml_tensor * h = group_norm_affine(ctx, x, blk.norm1_w, blk.norm1_b, 8, pre_nodes);
+        h = ggml_silu(ctx, h);
+        h = conv2d_bias(ctx, h, blk.conv1, 1, 1, 1, 1, pre_nodes);
 
         // Algebraically fold norm2 affine + FiLM modulation on tiny [oc] vectors:
         //   (gn * w2 + b2) * (1 + sc) + sh = gn * (w2 * (1 + sc)) + (b2 * (1 + sc) + sh)
-        // Eliminates 1 full-tensor MUL + 2 full-tensor ADDs per FiLM block (zero numerical loss).
+        // Pre-expand eff_w/eff_b so GROUP_NORM -> MUL -> ADD -> SILU stay adjacent for fusion.
         ggml_tensor * film  = ggml_add(ctx, ggml_mul_mat(ctx, blk.film_w, t_emb_silu), blk.film_b);
         const int64_t oc    = blk.conv2.w->ne[3];
         ggml_tensor * sh    = ggml_view_1d(ctx, film, oc, 0);
@@ -476,15 +489,17 @@ struct OvertoneModel::Impl {
         ggml_tensor * sc_p1 = ggml_add(ctx, sc, t_one);
         ggml_tensor * eff_w = ggml_reshape_4d(ctx, ggml_mul(ctx, blk.norm2_w, sc_p1), 1, 1, oc, 1);
         ggml_tensor * eff_b = ggml_reshape_4d(ctx, ggml_add(ctx, ggml_mul(ctx, blk.norm2_b, sc_p1), sh), 1, 1, oc, 1);
+        pre_nodes.push_back(eff_w);
+        pre_nodes.push_back(eff_b);
 
         const int g = std::min<int>(8, static_cast<int>(h->ne[2]));
         h = ggml_group_norm(ctx, h, g, 1e-5f);
-        h = ggml_mul_inplace(ctx, h, eff_w);
-        h = ggml_add_inplace(ctx, h, eff_b);
-        h = ggml_silu_inplace(ctx, h);
-        h = conv2d_bias(ctx, h, blk.conv2, 1, 1, 1, 1);
+        h = ggml_mul(ctx, h, eff_w);
+        h = ggml_add(ctx, h, eff_b);
+        h = ggml_silu(ctx, h);
+        h = conv2d_bias(ctx, h, blk.conv2, 1, 1, 1, 1, pre_nodes);
 
-        ggml_tensor * skip = blk.skip.w ? conv2d_bias(ctx, x, blk.skip, 1, 1, 0, 0) : x;
+        ggml_tensor * skip = blk.skip.w ? conv2d_bias(ctx, x, blk.skip, 1, 1, 0, 0, pre_nodes) : x;
         return ggml_add(ctx, skip, h);
     }
 
@@ -496,7 +511,8 @@ struct OvertoneModel::Impl {
         ggml_tensor *  t_one,
         const AxialDiTWeights & blk,
         int64_t        T,
-        int64_t        K) const
+        int64_t        K,
+        std::vector<ggml_tensor *> & pre_nodes) const
     {
         const int64_t D  = static_cast<int64_t>(cfg.dim);
         const int64_t H  = static_cast<int64_t>(cfg.num_heads);
@@ -516,12 +532,15 @@ struct OvertoneModel::Impl {
         ggml_tensor * sh_m   = ggml_reshape_3d(ctx, mod_1d(6), D, 1, 1);
         ggml_tensor * sc_mp1 = ggml_reshape_3d(ctx, ggml_add(ctx, mod_1d(7), t_one), D, 1, 1);
         ggml_tensor * g_m    = ggml_reshape_3d(ctx, mod_1d(8), D, 1, 1);
+        for (ggml_tensor * p : {sh_f, sc_fp1, g_f, sh_t, sc_tp1, g_t, sh_m, sc_mp1, g_m}) {
+            pre_nodes.push_back(p);
+        }
 
         // 1. Frequency attention (along K for each time frame T)
         // Zero-copy split of Q/K/V weights + 2D [D, K*T] GEMMs eliminate 3x CONT + boost CoopMat1 occupancy.
         {
             ggml_tensor * h = ggml_norm(ctx, tokens, 1e-6f);
-            h = ggml_add_inplace(ctx, ggml_mul_inplace(ctx, h, sc_fp1), sh_f);
+            h = ggml_add(ctx, ggml_mul(ctx, h, sc_fp1), sh_f);
             ggml_tensor * hf    = ggml_cont(ctx, ggml_permute(ctx, h, 0, 2, 1, 3)); // [D, K, T]
             ggml_tensor * hf_2d = ggml_reshape_2d(ctx, hf, D, K * T);
 
@@ -544,13 +563,13 @@ struct OvertoneModel::Impl {
             ggml_tensor * ao = ggml_flash_attn_ext(ctx, q, k_f16, v_f16, nullptr, scale, 0.0f, 0.0f); // [hd, H, K, T]
             ao = ggml_mul_mat(ctx, blk.af_proj_w, ggml_reshape_2d(ctx, ao, D, K * T)); // [D, K*T]
             ao = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, ao, D, K, T), 0, 2, 1, 3)); // [D, T, K]
-            tokens = ggml_add(ctx, tokens, ggml_mul_inplace(ctx, ao, g_f));
+            tokens = ggml_add(ctx, tokens, ggml_mul(ctx, ao, g_f));
         }
 
         // 2. Time attention (along T with 1D NeoX RoPE for each freq token K)
         {
             ggml_tensor * h = ggml_norm(ctx, tokens, 1e-6f);
-            h = ggml_add_inplace(ctx, ggml_mul_inplace(ctx, h, sc_tp1), sh_t); // [D, T, K]
+            h = ggml_add(ctx, ggml_mul(ctx, h, sc_tp1), sh_t); // [D, T, K]
             ggml_tensor * h_2d = ggml_reshape_2d(ctx, h, D, T * K);
 
             ggml_tensor * qw = ggml_view_2d(ctx, blk.at_qkv_w, D, D, blk.at_qkv_w->nb[1], 0);
@@ -574,13 +593,13 @@ struct OvertoneModel::Impl {
             ggml_tensor * ao = ggml_flash_attn_ext(ctx, q, k_f16, v_f16, nullptr, scale, 0.0f, 0.0f); // [hd, H, T, K]
             ao = ggml_mul_mat(ctx, blk.at_proj_w, ggml_reshape_2d(ctx, ao, D, T * K)); // [D, T*K]
             ao = ggml_reshape_3d(ctx, ao, D, T, K);
-            tokens = ggml_add(ctx, tokens, ggml_mul_inplace(ctx, ao, g_t));
+            tokens = ggml_add(ctx, tokens, ggml_mul(ctx, ao, g_t));
         }
 
         // 3. SwiGLU FFN: 2D [D, T*K] + real leaf w1/w2 triggers Vulkan fused INT8-CM1 MUL_MAT_GATE_UP_SWIGLU
         {
             ggml_tensor * h = ggml_norm(ctx, tokens, 1e-6f);
-            h = ggml_add_inplace(ctx, ggml_mul_inplace(ctx, h, sc_mp1), sh_m); // [D, T, K]
+            h = ggml_add(ctx, ggml_mul(ctx, h, sc_mp1), sh_m); // [D, T, K]
             ggml_tensor * h_2d = ggml_reshape_2d(ctx, h, D, T * K);
             if (blk.mlp_w1_w && blk.mlp_w2_w) {
                 ggml_tensor * gate = ggml_mul_mat(ctx, blk.mlp_w1_w, h_2d);
@@ -590,7 +609,7 @@ struct OvertoneModel::Impl {
                 h = ggml_swiglu(ctx, ggml_mul_mat(ctx, blk.mlp_w12_w, h_2d));
             }
             h = ggml_mul_mat(ctx, blk.mlp_w3_w, h);                            // [D, T*K]
-            tokens = ggml_add(ctx, tokens, ggml_mul_inplace(ctx, ggml_reshape_3d(ctx, h, D, T, K), g_m));
+            tokens = ggml_add(ctx, tokens, ggml_mul(ctx, ggml_reshape_3d(ctx, h, D, T, K), g_m));
         }
 
         return tokens;
@@ -616,6 +635,9 @@ struct OvertoneModel::Impl {
         const int64_t C = static_cast<int64_t>(cfg.in_channels);
         const int64_t D = static_cast<int64_t>(cfg.dim);
 
+        std::vector<ggml_tensor *> pre_nodes;
+        pre_nodes.reserve(256);
+
         ggml_tensor * t_xt     = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, F, C, 1);
         ggml_tensor * t_y      = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, F, C, 1);
         ggml_tensor * t_sincos = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, static_cast<int64_t>(cfg.t_emb_dim));
@@ -632,9 +654,10 @@ struct OvertoneModel::Impl {
         t_emb = ggml_silu(ctx, t_emb);
         t_emb = ggml_add(ctx, ggml_mul_mat(ctx, t_mlp2_w, t_emb), t_mlp2_b);
         ggml_tensor * t_emb_silu = ggml_silu(ctx, t_emb);
+        pre_nodes.push_back(t_emb_silu);
 
         // Stem: concat([x_t, y], ch=2) -> [T, 1024, 8, 1]
-        ggml_tensor * h = conv2d_bias(ctx, ggml_concat(ctx, t_xt, t_y, 2), stem, 1, 1, 1, 1);
+        ggml_tensor * h = conv2d_bias(ctx, ggml_concat(ctx, t_xt, t_y, 2), stem, 1, 1, 1, 1, pre_nodes);
 
         ggml_tensor * d1 = nullptr;
         if (cfg.variant == "base") {
@@ -646,36 +669,38 @@ struct OvertoneModel::Impl {
             const int64_t n_hi_tok  = hi_bins / 8;
             const int64_t K         = n_low_tok + n_hi_tok;
 
-            ggml_tensor * s1 = film_res_block(ctx, film_res_block(ctx, h, t_emb_silu, t_one, enc1a), t_emb_silu, t_one, enc1b);
-            ggml_tensor * s2 = film_res_block(ctx, film_res_block(ctx, conv2d_bias(ctx, s1, down1, 1, 4, 1, 0), t_emb_silu, t_one, enc2a), t_emb_silu, t_one, enc2b);
+            ggml_tensor * s1 = film_res_block(ctx, film_res_block(ctx, h, t_emb_silu, t_one, enc1a, pre_nodes), t_emb_silu, t_one, enc1b, pre_nodes);
+            ggml_tensor * s2 = film_res_block(ctx, film_res_block(ctx, conv2d_bias(ctx, s1, down1, 1, 4, 1, 0, pre_nodes), t_emb_silu, t_one, enc2a, pre_nodes), t_emb_silu, t_one, enc2b, pre_nodes);
 
             ggml_tensor * s2_low = ggml_cont(ctx, ggml_view_4d(ctx, s2, T, low_split, c2, 1, s2->nb[1], s2->nb[2], s2->nb[3], 0));
             ggml_tensor * s2_hi  = ggml_cont(ctx, ggml_view_4d(ctx, s2, T, hi_bins, c2, 1, s2->nb[1], s2->nb[2], s2->nb[3], static_cast<size_t>(low_split) * s2->nb[1]));
-            ggml_tensor * b_low  = conv2d_bias(ctx, s2_low, down_low, 1, 2, 1, 0); // [T, 48, D, 1]
-            ggml_tensor * b_hi   = conv2d_bias(ctx, s2_hi,  down_hi,  1, 8, 1, 0); // [T, 20, D, 1]
-            ggml_tensor * b      = ggml_concat(ctx, b_low, b_hi, 1);               // [T, K, D, 1]
+            ggml_tensor * b_low  = conv2d_bias(ctx, s2_low, down_low, 1, 2, 1, 0, pre_nodes); // [T, 48, D, 1]
+            ggml_tensor * b_hi   = conv2d_bias(ctx, s2_hi,  down_hi,  1, 8, 1, 0, pre_nodes); // [T, 20, D, 1]
+            ggml_tensor * b      = ggml_concat(ctx, b_low, b_hi, 1);                           // [T, K, D, 1]
 
             // [T, K, D, 1] -> [D, T, K]
             ggml_tensor * tokens = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, b, 1, 2, 0, 3)), D, T, K);
-            tokens = ggml_add_inplace(ctx, tokens, ggml_reshape_3d(ctx, freq_pos, D, 1, K));
+            ggml_tensor * fpos   = ggml_reshape_3d(ctx, freq_pos, D, 1, K);
+            pre_nodes.push_back(fpos);
+            tokens = ggml_add(ctx, tokens, fpos);
 
             for (const auto & blk : blocks) {
-                tokens = axial_dit_block(ctx, tokens, t_emb_silu, t_pos, t_one, blk, T, K);
+                tokens = axial_dit_block(ctx, tokens, t_emb_silu, t_pos, t_one, blk, T, K, pre_nodes);
             }
 
             // bot_norm (LayerNorm eps=1e-5) -> [T, K, D, 1]
-            tokens = ggml_add_inplace(ctx, ggml_mul_inplace(ctx, ggml_norm(ctx, tokens, 1e-5f), bot_norm_w), bot_norm_b);
+            tokens = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, tokens, 1e-5f), bot_norm_w), bot_norm_b);
             b = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, tokens, D, T, K, 1), 2, 0, 1, 3));
 
             ggml_tensor * bl = ggml_cont(ctx, ggml_view_4d(ctx, b, T, n_low_tok, D, 1, b->nb[1], b->nb[2], b->nb[3], 0));
             ggml_tensor * bh = ggml_cont(ctx, ggml_view_4d(ctx, b, T, n_hi_tok,  D, 1, b->nb[1], b->nb[2], b->nb[3], static_cast<size_t>(n_low_tok) * b->nb[1]));
-            ggml_tensor * ol = conv2d_bias(ctx, ggml_interpolate(ctx, bl, T, low_split, D, 1, GGML_SCALE_MODE_NEAREST), up_low, 1, 1, 1, 1);
-            ggml_tensor * oh = conv2d_bias(ctx, ggml_interpolate(ctx, bh, T, hi_bins,   D, 1, GGML_SCALE_MODE_NEAREST), up_hi,  1, 1, 1, 1);
+            ggml_tensor * ol = conv2d_bias(ctx, ggml_interpolate(ctx, bl, T, low_split, D, 1, GGML_SCALE_MODE_NEAREST), up_low, 1, 1, 1, 1, pre_nodes);
+            ggml_tensor * oh = conv2d_bias(ctx, ggml_interpolate(ctx, bh, T, hi_bins,   D, 1, GGML_SCALE_MODE_NEAREST), up_hi,  1, 1, 1, 1, pre_nodes);
             ggml_tensor * u2 = ggml_concat(ctx, ol, oh, 1); // [T, 256, c2, 1]
 
-            ggml_tensor * d2 = film_res_block(ctx, film_res_block(ctx, ggml_concat(ctx, u2, s2, 2), t_emb_silu, t_one, dec2a), t_emb_silu, t_one, dec2b);
-            ggml_tensor * u1 = conv2d_bias(ctx, ggml_interpolate(ctx, d2, T, F, c2, 1, GGML_SCALE_MODE_NEAREST), up1, 1, 1, 1, 1);
-            d1 = film_res_block(ctx, film_res_block(ctx, ggml_concat(ctx, u1, s1, 2), t_emb_silu, t_one, dec1a), t_emb_silu, t_one, dec1b);
+            ggml_tensor * d2 = film_res_block(ctx, film_res_block(ctx, ggml_concat(ctx, u2, s2, 2), t_emb_silu, t_one, dec2a, pre_nodes), t_emb_silu, t_one, dec2b, pre_nodes);
+            ggml_tensor * u1 = conv2d_bias(ctx, ggml_interpolate(ctx, d2, T, F, c2, 1, GGML_SCALE_MODE_NEAREST), up1, 1, 1, 1, 1, pre_nodes);
+            d1 = film_res_block(ctx, film_res_block(ctx, ggml_concat(ctx, u1, s1, 2), t_emb_silu, t_one, dec1a, pre_nodes), t_emb_silu, t_one, dec1b, pre_nodes);
             (void)c1;
         } else {
             // Small variant: UniformConvAxialDiT (32 freq tokens)
@@ -683,45 +708,51 @@ struct OvertoneModel::Impl {
             const int64_t c3 = static_cast<int64_t>(cfg.c3);
             const int64_t K  = 32;
 
-            ggml_tensor * s1 = film_res_block(ctx, h, t_emb_silu, t_one, s_enc1);
-            ggml_tensor * s2 = film_res_block(ctx, conv2d_bias(ctx, s1, s_down1, 1, 4, 1, 0), t_emb_silu, t_one, s_enc2);
-            ggml_tensor * s3 = film_res_block(ctx, conv2d_bias(ctx, s2, s_down2, 1, 4, 1, 0), t_emb_silu, t_one, s_enc3);
-            ggml_tensor * b  = conv2d_bias(ctx, s3, s_down3, 1, 2, 1, 0); // [T, 32, D, 1]
+            ggml_tensor * s1 = film_res_block(ctx, h, t_emb_silu, t_one, s_enc1, pre_nodes);
+            ggml_tensor * s2 = film_res_block(ctx, conv2d_bias(ctx, s1, s_down1, 1, 4, 1, 0, pre_nodes), t_emb_silu, t_one, s_enc2, pre_nodes);
+            ggml_tensor * s3 = film_res_block(ctx, conv2d_bias(ctx, s2, s_down2, 1, 4, 1, 0, pre_nodes), t_emb_silu, t_one, s_enc3, pre_nodes);
+            ggml_tensor * b  = conv2d_bias(ctx, s3, s_down3, 1, 2, 1, 0, pre_nodes); // [T, 32, D, 1]
 
             ggml_tensor * tokens = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, b, 1, 2, 0, 3)), D, T, K);
-            tokens = ggml_add_inplace(ctx, tokens, ggml_reshape_3d(ctx, freq_pos, D, 1, K));
+            ggml_tensor * fpos   = ggml_reshape_3d(ctx, freq_pos, D, 1, K);
+            pre_nodes.push_back(fpos);
+            tokens = ggml_add(ctx, tokens, fpos);
 
             for (const auto & blk : blocks) {
-                tokens = axial_dit_block(ctx, tokens, t_emb_silu, t_pos, t_one, blk, T, K);
+                tokens = axial_dit_block(ctx, tokens, t_emb_silu, t_pos, t_one, blk, T, K, pre_nodes);
             }
 
-            tokens = ggml_add_inplace(ctx, ggml_mul_inplace(ctx, ggml_norm(ctx, tokens, 1e-5f), bot_norm_w), bot_norm_b);
+            tokens = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, tokens, 1e-5f), bot_norm_w), bot_norm_b);
             b = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, tokens, D, T, K, 1), 2, 0, 1, 3));
 
-            ggml_tensor * u3 = conv2d_bias(ctx, ggml_interpolate(ctx, b,  T, 64,  D,  1, GGML_SCALE_MODE_NEAREST), s_up3, 1, 1, 1, 1);
-            ggml_tensor * d3 = film_res_block(ctx, ggml_concat(ctx, u3, s3, 2), t_emb_silu, t_one, s_dec3);
-            ggml_tensor * u2 = conv2d_bias(ctx, ggml_interpolate(ctx, d3, T, 256, c3, 1, GGML_SCALE_MODE_NEAREST), s_up2, 1, 1, 1, 1);
-            ggml_tensor * d2 = film_res_block(ctx, ggml_concat(ctx, u2, s2, 2), t_emb_silu, t_one, s_dec2);
-            ggml_tensor * u1 = conv2d_bias(ctx, ggml_interpolate(ctx, d2, T, F,   c2, 1, GGML_SCALE_MODE_NEAREST), s_up1, 1, 1, 1, 1);
-            d1 = film_res_block(ctx, ggml_concat(ctx, u1, s1, 2), t_emb_silu, t_one, s_dec1);
+            ggml_tensor * u3 = conv2d_bias(ctx, ggml_interpolate(ctx, b,  T, 64,  D,  1, GGML_SCALE_MODE_NEAREST), s_up3, 1, 1, 1, 1, pre_nodes);
+            ggml_tensor * d3 = film_res_block(ctx, ggml_concat(ctx, u3, s3, 2), t_emb_silu, t_one, s_dec3, pre_nodes);
+            ggml_tensor * u2 = conv2d_bias(ctx, ggml_interpolate(ctx, d3, T, 256, c3, 1, GGML_SCALE_MODE_NEAREST), s_up2, 1, 1, 1, 1, pre_nodes);
+            ggml_tensor * d2 = film_res_block(ctx, ggml_concat(ctx, u2, s2, 2), t_emb_silu, t_one, s_dec2, pre_nodes);
+            ggml_tensor * u1 = conv2d_bias(ctx, ggml_interpolate(ctx, d2, T, F,   c2, 1, GGML_SCALE_MODE_NEAREST), s_up1, 1, 1, 1, 1, pre_nodes);
+            d1 = film_res_block(ctx, ggml_concat(ctx, u1, s1, 2), t_emb_silu, t_one, s_dec1, pre_nodes);
         }
 
-        ggml_tensor * h_out = ggml_silu_inplace(ctx, group_norm_affine(ctx, d1, head_norm_w, head_norm_b, 8));
-        ggml_tensor * delta = conv2d_bias(ctx, h_out, head, 1, 1, 1, 1); // [T, 1024, 4, 1]
+        ggml_tensor * h_out = ggml_silu(ctx, group_norm_affine(ctx, d1, head_norm_w, head_norm_b, 8, pre_nodes));
+        ggml_tensor * delta = conv2d_bias(ctx, h_out, head, 1, 1, 1, 1, pre_nodes); // [T, 1024, 4, 1]
 
         ggml_tensor * out = nullptr;
         if (cfg.use_gate && gate_head.w) {
-            ggml_tensor * g  = ggml_sigmoid(ctx, conv2d_bias(ctx, h_out, gate_head, 1, 1, 1, 1)); // [T, 1024, 2, 1]
+            ggml_tensor * g  = ggml_sigmoid(ctx, conv2d_bias(ctx, h_out, gate_head, 1, 1, 1, 1, pre_nodes)); // [T, 1024, 2, 1]
             ggml_tensor * g0 = ggml_view_4d(ctx, g, T, F, 1, 1, g->nb[1], g->nb[2], g->nb[3], 0);
             ggml_tensor * g1 = ggml_view_4d(ctx, g, T, F, 1, 1, g->nb[1], g->nb[2], g->nb[3], g->nb[2]);
             ggml_tensor * g4 = ggml_concat(ctx, ggml_concat(ctx, g0, g0, 2), ggml_concat(ctx, g1, g1, 2), 2);
-            out = ggml_add(ctx, ggml_mul(ctx, g4, t_y), delta);
+            // Put delta as src[0] so MUL(g4, t_y) -> ADD stays adjacent for Vulkan MUL_ADD fusion.
+            out = ggml_add(ctx, delta, ggml_mul(ctx, g4, t_y));
         } else {
             out = ggml_add(ctx, t_y, delta);
         }
         ggml_set_output(out);
 
         ggml_cgraph * gf = ggml_new_graph_custom(ctx, max_nodes, false);
+        for (ggml_tensor * pn : pre_nodes) {
+            ggml_build_forward_expand(gf, pn);
+        }
         ggml_build_forward_expand(gf, out);
 
         if (!ggml_gallocr_alloc_graph(active_allocr(), gf)) {
