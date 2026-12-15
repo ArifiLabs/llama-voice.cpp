@@ -90,19 +90,24 @@ int main(int argc, char ** argv) {
         check(!BreezeTtsModel::is_breeze_tts_gguf("/nonexistent/file.gguf"), "missing gguf returns false");
     }
 
-    const std::string cache_dir = "/home/ahmed/ArifiLabs/cache/breeze-tts-2";
-    const std::string q5_cp4_p  = cache_dir + "/breeze-tts-2-q5_0-cp4k.gguf";
-    const std::string q4_path   = cache_dir + "/breeze-tts-2-q4_k.gguf";
-    const std::string q8_path   = cache_dir + "/breeze-tts-2-q8_0.gguf";
-    const std::string model_p   = !custom_model.empty()
-                                      ? custom_model
-                                      : (fs::exists(q4_path) ? q4_path
-                                         : (fs::exists(q5_cp4_p) ? q5_cp4_p : q8_path));
-    const std::string dec_path  = "/home/ahmed/ArifiLabs/cache/qwen3-tts/qwen3-tts-decoder-12hz-f16.gguf";
-    const std::string enc_path  = cache_dir + "/breeze-tts-2-encoder-12hz-f16.gguf";
+    const char * env_dir      = std::getenv("LLAMA_VOICE_MODELS_DIR");
+    const std::string mdir    = (env_dir && *env_dir) ? std::string(env_dir) : "models";
+    const std::string q4hq_p  = mdir + "/breeze-tts-2-arifi-q4hq.gguf";
+    const std::string q5_cp4_p = mdir + "/breeze-tts-2-q5_0-cp4k.gguf";
+    const std::string q4_path  = mdir + "/breeze-tts-2-q4_k.gguf";
+    const std::string q8_path  = mdir + "/breeze-tts-2-q8_0.gguf";
+    const std::string model_p  = !custom_model.empty()
+                                     ? custom_model
+                                     : (fs::exists(q4hq_p) ? q4hq_p
+                                        : (fs::exists(q4_path) ? q4_path
+                                           : (fs::exists(q5_cp4_p) ? q5_cp4_p : q8_path)));
+    const std::string dec_q8   = mdir + "/qwen3-tts-decoder-12hz-q8_0.gguf";
+    const std::string dec_f16  = mdir + "/qwen3-tts-decoder-12hz-f16.gguf";
+    const std::string dec_path = fs::exists(dec_q8) ? dec_q8 : dec_f16;
+    const std::string enc_path = mdir + "/breeze-tts-2-encoder-12hz-f16.gguf";
 
     if (!fs::exists(model_p) || !fs::exists(dec_path)) {
-        std::cout << "[SKIP] Breeze-TTS-2 weights not cached at " << cache_dir
+        std::cout << "[SKIP] Breeze-TTS-2 weights not found in " << mdir
                   << " (unit checks passed)\n";
         return g_fail == 0 ? 0 : 1;
     }
@@ -144,9 +149,11 @@ int main(int argc, char ** argv) {
         o2.guidance_scale = 2.0f;
         run_case("b2", "Good evening. All systems are online.", o2);
 
-        const std::string ref_wav = "/home/ahmed/ArifiLabs/house/voice/data/reverb-tts/voices/smith-ref.wav";
-        const std::string ref_txt_p = "/home/ahmed/ArifiLabs/house/voice/data/reverb-tts/voices/smith-ref.txt";
-        if (fs::exists(ref_wav) && fs::exists(ref_txt_p)) {
+        const char * env_ref_wav = std::getenv("LLAMA_VOICE_BREEZE_REF_WAV");
+        const char * env_ref_txt = std::getenv("LLAMA_VOICE_BREEZE_REF_TXT");
+        const std::string ref_wav   = env_ref_wav ? std::string(env_ref_wav) : std::string();
+        const std::string ref_txt_p = env_ref_txt ? std::string(env_ref_txt) : std::string();
+        if (!ref_wav.empty() && !ref_txt_p.empty() && fs::exists(ref_wav) && fs::exists(ref_txt_p)) {
             std::ifstream ifs(ref_txt_p);
             std::string ref_txt((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
             while (!ref_txt.empty() && (ref_txt.back() == '\n' || ref_txt.back() == '\r')) ref_txt.pop_back();
@@ -175,7 +182,7 @@ int main(int argc, char ** argv) {
     }
 
     // 4. Voice Design (tts_instruction + single CFG B=2) smoke synthesis
-    const std::string out_dir = cache_dir + "/audition";
+    const std::string out_dir = (fs::temp_directory_path() / "llama_voice_test_breeze_tts").string();
     fs::create_directories(out_dir);
     BreezeTtsSynthOptions opts;
     opts.speaker        = "S0";

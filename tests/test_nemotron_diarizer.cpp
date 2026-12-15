@@ -244,17 +244,18 @@ int main() {
     }
 
     // 2. Real model verification against official NVIDIA AMI ground truth (Vulkan0 + CPU).
+    const char * env_dir   = std::getenv("LLAMA_VOICE_MODELS_DIR");
+    const std::string mdir = (env_dir && *env_dir) ? std::string(env_dir) : "models";
     const char * env_model = std::getenv("NEMOTRON_DIAR_GGUF");
     const std::string model_path = find_file({
         env_model ? std::string(env_model) : std::string(),
-        "models/Nemotron-3-Diarization.q8_0.gguf",
-        "/home/ahmed/ArifiLabs/cache/nemotron-diar/Nemotron-3-Diarization.q8_0.gguf"
+        mdir + "/Nemotron-3-Diarization.q8_0.gguf"
     });
     const std::string wav_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/nemotron-diar/ami_en2002d_2132.wav"
+        mdir + "/test-fixtures/nemotron-diar/ami_en2002d_2132.wav"
     });
     const std::string rttm_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/nemotron-diar/ami_en2002d_2132.rttm"
+        mdir + "/test-fixtures/nemotron-diar/ami_en2002d_2132.rttm"
     });
 
     if (model_path.empty() || wav_path.empty()) {

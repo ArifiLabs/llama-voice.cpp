@@ -95,16 +95,21 @@ int main(int argc, char ** argv) {
     check(Qwen3TtsModel::normalize_language("") == "auto", "normalize empty -> auto");
     check(!Qwen3TtsModel::is_qwen3_tts_gguf("/nonexistent/file.gguf"), "missing gguf returns false");
 
-    const std::string cache_dir   = "/home/ahmed/ArifiLabs/cache/qwen3-tts";
-    const std::string q4_path     = cache_dir + "/qwen3-tts-1b7-customvoice-q4_k.gguf";
-    const std::string q8_path     = cache_dir + "/qwen3-tts-1b7-customvoice-q8_0.gguf";
+    const char * env_dir      = std::getenv("LLAMA_VOICE_MODELS_DIR");
+    const std::string mdir    = (env_dir && *env_dir) ? std::string(env_dir) : "models";
+    const std::string q5cp_p  = mdir + "/qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf";
+    const std::string q4_path = mdir + "/qwen3-tts-1b7-customvoice-q4_k.gguf";
+    const std::string q8_path = mdir + "/qwen3-tts-1b7-customvoice-q8_0.gguf";
     const std::string talker_path = !custom_talker.empty()
                                         ? custom_talker
-                                        : (fs::exists(q4_path) ? q4_path : q8_path);
-    const std::string dec_path    = cache_dir + "/qwen3-tts-decoder-12hz-f16.gguf";
+                                        : (fs::exists(q5cp_p) ? q5cp_p
+                                           : (fs::exists(q4_path) ? q4_path : q8_path));
+    const std::string dec_q8  = mdir + "/qwen3-tts-decoder-12hz-q8_0.gguf";
+    const std::string dec_f16 = mdir + "/qwen3-tts-decoder-12hz-f16.gguf";
+    const std::string dec_path = fs::exists(dec_q8) ? dec_q8 : dec_f16;
 
     if (!fs::exists(talker_path) || !fs::exists(dec_path)) {
-        std::cout << "[SKIP] Qwen3-TTS weights not cached at " << cache_dir
+        std::cout << "[SKIP] Qwen3-TTS weights not found in " << mdir
                   << " (unit checks passed)\n";
         return g_fail == 0 ? 0 : 1;
     }
@@ -136,7 +141,7 @@ int main(int argc, char ** argv) {
               << ") on " << model.backend_name()
               << " (" << (model.weight_bytes() / (1024.0 * 1024.0)) << " MiB weights)\n";
 
-    const std::string out_dir = cache_dir + "/audition";
+    const std::string out_dir = (fs::temp_directory_path() / "llama_voice_test_qwen3_tts").string();
     fs::create_directories(out_dir);
 
     struct Case {

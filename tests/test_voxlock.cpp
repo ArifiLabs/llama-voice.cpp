@@ -110,12 +110,15 @@ void write_wav_pcm16_file(const std::string & path, const std::vector<float> & x
 } // namespace
 
 int main() {
-    const std::string cache_dir = "/home/ahmed/ArifiLabs/cache/voxlock";
-    const std::string f16_path  = cache_dir + "/voxlock-f16.gguf";
-    const std::string q8_path   = cache_dir + "/voxlock-q8_0.gguf";
-    const std::string enr_wav   = cache_dir + "/test_enroll_16k.wav";
-    const std::string mix_wav   = cache_dir + "/test_mix_16k.wav";
-    const std::string tgt_wav   = cache_dir + "/test_target_16k.wav";
+    const char * env_dir   = std::getenv("LLAMA_VOICE_MODELS_DIR");
+    const std::string mdir = (env_dir && *env_dir) ? std::string(env_dir) : "models";
+    const std::string fix_dir = mdir + "/test-fixtures/voxlock";
+    const std::string out_dir = (fs::temp_directory_path() / "llama_voice_test_voxlock").string();
+    const std::string f16_path  = mdir + "/voxlock-f16.gguf";
+    const std::string q8_path   = mdir + "/voxlock-q8_0.gguf";
+    const std::string enr_wav   = fix_dir + "/test_enroll_16k.wav";
+    const std::string mix_wav   = fix_dir + "/test_mix_16k.wav";
+    const std::string tgt_wav   = fix_dir + "/test_target_16k.wav";
 
     if (!fs::exists(q8_path) || !fs::exists(mix_wav) || !fs::exists(enr_wav)) {
         std::cout << "[SKIP] VoxLock GGUF or test fixture not found; basic API compile passed.\n";
@@ -130,10 +133,11 @@ int main() {
     check(io::read_wav_file(mix_wav, mix_pcm, mix_sr) && mix_sr == 16000, "read mix wav");
     check(io::read_wav_file(tgt_wav, tgt_pcm, tgt_sr) && tgt_sr == 16000, "read target wav");
 
-    const auto ref_en  = read_npy_f32(cache_dir + "/test_ref_enroll_n.npy");
-    const auto ref_k   = read_npy_f32(cache_dir + "/test_ref_k.npy");
-    const auto ref_v   = read_npy_f32(cache_dir + "/test_ref_v.npy");
-    const auto ref_iso = read_npy_f32(cache_dir + "/test_ref_iso.npy");
+    const auto ref_en  = read_npy_f32(fix_dir + "/test_ref_enroll_n.npy");
+    const auto ref_k   = read_npy_f32(fix_dir + "/test_ref_k.npy");
+    const auto ref_v   = read_npy_f32(fix_dir + "/test_ref_v.npy");
+    const auto ref_iso = read_npy_f32(fix_dir + "/test_ref_iso.npy");
+    fs::create_directories(out_dir);
     const double mix_sisdr = compute_sisdr(mix_pcm, tgt_pcm);
 
     // 1. F16 exact parity vs official onnx/v2/{enroll,chunk}.onnx
@@ -164,7 +168,7 @@ int main() {
                     mix_sisdr, iso_sisdr, iso_sisdr - mix_sisdr, ref_corr);
         check(ref_corr > 0.998, "F16 isolated waveform corr vs ONNX v2 > 0.998");
         check(iso_sisdr - mix_sisdr > 8.0, "F16 SI-SDR gain > +8 dB");
-        write_wav_pcm16_file(cache_dir + "/test_out_f16.wav", iso, 16000);
+        write_wav_pcm16_file(out_dir + "/test_out_f16.wav", iso, 16000);
     }
 
     // 2. Q8_0 (27 MiB, AVX512-VNNI / AVX2 INT8) parity + streaming test
@@ -186,7 +190,7 @@ int main() {
                     mix_sisdr, iso_sisdr, iso_sisdr - mix_sisdr, ref_corr);
         check(ref_corr > 0.990, "Q8_0 isolated waveform corr vs ONNX v2 > 0.990");
         check(iso_sisdr - mix_sisdr > 8.0, "Q8_0 SI-SDR gain > +8 dB");
-        write_wav_pcm16_file(cache_dir + "/test_out_q8_0.wav", iso, 16000);
+        write_wav_pcm16_file(out_dir + "/test_out_q8_0.wav", iso, 16000);
 
         // Live 24 ms streaming (chunk_frames=3, 384-sample feed steps)
         auto stream = mq8.create_stream(enr, 3);

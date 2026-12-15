@@ -92,11 +92,13 @@ struct GoldenFixture {
 
 int main() {
     const std::string cache_dir = env_or_empty("LLAMA_VOICE_OVERTONE_DIR");
+    const std::string models_env = env_or_empty("LLAMA_VOICE_MODELS_DIR");
+    const std::string mdir = models_env.empty() ? "models" : models_env;
     auto cand = [&](const std::string & fname) {
         std::vector<std::string> v;
         if (!cache_dir.empty()) v.push_back(cache_dir + "/" + fname);
-        v.push_back("models/" + fname);
-        v.push_back("../../cache/overtone/" + fname);
+        v.push_back(mdir + "/" + fname);
+        v.push_back(mdir + "/test-fixtures/overtone/" + fname);
         return v;
     };
 

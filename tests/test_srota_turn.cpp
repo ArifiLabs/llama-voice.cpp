@@ -43,20 +43,19 @@ int main() {
         CHECK(!stream.ready(), "reset stream must clear");
     }
 
+    const char * env_dir = std::getenv("LLAMA_VOICE_MODELS_DIR");
+    const std::string mdir = (env_dir && *env_dir) ? std::string(env_dir) : "models";
     const std::string f16_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/srota-turn/srota-turn-f16.gguf",
-        "models/srota-turn-f16.gguf",
+        mdir + "/srota-turn-f16.gguf",
     });
     const std::string q5_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/srota-turn/srota-turn-q5_0.gguf",
-        "models/srota-turn-q5_0.gguf",
+        mdir + "/srota-turn-q5_0.gguf",
     });
     const std::string q4_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/srota-turn/srota-turn-q4_k.gguf",
-        "models/srota-turn-q4_k.gguf",
+        mdir + "/srota-turn-q4_k.gguf",
     });
     const std::string golden_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/srota-turn/golden_stereo.bin",
+        mdir + "/test-fixtures/srota-turn/golden_stereo.bin",
     });
 
     if (f16_path.empty() && q5_path.empty() && q4_path.empty()) {

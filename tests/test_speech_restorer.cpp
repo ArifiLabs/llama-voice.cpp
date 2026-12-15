@@ -46,16 +46,16 @@ double pearson_corr(const std::vector<float> & a, const std::vector<float> & b) 
 } // namespace
 
 int main() {
+    const char * env_dir = std::getenv("LLAMA_VOICE_MODELS_DIR");
+    const std::string mdir = (env_dir && *env_dir) ? std::string(env_dir) : "models";
     const std::string f16_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/lavasr/lavasr-v2-f16.gguf",
-        "models/lavasr-v2-f16.gguf",
+        mdir + "/lavasr-v2-f16.gguf",
     });
     const std::string q8_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/lavasr/lavasr-v2-q8_0.gguf",
-        "models/lavasr-v2-q8_0.gguf",
+        mdir + "/lavasr-v2-q8_0.gguf",
     });
     const std::string golden_path = find_file({
-        "/home/ahmed/ArifiLabs/cache/lavasr/golden_48k.bin",
+        mdir + "/test-fixtures/lavasr/golden_48k.bin",
     });
 
     if (f16_path.empty() && q8_path.empty()) {
