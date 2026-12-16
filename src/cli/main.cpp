@@ -22,6 +22,7 @@
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/overtone.hpp"
+#include "llama_voice/ap_bwe.hpp"
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
@@ -60,6 +61,7 @@ void print_usage(const char * prog) {
         "  Denoise:    %s --denoise <dpdfnet_or_isolator.gguf> --in <noisy.wav> --out <clean.wav> [--blend 1.0] [--attn-limit-db <dB>] [--denoise-natural]\n"
         "  Restore:    %s --restore <lavasr-v2.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio.wav> --out <48k.wav> [--restore-cutoff-hz 4000]\n"
         "  Overtone:   %s --overtone <overtone.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio> --out <48k.wav> [--overtone-steps 2] [--overtone-pause-gate] [--overtone-mono]\n"
+        "  AP-BWE:     %s --ap-bwe <ap-bwe.gguf> [--denoise <dpdfnet.gguf> --denoise-natural] --in <audio> --out <48k.wav> [--ap-bwe-cutoff-hz 0|-1|Hz] [--ap-bwe-mix 1.0] [--ap-bwe-tilt-db 0] [--ap-bwe-stereo-ms] [--ap-bwe-mono]\n"
         "  AEC:        %s --aec --aec-ref <ref.wav> --in <mic.wav> --out <clean.wav> [--aec-tail-ms 160] [--aec-delay-ms 0] [--denoise <dpdfnet.gguf>]\n"
         "  Quantize:   %s --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16> [--quantize-cp <type>]\n"
         "  Omni Enc:   %s --omni <mmproj-lfm3.gguf> --in <audio.wav> [--out <emb.f32>] [options]\n"
@@ -119,6 +121,13 @@ void print_usage(const char * prog) {
         "  --overtone-steps <int>   Overtone flow-matching Euler steps (default: 2)\n"
         "  --overtone-pause-gate    Suppress >8 kHz synthesis in silent pauses (for noisy/vintage recordings)\n"
         "  --overtone-mono          Force mono 48 kHz output even when input WAV is stereo\n"
+        "  --ap-bwe <gguf>          Engine #23 MIT AP-BWE 48 kHz speech bandwidth extender (standalone, after --denoise, or as 48 kHz TTS finisher)\n"
+        "  --ap-bwe-cutoff-hz <f>   Low-band lock cutoff Hz (0=model default, -1=auto-detect from input, >0=explicit Hz)\n"
+        "  --ap-bwe-mix <float>     High-band synthesis wet/dry mix 0.0..1.0 (default: 1.0)\n"
+        "  --ap-bwe-tilt-db <float> Optional gentle >10 kHz air tilt in dB at 20 kHz (default: 0.0)\n"
+        "  --ap-bwe-pause-gate      Suppress >cutoff high-band synthesis during dead silent pauses (for noisy/vintage recordings)\n"
+        "  --ap-bwe-stereo-ms       Use Mid/Side coherent stereo mode instead of dual-mono L/R batching\n"
+        "  --ap-bwe-mono            Force mono 48 kHz output even when input WAV is stereo\n"
         "  --aec                    Enable native C++20 PBFDAF acoustic echo cancellation (0 VRAM, >100x RT)\n"
         "  --aec-ref <ref.wav>      Far-end playback reference audio for --aec\n"
         "  --aec-tail-ms <int>      AEC filter tail length in ms (default: 160)\n"
@@ -159,7 +168,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -220,6 +229,13 @@ int main(int argc, char ** argv) {
     int         overtone_steps      = 2;
     bool        overtone_pause_gate = false;
     bool        overtone_force_mono = false;
+    std::string ap_bwe_path;
+    float       ap_bwe_cutoff_hz    = 0.0f;
+    float       ap_bwe_mix          = 1.0f;
+    float       ap_bwe_tilt_db      = 0.0f;
+    bool        ap_bwe_pause_gate   = false;
+    bool        ap_bwe_stereo_ms    = false;
+    bool        ap_bwe_force_mono   = false;
     std::string srota_turn_path;
     std::string agent_wav_path;
     std::string diarizer_path;
@@ -330,6 +346,14 @@ int main(int argc, char ** argv) {
         else if (a == "--overtone-steps" && i + 1 < argc) overtone_steps = std::clamp(std::atoi(argv[++i]), 1, 16);
         else if (a == "--overtone-pause-gate") overtone_pause_gate = true;
         else if (a == "--overtone-mono") overtone_force_mono = true;
+        else if (a == "--ap-bwe" && i + 1 < argc) ap_bwe_path = argv[++i];
+        else if (a == "--ap-bwe-cutoff-hz" && i + 1 < argc) ap_bwe_cutoff_hz = std::strtof(argv[++i], nullptr);
+        else if (a == "--ap-bwe-mix" && i + 1 < argc) ap_bwe_mix = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 1.0f);
+        else if (a == "--ap-bwe-tilt-db" && i + 1 < argc) ap_bwe_tilt_db = std::clamp(std::strtof(argv[++i], nullptr), -12.0f, 12.0f);
+        else if (a == "--ap-bwe-pause-gate") ap_bwe_pause_gate = true;
+        else if (a == "--ap-bwe-no-pause-gate") ap_bwe_pause_gate = false;
+        else if (a == "--ap-bwe-stereo-ms") ap_bwe_stereo_ms = true;
+        else if (a == "--ap-bwe-mono") ap_bwe_force_mono = true;
         else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
         else if (a == "--agent-in" && i + 1 < argc) agent_wav_path = argv[++i];
         else if (a == "--diarizer" && i + 1 < argc) diarizer_path = argv[++i];
@@ -741,6 +765,85 @@ int main(int argc, char ** argv) {
         return EXIT_SUCCESS;
     }
 
+    // Engine #23: AP-BWE 48 kHz Amplitude+Phase Speech Bandwidth Extension (standalone or after --denoise)
+    if (!ap_bwe_path.empty() && !any_tts_mode) {
+        if (in_wav_path.empty() || out_path.empty()) {
+            std::fprintf(stderr, "Error: --ap-bwe requires --in <audio> and --out <restored_48k.wav>\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> left, right;
+        uint32_t sr = 0;
+        int in_ch = 1;
+        if (!llama_voice::io::read_wav_stereo_file(in_wav_path, left, right, sr, in_ch)) {
+            if (!llama_voice::io::read_audio_file(in_wav_path, left, sr)) {
+                std::fprintf(stderr, "Error reading audio: %s\n", in_wav_path.c_str());
+                return EXIT_FAILURE;
+            }
+            right = left;
+            in_ch = 1;
+        }
+        std::string err;
+        if (!denoise_path.empty()) {
+            llama_voice::DpdfNetModel dn;
+            if (!dn.load(denoise_path, &err)) {
+                std::fprintf(stderr, "Error loading DPDFNet: %s\n", err.c_str());
+                return EXIT_FAILURE;
+            }
+            left = dn.denoise(left, static_cast<int>(sr), denoise_attn_db, denoise_natural);
+            if (in_ch >= 2 && !ap_bwe_force_mono) {
+                right = dn.denoise(right, static_cast<int>(sr), denoise_attn_db, denoise_natural);
+            } else {
+                right = left;
+            }
+        }
+        llama_voice::ApBweModel bwe;
+        llama_voice::ApBweLoadOptions blo;
+        blo.use_vulkan  = lopts.use_vulkan;
+        blo.gpu_device  = lopts.gpu_device;
+        blo.cpu_threads = lopts.cpu_threads;
+        if (!bwe.load(ap_bwe_path, blo, &err)) {
+            std::fprintf(stderr, "Error loading AP-BWE: %s\n", err.c_str());
+            return EXIT_FAILURE;
+        }
+        llama_voice::ApBweOptions bopts;
+        bopts.cutoff_hz       = ap_bwe_cutoff_hz;
+        bopts.mix             = ap_bwe_mix;
+        bopts.air_tilt_db     = ap_bwe_tilt_db;
+        bopts.pause_gate      = ap_bwe_pause_gate;
+        bopts.stereo_mid_side = ap_bwe_stereo_ms;
+        const bool keep_stereo = (in_ch >= 2) && !ap_bwe_force_mono;
+        const auto r = keep_stereo ? bwe.enhance_stereo(left, right, sr, bopts)
+                                   : bwe.enhance_mono(left, sr, bopts);
+        if (r.left_48k.empty()) {
+            std::fprintf(stderr, "Error: AP-BWE enhancement produced empty audio\n");
+            return EXIT_FAILURE;
+        }
+        const int bits = llama_voice::io::parse_wav_bit_depth(wav_format_str);
+        bool ok = false;
+        if (keep_stereo) {
+            ok = llama_voice::io::write_wav_stereo(out_path, r.left_48k, r.right_48k, r.sample_rate, bits);
+        } else if (bits == 24) {
+            ok = llama_voice::io::write_wav_pcm24(out_path, r.left_48k, r.sample_rate);
+        } else if (bits == 32) {
+            ok = llama_voice::io::write_wav_f32(out_path, r.left_48k, r.sample_rate);
+        } else {
+            std::vector<int16_t> pcm;
+            llama_voice::dsp::StudioFxChain::float_to_pcm16(r.left_48k, pcm);
+            ok = llama_voice::io::write_audio_file(out_path, pcm, r.sample_rate);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "Error writing %s\n", out_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::printf("[AP-BWE %uk->48k %s] %u Hz (%dch) -> %u Hz (%dch, %d-bit) | %.2fs in %.1f ms (%.2fx RT, stft=%.1f nn=%.1f istft=%.1f, cutoff=%.0f Hz, mix=%.2f, chunks=%d, pause_gate=%d, ms=%d, denoise=%d) -> %s\n",
+                    bwe.config().lr_sample_rate / 1000u, bwe.backend_name().c_str(), sr, in_ch, r.sample_rate, r.channels, bits,
+                    static_cast<double>(r.left_48k.size()) / r.sample_rate,
+                    r.total_ms, r.rtf, r.stft_ms, r.neural_ms, r.istft_ms,
+                    r.effective_cutoff, bopts.mix, r.chunks, bopts.pause_gate ? 1 : 0,
+                    bopts.stereo_mid_side ? 1 : 0, denoise_path.empty() ? 0 : 1, out_path.c_str());
+        return EXIT_SUCCESS;
+    }
+
     if (!download_preset.empty() || !hf_spec.empty()) {
         std::string err;
         if (!hf_spec.empty()) {
@@ -848,6 +951,31 @@ int main(int argc, char ** argv) {
                 finished  = std::move(orr.left_48k);
                 audio_f32 = finished;
                 sr        = orr.sample_rate;
+            }
+        } else if (!ap_bwe_path.empty() && !audio_f32.empty()) {
+            llama_voice::ApBweModel bwe;
+            llama_voice::ApBweLoadOptions blo;
+            blo.use_vulkan  = lopts.use_vulkan;
+            blo.gpu_device  = lopts.gpu_device;
+            blo.cpu_threads = lopts.cpu_threads;
+            std::string berr;
+            if (!bwe.load(ap_bwe_path, blo, &berr)) {
+                std::fprintf(stderr, "Error loading AP-BWE TTS finisher: %s\n", berr.c_str());
+                return false;
+            }
+            llama_voice::ApBweOptions bopts;
+            bopts.cutoff_hz   = ap_bwe_cutoff_hz;
+            bopts.mix         = ap_bwe_mix;
+            bopts.air_tilt_db = ap_bwe_tilt_db;
+            bopts.pause_gate  = ap_bwe_pause_gate;
+            auto brr = bwe.enhance_mono(audio_f32, sr, bopts);
+            if (!brr.left_48k.empty()) {
+                std::fprintf(stderr, "[AP-BWE TTS Finisher %uk->48k %s] %u->%u Hz in %.1f ms (%.2fx RT, cutoff=%.0f Hz)\n",
+                             bwe.config().lr_sample_rate / 1000u, bwe.backend_name().c_str(), sr, brr.sample_rate,
+                             brr.total_ms, brr.rtf, brr.effective_cutoff);
+                finished  = std::move(brr.left_48k);
+                audio_f32 = finished;
+                sr        = brr.sample_rate;
             }
         }
         if (cli_wav_bits == 24) {
