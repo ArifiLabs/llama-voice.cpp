@@ -166,6 +166,8 @@ struct SpeakerIdModel::Impl {
     bool               is_gpu = false;
 
     std::vector<SpeakerProfile> gallery;
+    std::vector<GuestProfile>   guests;
+    uint32_t                    next_guest_seq = 1;
 
     ~Impl() { reset(); }
 
@@ -625,12 +627,27 @@ namespace {
 void recompute_profile_stats(SpeakerProfile & p) {
     if (p.exemplars.empty()) return;
     const size_t dim = p.exemplars[0].size();
-    std::vector<float> sum(dim, 0.0f);
+    std::vector<float> anchor_sum(dim, 0.0f);
     for (const auto & ex : p.exemplars) {
         if (ex.size() != dim) continue;
-        for (size_t i = 0; i < dim; ++i) sum[i] += ex[i];
+        for (size_t i = 0; i < dim; ++i) anchor_sum[i] += ex[i];
     }
-    p.centroid = l2_normalize(sum);
+    p.anchor_centroid = l2_normalize(anchor_sum);
+
+    // Weighted centroid: clean enrollment anchors keep >= 67% mass so adapted room takes can never drift identity.
+    std::vector<float> total_sum = anchor_sum;
+    if (!p.adapted_exemplars.empty()) {
+        const float w_adapt = std::min(
+            0.35f,
+            (0.50f * static_cast<float>(p.exemplars.size())) /
+                static_cast<float>(std::max<size_t>(1, p.adapted_exemplars.size())));
+        for (const auto & aex : p.adapted_exemplars) {
+            if (aex.size() != dim) continue;
+            for (size_t i = 0; i < dim; ++i) total_sum[i] += w_adapt * aex[i];
+        }
+    }
+    p.centroid = l2_normalize(total_sum);
+
     if (p.exemplars.size() == 1) {
         p.mean_intra_cos = 1.0f;
         p.min_intra_cos  = 1.0f;
@@ -640,13 +657,104 @@ void recompute_profile_stats(SpeakerProfile & p) {
     double acc = 0.0;
     float mn = 1.0f;
     for (const auto & ex : p.exemplars) {
-        const float c = SpeakerIdModel::cosine_similarity(ex, p.centroid);
+        const float c = SpeakerIdModel::cosine_similarity(ex, p.anchor_centroid);
         acc += c;
         mn = std::min(mn, c);
     }
     p.mean_intra_cos = static_cast<float>(acc / static_cast<double>(p.exemplars.size()));
     p.min_intra_cos  = mn;
     p.threshold      = std::clamp(p.min_intra_cos * 0.68f, 0.38f, 0.56f);
+}
+
+void recompute_guest_centroid(GuestProfile & g) {
+    if (g.exemplars.empty()) return;
+    const size_t dim = g.exemplars[0].size();
+    std::vector<float> sum(dim, 0.0f);
+    for (const auto & ex : g.exemplars) {
+        if (ex.size() != dim) continue;
+        for (size_t i = 0; i < dim; ++i) sum[i] += ex[i];
+    }
+    g.centroid = l2_normalize(sum);
+}
+
+int64_t now_epoch_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string clean_snippet(const std::string & in, size_t max_len = 160) {
+    std::string out;
+    out.reserve(std::min(in.size(), max_len));
+    bool prev_sp = true;
+    for (unsigned char c : in) {
+        if (c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_sp && out.size() < max_len) {
+                out.push_back(' ');
+                prev_sp = true;
+            }
+        } else if (c >= 0x20) {
+            if (out.size() >= max_len) break;
+            out.push_back(static_cast<char>(c));
+            prev_sp = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::vector<std::vector<float>> parse_json_2d_float_array(const std::string & json, const std::string & key, size_t from_pos = 0, size_t end_pos = std::string::npos) {
+    std::vector<std::vector<float>> result;
+    const size_t lim = std::min(json.size(), end_pos);
+    const std::string pat = "\"" + key + "\"";
+    const size_t kpos = json.find(pat, from_pos);
+    if (kpos == std::string::npos || kpos >= lim) return result;
+    const size_t arr_open = json.find('[', kpos + pat.size());
+    if (arr_open == std::string::npos || arr_open >= lim) return result;
+    int depth = 0;
+    size_t arr_close = std::string::npos;
+    for (size_t i = arr_open; i < lim; ++i) {
+        if (json[i] == '[') ++depth;
+        else if (json[i] == ']') {
+            --depth;
+            if (depth == 0) { arr_close = i; break; }
+        }
+    }
+    if (arr_close == std::string::npos) return result;
+    size_t pos = arr_open + 1;
+    while (pos < arr_close) {
+        const size_t lb = json.find('[', pos);
+        if (lb == std::string::npos || lb >= arr_close) break;
+        const size_t rb = json.find(']', lb + 1);
+        if (rb == std::string::npos || rb > arr_close) break;
+        std::vector<float> vec;
+        vec.reserve(256);
+        std::istringstream vs(json.substr(lb + 1, rb - lb - 1));
+        std::string tok;
+        while (std::getline(vs, tok, ',')) {
+            if (!tok.empty()) vec.push_back(std::strtof(tok.c_str(), nullptr));
+        }
+        if (vec.size() >= 64) result.push_back(l2_normalize(vec));
+        pos = rb + 1;
+    }
+    return result;
+}
+
+bool extract_json_int64_field(const std::string & json, const std::string & key, int64_t & out, size_t search_from = 0, size_t search_end = std::string::npos) {
+    const size_t lim = std::min(json.size(), search_end);
+    const std::string pat = "\"" + key + "\"";
+    const size_t kpos = json.find(pat, search_from);
+    if (kpos == std::string::npos || kpos >= lim) return false;
+    const size_t cpos = json.find(':', kpos + pat.size());
+    if (cpos == std::string::npos || cpos >= lim) return false;
+    size_t i = cpos + 1;
+    while (i < lim && (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) ++i;
+    if (i >= lim) return false;
+    char * endp = nullptr;
+    const long long val = std::strtoll(json.c_str() + i, &endp, 10);
+    if (endp == json.c_str() + i) return false;
+    out = static_cast<int64_t>(val);
+    return true;
 }
 
 std::string sanitize_profile_filename(const std::string & name) {
@@ -758,6 +866,264 @@ bool SpeakerIdModel::enroll_sample(
     return true;
 }
 
+SpeakerAdaptResult SpeakerIdModel::adapt_sample(
+    const std::string &    name,
+    std::span<const float> embedding,
+    SpeakerAdaptOptions    opts) {
+    SpeakerAdaptResult res;
+    if (!impl_ || name.empty() || embedding.empty()) {
+        res.reason = "not_found";
+        return res;
+    }
+    SpeakerProfile * target = nullptr;
+    for (auto & p : impl_->gallery) {
+        if (p.name == name) { target = &p; break; }
+    }
+    if (!target) {
+        res.reason = "not_found";
+        return res;
+    }
+    res.adapted_count = target->adapted_exemplars.size();
+    if (opts.speech_s < 1.2) {
+        res.reason = "too_short";
+        return res;
+    }
+    if (opts.rms_dbfs < -34.0f) {
+        res.reason = "too_quiet";
+        return res;
+    }
+    if (opts.clipping_pct > 1.5f) {
+        res.reason = "clipping";
+        return res;
+    }
+    auto norm = l2_normalize(embedding);
+    const auto & anchor = target->anchor_centroid.empty() ? target->centroid : target->anchor_centroid;
+    res.anchor_cos = cosine_similarity(norm, anchor);
+    if (res.anchor_cos < opts.anchor_min_cos) {
+        res.reason = "low_anchor_cos";
+        return res;
+    }
+    if (impl_->gallery.size() >= 2) {
+        float max_other = -1.0f;
+        for (const auto & q : impl_->gallery) {
+            if (q.name == target->name) continue;
+            max_other = std::max(max_other, cosine_similarity(norm, q.centroid));
+            for (const auto & qx : q.exemplars) {
+                max_other = std::max(max_other, cosine_similarity(norm, qx));
+            }
+        }
+        res.margin = res.anchor_cos - max_other;
+        if (res.margin < opts.min_margin) {
+            res.reason = "low_margin";
+            return res;
+        }
+    }
+    float max_dup = -1.0f;
+    for (const auto & ex : target->exemplars) max_dup = std::max(max_dup, cosine_similarity(norm, ex));
+    for (const auto & aex : target->adapted_exemplars) max_dup = std::max(max_dup, cosine_similarity(norm, aex));
+    if (max_dup >= opts.max_dup_cos) {
+        res.reason = "duplicate";
+        return res;
+    }
+    const size_t cap = std::max<size_t>(1, opts.max_adapted);
+    while (target->adapted_exemplars.size() >= cap) {
+        target->adapted_exemplars.erase(target->adapted_exemplars.begin());
+    }
+    target->adapted_exemplars.push_back(std::move(norm));
+    recompute_profile_stats(*target);
+    res.accepted      = true;
+    res.reason        = "ok";
+    res.adapted_count = target->adapted_exemplars.size();
+    return res;
+}
+
+GuestObserveResult SpeakerIdModel::observe_unmatched_speech(
+    std::span<const float> embedding,
+    GuestObserveOptions    opts) {
+    GuestObserveResult res;
+    if (!impl_ || embedding.empty()) {
+        res.reason = "too_short";
+        return res;
+    }
+    if (opts.speech_s < opts.min_speech_s) {
+        res.reason = "too_short";
+        return res;
+    }
+    if (opts.rms_dbfs < -34.0f) {
+        res.reason = "too_quiet";
+        return res;
+    }
+    if (opts.clipping_pct > 2.0f) {
+        res.reason = "clipping";
+        return res;
+    }
+    auto norm = l2_normalize(embedding);
+
+    // Ensure speech is clearly distant from every enrolled permanent member before treating as a guest.
+    float best_known = -1.0f;
+    for (const auto & p : impl_->gallery) {
+        const float c_sim = cosine_similarity(norm, p.centroid);
+        float max_ex = c_sim;
+        for (const auto & ex : p.exemplars) max_ex = std::max(max_ex, cosine_similarity(norm, ex));
+        for (const auto & aex : p.adapted_exemplars) max_ex = std::max(max_ex, cosine_similarity(norm, aex));
+        const float s = p.adapted_exemplars.empty()
+            ? (0.65f * c_sim + 0.35f * max_ex)
+            : (0.80f * c_sim + 0.20f * max_ex);
+        best_known = std::max(best_known, s);
+    }
+    res.best_known_score = best_known;
+    if (!impl_->gallery.empty() && best_known >= opts.unknown_below) {
+        res.reason = "too_close_to_enrolled";
+        return res;
+    }
+
+    const int64_t ts = (opts.timestamp_ms > 0) ? opts.timestamp_ms : now_epoch_ms();
+    const std::string snip = clean_snippet(opts.transcript, 160);
+    const std::string room = clean_snippet(opts.room, 64);
+
+    int best_g = -1;
+    float best_g_cos = -1.0f;
+    for (size_t i = 0; i < impl_->guests.size(); ++i) {
+        const float c = cosine_similarity(norm, impl_->guests[i].centroid);
+        if (c > best_g_cos) {
+            best_g_cos = c;
+            best_g     = static_cast<int>(i);
+        }
+    }
+    if (best_g >= 0 && best_g_cos >= opts.cluster_cos) {
+        auto & g = impl_->guests[static_cast<size_t>(best_g)];
+        float max_dup = -1.0f;
+        for (const auto & ex : g.exemplars) max_dup = std::max(max_dup, cosine_similarity(norm, ex));
+        if (max_dup < 0.94f) {
+            if (g.exemplars.size() >= 8) g.exemplars.erase(g.exemplars.begin());
+            g.exemplars.push_back(std::move(norm));
+            recompute_guest_centroid(g);
+        }
+        g.sample_count += 1;
+        g.last_seen_ms  = ts;
+        if (!room.empty()) g.last_room = room;
+        if (!snip.empty()) g.last_transcript = snip;
+        res.matched_or_created = true;
+        res.created            = false;
+        res.guest_id           = g.id;
+        res.reason             = "updated";
+        res.score              = best_g_cos;
+        res.sample_count       = g.sample_count;
+        return res;
+    }
+
+    // Cap temporary guest table at 24 entries (LRU eviction by last_seen_ms)
+    if (impl_->guests.size() >= 24) {
+        auto oldest = std::min_element(impl_->guests.begin(), impl_->guests.end(),
+                                       [](const GuestProfile & a, const GuestProfile & b) {
+                                           return a.last_seen_ms < b.last_seen_ms;
+                                       });
+        if (oldest != impl_->guests.end()) impl_->guests.erase(oldest);
+    }
+
+    char id_buf[32];
+    std::snprintf(id_buf, sizeof(id_buf), "guest_%03u", impl_->next_guest_seq++);
+    GuestProfile ng;
+    ng.id              = id_buf;
+    ng.centroid        = norm;
+    ng.exemplars.push_back(std::move(norm));
+    ng.sample_count    = 1;
+    ng.first_seen_ms   = ts;
+    ng.last_seen_ms    = ts;
+    ng.last_room       = room;
+    ng.last_transcript = snip;
+    impl_->guests.push_back(ng);
+
+    res.matched_or_created = true;
+    res.created            = true;
+    res.guest_id           = ng.id;
+    res.reason             = "created";
+    res.score              = 1.0f;
+    res.sample_count       = 1;
+    return res;
+}
+
+bool SpeakerIdModel::bind_guest(
+    const std::string &       guest_id,
+    const std::string &       target_name,
+    const SpeakerPersonCard * optional_card,
+    bool                      merge_if_exists,
+    std::string *             err) {
+    if (!impl_ || guest_id.empty() || target_name.empty()) {
+        if (err) *err = "guest_id and target_name are required";
+        return false;
+    }
+    auto git = std::find_if(impl_->guests.begin(), impl_->guests.end(),
+                            [&](const GuestProfile & g) { return g.id == guest_id; });
+    if (git == impl_->guests.end()) {
+        if (err) *err = "guest not found: " + guest_id;
+        return false;
+    }
+    const GuestProfile guest_copy = *git;
+
+    SpeakerProfile * existing = nullptr;
+    for (auto & p : impl_->gallery) {
+        if (p.name == target_name) { existing = &p; break; }
+    }
+    if (existing) {
+        if (!merge_if_exists) {
+            if (err) *err = "target speaker already exists: " + target_name;
+            return false;
+        }
+        for (const auto & ex : guest_copy.exemplars) {
+            float max_dup = -1.0f;
+            for (const auto & px : existing->exemplars) max_dup = std::max(max_dup, cosine_similarity(ex, px));
+            for (const auto & pax : existing->adapted_exemplars) max_dup = std::max(max_dup, cosine_similarity(ex, pax));
+            if (max_dup >= 0.95f) continue;
+            if (existing->exemplars.size() < 5) {
+                existing->exemplars.push_back(ex);
+            } else {
+                if (existing->adapted_exemplars.size() >= 12) {
+                    existing->adapted_exemplars.erase(existing->adapted_exemplars.begin());
+                }
+                existing->adapted_exemplars.push_back(ex);
+            }
+        }
+        if (optional_card) {
+            if (!optional_card->display_name.empty()) existing->card.display_name = optional_card->display_name;
+            if (!optional_card->relationship.empty()) existing->card.relationship = optional_card->relationship;
+            if (!optional_card->notes.empty()) existing->card.notes = optional_card->notes;
+            if (!optional_card->preferred_voice.empty()) existing->card.preferred_voice = optional_card->preferred_voice;
+            if (!optional_card->preferred_language.empty()) existing->card.preferred_language = optional_card->preferred_language;
+        }
+        recompute_profile_stats(*existing);
+    } else {
+        SpeakerProfile prof;
+        prof.name      = target_name;
+        prof.exemplars = guest_copy.exemplars;
+        if (optional_card) prof.card = *optional_card;
+        recompute_profile_stats(prof);
+        impl_->gallery.push_back(std::move(prof));
+    }
+
+    impl_->guests.erase(git);
+    return true;
+}
+
+bool SpeakerIdModel::remove_guest(const std::string & guest_id) {
+    if (!impl_) return false;
+    const size_t before = impl_->guests.size();
+    impl_->guests.erase(
+        std::remove_if(impl_->guests.begin(), impl_->guests.end(),
+                       [&](const GuestProfile & g) { return g.id == guest_id; }),
+        impl_->guests.end());
+    return impl_->guests.size() != before;
+}
+
+void SpeakerIdModel::clear_guests() {
+    if (impl_) impl_->guests.clear();
+}
+
+const std::vector<GuestProfile> & SpeakerIdModel::guests() const noexcept {
+    static const std::vector<GuestProfile> kEmpty;
+    return impl_ ? impl_->guests : kEmpty;
+}
+
 bool SpeakerIdModel::remove_speaker(const std::string & name) {
     if (!impl_) return false;
     const size_t before = impl_->gallery.size();
@@ -814,7 +1180,12 @@ SpeakerMatch SpeakerIdModel::identify(std::span<const float> embedding, float mi
         for (const auto & ex : p.exemplars) {
             max_ex = std::max(max_ex, cosine_similarity(embedding, ex));
         }
-        const float s = 0.65f * c_sim + 0.35f * max_ex;
+        for (const auto & aex : p.adapted_exemplars) {
+            max_ex = std::max(max_ex, cosine_similarity(embedding, aex));
+        }
+        const float s = p.adapted_exemplars.empty()
+            ? (0.65f * c_sim + 0.35f * max_ex)
+            : (0.80f * c_sim + 0.20f * max_ex);
         if (s > best.score) {
             best.runner_up       = best.name;
             best.runner_up_score = best.score;
@@ -874,7 +1245,20 @@ bool SpeakerIdModel::save_gallery_dir(const std::string & dir_path, std::string 
             }
             ofs << "]" << (e + 1 < p.exemplars.size() ? "," : "") << "\n";
         }
-        ofs << "  ]\n}\n";
+        if (!p.adapted_exemplars.empty()) {
+            ofs << "  ],\n  \"adapted_exemplars\": [\n";
+            for (size_t e = 0; e < p.adapted_exemplars.size(); ++e) {
+                ofs << "    [";
+                for (size_t i = 0; i < p.adapted_exemplars[e].size(); ++i) {
+                    if (i) ofs << ",";
+                    ofs << p.adapted_exemplars[e][i];
+                }
+                ofs << "]" << (e + 1 < p.adapted_exemplars.size() ? "," : "") << "\n";
+            }
+            ofs << "  ]\n}\n";
+        } else {
+            ofs << "  ]\n}\n";
+        }
         ofs.close();
         if (!ofs) {
             if (err) *err = "Failed to flush speaker profile: " + fpath.string();
@@ -889,6 +1273,50 @@ bool SpeakerIdModel::save_gallery_dir(const std::string & dir_path, std::string 
             if (ec) {
                 if (err) *err = "Failed to commit speaker profile: " + ec.message();
                 return false;
+            }
+        }
+    }
+    // Persist temporary discovered guests in guests.json (atomic replace; remove if empty)
+    const fs::path gpath = fs::path(dir_path) / "guests.json";
+    if (impl_->guests.empty()) {
+        fs::remove(gpath, ec);
+    } else {
+        const fs::path gtmp = fs::path(gpath.string() + ".tmp");
+        std::ofstream gofs(gtmp, std::ios::binary | std::ios::trunc);
+        if (gofs) {
+            gofs << std::setprecision(7);
+            gofs << "{\n  \"format\": \"llama-voice-guests-v1\",\n";
+            gofs << "  \"next_seq\": " << impl_->next_guest_seq << ",\n";
+            gofs << "  \"guests\": [\n";
+            for (size_t gi = 0; gi < impl_->guests.size(); ++gi) {
+                const auto & g = impl_->guests[gi];
+                gofs << "    {\n";
+                gofs << "      \"id\": \"" << json_escape_str(g.id) << "\",\n";
+                gofs << "      \"sample_count\": " << g.sample_count << ",\n";
+                gofs << "      \"first_seen_ms\": " << g.first_seen_ms << ",\n";
+                gofs << "      \"last_seen_ms\": " << g.last_seen_ms << ",\n";
+                gofs << "      \"last_room\": \"" << json_escape_str(g.last_room) << "\",\n";
+                gofs << "      \"last_transcript\": \"" << json_escape_str(g.last_transcript) << "\",\n";
+                gofs << "      \"exemplars\": [\n";
+                for (size_t e = 0; e < g.exemplars.size(); ++e) {
+                    gofs << "        [";
+                    for (size_t i = 0; i < g.exemplars[e].size(); ++i) {
+                        if (i) gofs << ",";
+                        gofs << g.exemplars[e][i];
+                    }
+                    gofs << "]" << (e + 1 < g.exemplars.size() ? "," : "") << "\n";
+                }
+                gofs << "      ]\n    }" << (gi + 1 < impl_->guests.size() ? "," : "") << "\n";
+            }
+            gofs << "  ]\n}\n";
+            gofs.close();
+            if (gofs) {
+                fs::rename(gtmp, gpath, ec);
+                if (ec) {
+                    fs::remove(gpath, ec);
+                    ec.clear();
+                    fs::rename(gtmp, gpath, ec);
+                }
             }
         }
     }
@@ -929,29 +1357,75 @@ int SpeakerIdModel::load_gallery_dir(const std::string & dir_path, std::string *
                 (void) extract_json_string_field(card_obj, "preferred_language", prof.card.preferred_language);
             }
         }
-        size_t pos = txt.find('[', epos);
-        if (pos == std::string::npos) continue;
-        ++pos;
-        while (pos < txt.size()) {
-            const size_t lb = txt.find('[', pos);
-            if (lb == std::string::npos) break;
-            const size_t rb = txt.find(']', lb + 1);
-            if (rb == std::string::npos) break;
-            std::vector<float> vec;
-            vec.reserve(256);
-            std::istringstream vs(txt.substr(lb + 1, rb - lb - 1));
-            std::string tok;
-            while (std::getline(vs, tok, ',')) {
-                if (!tok.empty()) vec.push_back(std::strtof(tok.c_str(), nullptr));
-            }
-            if (vec.size() >= 64) prof.exemplars.push_back(l2_normalize(vec));
-            pos = rb + 1;
-        }
+        prof.exemplars         = parse_json_2d_float_array(txt, "exemplars");
+        prof.adapted_exemplars = parse_json_2d_float_array(txt, "adapted_exemplars");
         if (!prof.exemplars.empty()) {
             recompute_profile_stats(prof);
             remove_speaker(prof.name);
             impl_->gallery.push_back(std::move(prof));
             ++loaded_count;
+        }
+    }
+    // Load optional guests.json if present
+    const fs::path gpath = fs::path(dir_path) / "guests.json";
+    if (fs::exists(gpath, ec) && fs::is_regular_file(gpath, ec)) {
+        std::ifstream gifs(gpath);
+        if (gifs) {
+            std::ostringstream gss;
+            gss << gifs.rdbuf();
+            const std::string gtxt = gss.str();
+            int64_t seq_v = 0;
+            if (extract_json_int64_field(gtxt, "next_seq", seq_v) && seq_v >= 1) {
+                impl_->next_guest_seq = std::max(impl_->next_guest_seq, static_cast<uint32_t>(seq_v));
+            }
+            const size_t garr = gtxt.find("\"guests\"");
+            if (garr != std::string::npos) {
+                size_t p = gtxt.find('[', garr);
+                while (p != std::string::npos && p < gtxt.size()) {
+                    const size_t ob = gtxt.find('{', p + 1);
+                    if (ob == std::string::npos) break;
+                    int d = 0;
+                    bool in_str = false, esc = false;
+                    size_t oe = std::string::npos;
+                    for (size_t i = ob; i < gtxt.size(); ++i) {
+                        const char ch = gtxt[i];
+                        if (in_str) {
+                            if (esc) esc = false;
+                            else if (ch == '\\') esc = true;
+                            else if (ch == '"') in_str = false;
+                        } else {
+                            if (ch == '"') in_str = true;
+                            else if (ch == '{') ++d;
+                            else if (ch == '}') {
+                                --d;
+                                if (d == 0) { oe = i; break; }
+                            }
+                        }
+                    }
+                    if (oe == std::string::npos) break;
+                    const std::string obj = gtxt.substr(ob, oe - ob + 1);
+                    GuestProfile g;
+                    (void) extract_json_string_field(obj, "id", g.id);
+                    int64_t sc = 1;
+                    (void) extract_json_int64_field(obj, "sample_count", sc);
+                    g.sample_count = static_cast<int>(std::max<int64_t>(1, sc));
+                    (void) extract_json_int64_field(obj, "first_seen_ms", g.first_seen_ms);
+                    (void) extract_json_int64_field(obj, "last_seen_ms", g.last_seen_ms);
+                    (void) extract_json_string_field(obj, "last_room", g.last_room);
+                    (void) extract_json_string_field(obj, "last_transcript", g.last_transcript);
+                    g.exemplars = parse_json_2d_float_array(obj, "exemplars");
+                    if (!g.id.empty() && !g.exemplars.empty()) {
+                        recompute_guest_centroid(g);
+                        remove_guest(g.id);
+                        impl_->guests.push_back(std::move(g));
+                        if (g.id.rfind("guest_", 0) == 0) {
+                            const unsigned long n = std::strtoul(g.id.c_str() + 6, nullptr, 10);
+                            if (n >= impl_->next_guest_seq) impl_->next_guest_seq = static_cast<uint32_t>(n + 1);
+                        }
+                    }
+                    p = oe;
+                }
+            }
         }
     }
     (void) err;

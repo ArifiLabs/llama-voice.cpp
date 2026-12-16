@@ -68,12 +68,65 @@ struct SpeakerPersonCard {
 
 struct SpeakerProfile {
     std::string                     name;
-    std::vector<float>              centroid;               // L2-normalized 256-dim centroid
-    std::vector<std::vector<float>> exemplars;              // Quality-verified per-prompt embeddings (up to 12)
+    std::vector<float>              centroid;               // L2-normalized 256-dim centroid (clean anchors + bounded adapted pool)
+    std::vector<float>              anchor_centroid;        // Pure L2-normalized centroid of clean enrollment anchors only (drift guard)
+    std::vector<std::vector<float>> exemplars;              // Quality-verified clean enrollment anchor embeddings (up to 12)
+    std::vector<std::vector<float>> adapted_exemplars;      // Outlier-guarded multi-room adapted exemplars (up to 12, kept separate from anchors)
     float                           mean_intra_cos = 1.0f;  // Mean cosine similarity across enrollment takes
     float                           min_intra_cos  = 1.0f;  // Minimum pairwise/centroid cosine across takes
     float                           threshold      = 0.42f; // Auto-calibrated per-speaker threshold
     SpeakerPersonCard               card;                   // Optional human context card persisted in .speaker JSON
+};
+
+struct SpeakerAdaptOptions {
+    double speech_s        = 2.0;    // Active VAD speech duration in seconds
+    float  rms_dbfs        = -20.0f; // Clip RMS loudness in dBFS
+    float  clipping_pct    = 0.0f;   // Percentage of clipped samples
+    float  anchor_min_cos  = 0.55f;  // Minimum cosine vs pure enrollment anchor centroid (prevents drift)
+    float  min_margin      = 0.12f;  // Minimum gap above best other speaker in gallery
+    float  max_dup_cos     = 0.92f;  // Skip near-duplicates so pool covers diverse rooms/mic distances
+    size_t max_adapted     = 12;     // Cap adapted pool size (FIFO replacement when full)
+};
+
+struct SpeakerAdaptResult {
+    bool        accepted       = false;
+    std::string reason;              // "ok" | "not_found" | "too_short" | "too_quiet" | "clipping" | "low_anchor_cos" | "low_margin" | "duplicate"
+    float       anchor_cos     = 0.0f;
+    float       margin         = 1.0f;
+    size_t      adapted_count  = 0;
+};
+
+struct GuestProfile {
+    std::string                     id;                // Auto-assigned "guest_001", "guest_002", ...
+    std::vector<float>              centroid;          // L2-normalized 256-dim centroid
+    std::vector<std::vector<float>> exemplars;         // Up to 8 diverse exemplars
+    int                             sample_count   = 0;
+    int64_t                         first_seen_ms  = 0;
+    int64_t                         last_seen_ms   = 0;
+    std::string                     last_room;
+    std::string                     last_transcript;   // Short preview snippet (<= 160 chars) for WebUI claim UX
+};
+
+struct GuestObserveOptions {
+    double      speech_s       = 2.0;    // Active speech duration of this turn
+    float       rms_dbfs       = -20.0f; // Clip RMS loudness
+    float       clipping_pct   = 0.0f;
+    double      min_speech_s   = 2.0;    // Require >= 2.0s clean speech to spawn/update guest
+    float       unknown_below  = 0.30f;  // Must be clearly distant (< 0.30) from all enrolled members
+    float       cluster_cos    = 0.52f;  // Cosine threshold to cluster into an existing guest_NNN
+    int64_t     timestamp_ms   = 0;      // Wall clock ms (0 = auto current epoch ms)
+    std::string room;
+    std::string transcript;
+};
+
+struct GuestObserveResult {
+    bool        matched_or_created = false;
+    bool        created            = false;
+    std::string guest_id;
+    std::string reason;                  // "created" | "updated" | "too_short" | "too_quiet" | "clipping" | "too_close_to_enrolled"
+    float       score              = 0.0f;
+    float       best_known_score   = -1.0f;
+    int         sample_count       = 0;
 };
 
 struct SpeakerSampleQuality {
@@ -148,6 +201,31 @@ public:
         float *                out_consistency      = nullptr,
         float                  reject_outlier_below = 0.45f,
         bool                   reset_existing       = false);
+
+    // Outlier-guarded continuous multi-room adaptation: adds verified clean real-world turns to
+    // profile.adapted_exemplars without ever mutating clean enrollment anchors.
+    SpeakerAdaptResult adapt_sample(
+        const std::string &    name,
+        std::span<const float> embedding,
+        SpeakerAdaptOptions    opts = {});
+
+    // Auto-guest discovery: clusters clean unrecognized speech into temporary guest_NNN profiles
+    // only when clearly distant (< unknown_below) from all enrolled members.
+    GuestObserveResult observe_unmatched_speech(
+        std::span<const float> embedding,
+        GuestObserveOptions    opts = {});
+
+    // Retroactively promote a discovered guest_NNN into a new permanent member or merge into an existing member.
+    bool bind_guest(
+        const std::string &       guest_id,
+        const std::string &       target_name,
+        const SpeakerPersonCard * optional_card   = nullptr,
+        bool                      merge_if_exists = true,
+        std::string *             err             = nullptr);
+
+    bool remove_guest(const std::string & guest_id);
+    void clear_guests();
+    const std::vector<GuestProfile> & guests() const noexcept;
 
     bool remove_speaker(const std::string & name);
     bool set_person_card(const std::string & name, const SpeakerPersonCard & card);

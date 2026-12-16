@@ -173,7 +173,25 @@ audio{width:100%;margin-top:10px}
         <p class="sub">Automatically recognized during Live Voice Chat, HTTP transcription, and Home Assistant Wyoming ASR.</p>
         <div id="spkList" class="spk-list"><div class="note">Loading profiles...</div></div>
         <div id="verifyBox" class="fb"></div>
-        <p class="note">Privacy: zero raw audio is saved to disk. Only compact ~5 KB Wespeaker mathematical voiceprint embeddings are stored when <code>--speaker-dir</code> is configured.</p>
+        <div id="guestSection" style="margin-top:12px;display:none">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+            <h3 style="margin:0;font-size:14px">Discovered Guests</h3>
+            <span class="note">Unenrolled voices detected automatically</span>
+          </div>
+          <div id="guestList" class="spk-list"></div>
+        </div>
+        <div id="memPanel" style="margin-top:12px;display:none;border-top:1px solid var(--border);padding-top:10px">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+            <h3 id="memTitle" style="margin:0;font-size:14px">Speaker Memory</h3>
+            <div class="row fit">
+              <button class="sec fit" id="btnAddFact">+ Pin Fact</button>
+              <button class="danger fit" id="btnClearMem">Clear</button>
+              <button class="sec fit" id="btnCloseMem">Close</button>
+            </div>
+          </div>
+          <div id="memBody" class="note"></div>
+        </div>
+        <p class="note">Privacy: zero raw audio is saved to disk. Only compact ~5 KB Wespeaker mathematical voiceprint embeddings and local ambiguity-gated memory JSON are stored when <code>--speaker-dir</code> is configured.</p>
       </div>
     </div>
   </section>
@@ -797,16 +815,18 @@ audio{width:100%;margin-top:10px}
       $('spkList').innerHTML = list.map(s => {
         const c = s.card || {};
         const role = c.relationship ? ` <span class="badge">${escHtml(c.relationship)}</span>` : '';
+        const adp = s.adapted_samples ? ` · +${s.adapted_samples} room` : '';
         const notes = c.notes ? `<div class="spk-meta">${escHtml(c.notes)}</div>` : '';
         const qn = s.name.replace(/'/g, "\\'");
         return `
         <div class="spk-item">
           <div>
             <div class="spk-name">${escHtml(c.display_name || s.name)}${role}</div>
-            <div class="spk-meta">${s.samples} takes · consistency ${Math.round((s.mean_consistency || 1) * 100)}% · thresh ${(s.threshold || 0.42).toFixed(2)}</div>
+            <div class="spk-meta">${s.samples} takes${adp} · consistency ${Math.round((s.mean_consistency || 1) * 100)}% · thresh ${(s.threshold || 0.42).toFixed(2)}</div>
             ${notes}
           </div>
           <div class="row fit">
+            <button class="sec fit" onclick="window._viewMemory('${qn}')">Memory</button>
             <button class="sec fit" onclick="window._editCard('${qn}')">Card</button>
             <button class="sec fit" onclick="window._addSamples('${qn}')">+ Train</button>
             <button class="danger fit" onclick="window._delSpeaker('${qn}')">Remove</button>
@@ -1628,7 +1648,80 @@ audio{width:100%;margin-top:10px}
   if ($('btnRecentRefresh')) $('btnRecentRefresh').onclick = refreshWakeRecent;
 
   refreshHealth(); refreshSpeakers(); refreshVoiceContext(); refreshWakeRecent(); refreshPronunciations();
-  setInterval(() => { refreshHealth(); if ($('tab-lab').classList.contains('active')) { refreshVoiceContext(); refreshWakeRecent(); } }, 4000);
+)LVUI";
+        s += R"LVUI(
+  let activeMemSpeaker = '';
+  async function refreshGuests() {
+    try {
+      const r = await fetch('/v1/audio/speakers/guests');
+      if (!r.ok) return;
+      const d = await r.json();
+      const gs = d.guests || [];
+      const sec = $('guestSection');
+      if (!sec) return;
+      if (!gs.length) { sec.style.display = 'none'; return; }
+      sec.style.display = '';
+      $('guestList').innerHTML = gs.map(g => {
+        const qg = g.id.replace(/'/g, "\\'");
+        const snip = g.last_transcript ? `<div class="spk-meta">"${escHtml(g.last_transcript)}"</div>` : '';
+        const rm = g.last_room ? ` · ${escHtml(g.last_room)}` : '';
+        return `<div class="spk-item"><div><div class="spk-name">${escHtml(g.id)} <span class="badge">${g.sample_count} turns</span></div><div class="spk-meta">${g.exemplars} voice clips${rm}</div>${snip}</div><div class="row fit"><button class="btn fit" onclick="window._claimGuest('${qg}')">Claim / Merge</button><button class="danger fit" onclick="window._delGuest('${qg}')">Dismiss</button></div></div>`;
+      }).join('');
+    } catch {}
+  }
+  window._claimGuest = async gid => {
+    const target = prompt(`Assign ${gid} to a member name (enter a new name to create a profile, or an existing name to merge):`, '');
+    if (!target || !target.trim()) return;
+    const rel = prompt(`Optional relationship for ${target.trim()} (e.g. family, guest, partner):`, '');
+    const body = { guest_id: gid, target: target.trim(), merge: true };
+    if (rel && rel.trim()) body.relationship = rel.trim();
+    const res = await fetch('/v1/audio/speakers/bind', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (res.ok) { refreshSpeakers(); refreshGuests(); refreshHealth(); }
+  };
+  window._delGuest = async gid => {
+    await fetch('/v1/audio/speakers/guests?id=' + encodeURIComponent(gid), { method: 'DELETE' });
+    refreshGuests(); refreshHealth();
+  };
+  window._viewMemory = async name => {
+    activeMemSpeaker = name;
+    const panel = $('memPanel');
+    if (!panel) return;
+    panel.style.display = '';
+    $('memTitle').textContent = `Speaker Memory: ${name}`;
+    try {
+      const d = await (await fetch('/v1/audio/speakers/memory?speaker=' + encodeURIComponent(name))).json();
+      const facts = (d.facts || []).map(f => {
+        const qf = f.id.replace(/'/g, "\\'");
+        return `<div class="row" style="justify-content:space-between;padding:4px 0"><span><b>[${escHtml(f.category)}]</b> ${escHtml(f.text)}</span><button class="sec fit" onclick="window._delMemoryFact('${qf}')">x</button></div>`;
+      }).join('');
+      const eps = (d.episodes || []).slice(-6).reverse().map(e => `<div class="spk-meta">• ${escHtml(e.text)}</div>`).join('');
+      $('memBody').innerHTML = (facts || '<div class="note">No pinned facts yet.</div>') + (eps ? `<div style="margin-top:8px"><b>Recent verified turns:</b>${eps}</div>` : '');
+    } catch { $('memBody').textContent = 'Failed to load speaker memory.'; }
+  };
+  window._delMemoryFact = async fid => {
+    if (!activeMemSpeaker) return;
+    await fetch(`/v1/audio/speakers/memory?speaker=${encodeURIComponent(activeMemSpeaker)}&fact_id=${encodeURIComponent(fid)}`, { method: 'DELETE' });
+    window._viewMemory(activeMemSpeaker);
+  };
+  if ($('btnAddFact')) $('btnAddFact').onclick = async () => {
+    if (!activeMemSpeaker) return;
+    const txt = prompt(`Pin a remembered fact or preference for ${activeMemSpeaker}:`, '');
+    if (!txt || !txt.trim()) return;
+    await fetch('/v1/audio/speakers/memory', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ speaker: activeMemSpeaker, kind: 'fact', text: txt.trim(), explicit: true })
+    });
+    window._viewMemory(activeMemSpeaker);
+  };
+  if ($('btnClearMem')) $('btnClearMem').onclick = async () => {
+    if (!activeMemSpeaker || !confirm(`Clear all stored local memory for ${activeMemSpeaker}?`)) return;
+    await fetch('/v1/audio/speakers/memory?speaker=' + encodeURIComponent(activeMemSpeaker), { method: 'DELETE' });
+    window._viewMemory(activeMemSpeaker);
+  };
+  if ($('btnCloseMem')) $('btnCloseMem').onclick = () => { $('memPanel').style.display = 'none'; activeMemSpeaker = ''; };
+  refreshGuests();
+  setInterval(() => { refreshHealth(); if ($('tab-lab').classList.contains('active')) { refreshVoiceContext(); refreshWakeRecent(); } if ($('tab-people').classList.contains('active')) { refreshGuests(); } }, 4000);
 })();
 </script>
 </body>

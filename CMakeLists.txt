@@ -170,6 +170,7 @@ add_library(llama_voice_models STATIC
     src/models/srota_turn.cpp
     src/models/speech_restorer.cpp
     src/models/overtone.cpp
+    src/models/ap_bwe.cpp
     src/models/nemotron_diarizer.cpp
     src/models/voxlock.cpp
     src/models/qwen3_tts.cpp
@@ -545,4 +546,20 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_overtone COMMAND test_overtone WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_ap_bwe tests/test_ap_bwe.cpp)
+    target_link_libraries(test_ap_bwe PRIVATE llama_voice_models)
+    target_compile_options(test_ap_bwe PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_ap_bwe COMMAND test_ap_bwe WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_speaker_voiceprint tests/test_speaker_voiceprint.cpp)
+    target_link_libraries(test_speaker_voiceprint PRIVATE llama_voice_models)
+    target_compile_options(test_speaker_voiceprint PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+    )
+    add_test(NAME test_speaker_voiceprint COMMAND test_speaker_voiceprint WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
