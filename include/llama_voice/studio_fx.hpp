@@ -16,12 +16,48 @@ struct StudioFxConfig {
     float eq_freq_hz         = 240.0f;
     float eq_q               = 1.2f;
     float eq_gain_db         = -1.0f;        // Clear low-mid boxiness
+    float presence_hz        = 2600.0f;      // Optional peaking vocal clarity/presence (0 = bypass)
+    float presence_q         = 1.1f;
+    float presence_db        = 0.0f;
     float de_harsh_hz        = 6500.0f;
     float de_harsh_db        = -1.8f;        // Tame neural vocoder upper-harmonic buzz (0 = bypass)
+    float comp_threshold_db  = 0.0f;         // Optional downward dynamics compressor (ratio <= 1.0 = bypass)
+    float comp_ratio         = 1.0f;
+    float comp_attack_ms     = 16.0f;
+    float comp_release_ms    = 160.0f;
+    float comp_makeup_db     = 0.0f;
     float limiter_ceiling    = 0.92f;
     float limiter_knee       = 0.80f;        // Fraction of ceiling where smooth tanh soft-knee begins
     float limiter_attack_ms  = 0.5f;
     float limiter_release_ms = 50.0f;
+
+    // Broadcast narrator mastering preset (Atlas calmbaritone):
+    // 75 Hz Butterworth HPF, -1.5 dB low-shelf @ 120 Hz, -1.5 dB Q=1.2 de-mud @ 260 Hz,
+    // +1.4 dB Q=1.1 clarity lift @ 2.6 kHz, smooth 2:1 compressor (-18 dB, 16/160 ms, +3.5 dB makeup),
+    // and smooth tanh soft-knee peak guard (0.92 ceiling).
+    static StudioFxConfig broadcast_narrator(float sample_rate_hz = 48000.0f) noexcept {
+        StudioFxConfig c;
+        c.sample_rate_hz    = sample_rate_hz;
+        c.highpass_hz       = 75.0f;
+        c.highpass_q        = 0.70710678f;
+        c.warmth_hz         = 120.0f;
+        c.warmth_db         = -1.5f;
+        c.eq_freq_hz        = 260.0f;
+        c.eq_q              = 1.2f;
+        c.eq_gain_db        = -1.5f;
+        c.presence_hz       = 2600.0f;
+        c.presence_q        = 1.1f;
+        c.presence_db       = 1.4f;
+        c.de_harsh_db       = 0.0f;
+        c.comp_threshold_db = -18.0f;
+        c.comp_ratio        = 2.0f;
+        c.comp_attack_ms    = 16.0f;
+        c.comp_release_ms   = 160.0f;
+        c.comp_makeup_db    = 3.5f;
+        c.limiter_ceiling   = 0.92f;
+        c.limiter_knee      = 0.80f;
+        return c;
+    }
 };
 
 struct BiquadState {
@@ -101,12 +137,21 @@ private:
     BiquadState    hp_;
     BiquadState    warmth_;
     BiquadState    eq_;
+    BiquadState    presence_;
     BiquadState    de_harsh_;
-    bool           use_warmth_     = false;
-    bool           use_de_harsh_   = false;
-    float          env_            = 0.0f;
-    float          attack_coeff_   = 0.0f;
-    float          release_coeff_  = 0.0f;
+    bool           use_warmth_         = false;
+    bool           use_presence_       = false;
+    bool           use_de_harsh_       = false;
+    bool           use_comp_           = false;
+    float          comp_env_           = 0.0f;
+    float          comp_attack_coeff_  = 0.0f;
+    float          comp_release_coeff_ = 0.0f;
+    float          comp_thresh_lin_    = 1.0f;
+    float          comp_slope_         = 0.0f;
+    float          comp_makeup_lin_    = 1.0f;
+    float          env_                = 0.0f;
+    float          attack_coeff_       = 0.0f;
+    float          release_coeff_      = 0.0f;
 };
 
 } // namespace llama_voice::dsp

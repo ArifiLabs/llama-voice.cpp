@@ -105,9 +105,25 @@ StudioFxChain::StudioFxChain(StudioFxConfig cfg) : cfg_(cfg) {
         warmth_ = make_low_shelf(fs, cfg_.warmth_hz, 0.7071f, cfg_.warmth_db);
     }
 
+    use_presence_ = (std::fabs(cfg_.presence_db) > 1e-3f) && (cfg_.presence_hz > 200.0f) && (cfg_.presence_hz < 0.45f * fs);
+    if (use_presence_) {
+        presence_ = make_peaking_eq(fs, cfg_.presence_hz, std::max(0.2f, cfg_.presence_q), cfg_.presence_db);
+    }
+
     use_de_harsh_ = (std::fabs(cfg_.de_harsh_db) > 1e-3f) && (cfg_.de_harsh_hz > 500.0f) && (cfg_.de_harsh_hz < 0.45f * fs);
     if (use_de_harsh_) {
         de_harsh_ = make_high_shelf(fs, cfg_.de_harsh_hz, 0.7071f, cfg_.de_harsh_db);
+    }
+
+    use_comp_ = (cfg_.comp_ratio > 1.01f) && (cfg_.comp_threshold_db < -0.5f);
+    if (use_comp_) {
+        const float c_att = std::max(1.0f, fs * (std::max(0.5f, cfg_.comp_attack_ms) * 1e-3f));
+        const float c_rel = std::max(1.0f, fs * (std::max(5.0f, cfg_.comp_release_ms) * 1e-3f));
+        comp_attack_coeff_  = std::exp(-1.0f / c_att);
+        comp_release_coeff_ = std::exp(-1.0f / c_rel);
+        comp_thresh_lin_    = std::pow(10.0f, cfg_.comp_threshold_db / 20.0f);
+        comp_slope_         = (1.0f / cfg_.comp_ratio) - 1.0f;
+        comp_makeup_lin_    = std::pow(10.0f, cfg_.comp_makeup_db / 20.0f);
     }
 
     const float attack_samples  = std::max(1.0f, fs * (cfg_.limiter_attack_ms * 1e-3f));
@@ -120,7 +136,9 @@ void StudioFxChain::reset() noexcept {
     hp_.reset();
     warmth_.reset();
     eq_.reset();
+    presence_.reset();
     de_harsh_.reset();
+    comp_env_ = 0.0f;
     env_ = 0.0f;
 }
 
@@ -136,8 +154,25 @@ void StudioFxChain::process_inplace(std::span<float> samples) noexcept {
             y = warmth_.process(y);
         }
         y = eq_.process(y);
+        if (use_presence_) {
+            y = presence_.process(y);
+        }
         if (use_de_harsh_) {
             y = de_harsh_.process(y);
+        }
+        if (use_comp_) {
+            const float abs_y = std::fabs(y);
+            if (abs_y > comp_env_) {
+                comp_env_ = comp_attack_coeff_ * comp_env_ + (1.0f - comp_attack_coeff_) * abs_y;
+            } else {
+                comp_env_ = comp_release_coeff_ * comp_env_ + (1.0f - comp_release_coeff_) * abs_y;
+            }
+            float gain = comp_makeup_lin_;
+            if (comp_env_ > comp_thresh_lin_) {
+                const float over = comp_env_ / comp_thresh_lin_;
+                gain *= std::pow(over, comp_slope_);
+            }
+            y *= gain;
         }
 
         const float mag = std::fabs(y);

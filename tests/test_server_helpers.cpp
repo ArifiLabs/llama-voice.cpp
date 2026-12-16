@@ -949,12 +949,19 @@ int main() {
 
         gref = 0.0f; gins = 0.0f;
         llama_voice::BreezeActorRouter::apply_dual_cfg_defaults(g, gref, gins, true, true, "atlas__calm_studio");
-        CHECK(std::fabs(gref - 1.15f) < 1e-4f && std::fabs(gins - 2.65f) < 1e-4f);
+        CHECK(std::fabs(gref - 1.45f) < 1e-4f && std::fabs(gins - 2.40f) < 1e-4f);
+
+        CHECK(llama_voice::BreezeActorRouter::uses_narrator_mastering("atlas"));
+        CHECK(llama_voice::BreezeActorRouter::uses_narrator_mastering("atlas__calm_studio"));
+        CHECK(!llama_voice::BreezeActorRouter::uses_narrator_mastering("jarvis_studio"));
+        CHECK(!llama_voice::BreezeActorRouter::uses_narrator_mastering("joker_studio"));
+        CHECK(!llama_voice::BreezeActorRouter::uses_narrator_mastering("smith_studio"));
+        CHECK(!llama_voice::BreezeActorRouter::uses_narrator_mastering("dimitri_studio"));
 
         const std::string di = llama_voice::BreezeActorRouter::mood_to_breeze_instruct("sarc", "dimitri_studio");
         CHECK(di.find("French") != std::string::npos);
         const std::string ai = llama_voice::BreezeActorRouter::mood_to_breeze_instruct("calm", "atlas_studio");
-        CHECK(ai.find("storyteller") != std::string::npos);
+        CHECK(ai.find("soulful") != std::string::npos && ai.find("low baritone") != std::string::npos);
 
         namespace fs = std::filesystem;
         const fs::path tmpd = fs::temp_directory_path() / "llama_voice_test_breeze_ref";

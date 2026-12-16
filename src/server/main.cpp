@@ -4463,18 +4463,28 @@ struct ServerState {
             }
             res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
         }
-        // Opt-in only (GGML_ARIFI_BREEZE_RESTORE=1): LavaSR v2 is trained for narrowband restoration and
-        // adds high-frequency hiss over raspy/breathy 24 kHz BigVGAN acting; keep Breeze pure by default.
-        static const bool breeze_restore_opt_in = []() {
-            const char * ev = std::getenv("GGML_ARIFI_BREEZE_RESTORE");
-            return ev && ev[0] == '1';
-        }();
-        if (breeze_restore_opt_in && !res.audio.empty()) {
+        // Opt-in globally via GGML_ARIFI_BREEZE_RESTORE=1, or automatically for clean narrator voices
+        // (Atlas calmbaritone -> LavaSR v2 8.5 kHz -> 48 kHz + broadcast narrator EQ).
+        // Raspy/breathy acting personas stay raw 24 kHz BigVGAN; GGML_ARIFI_BREEZE_RESTORE=0 disables all.
+        const char * env_br = std::getenv("GGML_ARIFI_BREEZE_RESTORE");
+        const bool breeze_restore_forced_off = (env_br && env_br[0] == '0');
+        const bool breeze_restore_forced_on  = (env_br && env_br[0] == '1');
+        const bool want_narrator_master = !breeze_restore_forced_off &&
+            llama_voice::BreezeActorRouter::uses_narrator_mastering(opts.speaker);
+        if ((breeze_restore_forced_on || want_narrator_master) && !res.audio.empty()) {
             llama_voice::dsp::StudioFxChain::trim_edge_silence(
                 res.audio, static_cast<float>(res.sample_rate), 0.005f, 20.0f, 180.0f);
             apply_tts_restore_locked(res.audio, res.sample_rate, -1, keep_48k);
-            llama_voice::dsp::StudioFxChain::level_speech_rms(
-                res.audio, 0.105f, 6.0f, -5.0f, 0.85f);
+            if (want_narrator_master) {
+                llama_voice::dsp::StudioFxChain fx(
+                    llama_voice::dsp::StudioFxConfig::broadcast_narrator(static_cast<float>(res.sample_rate)));
+                fx.process_inplace(res.audio);
+                llama_voice::dsp::StudioFxChain::level_speech_rms(
+                    res.audio, 0.165f, 4.0f, -4.0f, 0.90f);
+            } else {
+                llama_voice::dsp::StudioFxChain::level_speech_rms(
+                    res.audio, 0.105f, 6.0f, -5.0f, 0.85f);
+            }
             llama_voice::dsp::StudioFxChain::apply_smooth_tail_fade(
                 res.audio, static_cast<float>(res.sample_rate), 6.0f, 120.0f, 200.0f);
         }
@@ -4503,13 +4513,27 @@ struct ServerState {
         }
         refresh_pronunciations_locked(false);
 
+        const char * env_br = std::getenv("GGML_ARIFI_BREEZE_RESTORE");
+        const bool breeze_restore_forced_off = (env_br && env_br[0] == '0');
+        const bool want_narrator_master = !breeze_restore_forced_off &&
+            llama_voice::BreezeActorRouter::uses_narrator_mastering(opts.speaker);
+        const bool run_lavasr    = (restore_48k || want_narrator_master) && is_tts_restore_active();
         const bool do_stream_48k = restore_48k && is_tts_restore_active();
-        constexpr size_t kHalo24k = 960; // 40 ms @ 24 kHz warms Vocos depthwise convs + 1024-pt STFT
+        constexpr size_t kHalo24k    = 960; // 40 ms @ 24 kHz warms Vocos depthwise convs + 1024-pt STFT
+        constexpr size_t kDownHalo48 = 64;  // 1.33 ms @ 48 kHz keeps 48->24 kHz sinc chunk seam click-free
         std::vector<float> prev_tail_24k;
+        std::vector<float> prev_fx_tail_48k;
+        llama_voice::dsp::StudioFxChain narrator_fx(
+            llama_voice::dsp::StudioFxConfig::broadcast_narrator(run_lavasr ? 48000.0f : 24000.0f));
         llama_voice::BreezeTtsModel::StreamCallback eff_cb = on_chunk;
-        if (do_stream_48k && on_chunk) {
+        if ((run_lavasr || want_narrator_master) && on_chunk) {
             eff_cb = [&](std::span<const float> chunk_24k, bool is_final) -> bool {
                 if (chunk_24k.empty()) return true;
+                if (!run_lavasr) {
+                    std::vector<float> tmp(chunk_24k.begin(), chunk_24k.end());
+                    narrator_fx.process_inplace(tmp);
+                    return on_chunk(tmp, is_final);
+                }
                 std::vector<float> padded;
                 padded.reserve(prev_tail_24k.size() + chunk_24k.size());
                 padded.insert(padded.end(), prev_tail_24k.begin(), prev_tail_24k.end());
@@ -4530,12 +4554,37 @@ struct ServerState {
                     }
                 }
                 if (rr.audio_48k.size() > drop_48k) {
-                    std::span<const float> out_span(rr.audio_48k.data() + drop_48k, rr.audio_48k.size() - drop_48k);
-                    return on_chunk(out_span, is_final);
+                    std::span<float> out_48k(rr.audio_48k.data() + drop_48k, rr.audio_48k.size() - drop_48k);
+                    if (want_narrator_master) {
+                        narrator_fx.process_inplace(out_48k);
+                    }
+                    if (do_stream_48k) {
+                        return on_chunk(out_48k, is_final);
+                    }
+                    // Caller streams 24 kHz (e.g. live Wyoming :10207): halo-guarded 48->24 kHz sinc downsample
+                    // preserves LavaSR v2 restoration + broadcast narrator EQ with zero chunk seams.
+                    std::vector<float> ds_in;
+                    ds_in.reserve(prev_fx_tail_48k.size() + out_48k.size());
+                    ds_in.insert(ds_in.end(), prev_fx_tail_48k.begin(), prev_fx_tail_48k.end());
+                    ds_in.insert(ds_in.end(), out_48k.begin(), out_48k.end());
+                    const size_t drop_24k = prev_fx_tail_48k.size() / 2u;
+                    const size_t keep_48 = std::min(kDownHalo48, out_48k.size()) & ~static_cast<size_t>(1);
+                    prev_fx_tail_48k.assign(out_48k.end() - static_cast<std::ptrdiff_t>(keep_48), out_48k.end());
+                    auto ds_24k = llama_voice::dsp::resample_sinc(ds_in, 48000u, 24000u);
+                    if (ds_24k.size() > drop_24k) {
+                        std::span<const float> out_24k(ds_24k.data() + drop_24k, ds_24k.size() - drop_24k);
+                        return on_chunk(out_24k, is_final);
+                    }
+                    return on_chunk(ds_24k, is_final);
                 }
                 std::vector<float> tmp(chunk_24k.begin(), chunk_24k.end());
-                auto up = llama_voice::dsp::resample_sinc(tmp, 24000u, 48000u);
-                return on_chunk(up, is_final);
+                if (do_stream_48k) {
+                    auto up = llama_voice::dsp::resample_sinc(tmp, 24000u, 48000u);
+                    if (want_narrator_master) narrator_fx.process_inplace(up);
+                    return on_chunk(up, is_final);
+                }
+                if (want_narrator_master) narrator_fx.process_inplace(tmp);
+                return on_chunk(tmp, is_final);
             };
         }
 
@@ -4558,6 +4607,7 @@ struct ServerState {
                     if (n_pad > 0) {
                         std::vector<float> zbuf(n_pad, 0.0f);
                         prev_tail_24k.clear();
+                        prev_fx_tail_48k.clear();
                         if (!on_chunk(zbuf, false)) break;
                     }
                 }
@@ -13095,11 +13145,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         bool first_chunk = true;
         bool write_ok = true;
         double audio_s = 0.0;
-        static const bool breeze_restore_opt_in = []() {
-            const char * ev = std::getenv("GGML_ARIFI_BREEZE_RESTORE");
-            return ev && ev[0] == '1';
-        }();
-        const bool breeze_neural_48k = (engine_id == 1 && rate == 48000u && breeze_restore_opt_in && state.is_tts_restore_active());
+        const char * env_br = std::getenv("GGML_ARIFI_BREEZE_RESTORE");
+        const bool breeze_restore_forced_off = (env_br && env_br[0] == '0');
+        const bool breeze_restore_forced_on  = (env_br && env_br[0] == '1');
+        const bool want_narrator_master = !breeze_restore_forced_off && (engine_id == 1) &&
+            llama_voice::BreezeActorRouter::uses_narrator_mastering(voice_name);
+        const bool breeze_neural_48k = (engine_id == 1 && rate == 48000u &&
+            (breeze_restore_forced_on || want_narrator_master) && state.is_tts_restore_active());
         auto on_chunk = [&](std::span<const float> chunk_f32, bool /*is_final*/) -> bool {
             if (chunk_f32.empty()) return true;
             std::vector<int16_t> pcm;

@@ -243,16 +243,16 @@ struct BreezeActorRouter {
         }
         if (root == "atlas") {
             if (m == "whisper" || m == "hushed" || m == "quiet") {
-                return "Speak softly in a calm, intimate, grounded American mid-baritone whisper with gentle unhurried pauses, warm and reassuring, never strained or booming.";
+                return "Speak softly like a deeply calming, soulful American storyteller in a warm low baritone whisper, gentle unhurried pauses, quiet reassuring intimacy, effortless natural human cadence.";
             }
             if (m == "dark" || m == "gritty" || m == "brooding" || m == "ominous") {
-                return "Speak like a calm, grounded American storyteller in his forties with a resonant steady mid-baritone voice, quiet reflective gravity, clean unhurried pauses, never overly deep or booming.";
+                return "Speak like a deeply calming, soulful American storyteller with a rich warm low baritone, quiet solemn gravity, unhurried thoughtful pauses, grounded steady wisdom, effortless natural human cadence.";
             }
             if (m == "amused" || m == "wry" || m == "dry" || m == "sarc" || m == "sarcastic") {
-                return "Speak like a calm, grounded American storyteller in his forties with a clear natural mid-baritone voice, gentle dry warmth, clean unhurried pauses, never squeaky and never overly deep or booming.";
+                return "Speak like a deeply calming, soulful American storyteller with a rich warm low baritone, gentle wry warmth and understated amusement, unhurried thoughtful pauses, effortless natural human cadence.";
             }
             if (m == "calm" || m == "composed" || m == "steady" || m == "warm" || m == "friendly") {
-                return "Speak like a calm, grounded American storyteller in his forties with a clear natural mid-baritone voice, clean unhurried pauses that make it easy to focus, warm steady presence, never squeaky and never overly deep or booming.";
+                return "Speak like a deeply calming, soulful American storyteller with a rich warm low baritone, unhurried thoughtful pauses, quiet reassuring wisdom, effortless natural human cadence, deeply soothing to listen to.";
             }
         }
         if (m == "whisper" || m == "hushed" || m == "quiet") {
@@ -297,6 +297,14 @@ struct BreezeActorRouter {
             return mood_to_breeze_instruct("calm", voice_name);
         }
         return {};
+    }
+
+    // Voices whose Breeze-TTS-2 delivery should run through LavaSR v2 (8.5 kHz -> 48 kHz)
+    // and clean broadcast narrator EQ (de-mud 120/260 Hz, 2.6 kHz presence lift, smooth dynamics).
+    // Raspy/breathy acting personas (Joker, Smith, HAL9000, Jarvis) stay raw 24 kHz BigVGAN.
+    static bool uses_narrator_mastering(const std::string & voice_name) {
+        const std::string root = to_lower(VoiceDirectives::split_voice_name(strip_preset_suffix(voice_name)).root_base);
+        return root == "atlas";
     }
 
     // Resolve sibling <persona>-ref.wav and <persona>-ref.txt (auto-paired with <wav>.breeze.codes
@@ -395,9 +403,9 @@ struct BreezeActorRouter {
                 guidance_scale_ref = 2.1f;
                 guidance_scale_ins = 1.6f;
             } else if (root == "atlas") {
-                // Exact 4-part narrator Dual-CFG recipe (anchor_calm_baritone: ref=1.15, ins=2.65).
-                guidance_scale_ref = 1.15f;
-                guidance_scale_ins = 2.65f;
+                // Ear-verified calmbaritone soulful narrator Dual-CFG recipe (anchor_calm_baritone: ref=1.45, ins=2.40).
+                guidance_scale_ref = 1.45f;
+                guidance_scale_ins = 2.40f;
             } else {
                 guidance_scale_ref = 2.3f;
                 guidance_scale_ins = 1.5f;

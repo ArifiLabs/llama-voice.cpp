@@ -228,6 +228,64 @@ int main() {
         }
     }
 
-    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + anti-boom flatness + tanh soft-knee + edge fades + smooth tail fade + silence trim + RMS leveling + room-air join)\n");
+    // 10. Broadcast narrator preset (Atlas calmbaritone @ 48 kHz):
+    //     cuts 120/260 Hz low-mid mud, adds gentle 2.6 kHz vocal clarity lift, compresses hot peaks smoothly,
+    //     and preserves stateful continuity across streaming chunks.
+    {
+        constexpr float kFs48 = 48000.0f;
+        constexpr size_t kN48 = 19200; // 400 ms
+        auto narrator_tone_db = [&](float freq_hz, float amp) {
+            std::vector<float> buf(kN48);
+            for (size_t i = 0; i < kN48; ++i) {
+                buf[i] = amp * std::sin(2.0f * std::numbers::pi_v<float> * freq_hz * static_cast<float>(i) / kFs48);
+            }
+            const float before = rms(buf, kN48 / 2);
+            StudioFxChain fx(StudioFxConfig::broadcast_narrator(kFs48));
+            fx.process_inplace(buf);
+            const float after = rms(buf, kN48 / 2);
+            return 20.0f * std::log10((after + 1e-9f) / (before + 1e-9f));
+        };
+        // Below compressor threshold (amp=0.05 -> peak -26 dB < -18 dB): verify pure EQ + +3.5 dB makeup shape
+        const float g260  = narrator_tone_db(260.0f, 0.05f);
+        const float g2600 = narrator_tone_db(2600.0f, 0.05f);
+        // 2.6 kHz presence (+1.4 dB) must sit ~2.9 dB above 260 Hz de-mud (-1.5 dB)
+        if ((g2600 - g260) < 2.2f || (g2600 - g260) > 3.6f) {
+            std::fprintf(stderr, "FAIL: broadcast_narrator EQ tilt out of range (260Hz=%.2f 2600Hz=%.2f dB)\n",
+                         g260, g2600);
+            return EXIT_FAILURE;
+        }
+        // Above compressor threshold (amp=0.50 -> peak -6 dB, +12 dB over -18 dB): gain must drop >= 3.5 dB vs soft tone
+        const float g_soft = narrator_tone_db(1000.0f, 0.05f);
+        const float g_loud = narrator_tone_db(1000.0f, 0.50f);
+        if ((g_soft - g_loud) < 3.5f || (g_soft - g_loud) > 7.5f) {
+            std::fprintf(stderr, "FAIL: broadcast_narrator 2:1 compressor reduction out of range (soft=%.2f loud=%.2f dB)\n",
+                         g_soft, g_loud);
+            return EXIT_FAILURE;
+        }
+        // Streaming chunk parity: stateful process_inplace across 4 chunks matches single-pass bit-for-bit
+        std::vector<float> full(kN48), chunked(kN48);
+        for (size_t i = 0; i < kN48; ++i) {
+            const float v = 0.25f * std::sin(2.0f * std::numbers::pi_v<float> * 180.0f * static_cast<float>(i) / kFs48)
+                          + 0.12f * std::sin(2.0f * std::numbers::pi_v<float> * 2600.0f * static_cast<float>(i) / kFs48);
+            full[i] = v;
+            chunked[i] = v;
+        }
+        StudioFxChain fx_full(StudioFxConfig::broadcast_narrator(kFs48));
+        fx_full.process_inplace(full);
+        StudioFxChain fx_chunk(StudioFxConfig::broadcast_narrator(kFs48));
+        for (size_t off = 0; off < kN48; off += kN48 / 4) {
+            fx_chunk.process_inplace(std::span<float>(chunked.data() + off, kN48 / 4));
+        }
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < kN48; ++i) {
+            max_diff = std::max(max_diff, std::fabs(full[i] - chunked[i]));
+        }
+        if (max_diff > 1e-6f) {
+            std::fprintf(stderr, "FAIL: broadcast_narrator chunked parity drifted (max_diff=%g)\n", max_diff);
+            return EXIT_FAILURE;
+        }
+    }
+
+    std::printf("PASS: test_studio_fx (HPF + warmth + 240Hz EQ + 6.5kHz de-harsh + anti-boom flatness + broadcast narrator + tanh soft-knee + edge fades + smooth tail fade + silence trim + RMS leveling + room-air join)\n");
     return EXIT_SUCCESS;
 }
