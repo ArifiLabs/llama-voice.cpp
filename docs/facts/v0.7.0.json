@@ -6,9 +6,9 @@
   "hf_space": "ArifiLabs/llama-voice-showcase",
   "target_release": "v0.7.0",
   "published_release": "v0.6.0",
-  "status": "hf_published_ready_for_github_tag_after_llamacpp_v1.2.8",
-  "updated_at": "2026-12-15",
-  "ggml_vulkan_base": "ArifiLabs llama.cpp v1.2.8-dev (d17244659d: GROUP_NORM_MUL_ADD_SILU, CONV_2D_ADD, NORM_MUL_ADD + Q8_1 pre-quantize, MUL_ADD, ROPE_SET_ROWS_3D use_i32_idx=1, RMS_NORM_MUL_Q8, dense MUL_MAT_GATE_UP_SWIGLU)",
+  "status": "released_v0.7.0",
+  "updated_at": "2026-12-16",
+  "ggml_vulkan_base": "ArifiLabs llama.cpp v1.2.8-b13176 (pinned: GROUP_NORM_MUL_ADD_SILU, CONV_2D_ADD, NORM_MUL_ADD + Q8_1 pre-quantize, MUL_ADD, ROPE_SET_ROWS_3D use_i32_idx=1, RMS_NORM_MUL_Q8, dense MUL_MAT_GATE_UP_SWIGLU)",
   "units_standard": {
     "speed_multiplier": "real-time",
     "latency": "milliseconds",
@@ -59,8 +59,9 @@
       "target_hardware": "16+ GB iGPU mini-PC, Mac Mini, or desktop GPU (aux engines pinned to CPU via --aux-cpu)",
       "download_pack": "tier2-allrounder",
       "download_size_mib": 717,
-      "true_total_memory_gib": 0.69,
+      "true_total_memory_gib": 0.93,
       "gpu_vram_mib_idle": 692.5,
+      "cpu_rss_mib_aux": 260.0,
       "engines": ["Cohere Transcribe 2.0 Nano Q5_0 (AlignAtt streaming + sparse CTC -84.9%)", "OmniVoice Q5_0 (600+ langs, 16-step studio, lazy or hot)", "LavaSR v2 48 kHz (310.9x RT)", "VoxLock (0 MiB VRAM overlap isolation)", "Srota-Turn (8.35 ms full-duplex)", "DPDFNet-8", "WeSpeaker", "Silero VAD", "openWakeWord"],
       "license": "MIT / Apache-2.0 (commercial-safe)"
     },

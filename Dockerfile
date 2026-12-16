@@ -11,8 +11,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . /src/llama-voice.cpp
 
-# Fetch sparse ggml source from sister repo ArifiLabs/llama.cpp
-RUN git clone --depth 1 --filter=blob:none --sparse https://github.com/ArifiLabs/llama.cpp.git /src/llama.cpp \
+# Fetch sparse ggml source from sister repo ArifiLabs/llama.cpp (pinned to v1.2.8-b13176)
+RUN git clone --depth 1 --branch v1.2.8-b13176 --filter=blob:none --sparse https://github.com/ArifiLabs/llama.cpp.git /src/llama.cpp \
     && git -C /src/llama.cpp sparse-checkout set ggml
 
 RUN cmake -S /src/llama-voice.cpp -B /build -G Ninja \

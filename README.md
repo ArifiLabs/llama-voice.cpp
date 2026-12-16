@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./docs/assets/v060/05-v060-youtube-x-hero.png" alt="ArifiLabs llama-voice.cpp: Unified Native C++20 Voice AI Engine" width="100%" />
+  <img src="./docs/assets/v070/05-v070-release-hero.png" alt="ArifiLabs llama-voice.cpp v0.7.0: Unified Native C++20 Voice AI Engine" width="100%" />
 </p>
 
 <p align="center">
@@ -29,7 +29,7 @@ Running a private local voice assistant (Home Assistant, Open-WebUI, or a local 
 | Recommended Tier | Target Hardware | One-Command Download | TRUE Total Memory (Voice Only) | What You Get |
 | :--- | :--- | :--- | :---: | :--- |
 | **Tier 1: Lightweight CPU** | Any 8 GB laptop, mini-PC, or CPU-only server | `--download tier1-cpu` (`~510 MiB`) | **`~0.40 GiB`** (`0 MiB` GPU) | `Cohere Nano Q4_K` (`39.5x` RT CPU), `Kokoro-82M` (54 voices), `DPDFNet-8` Natural, `Silero VAD`, `openWakeWord`, `WeSpeaker` (100% MIT/Apache-2.0). |
-| **Tier 2: Daily All-Rounder** | 16+ GB iGPU mini-PC (Ryzen 780M / Mac Mini) or desktop GPU | `--download tier2-allrounder` (`~717 MiB`) | **`~0.69 GiB`** idle (`--lazy-reverb`, `--aux-cpu`) | Tier 1 + `Cohere Nano Q5_0` (`AlignAtt` streaming + `-84.9%` sparse CTC), `LavaSR v2` 48 kHz (`311x` RT), `VoxLock` (`0 MiB` VRAM overlap isolation), `Srota-Turn` (`8.35 ms` full-duplex). Add `omnivoice` (`413 MiB`) for 600+ languages & voice cloning. |
+| **Tier 2: Daily All-Rounder** | 16+ GB iGPU mini-PC (Ryzen 780M / Mac Mini) or desktop GPU | `--download tier2-allrounder` (`~717 MiB`) | **`~0.93 GiB`** idle (`692 MiB` GPU + `260 MiB` CPU via `--lazy-reverb`, `--aux-cpu`) | Tier 1 + `Cohere Nano Q5_0` (`AlignAtt` streaming + `-84.9%` sparse CTC), `LavaSR v2` 48 kHz (`311x` RT), `VoxLock` (`0 MiB` VRAM overlap isolation), `Srota-Turn` (`8.35 ms` full-duplex). Add `omnivoice` (`413 MiB`) for 600+ languages & voice cloning. |
 | **Tier 3: Cinema Studio & Mastering** | 32+ GB UMA mini-PC or 8+ GB VRAM GPU (lazy-loaded) | `--download tier3-studio` (`~1.73 GiB`, Apache/NV) or `--download tier3-actor` (`~2.01 GiB`, Breeze-NC*) | **`0 MiB` idle** (lazy on demand; `2.21 GiB` hot Omni+Breeze) | **`Overtone Base Q8_0`** (`35.2 MiB`, true 48 kHz `0-24 kHz` studio air at `1.91x to 2.73x` RT), **`Qwen3-TTS-12Hz 1.7B`** (Apache-2.0 commercial streaming at `2.18x` RT), **`Breeze-TTS-2 arifi-q4hq`** (personal/research theatrical Dual-CFG acting, `(laugh)`/`(sigh)`, broadcast narrator EQ), shared `Q8_0` BigVGAN (`-18.1%` faster), **`Nemotron-3-Diarization`** (8 overlapping speakers), native **`POST /mcp`**, and **24/32-bit WAV + `--batch-chapters`** audiobooks. |
 
 *(\*`Breeze-TTS-2` inference code and 12 Hz audio tokenizer are Apache-2.0; `BreezeBlue/Breeze-TTS-2` model weights are licensed `Breeze-NC` for research and non-commercial use. For commercial expressive TTS, use `tier3-studio` with Apache-2.0 `Qwen3-TTS-12Hz` and `OmniVoice`.)*
@@ -52,7 +52,7 @@ Running a private local voice assistant (Home Assistant, Open-WebUI, or a local 
 ## Full 22-Engine Architecture Overview
 
 <p align="center">
-  <img src="./docs/assets/v060/01-v060-architecture-overview.png" alt="llama-voice.cpp Unified Architecture" width="100%" />
+  <img src="./docs/assets/v070/01-v070-architecture-overview.png" alt="llama-voice.cpp v0.7.0 Unified 22-Engine Architecture" width="100%" />
 </p>
 
 - **Speech Recognition, Overlapping Diarization & Target-Speaker Lock:** **Cohere Transcribe 2.0 & 2.0 Nano** (`177.4x` RT batched Vulkan / `78.7x` RT batched pure CPU, zero-training **`AlignAtt`** streaming `-37%` latency, **sparse CTC word alignment** `-84.9%` align time & `-35.5 MiB` RSS, `14` langs), **Nemotron-3-Diarization** (Engine #18, `102.1 MiB Q8_0`, 8 overlapping speakers at `10 ms`, `360.7x` RT Vulkan / `139.9x` RT CPU), **VoxLock** (Engine #19, `27.0 MiB Q8_0`, pure CPU AVX-512 `0 MiB` VRAM, `+9.3 to +10.8 dB` SI-SDR, `--wake-voxlock auto`), lazy **Whisper Large-v3-Turbo / Tiny** fallback (99 languages, `0 MiB` idle), **Moonshine**, and **WeSpeaker ResNet34-LM** (`37.3x` RT + persistent **Speaker Person Cards**).
@@ -64,21 +64,21 @@ Running a private local voice assistant (Home Assistant, Open-WebUI, or a local 
 
 ## Visual Walkthrough: Benchmarks, Full-Duplex & Footprint
 
-### 1. Verified `v0.6.0` Speed & Quality Scorecard (Beelink SER7 Consumer iGPU)
+### 1. Verified `v0.7.0` Speed & Quality Scorecard (Beelink SER7 Consumer iGPU)
 <p align="center">
-  <img src="./docs/assets/v060/02-v060-benchmark-scorecard.png" alt="llama-voice.cpp v0.6.0 Verified SER7 Benchmark Scorecard" width="100%" />
+  <img src="./docs/assets/v070/02-v070-benchmark-scorecard.png" alt="llama-voice.cpp v0.7.0 Verified SER7 Benchmark Scorecard" width="100%" />
 </p>
 
-### 2. True Full-Duplex Turn-Taking, Heard-Words Barge-In & Async Delegation
+### 2. New Studio, Agent MCP, Multi-Speaker & Streaming Capabilities
 <p align="center">
-  <img src="./docs/assets/v060/03-v060-full-duplex-and-delegation.png" alt="Srota-Turn Full-Duplex, Heard-Words Barge-In, and Async Task Delegation" width="100%" />
+  <img src="./docs/assets/v070/03-v070-studio-and-mcp.png" alt="llama-voice.cpp v0.7.0 Studio, MCP, VoxLock, Nemotron & AlignAtt" width="100%" />
 </p>
 
-### 3. Honest Single-Binary Memory Footprint (Measured via Linux `fdinfo`)
+### 3. Honest Single-Binary Memory Footprint Across 3 Hardware Tiers (`fdinfo`)
 We always report **TRUE Total Memory = Host CPU RSS + GPU VRAM + GPU GTT** separately from optional external LLMs, never hiding GPU weights behind CPU-only `VmRSS`:
 
 <p align="center">
-  <img src="./docs/assets/v060/04-v060-honest-footprint-tiers.png" alt="Honest Single-Binary Memory Footprint Across 3 Hardware Tiers" width="100%" />
+  <img src="./docs/assets/v070/04-v070-three-hardware-tiers.png" alt="Honest Single-Binary Memory Footprint Across 3 Hardware Tiers" width="100%" />
 </p>
 
 | Hardware Tier / Deployment Mode | TRUE Total Memory (Voice Engine Only) | Breakdown (`CPU RSS` + `GPU VRAM/GTT`) | 24/7 Wake CPU | What Fits Next to It |

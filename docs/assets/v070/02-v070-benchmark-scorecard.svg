@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a12"/>
+      <stop offset="100%" stop-color="#101828"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.40"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1600" height="6" fill="url(#accentGrad)"/>
+
+  <rect x="56" y="34" width="440" height="32" rx="16" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="276.0" y="55" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#ffb347">VERIFIED 4-PASS ABBA BENCHMARKS · v0.7.0</text>
+  <text x="56" y="114" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="34" font-weight="700" fill="#f8fafc">Consumer iGPU &amp; Pure-CPU Performance on ArifiLabs/llama.cpp v1.2.8</text>
+  <text x="56" y="148" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" fill="#94a3b8">Every optimization verified bit-exact or gated by Microsoft DNSMOS P.835, WeSpeaker cosine, Cohere WER, and direct ear checks</text>
+
+  <rect x="56" y="188" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="220" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Engine #18 Nemotron-3-Diarization (Q8_0 Vulkan0)</text>
+  <text x="82" y="246" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">102.1 MiB Q8_0 | 8 overlapping speakers at 10 ms (139.9x RT CPU, AMI DER 9.03%)</text>
+  <rect x="880" y="216" width="410" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="216" width="410" height="22" rx="11" fill="url(#purpleGrad)"/>
+  <text x="1518" y="234" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="21" font-weight="700" fill="#c084fc">360.7x RT</text>
+  <rect x="56" y="278" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="310" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Engine #15 LavaSR v2 48 kHz Restorer (Q8_0 Vulkan0)</text>
+  <text x="82" y="336" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">14.95 MiB Q8_0 | 153.8x RT pure CPU (0 MiB VRAM), 8.5 kHz studio TTS mastering</text>
+  <rect x="880" y="306" width="410" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="306" width="369" height="22" rx="11" fill="url(#blueGrad)"/>
+  <text x="1518" y="324" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="21" font-weight="700" fill="#38bdf8">310.9x RT</text>
+  <rect x="56" y="368" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="400" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Cohere Transcribe 2.0 Nano Batched + Sparse CTC</text>
+  <text x="82" y="426" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">Sparse CTC word align 125.3 -&gt; 18.9 ms (-84.9%, -35.5 MiB RSS, 72/72 exact)</text>
+  <rect x="880" y="396" width="410" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="396" width="319" height="22" rx="11" fill="url(#accentGrad)"/>
+  <text x="1518" y="414" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="21" font-weight="700" fill="#ffb347">177.4x RT</text>
+  <rect x="56" y="458" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="490" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Engine #19 VoxLock Target-Speaker Lock (Pure CPU)</text>
+  <text x="82" y="516" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">27.0 MiB Q8_0 | 0 MiB VRAM AVX-512, 24 ms causal, +10.8 dB SI-SDR, 0.00% WER</text>
+  <rect x="880" y="486" width="410" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="486" width="254" height="22" rx="11" fill="url(#blueGrad)"/>
+  <text x="1518" y="504" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="21" font-weight="700" fill="#38bdf8">4.13x RT</text>
+  <rect x="56" y="548" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="580" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Engine #22 Overtone Base 48 kHz Restorer (v1.2.8)</text>
+  <text x="82" y="606" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">35.2 MiB Q8_0 | -30.8% to -33.6% via 4 v1.2.8 Vulkan fusions (corr 1.000000)</text>
+  <rect x="880" y="576" width="410" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="576" width="278" height="22" rx="11" fill="url(#greenGrad)"/>
+  <text x="1518" y="594" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="21" font-weight="700" fill="#4ade80">1.91x-2.73x RT</text>
+  <rect x="56" y="638" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="670" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Engine #20 Qwen3-TTS-12Hz 1.7B (Apache-2.0)</text>
+  <text x="82" y="696" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">1.42 GiB Q5_0+CP4K | 103/103 K SET_ROWS fused, 512 ms TTFA, Q8_0 BigVGAN -18.1%</text>
+  <rect x="880" y="666" width="410" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="666" width="229" height="22" rx="11" fill="url(#greenGrad)"/>
+  <text x="1518" y="684" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="21" font-weight="700" fill="#4ade80">2.18x RT</text>
+  <rect x="56" y="728" width="1488" height="78" rx="14" fill="#101726" stroke="#1f2d47" stroke-width="1.4" filter="url(#cardShadow)"/>
+  <text x="82" y="760" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" font-weight="700" fill="#f8fafc">Engine #21 Breeze-TTS-2 arifi-q4hq (Dual-CFG)</text>
+  <text x="82" y="786" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">1.70 GiB | -762.7 MiB GPU VRAM, 73 ms warm prefill, 48 kHz broadcast EQ</text>
+  <rect x="880" y="756" width="410" height="22" rx="11" fill="#1e293b"/>
+  <rect x="880" y="756" width="196" height="22" rx="11" fill="url(#accentGrad)"/>
+  <text x="1518" y="774" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="21" font-weight="700" fill="#ffb347">1.04x-1.19x RT</text>
+
+  <line x1="56" y1="836" x2="1544" y2="836" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="870" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">Pinned to ArifiLabs/llama.cpp v1.2.8-b13176 | Zero Python, zero PyTorch, zero ONNX Runtime in hot path</text>
+  <text x="1544" y="870" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13.5" fill="#64748b">ArifiLabs/llama-voice.cpp v0.7.0 | AMD Radeon 780M (v1.2.8-b13176) | Zero Python</text>
+</svg>

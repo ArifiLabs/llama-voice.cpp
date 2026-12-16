@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a12"/>
+      <stop offset="100%" stop-color="#101828"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+    <linearGradient id="blueGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0ea5e9"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="purpleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.40"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1600" height="6" fill="url(#accentGrad)"/>
+
+  <rect x="56" y="34" width="440" height="32" rx="16" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="276.0" y="55" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#ffb347">NEW STUDIO &amp; AGENT CAPABILITIES · v0.7.0</text>
+  <text x="56" y="114" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="34" font-weight="700" fill="#f8fafc">Five New Engines, Native MCP, 48 kHz Mastering &amp; Multi-Speaker Lock</text>
+  <text x="56" y="148" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" fill="#94a3b8">Everything lazy-loads on demand at 0 MiB idle VRAM so your smart-home or desktop daemon stays lean</text>
+
+  <rect x="56" y="196" width="728" height="286" rx="18" fill="#101726" stroke="#4ade80" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="56" y="196" width="728" height="7" rx="3" fill="#4ade80"/>
+  <text x="84" y="244" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Engine #22 Overtone 48 kHz Restorer</text>
+  <line x1="84" y1="262" x2="756" y2="262" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="94" cy="298" r="4" fill="#4ade80"/>
+  <text x="112" y="304" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">35.2 MiB Q8_0 Apache-2.0 stereo/mono</text>
+  <circle cx="94" cy="334" r="4" fill="#4ade80"/>
+  <text x="112" y="340" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Reconstructs real 12 to 24 kHz studio air</text>
+  <circle cx="94" cy="370" r="4" fill="#4ade80"/>
+  <text x="112" y="376" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">-30.8% to -33.6% via 4 v1.2.8 Vulkan fusions</text>
+  <circle cx="94" cy="406" r="4" fill="#4ade80"/>
+  <text x="112" y="412" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Exact PyTorch FP32 parity (corr 1.000000)</text>
+  <circle cx="94" cy="442" r="4" fill="#4ade80"/>
+  <text x="112" y="448" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">CLI --overtone + HTTP /v1/audio/overtone</text>
+  <rect x="816" y="196" width="728" height="286" rx="18" fill="#101726" stroke="#ff9e44" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="816" y="196" width="728" height="7" rx="3" fill="#ff9e44"/>
+  <text x="844" y="244" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Native POST /mcp + 24/32-bit Audiobooks</text>
+  <line x1="844" y1="262" x2="1516" y2="262" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="854" cy="298" r="4" fill="#ff9e44"/>
+  <text x="872" y="304" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Zero-dependency Model Context Protocol</text>
+  <circle cx="854" cy="334" r="4" fill="#ff9e44"/>
+  <text x="872" y="340" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Agents call synthesize, transcribe &amp; restore</text>
+  <circle cx="854" cy="370" r="4" fill="#ff9e44"/>
+  <text x="872" y="376" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">24-bit PCM &amp; 32-bit float WAV mastering</text>
+  <circle cx="854" cy="406" r="4" fill="#ff9e44"/>
+  <text x="872" y="412" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">CLI --batch-chapters audiobook builder</text>
+  <circle cx="854" cy="442" r="4" fill="#ff9e44"/>
+  <text x="872" y="448" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">3-slot multilingual PronunciationLexicon</text>
+  <rect x="56" y="514" width="728" height="286" rx="18" fill="#101726" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="56" y="514" width="728" height="7" rx="3" fill="#38bdf8"/>
+  <text x="84" y="562" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Dual Expressive Engines (Commercial + Actor)</text>
+  <line x1="84" y1="580" x2="756" y2="580" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="94" cy="616" r="4" fill="#38bdf8"/>
+  <text x="112" y="622" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Qwen3-TTS-12Hz 1.7B: commercial Apache-2.0</text>
+  <circle cx="94" cy="652" r="4" fill="#38bdf8"/>
+  <text x="112" y="658" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Breeze-TTS-2 arifi-q4hq: -763 MiB GPU VRAM</text>
+  <circle cx="94" cy="688" r="4" fill="#38bdf8"/>
+  <text x="112" y="694" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Shared 165 MiB Q8_0 BigVGAN (-18.1% dec)</text>
+  <circle cx="94" cy="724" r="4" fill="#38bdf8"/>
+  <text x="112" y="730" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Native broadcast narrator EQ &amp; 48 kHz LavaSR</text>
+  <circle cx="94" cy="760" r="4" fill="#38bdf8"/>
+  <text x="112" y="766" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Multi-beat acting + 0 ms .breeze.codes cache</text>
+  <rect x="816" y="514" width="728" height="286" rx="18" fill="#101726" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="816" y="514" width="728" height="7" rx="3" fill="#c084fc"/>
+  <text x="844" y="562" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="22" font-weight="700" fill="#f8fafc">Overlap Isolation &amp; AlignAtt Streaming</text>
+  <line x1="844" y1="580" x2="1516" y2="580" stroke="#1e293b" stroke-width="1.2"/>
+  <circle cx="854" cy="616" r="4" fill="#c084fc"/>
+  <text x="872" y="622" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">VoxLock 24 ms target extraction (0 VRAM)</text>
+  <circle cx="854" cy="652" r="4" fill="#c084fc"/>
+  <text x="872" y="658" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Nemotron-3 8-speaker overlap diarizer</text>
+  <circle cx="854" cy="688" r="4" fill="#c084fc"/>
+  <text x="872" y="694" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Cohere AlignAtt streaming (-37%, 0 revisions)</text>
+  <circle cx="854" cy="724" r="4" fill="#c084fc"/>
+  <text x="872" y="730" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Sparse CTC word align (-84.9%, -35.5 MiB)</text>
+  <circle cx="854" cy="760" r="4" fill="#c084fc"/>
+  <text x="872" y="766" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="16.5" fill="#cbd5e1">Omarchy voice-lite + dictate --dialogue</text>
+
+  <line x1="56" y1="836" x2="1544" y2="836" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="870" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">OpenAI HTTP/WS + POST /mcp + WebRTC + Home Assistant Wyoming + Push-to-Talk Dialogue CLI</text>
+  <text x="1544" y="870" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13.5" fill="#64748b">ArifiLabs/llama-voice.cpp v0.7.0 | AMD Radeon 780M (v1.2.8-b13176) | Zero Python</text>
+</svg>
