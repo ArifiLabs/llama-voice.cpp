@@ -89,15 +89,20 @@ We always report **TRUE Total Memory = Host CPU RSS + GPU VRAM + GPU GTT** separ
 
 ---
 
-## Dedicated Hugging Face GGUF Models (MIT & Apache-2.0)
+## Dedicated Hugging Face GGUF Models (17 Repos)
 
-Browse the full **[ArifiLabs: Local Voice AI (GGUF) Collection](https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723)** (12 dedicated repos, every standalone repo includes visual benchmark cards, SHA-256 checksums, upstream `base_model` links, and playable audio demos where applicable):
+Browse the full **[ArifiLabs: Local Voice AI (GGUF) Collection](https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723)** (17 dedicated repos, every standalone repo includes visual hero banners, SHA-256 checksums, upstream `base_model` links, and playable audio demos where applicable):
 
 | Model | Standalone Hugging Face Repo | Task | License | Highlights |
 | :--- | :--- | :--- | :--- | :--- |
-| **k2-fsa OmniVoice (613M)** | **[ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF)** | 600+-Lang & Voice Design TTS | Apache-2.0 | **NEW in v0.6.0:** `413.5 MiB Q5_0` (`4.52x` RT Vulkan, `436 ms` clause-1 TTFA) + `Q8_0`, 600+ langs (FR/AR/RO/BS/HR/SR), zero-ref Voice Design (whisper/accent/age) + `[sigh]`, shares `HiggsDAC`, **live audio demos** |
-| **LavaSR v2 (14.07M)** | **[ArifiLabs/LavaSR-v2-GGUF](https://huggingface.co/ArifiLabs/LavaSR-v2-GGUF)** | 48 kHz Speech Restorer | Apache-2.0 | **NEW in v0.6.0:** `14.95 MiB Q8_0` (`310.9x` RT Vulkan / `153.8x` RT CPU, `0` VRAM), `F16` (`27.13 MiB`, `corr 0.99985`), **before/after demos** |
-| **Srota-Turn (Stereo Duplex)** | **[ArifiLabs/Srota-Turn-GGUF](https://huggingface.co/ArifiLabs/Srota-Turn-GGUF)** | Full-Duplex Turn-Taking | Apache-2.0 | **NEW in v0.6.0:** `#1` open-weight on Sesame `TurnBench v2` (`0.894` AUC), `123.3 MiB Q4_K` (`8.35 ms` / 80 ms tick Vulkan), `Q5_0`, `F16` |
+| **Overtone (48 kHz)** | **[ArifiLabs/Overtone-GGUF](https://huggingface.co/ArifiLabs/Overtone-GGUF)** | 48 kHz Studio Restorer | Apache-2.0 | **NEW in v0.7.0:** `35.2 MiB Q8_0` (`1.91x to 2.73x` RT Vulkan on `v1.2.8` fusions, `corr=1.000000`), `Base F16` & `Small F16`, full `0 to 24 kHz` stereo/mono air |
+| **Breeze-TTS-2 (`arifi-q4hq`)** | **[ArifiLabs/Breeze-TTS-2-GGUF](https://huggingface.co/ArifiLabs/Breeze-TTS-2-GGUF)** | Theatrical Actor TTS | Breeze-NC\* | **NEW in v0.7.0:** `1.70 GiB arifi-q4hq` (`-763 MiB` GPU VRAM, `1.04x to 1.19x` RT), Dual-CFG acting, inline `(laugh)`/`(sigh)` + Apache-2.0 Mimi encoder |
+| **Qwen3-TTS-12Hz (1.7B)** | **[ArifiLabs/Qwen3-TTS-12Hz-GGUF](https://huggingface.co/ArifiLabs/Qwen3-TTS-12Hz-GGUF)** | Commercial Streaming TTS | Apache-2.0 | **NEW in v0.7.0:** `1.42 GiB Q5_0+CP:Q4_K` (`2.18x` RT Vulkan, `512 ms` TTFA, 9 voices, 10 langs) + shared **`165 MiB Q8_0`** BigVGAN (`-18.1%` faster) |
+| **VoxLock (`TSE_BSRNN`)** | **[ArifiLabs/VoxLock-GGUF](https://huggingface.co/ArifiLabs/VoxLock-GGUF)** | Target-Speaker Isolation | Apache-2.0 | **NEW in v0.7.0:** `27.0 MiB Q8_0` (`0 MiB` VRAM AVX-512, `3.63x to 4.13x` RT, `24 ms` causal, `+10.8 dB` SI-SDR, `0.00%` overlap WER) |
+| **Nemotron-3-Diarization** | **[ArifiLabs/Nemotron-3-Diarization-GGUF](https://huggingface.co/ArifiLabs/Nemotron-3-Diarization-GGUF)** | 8-Speaker Diarizer | OpenMDW-1.1 | **NEW in v0.7.0:** `102.1 MiB Q8_0` (`360.7x` RT Vulkan / `139.9x` RT CPU, `10 ms` overlap-aware, AMI DER `9.03%`) |
+| **k2-fsa OmniVoice (613M)** | **[ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF)** | 600+-Lang & Voice Design TTS | Apache-2.0 | `413.5 MiB Q5_0` (`4.52x` RT Vulkan, `436 ms` clause-1 TTFA) + `Q8_0`, 600+ langs (FR/AR/RO/BS/HR/SR), zero-ref Voice Design + `[sigh]`, **live audio demos** |
+| **LavaSR v2 (14.07M)** | **[ArifiLabs/LavaSR-v2-GGUF](https://huggingface.co/ArifiLabs/LavaSR-v2-GGUF)** | 48 kHz Speech Restorer | Apache-2.0 | `14.95 MiB Q8_0` (`310.9x` RT Vulkan / `153.8x` RT CPU, `0` VRAM), `F16` (`27.13 MiB`, `corr 0.99985`), **before/after demos** |
+| **Srota-Turn (Stereo Duplex)** | **[ArifiLabs/Srota-Turn-GGUF](https://huggingface.co/ArifiLabs/Srota-Turn-GGUF)** | Full-Duplex Turn-Taking | Apache-2.0 | `#1` open-weight on Sesame `TurnBench v2` (`0.894` AUC), `123.3 MiB Q4_K` (`8.35 ms` / 80 ms tick Vulkan), `Q5_0`, `F16` |
 | **Cohere Transcribe 2.0 Nano** | **[ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF)** | Fast Edge & Batch STT | Apache-2.0 | `273 MiB Q4_K` (`78.7x` RT batch CPU), `315 MiB Q5_0` (`177.4x` RT batch Vulkan / `56.4x` single-clip), `3.4%` WER over `-6 dB` fan |
 | **Cohere Transcribe 2.0 (2B)** | **[ArifiLabs/Cohere-Transcribe-2.0-GGUF](https://huggingface.co/ArifiLabs/Cohere-Transcribe-2.0-GGUF)** | Max-Accuracy STT | Apache-2.0 | `1.43 GiB Q5_0`, `57.7x` RT batch Vulkan, `6.5%` WER, `3.4%` custom name error, `14` langs, `10 ms` alignment |
 | **Kokoro-82M** | **[ArifiLabs/Kokoro-82M-GGUF](https://huggingface.co/ArifiLabs/Kokoro-82M-GGUF)** | Multilingual TTS | Apache-2.0 | `F16` + `162 MiB Q8_0`, `54` voices (`9` langs), `13.5x` RT, **live audio demos** |

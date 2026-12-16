@@ -2,7 +2,7 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
-## Unreleased (Pending Release Tag)
+## [v0.7.0] - 2026-12-15 (Staged; holding GitHub tag for `ArifiLabs/llama.cpp v1.2.8`)
 
 **22 Native C++20/ggml Neural Audio Engines + 5 Zero-VRAM Acoustic DSP Stages (`L-059..L-104`, `41/41` Native & Portable `-march=x86-64-v3` `ctest` PASS, `0` warnings, `0` unconditional `%zmm`, live SER7 `voice-unified.service` verified on `arifi-v128-dev-d17244659d`):**
 

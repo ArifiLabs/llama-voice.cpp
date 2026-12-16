@@ -6,7 +6,7 @@
   "hf_space": "ArifiLabs/llama-voice-showcase",
   "target_release": "v0.7.0",
   "published_release": "v0.6.0",
-  "status": "phase1_prepped_holding_tag_for_llamacpp_v1.2.8",
+  "status": "hf_published_ready_for_github_tag_after_llamacpp_v1.2.8",
   "updated_at": "2026-12-15",
   "ggml_vulkan_base": "ArifiLabs llama.cpp v1.2.8-dev (d17244659d: GROUP_NORM_MUL_ADD_SILU, CONV_2D_ADD, NORM_MUL_ADD + Q8_1 pre-quantize, MUL_ADD, ROPE_SET_ROWS_3D use_i32_idx=1, RMS_NORM_MUL_Q8, dense MUL_MAT_GATE_UP_SWIGLU)",
   "units_standard": {
@@ -26,6 +26,8 @@
     "headline": "22 native C++20/ggml neural audio engines + 5 zero-VRAM DSP stages in one binary, organized into 3 clean hardware tiers: Tier 1 Lightweight CPU (0 MiB VRAM), Tier 2 Daily All-Rounder (smart-home + 600+ lang OmniVoice + VoxLock + Srota-Turn), and Tier 3 Cinema Studio (Overtone 48 kHz restoration, Qwen3-TTS-12Hz Apache-2.0, Breeze-TTS-2 arifi-q4hq acting, Nemotron 8-speaker diarization, native POST /mcp, and 24/32-bit audiobook export).",
     "engines_total": 22,
     "dsp_engines_total": 5,
+    "hf_gguf_repos_total": 17,
+    "hf_hub_presets_verified": "25/25",
     "new_engines_since_v060": [
       "Engine #18: Nemotron-3-Diarization (102.1 MiB Q8_0, 8 overlapping speakers at 10 ms, 360.7x RT Vulkan / 139.9x RT CPU)",
       "Engine #19: VoxLock Target-Speaker Isolation (27.0 MiB Q8_0, 0 MiB VRAM AVX-512, 24 ms causal, +9.3 to +10.8 dB SI-SDR)",

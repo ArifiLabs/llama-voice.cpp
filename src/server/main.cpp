@@ -12024,7 +12024,7 @@ std::string build_wyoming_info_json(const ServerState & state, uint32_t role_mas
                 : "[\"en\"]");
         js << "\"asr\":[{\"name\":\"llama-voice.cpp-stt\",\"description\":\"" << stt_desc << "\","
            << "\"attribution\":{\"name\":\"ArifiLabs\",\"url\":\"https://github.com/ArifiLabs/llama-voice.cpp\"},"
-           << "\"installed\":true,\"version\":\"0.6.0\","
+           << "\"installed\":true,\"version\":\"0.7.0\","
            << "\"supports_transcript_streaming\":false,"
            << "\"requires_external_vad\":" << (ext_vad ? "true" : "false") << ","
            << "\"prefers_auto_gain_enabled\":true,"
