@@ -8,11 +8,12 @@ command generator, cross-linked to all ArifiLabs/*-GGUF repos via YAML `models:`
 
 Optional `--mode docker`: Pure C++20 live llama-voice-server Docker Space (requires HF Pro).
 
-Run with the huggingface-hub tool Python:
-  /home/ahmed/.local/share/uv/tools/huggingface-hub/bin/python tools/deploy-hf-space.py
+Run with huggingface-hub installed:
+  python3 tools/deploy-hf-space.py
 """
 import argparse
 import json
+import os
 import shutil
 import tempfile
 from pathlib import Path
@@ -21,7 +22,7 @@ from huggingface_hub import HfApi
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SPACE_ID = "ArifiLabs/llama-voice-showcase"
 COLLECTION_SLUG = "ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723"
-BANNER_CACHE = Path("/home/ahmed/.gemini/antigravity/brain/c3287279-5f31-457b-817e-fc1f71198a8e/scratch/hf_revamp/llama-voice-gguf/assets/hero-banner.png")
+BANNER_CACHE = Path(os.environ.get("LLAMA_VOICE_BANNER_PATH", str(REPO_ROOT / "docs/assets/v060/05-v060-youtube-x-hero.png")))
 
 STATIC_README = """---
 title: ArifiLabs llama-voice.cpp Interactive Showcase

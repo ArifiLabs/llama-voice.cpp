@@ -18,7 +18,9 @@ compile_commands.json
 *.ogg
 *.speaker
 *.voice
+/models
 /models/
+/dist/
 /data/
 /voices/
 /tmp/

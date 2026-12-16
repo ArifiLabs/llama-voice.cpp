@@ -81,27 +81,36 @@ inline const std::vector<ModelPreset> & builtin_presets() {
         {"cohere-full", kDefaultRepo, "cohere-transcribe-2.0-q5_0.gguf", "Apache-2.0", "1.43 GiB",
          "d029383a41d01687f6615530133c88d8cb372e808acd90b96870ac9e5a7832c6",
          "Cohere Transcribe 2.0 Full 2B Q5_0 (max-accuracy dictation, 14 langs, 10 ms timestamps)"},
-        {"voxlock", kDefaultRepo, "voxlock-q8_0.gguf", "Apache-2.0", "27.0 MiB",
+        {"lavasr-v2", "ArifiLabs/LavaSR-v2-GGUF", "lavasr-v2-q8_0.gguf", "Apache-2.0", "14.9 MiB",
+         "8f1d8623d858078211f28aed489b61bd644838f8d975225c025e71454c9ffe36",
+         "Engine #15 LavaSR v2 Q8_0 48 kHz generative speech restorer (311x RT Vulkan / 154x RT CPU)"},
+        {"srota-turn", "ArifiLabs/Srota-Turn-GGUF", "srota-turn-q4_k.gguf", "Apache-2.0", "123.3 MiB",
+         "a1c837a83c575f7b60c6f3286dfc36b3a238f049e503fe0bb4c42a65ddba6b93",
+         "Engine #16 Srota-Turn Q4_K stereo/mono neural end-of-turn detector (#1 TurnBench v2)"},
+        {"omnivoice", "ArifiLabs/OmniVoice-GGUF", "omnivoice-q5_0.gguf", "Apache-2.0", "413.5 MiB",
+         "b0c708a5975b24fb51fd5a8bc768ddbfbb49cb6d5606fe7721ee31b71a353588",
+         "Engine #17 OmniVoice Q5_0 600+-language TTS & zero-ref Voice Design (shares HiggsDAC)"},
+        {"nemotron-diarizer", "ArifiLabs/Nemotron-3-Diarization-GGUF", "Nemotron-3-Diarization.q8_0.gguf", "NVIDIA-Open", "102.1 MiB",
+         "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
+         "Engine #18 Nemotron-3-Diarization Q8_0 (overlap-aware 8-speaker diarizer, 361x RT Vulkan)"},
+        {"voxlock", "ArifiLabs/VoxLock-GGUF", "voxlock-q8_0.gguf", "Apache-2.0", "27.0 MiB",
          "b7f0028e9f5f17fe3e921a408b8a9b11e746f61c72a05395c7271c86eb3f78fe",
          "Engine #19 VoxLock Q8_0 target speaker extraction (0 MiB VRAM CPU AVX-512, multi-person wake)"},
-        {"nemotron-diarizer", kDefaultRepo, "Nemotron-3-Diarization.q8_0.gguf", "NVIDIA-Open", "102.1 MiB",
-         "08456d9e22cd9a323c0364d98375f3746d6e68507ebb705cd46438c534c7a3a1",
-         "Engine #18 Nemotron-3-Diarization Sortformer Q8_0 (overlap-aware 4-speaker diarizer)"},
-        {"srota-turn", kDefaultRepo, "srota-turn-q4_k.gguf", "Apache-2.0", "123.3 MiB",
-         "a1c837a83c575f7b60c6f3286dfc36b3a238f049e503fe0bb4c42a65ddba6b93",
-         "Engine #17 Srota-Turn Q4_K stereo/mono neural end-of-turn detector"},
-        {"qwen3-tts-decoder", kDefaultRepo, "qwen3-tts-decoder-12hz-f16.gguf", "Apache-2.0", "233.2 MiB",
-         "f3fcfe425783e8cf1899814324236530a93530880f6e02d385b7d8bb4fdb289c",
-         "Shared 12.5 Hz causal BigVGAN speech decoder F16 (shared by Qwen3-TTS-12Hz & Breeze-TTS-2)"},
-        {"qwen3-tts-1b7", kDefaultRepo, "qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf", "Apache-2.0", "1.42 GiB",
+        {"qwen3-tts-decoder", "ArifiLabs/Qwen3-TTS-12Hz-GGUF", "qwen3-tts-decoder-12hz-q8_0.gguf", "Apache-2.0", "165.0 MiB",
+         "bb9c4e5994e68a2416fe1bb3e4ae528171fd7623cfe080dc8dfb44ff9ea6af7f",
+         "Shared 12.5 Hz causal BigVGAN speech decoder Q8_0 (-18% faster, shared by Qwen3-TTS & Breeze-TTS-2)"},
+        {"qwen3-tts-1b7", "ArifiLabs/Qwen3-TTS-12Hz-GGUF", "qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf", "Apache-2.0", "1.42 GiB",
          "4f8d2ffd58fdb5fbb966c0e8cfad942d35abee5c1b781eb9d8012f2949b8f869",
-         "Engine #20 Qwen3-TTS-12Hz 1.7B CustomVoice (Q5_0+CP:Q4_K, 9 voices, 10 langs, causal streaming)"},
-        {"breeze-tts-2", kDefaultRepo, "breeze-tts-2-q4_k.gguf", "Apache-2.0", "1.68 GiB",
-         "eadacd5ef7428c0a1aadc42f279a06a4b258c3d01e1b7e4c94999e24eb2ae36c",
-         "Engine #21 Breeze-TTS-2 Q4_K expressive actor TTS (Voice Design, Clone, Dual-CFG, (laugh)/(sigh))"},
-        {"breeze-tts-encoder", kDefaultRepo, "breeze-tts-2-encoder-12hz-f16.gguf", "Apache-2.0", "107.2 MiB",
-         "f118f53d32e5cc516db66f52088b8544560fb99183573e54",
+         "Engine #20 Qwen3-TTS-12Hz 1.7B CustomVoice (Q5_0+CP:Q4_K, 9 voices, 10 langs, commercial Apache-2.0)"},
+        {"breeze-tts-2", "ArifiLabs/Breeze-TTS-2-GGUF", "breeze-tts-2-arifi-q4hq.gguf", "Breeze-NC", "1.70 GiB",
+         "36eddbabaeb61b6527cef677b0bd517a2f61f18611f4a38a67f11cf0b9f9fea2",
+         "Engine #21 Breeze-TTS-2 arifi-q4hq actor TTS (Voice Design, Clone, Dual-CFG, (laugh)/(sigh), non-commercial)"},
+        {"breeze-tts-encoder", "ArifiLabs/Breeze-TTS-2-GGUF", "breeze-tts-2-encoder-12hz-f16.gguf", "Apache-2.0", "107.2 MiB",
+         "f118f53d32e5cc516db66f520886024080508b12488b8544560fb99183573e54",
          "Mimi 12.5 Hz speech encoder F16 for Breeze-TTS-2 zero-Python voice cloning (optional with .breeze.codes)"},
+        {"overtone-base", "ArifiLabs/Overtone-GGUF", "overtone-base-q8_0.gguf", "Apache-2.0", "35.2 MiB",
+         "2f964cb33abb7d40f0887f305b62bb5deea0078b5313f8e5ae7cf2c69e2c8b16",
+         "Engine #22 Overtone Base Q8_0 48 kHz generative audio restorer (full 0-24 kHz studio air reconstruction)"},
     };
     return kPresets;
 }
@@ -306,30 +315,41 @@ inline bool download_hf_file(
 }
 
 inline void print_presets() {
-    std::printf("Available pre-converted MIT/Apache-2.0 GGUF presets (from https://huggingface.co/%s):\n\n", kDefaultRepo);
+    std::printf("Available pre-converted GGUF presets (from https://huggingface.co/ArifiLabs):\n\n");
     std::printf("  %-19s %-10s %-11s %s\n", "PRESET", "SIZE", "LICENSE", "DESCRIPTION");
     std::printf("  %-19s %-10s %-11s %s\n", "-------------------", "----------", "-----------", "---------------------------------------------------");
     for (const auto & p : builtin_presets()) {
         std::printf("  %-19s %-10s %-11s %s\n", p.preset, p.size_str, p.license, p.description);
     }
-    std::printf("\nBundle presets:\n");
+    std::printf("\nRecommended 3-tier packs:\n");
+    std::printf("  %-19s %-10s %-11s %s\n", "tier1-cpu", "~510 MiB", "MIT/Apache",
+                "Tier 1 Lightweight CPU-only (0 MiB VRAM): cohere-nano-q4 + kokoro-82m + dpdfnet8 + silero-vad + openwakeword + wespeaker");
+    std::printf("  %-19s %-10s %-11s %s\n", "tier2-allrounder", "~717 MiB", "MIT/Apache",
+                "Tier 2 Daily All-Rounder (smart-home + full-duplex + VoxLock): smart-home-pack + lavasr-v2 + voxlock + srota-turn");
+    std::printf("  %-19s %-10s %-11s %s\n", "tier3-studio", "~1.73 GiB", "Apache/NV",
+                "Tier 3 Cinema Studio (commercial-safe, lazy 0 MiB idle): qwen3-tts-1b7 + qwen3-tts-decoder + overtone-base + lavasr-v2 + nemotron-diarizer");
+    std::printf("  %-19s %-10s %-11s %s\n", "tier3-actor", "~2.01 GiB", "Breeze-NC*",
+                "Tier 3 Personal/Research Actor Pack: breeze-tts-2 (arifi-q4hq) + qwen3-tts-decoder + breeze-tts-encoder + overtone-base + lavasr-v2");
+    std::printf("\nTask packs:\n");
     std::printf("  %-19s %-10s %-11s %s\n", "smart-home-pack", "~552 MiB", "MIT/Apache",
                 "Recommended smart-home / Wyoming stack: cohere-nano + kokoro-82m + dpdfnet8 + silero-vad + openwakeword + wespeaker");
     std::printf("  %-19s %-10s %-11s %s\n", "smart-home-cpu-pack", "~510 MiB", "MIT/Apache",
-                "CPU-only / low-RAM smart-home stack: cohere-nano-q4 + kokoro-82m + dpdfnet8 + silero-vad + openwakeword + wespeaker");
+                "Alias for tier1-cpu: cohere-nano-q4 + kokoro-82m + dpdfnet8 + silero-vad + openwakeword + wespeaker");
     std::printf("  %-19s %-10s %-11s %s\n", "dictation-pack", "~1.43 GiB", "Apache-2.0",
                 "Max-accuracy dictation & studio denoise: cohere-full + dpdfnet8-48khz-hr");
     std::printf("  %-19s %-10s %-11s %s\n", "dictation-lite-pack", "~319 MiB", "Apache-2.0",
                 "Fast lightweight dictation & studio denoise: cohere-nano + dpdfnet8-48khz-hr");
+    std::printf("  %-19s %-10s %-11s %s\n", "overtone-pack", "~39 MiB", "Apache-2.0",
+                "48 kHz generative studio audio mastering: overtone-base + dpdfnet8-48khz-hr");
     std::printf("  %-19s %-10s %-11s %s\n", "starter-pack", "~275 MiB", "MIT/Apache",
                 "Ultra-tiny 99-language starter stack: kokoro-82m + whisper-tiny-q5_0 + silero-vad + dpdfnet2 + wespeaker + openwakeword");
     std::printf("  %-19s %-10s %-11s %s\n", "multi-speaker-pack", "~252 MiB", "Apache/NV",
                 "Multi-person home & meeting stack: voxlock + nemotron-diarizer + srota-turn (0 MiB VRAM with --aux-cpu)");
-    std::printf("  %-19s %-10s %-11s %s\n", "qwen3-tts-pack", "~1.65 GiB", "Apache-2.0",
+    std::printf("  %-19s %-10s %-11s %s\n", "qwen3-tts-pack", "~1.58 GiB", "Apache-2.0",
                 "Engine #20 Qwen3-TTS-12Hz streaming expressive TTS: qwen3-tts-1b7 + qwen3-tts-decoder");
-    std::printf("  %-19s %-10s %-11s %s\n", "actor-tts-pack", "~2.01 GiB", "Apache-2.0",
+    std::printf("  %-19s %-10s %-11s %s\n", "actor-tts-pack", "~1.96 GiB", "Breeze-NC*",
                 "Engine #21 Breeze-TTS-2 actor pack (Design/Clone/Dual-CFG): breeze-tts-2 + qwen3-tts-decoder + breeze-tts-encoder");
-    std::printf("\nUsage:\n  llama-voice-cli --download smart-home-pack --models-dir models\n"
+    std::printf("\nUsage:\n  llama-voice-cli --download tier2-allrounder --models-dir models\n"
                 "  llama-voice-server --profile smart-home --models-dir models\n"
                 "  llama-voice-cli --hf <org/repo:filename.gguf> [--models-dir models]\n");
 }

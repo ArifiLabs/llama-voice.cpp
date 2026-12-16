@@ -1,0 +1,140 @@
+{
+  "schema_version": 3,
+  "product": "llama-voice.cpp",
+  "org": "ArifiLabs",
+  "hf_repo": "ArifiLabs/llama-voice-gguf",
+  "hf_space": "ArifiLabs/llama-voice-showcase",
+  "target_release": "v0.7.0",
+  "published_release": "v0.6.0",
+  "status": "phase1_prepped_holding_tag_for_llamacpp_v1.2.8",
+  "updated_at": "2026-12-15",
+  "ggml_vulkan_base": "ArifiLabs llama.cpp v1.2.8-dev (d17244659d: GROUP_NORM_MUL_ADD_SILU, CONV_2D_ADD, NORM_MUL_ADD + Q8_1 pre-quantize, MUL_ADD, ROPE_SET_ROWS_3D use_i32_idx=1, RMS_NORM_MUL_Q8, dense MUL_MAT_GATE_UP_SWIGLU)",
+  "units_standard": {
+    "speed_multiplier": "real-time",
+    "latency": "milliseconds",
+    "memory": "MiB / GiB (TRUE total = Host CPU RSS + GPU VRAM + GPU GTT)",
+    "accuracy_error": "word error rate",
+    "llm_generation": "tok/s"
+  },
+  "reference_rig": {
+    "id": "ser7",
+    "label": "Beelink SER7 (AMD Ryzen 7 7840HS, Radeon 780M RDNA3 iGPU, 48 GiB DDR5-5600 UMA, Linux Mesa 26.3.2-1 RADV)",
+    "gpu_class": "consumer integrated GPU",
+    "python_in_hot_path": false
+  },
+  "summary": {
+    "headline": "22 native C++20/ggml neural audio engines + 5 zero-VRAM DSP stages in one binary, organized into 3 clean hardware tiers: Tier 1 Lightweight CPU (0 MiB VRAM), Tier 2 Daily All-Rounder (smart-home + 600+ lang OmniVoice + VoxLock + Srota-Turn), and Tier 3 Cinema Studio (Overtone 48 kHz restoration, Qwen3-TTS-12Hz Apache-2.0, Breeze-TTS-2 arifi-q4hq acting, Nemotron 8-speaker diarization, native POST /mcp, and 24/32-bit audiobook export).",
+    "engines_total": 22,
+    "dsp_engines_total": 5,
+    "new_engines_since_v060": [
+      "Engine #18: Nemotron-3-Diarization (102.1 MiB Q8_0, 8 overlapping speakers at 10 ms, 360.7x RT Vulkan / 139.9x RT CPU)",
+      "Engine #19: VoxLock Target-Speaker Isolation (27.0 MiB Q8_0, 0 MiB VRAM AVX-512, 24 ms causal, +9.3 to +10.8 dB SI-SDR)",
+      "Engine #20: Qwen3-TTS-12Hz 1.7B CustomVoice (1.42 GiB Q5_0+CP:Q4_K, Apache-2.0, 2.18x-2.24x RT Vulkan, 512 ms streaming TTFA)",
+      "Engine #21: Breeze-TTS-2 Actor TTS (1.70 GiB arifi-q4hq, Breeze-NC, Dual-CFG acting + inline cues + broadcast narrator mastering)",
+      "Engine #22: Overtone 48 kHz Generative Restorer (35.2 MiB Q8_0, Apache-2.0, 1.91x-2.73x RT Vulkan on v1.2.8 fusions, corr=1.000000)"
+    ],
+    "ctest_passed": 41,
+    "ctest_total": 41,
+    "portable_x86_64_v3_passed": true,
+    "compiler_warnings": 0,
+    "amdgpu_resets": 0
+  },
+  "recommended_tiers": [
+    {
+      "id": "tier1-cpu",
+      "name": "Tier 1: Lightweight CPU-Only",
+      "target_hardware": "Any 8 GB laptop, Raspberry Pi / ARM box, or mini-PC without GPU offload",
+      "download_pack": "tier1-cpu",
+      "download_size_mib": 510,
+      "true_total_memory_gib": 0.40,
+      "gpu_vram_mib": 0,
+      "engines": ["Cohere Transcribe 2.0 Nano Q4_K (39.5x-78.7x RT CPU)", "Kokoro-82M (54 voices, 9 langs)", "Kale-Nano (118.5x RT)", "DPDFNet-8 Natural v3", "Silero VAD v5", "openWakeWord", "WeSpeaker"],
+      "license": "MIT / Apache-2.0 (commercial-safe)"
+    },
+    {
+      "id": "tier2-allrounder",
+      "name": "Tier 2: Daily All-Rounder (Smart Home & Multilingual)",
+      "target_hardware": "16+ GB iGPU mini-PC, Mac Mini, or desktop GPU (aux engines pinned to CPU via --aux-cpu)",
+      "download_pack": "tier2-allrounder",
+      "download_size_mib": 717,
+      "true_total_memory_gib": 0.69,
+      "gpu_vram_mib_idle": 692.5,
+      "engines": ["Cohere Transcribe 2.0 Nano Q5_0 (AlignAtt streaming + sparse CTC -84.9%)", "OmniVoice Q5_0 (600+ langs, 16-step studio, lazy or hot)", "LavaSR v2 48 kHz (310.9x RT)", "VoxLock (0 MiB VRAM overlap isolation)", "Srota-Turn (8.35 ms full-duplex)", "DPDFNet-8", "WeSpeaker", "Silero VAD", "openWakeWord"],
+      "license": "MIT / Apache-2.0 (commercial-safe)"
+    },
+    {
+      "id": "tier3-studio",
+      "name": "Tier 3: Cinema Studio, Acting & Mastering",
+      "target_hardware": "32+ GB UMA mini-PC or 8+ GB VRAM desktop GPU (all studio engines lazy-loaded at 0 MiB idle)",
+      "download_pack_commercial": "tier3-studio",
+      "download_pack_personal_actor": "tier3-actor",
+      "lazy_idle_gpu_mib": 0,
+      "hot_omni_plus_breeze_gpu_mib": 2261.7,
+      "engines": ["Overtone Base Q8_0 (35.2 MiB, 48 kHz 0-24 kHz studio air, 1.91x-2.73x RT Vulkan)", "Qwen3-TTS-12Hz 1.7B (Apache-2.0 commercial streaming, 2.18x-2.24x RT)", "Breeze-TTS-2 arifi-q4hq (Breeze-NC personal/research theatrical Dual-CFG + Atlas 48 kHz broadcast EQ)", "Shared Q8_0 12 Hz BigVGAN (165 MiB, -18.1% faster)", "Nemotron-3-Diarization (8 overlapping speakers, 360.7x RT)", "Native POST /mcp + 24/32-bit WAV + CLI --batch-chapters"],
+      "license": "Apache-2.0 / NVIDIA-Open (tier3-studio); Breeze-NC non-commercial weights (tier3-actor)"
+    }
+  ],
+  "verified_ser7_benchmarks": {
+    "overtone_base_q8_0_vulkan": {
+      "size_mib": 35.2,
+      "clip_6_96s_ms": 3643.0,
+      "clip_6_96s_rt": 1.911,
+      "test_1s_ms": 366.8,
+      "test_1s_rt": 2.73,
+      "v128_fusion_speedup_pct": -30.82,
+      "pytorch_fp32_corr": 1.000000,
+      "wespeaker_cos": 1.0000
+    },
+    "breeze_tts_2_arifi_q4hq_vulkan": {
+      "size_mib": 1741.0,
+      "decoder_q8_0_mib": 165.0,
+      "gpu_total_mib": 1459.4,
+      "gpu_vram_saved_mib": 762.7,
+      "dual_cfg_rt_range": "1.04x to 1.19x",
+      "warm_prefill_ms": 73.1,
+      "decoder_q8_speedup_pct": -18.1,
+      "decoder_corr": 0.998826
+    },
+    "qwen3_tts_1b7_vulkan": {
+      "size_mib": 1451.3,
+      "speed_rt": 2.18,
+      "code_predictor_ms_per_frame": 15.24,
+      "wyoming_ttfa_ms": 512.3,
+      "v128_k_set_rows_fused": "103/103",
+      "streaming_corr": 0.999991
+    },
+    "cohere_transcribe_2_0_upgrades": {
+      "batched_b8_nano_q5_vulkan_rt": 177.4,
+      "batched_b8_nano_q4_cpu_rt": 78.7,
+      "alignatt_streaming_latency_reduction_pct": -37.0,
+      "sparse_ctc_align_vulkan_ms_before": 125.3,
+      "sparse_ctc_align_vulkan_ms_after": 18.9,
+      "sparse_ctc_align_speedup_pct": -84.9,
+      "sparse_ctc_rss_saved_mib": 35.5,
+      "sparse_ctc_exact_words": "72/72"
+    },
+    "nemotron_3_diarization_q8_0": {
+      "size_mib": 102.1,
+      "offline_vulkan_rt": 360.7,
+      "streaming_aosc_vulkan_rt": 28.0,
+      "cpu_rt": 139.9,
+      "ami_der_pct": 9.03,
+      "confusion_pct": 0.03
+    },
+    "voxlock_q8_0_cpu": {
+      "size_mib": 27.0,
+      "gpu_vram_mib": 0,
+      "speed_rt_range": "3.63x to 4.13x",
+      "chunk_ms": 24,
+      "si_sdr_gain_db": "9.3 to 10.8",
+      "overlap_wer_pct": 0.0
+    },
+    "live_house_e2e": {
+      "checks_passed": "11/11",
+      "wyoming_tts_ttfa_ms": 853,
+      "idle_gpu_mib_lazy_reverb": 692.5,
+      "startup_s": 1.21,
+      "amdgpu_resets": 0
+    }
+  }
+}

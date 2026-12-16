@@ -330,7 +330,7 @@ def main() -> int:
     ap.add_argument(
         "--source-dir",
         type=Path,
-        default=Path("/home/ahmed/ArifiLabs/house/voice/data/omnivoice"),
+        default=Path("models/omnivoice-hf"),
         help="Directory containing OmniVoice config.json, tokenizer.json, model.safetensors",
     )
     ap.add_argument("--repo-id", default="k2-fsa/OmniVoice", help="HuggingFace repo if downloading missing files")

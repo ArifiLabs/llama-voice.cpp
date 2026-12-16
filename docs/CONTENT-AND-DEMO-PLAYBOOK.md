@@ -1,6 +1,6 @@
 # Content, Demo, Video & Marketing Playbook (`llama-voice.cpp`)
 
-The canonical company-wide living playbook lives at [`/home/ahmed/ArifiLabs/company/02-brand/content-and-demo-playbook.md`](file:///home/ahmed/ArifiLabs/company/02-brand/content-and-demo-playbook.md). Read it before generating any release audio, video, README update, Hugging Face card, social post, or website section.
+The canonical company-wide living playbook lives at `company/02-brand/content-and-demo-playbook.md` (in the ArifiLabs workspace root). Read it before generating any release audio, video, README update, Hugging Face card, social post, or website section.
 
 ## Quick Non-Negotiables for `llama-voice.cpp` Releases
 

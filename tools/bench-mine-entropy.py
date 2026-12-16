@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import glob
 import math
+import os
 import struct
 import zlib
 from pathlib import Path
@@ -166,21 +167,22 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=Path("docs/MINE-ENTROPY-STUDY.md"))
     args = ap.parse_args()
 
+    models_root = Path(os.environ.get("LLAMA_VOICE_MODELS_DIR", "models"))
     candidates = [
-        Path("models/cohere-transcribe-2.0-nano-q4_k.gguf"),
-        Path("models/cohere-transcribe-2.0-nano-q5_0.gguf"),
-        Path("models/dpdfnet8-48khz-hr-q8_0.gguf"),
-        Path("/home/ahmed/ArifiLabs/cache/srota-turn/srota-turn-q4_k.gguf"),
-        Path("/home/ahmed/ArifiLabs/cache/srota-turn/srota-turn-q5_0.gguf"),
-        Path("/home/ahmed/ArifiLabs/cache/lavasr/lavasr-v2-q8_0.gguf"),
-        Path("/home/ahmed/ArifiLabs/cache/lavasr/lavasr-v2-f16.gguf"),
+        models_root / "cohere-transcribe-2.0-nano-q4_k.gguf",
+        models_root / "cohere-transcribe-2.0-nano-q5_0.gguf",
+        models_root / "dpdfnet8-48khz-hr-q8_0.gguf",
+        models_root / "srota-turn-q4_k.gguf",
+        models_root / "srota-turn-q5_0.gguf",
+        models_root / "lavasr-v2-q8_0.gguf",
+        models_root / "lavasr-v2-f16.gguf",
     ]
-    # Also scan house/voice/data for kokoro & reverb GGUFs
+    # Also scan models_root for kokoro, reverb, cohere, and moonshine GGUFs
     for pat in [
-        "/home/ahmed/ArifiLabs/house/voice/data/**/*kokoro*.gguf",
-        "/home/ahmed/ArifiLabs/house/voice/data/**/*reverb*q8*.gguf",
-        "/home/ahmed/ArifiLabs/house/voice/data/**/*cohere*q5*.gguf",
-        "/home/ahmed/ArifiLabs/house/voice/data/**/*moonshine*.gguf",
+        str(models_root / "**/*kokoro*.gguf"),
+        str(models_root / "**/*reverb*q8*.gguf"),
+        str(models_root / "**/*cohere*q5*.gguf"),
+        str(models_root / "**/*moonshine*.gguf"),
     ]:
         for hit in sorted(glob.glob(pat, recursive=True))[:1]:
             p = Path(hit)

@@ -8,8 +8,8 @@ pre-scales CrossFuse W_q by 1/sqrt(d_head), fuses fusionLayer.fc @ mha.out_proj,
 pre-sums LSTM bias_ih + bias_hh, and embeds the exact Kaldi 80-mel filterbank.
 
 Usage:
-  python3 tools/convert_voxlock_to_gguf.py /home/ahmed/ArifiLabs/cache/voxlock/model.safetensors \
-      -o /home/ahmed/ArifiLabs/cache/voxlock/voxlock-f16.gguf --dtype f16
+  python3 tools/convert_voxlock_to_gguf.py models/voxlock/model.safetensors \
+      -o models/voxlock-f16.gguf --dtype f16
 """
 
 from __future__ import annotations

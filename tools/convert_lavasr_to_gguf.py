@@ -6,7 +6,7 @@ into compact F32 / F16 / Q8_0 GGUF (~15 MiB at Q8_0, ~28 MiB at F16) for pure C+
 48 kHz generative speech restoration & bandwidth extension (Engine #15).
 
 Usage:
-  python3 tools/convert_lavasr_to_gguf.py /home/ahmed/ArifiLabs/cache/lavasr/enhancer_v2 \
+  python3 tools/convert_lavasr_to_gguf.py models/lavasr-v2-hf/enhancer_v2 \
       -o models/lavasr-v2-f16.gguf --dtype f16
 """
 

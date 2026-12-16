@@ -5,6 +5,7 @@ Reads docs/facts/v0.5.0.json as single source of truth. Renders with official Ar
 Geist Mono, and Sister Llama mascot art so GitHub README and website hero assets never drift.
 """
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -13,10 +14,11 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+ARIFI_ROOT = Path(os.environ.get("ARIFILABS_ROOT", str(REPO_ROOT.parent.parent)))
 FACTS_PATH = REPO_ROOT / "docs" / "facts" / "v0.5.0.json"
 SISTER_PNG = REPO_ROOT / "docs" / "assets" / "sister-llama-master.png"
-SISTER_HQ = Path("/home/ahmed/ArifiLabs/cache/covers-work/sister-llama-master-x4.png")
-LANDING_ASSETS = Path("/home/ahmed/ArifiLabs/company/04-website/landing/llama-voice-cpp/assets")
+SISTER_HQ = ARIFI_ROOT / "cache" / "covers-work" / "sister-llama-master-x4.png"
+LANDING_ASSETS = ARIFI_ROOT / "company" / "04-website" / "landing" / "llama-voice-cpp" / "assets"
 
 FONT = "Arifi Sans, DejaVu Sans, system-ui, sans-serif"
 MONO = "Geist Mono, DejaVu Sans Mono, monospace"

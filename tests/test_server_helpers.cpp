@@ -9,6 +9,7 @@
 #include "llama_voice/think_while_talking.hpp"
 #include "llama_voice/wav_io.hpp"
 #include "llama_voice/audiobook.hpp"
+#include "llama_voice/model_hub.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -981,6 +982,28 @@ int main() {
         CHECK(out_wav.find("dimitri-breeze-ref.wav") != std::string::npos);
         CHECK(out_txt == "Good evening, all systems are online.");
         fs::remove_all(tmpd, ec);
+    }
+
+    // 16. Model hub integrity gate: every builtin preset has a valid repo, filename, and 64-char hex SHA-256
+    {
+        const auto & presets = llama_voice::hub::builtin_presets();
+        CHECK(presets.size() >= 24);
+        bool saw_overtone = false, saw_breeze = false, saw_lavasr = false, saw_omnivoice = false;
+        for (const auto & p : presets) {
+            CHECK(p.preset && p.preset[0] != '\0');
+            CHECK(p.repo && llama_voice::hub::is_safe_hf_token(p.repo));
+            CHECK(p.filename && llama_voice::hub::is_safe_hf_token(p.filename));
+            CHECK(p.sha256 && std::strlen(p.sha256) == 64);
+            for (size_t i = 0; i < 64; ++i) {
+                const char c = p.sha256[i];
+                CHECK((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'));
+            }
+            if (std::strcmp(p.preset, "overtone-base") == 0) saw_overtone = true;
+            if (std::strcmp(p.preset, "breeze-tts-2") == 0) saw_breeze = true;
+            if (std::strcmp(p.preset, "lavasr-v2") == 0) saw_lavasr = true;
+            if (std::strcmp(p.preset, "omnivoice") == 0) saw_omnivoice = true;
+        }
+        CHECK(saw_overtone && saw_breeze && saw_lavasr && saw_omnivoice);
     }
 
     std::printf("test_server_helpers: ALL PASS\n");

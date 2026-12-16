@@ -10,8 +10,8 @@ Produces TWO clean GGUF files (no PyTorch required, reads BF16/F32 safetensors d
      - Packs ConvTranspose1d weights as F16 [OC*K, IC] for fast Vulkan GEMM + ggml_col2im_1d
 
 Usage:
-  python3 tools/convert_qwen3_tts_to_gguf.py /home/ahmed/ArifiLabs/cache/qwen3-tts/1.7B-CustomVoice \
-      --out-dir /home/ahmed/ArifiLabs/cache/qwen3-tts --dtype q8_0 --decoder-dtype f16
+  python3 tools/convert_qwen3_tts_to_gguf.py models/qwen3-tts-1.7b-customvoice \
+      --out-dir models --dtype q8_0 --decoder-dtype f16
 """
 
 from __future__ import annotations

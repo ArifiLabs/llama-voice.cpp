@@ -13,11 +13,11 @@ BEFORE any release or Hugging Face upload:
 
 Usage:
   # Audit TTS demo WAVs (DNSMOS P.835 + DC/Peak/RMS/Balance):
-  /home/ahmed/ArifiLabs/tools/audio-qa-venv/bin/python tools/audit-audio-quality.py \\
+  python3 tools/audit-audio-quality.py \\
       --mode tts --min-sig 3.40 --min-ovrl 3.20 clip1.wav clip2.wav
 
   # Audit Denoiser A/B (Noisy -> Standard -> Natural Mode vs Clean Reference):
-  /home/ahmed/ArifiLabs/tools/audio-qa-venv/bin/python tools/audit-audio-quality.py \\
+  python3 tools/audit-audio-quality.py \\
       --mode denoise --clean clean.wav --noisy noisy.wav --std std.wav --nat nat.wav
 """
 import argparse
@@ -29,7 +29,7 @@ import wave
 from pathlib import Path
 import numpy as np
 
-DEFAULT_DNSMOS_ONNX = Path("/home/ahmed/ArifiLabs/tools/audio-qa-models/sig_bak_ovr.onnx")
+DEFAULT_DNSMOS_ONNX = Path(os.environ.get("LLAMA_VOICE_DNSMOS_ONNX", "models/sig_bak_ovr.onnx"))
 
 try:
     from scipy import signal as sp_signal

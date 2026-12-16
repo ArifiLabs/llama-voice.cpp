@@ -2,8 +2,8 @@
 """Publish staged ArifiLabs Hugging Face standalone GGUF repos, revamp the bundle README,
 and curate the official ArifiLabs Local Voice AI Collection.
 
-Run with the huggingface-hub tool Python:
-  /home/ahmed/.local/share/uv/tools/huggingface-hub/bin/python tools/publish-hf-revamp.py \
+Run with huggingface-hub installed:
+  python3 tools/publish-hf-revamp.py \
       --stage-dir /path/to/hf_revamp
 """
 import argparse

@@ -67,9 +67,9 @@ void print_usage(const char * prog) {
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
         "  Diarizer:   %s --diarizer <nemotron-3-diarization.gguf> --in <meeting.wav> [--diarizer-preset offline|streaming|low_latency] [--out <out.rttm|.srt|.json>] [--speaker-id <wespeaker.gguf> --speaker name=ref.wav]\n"
         "  Isolate:    %s --voxlock <voxlock.gguf> --target-wav <ref.wav> --in <mix.wav> --out <isolated.wav> [--voxlock-chunk 64]\n"
-        "  Models Hub: %s --download <preset|smart-home-pack|smart-home-cpu-pack|dictation-pack|dictation-lite-pack|starter-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
+        "  Models Hub: %s --download <preset|tier1-cpu|tier2-allrounder|tier3-studio|tier3-actor|overtone-pack|smart-home-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
-        "  --download <preset>      Download pre-converted MIT/Apache-2.0 GGUF or pack (smart-home-pack, smart-home-cpu-pack, dictation-pack, dictation-lite-pack, starter-pack)\n"
+        "  --download <preset>      Download pre-converted GGUF or pack (tier1-cpu, tier2-allrounder, tier3-studio, tier3-actor, overtone-pack, smart-home-pack, dictation-pack)\n"
         "  --hf <repo:file.gguf>    Download any GGUF directly from Hugging Face (e.g. ArifiLabs/llama-voice-gguf:silero-vad-v5.gguf)\n"
         "  --models-dir <dir>       Destination directory for --download / --hf (default: models)\n"
         "  --list-models            List built-in pre-converted GGUF presets & licenses\n"
@@ -760,10 +760,18 @@ int main(int argc, char ** argv) {
             return EXIT_SUCCESS;
         }
         std::vector<std::string> targets;
-        if (download_preset == "smart-home-pack") {
-            targets = {"cohere-nano", "kokoro-82m", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker"};
-        } else if (download_preset == "smart-home-cpu-pack") {
+        if (download_preset == "tier1-cpu" || download_preset == "smart-home-cpu-pack") {
             targets = {"cohere-nano-q4", "kokoro-82m", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker"};
+        } else if (download_preset == "tier2-allrounder") {
+            targets = {"cohere-nano", "kokoro-82m", "lavasr-v2", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker", "voxlock", "srota-turn"};
+        } else if (download_preset == "tier3-studio") {
+            targets = {"qwen3-tts-1b7", "qwen3-tts-decoder", "overtone-base", "lavasr-v2", "nemotron-diarizer"};
+        } else if (download_preset == "tier3-actor") {
+            targets = {"breeze-tts-2", "qwen3-tts-decoder", "breeze-tts-encoder", "overtone-base", "lavasr-v2"};
+        } else if (download_preset == "overtone-pack") {
+            targets = {"overtone-base", "dpdfnet8-48khz-hr"};
+        } else if (download_preset == "smart-home-pack") {
+            targets = {"cohere-nano", "kokoro-82m", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker"};
         } else if (download_preset == "dictation-pack") {
             targets = {"cohere-full", "dpdfnet8-48khz-hr"};
         } else if (download_preset == "dictation-lite-pack") {

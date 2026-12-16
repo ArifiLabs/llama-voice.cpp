@@ -22,9 +22,10 @@ from pathlib import Path
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-WORDMARK_DARK = Path("/home/ahmed/ArifiLabs/company/02-brand/logo/wordmark/png/arifilabs-wordmark-dark-1200.png")
-SISTER_LLAMA = Path("/home/ahmed/ArifiLabs/cache/covers-work/sister-llama-master-x4.png")
-CREW_MASTERS = Path("/home/ahmed/ArifiLabs/cache/covers-work/crew-v3-masters.png")
+ARIFI_ROOT = Path(os.environ.get("ARIFILABS_ROOT", str(REPO_ROOT.parent.parent)))
+WORDMARK_DARK = ARIFI_ROOT / "company" / "02-brand" / "logo" / "wordmark" / "png" / "arifilabs-wordmark-dark-1200.png"
+SISTER_LLAMA = ARIFI_ROOT / "cache" / "covers-work" / "sister-llama-master-x4.png"
+CREW_MASTERS = ARIFI_ROOT / "cache" / "covers-work" / "crew-v3-masters.png"
 
 FONT = "DejaVu Sans, Noto Sans, Cantarell, sans-serif"
 MONO = "DejaVu Sans Mono, monospace"
@@ -526,7 +527,7 @@ def generate_audio_demos(cli_bin: Path, models_dir: Path, samples_dir: Path, for
 
     # Mandatory Automated Perceptual Audio Quality Gate (prevents shipping boomy/muffled/clipped demos!)
     audit_script = REPO_ROOT / "tools" / "audit-audio-quality.py"
-    qa_py = Path("/home/ahmed/ArifiLabs/tools/audio-qa-venv/bin/python")
+    qa_py = ARIFI_ROOT / "tools" / "audio-qa-venv" / "bin" / "python"
     py_exe = str(qa_py) if qa_py.exists() else "python3"
     if audit_script.exists():
         subprocess.run(

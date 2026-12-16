@@ -18,8 +18,8 @@ Produces TWO clean GGUF files directly from safetensors via numpy (zero PyTorch)
        `qwen3-tts-decoder-12hz-f16.gguf` (shared 12.5 Hz -> 24 kHz RVQ decoder!).
 
 Usage:
-  python3 tools/convert_breeze_tts_to_gguf.py /home/ahmed/ArifiLabs/cache/breeze-tts-2 \
-      --out-dir /home/ahmed/ArifiLabs/cache/breeze-tts-2 --dtype q8_0
+  python3 tools/convert_breeze_tts_to_gguf.py models/breeze-tts-2-hf \
+      --out-dir models --dtype q8_0
 """
 
 from __future__ import annotations
