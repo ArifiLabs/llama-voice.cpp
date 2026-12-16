@@ -592,6 +592,42 @@ public:
                     }
                 }
             }
+            // Elliptical smart-home commands without an explicit leading verb:
+            // "Kitchen light on.", "Living room lights off.", "Lamp on.", "Volume up.", "Fan down."
+            // Still reject dangling clauses ("What is on", "If the light is on", "I am working on", "Turn on").
+            if ((last_w == "on" || last_w == "off" || last_w == "up" || last_w == "down") &&
+                words.size() >= 2 && words.size() <= 6 &&
+                !is_in_list(prev_w, kNonObjectBeforeParticle, sizeof(kNonObjectBeforeParticle) / sizeof(kNonObjectBeforeParticle[0]))) {
+                static const char * const kNonEllipticalFirst[] = {
+                    "i", "i'm", "we", "we're", "you", "you're", "they", "they're", "he", "she", "it", "it's",
+                    "what", "what's", "who", "where", "when", "why", "how", "which", "whether",
+                    "if", "while", "because", "although", "though", "since", "unless", "until",
+                    "and", "or", "but", "so", "that", "is", "are", "was", "were", "do", "does", "did",
+                    "can", "could", "will", "would", "should", "may", "might", "please", "let", "let's"
+                };
+                static const char * const kNonEllipticalPrev[] = {
+                    "i", "you", "we", "they", "he", "she", "it", "me", "us", "them", "him", "her",
+                    "this", "that", "these", "those", "here", "there", "now", "then", "just", "still",
+                    "right", "back", "over", "away", "out", "in", "up", "down", "on", "off",
+                    "not", "don't", "can't", "won't", "working", "talking", "calling", "counting",
+                    "checking", "acting", "based", "built", "focused", "reliant", "plan", "planning"
+                };
+                if (!is_in_list(words.front(), kNonEllipticalFirst, sizeof(kNonEllipticalFirst) / sizeof(kNonEllipticalFirst[0])) &&
+                    !is_in_list(prev_w, kNonEllipticalPrev, sizeof(kNonEllipticalPrev) / sizeof(kNonEllipticalPrev[0]))) {
+                    bool has_dangling_verb = false;
+                    for (size_t wi = 0; wi + 1 < words.size(); ++wi) {
+                        if (is_in_list(words[wi], kNonObjectBeforeParticle, sizeof(kNonObjectBeforeParticle) / sizeof(kNonObjectBeforeParticle[0]))) {
+                            // Allow articles/conjunctions inside a device name ("the kitchen light on")
+                            const std::string & w = words[wi];
+                            if (w != "the" && w != "a" && w != "an" && w != "of" && w != "for") {
+                                has_dangling_verb = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_dangling_verb) return true;
+                }
+            }
             // "Turn off", "Switch on", "Turn up", "Please turn off", "What is on", "Based on" -> incomplete!
             return false;
         }

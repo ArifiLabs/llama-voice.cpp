@@ -27,6 +27,7 @@ enum class WyomingEosDecision : int {
     kNoSpeechTimeout  = 2,
     kMaxDuration      = 3,
     kSmartSpeechEnded = 4,
+    kSrotaSpeechEnded = 5,
 };
 
 struct WyomingEosConfig {
@@ -243,6 +244,60 @@ public:
         return WyomingEosDecision::kContinue;
     }
 
+    // Neural prosodic End-of-Turn (Engine #16 Srota-Turn) gate on Wyoming ASR:
+    // Evaluates during trailing silence well before fixed 850/1150 ms timers (default 288 ms)
+    // once genuine command speech has occurred. Never fires prematurely on wake-only pre-rolls.
+    bool ready_for_srota_eval(int min_sil_ms = 288, int min_cmd_ms = 480) const {
+        if (finished_ || !in_command_ || smart_peek_done_for_pause_) return false;
+        const int min_sil_chunks = std::max(1, (min_sil_ms + cfg_.hop_ms - 1) / cfg_.hop_ms);
+        const int min_cmd_chunks = std::max(min_speech_chunks_ + min_sil_chunks,
+                                            (min_cmd_ms + cfg_.hop_ms - 1) / cfg_.hop_ms);
+        if (armed_only_by_preroll_) {
+            if (!has_preroll_command_) return false;
+            if (live_chunks_ < min_sil_chunks) return false;
+        } else if (live_speech_chunks_ < 4) {
+            return false;
+        }
+        return trailing_sil_chunks_ >= min_sil_chunks && cmd_chunks_ >= min_cmd_chunks;
+    }
+
+    // Combine Srota-Turn P(EoT) with optional semantic completeness confirmation:
+    // - Prosody + semantics agree (p_eot >= fire_thresh && semantic_complete) -> close immediately!
+    // - Semantic veto (!semantic_complete, e.g. dangling "Turn on the...") -> extend patience.
+    // - Strong prosodic hold (p_eot < hold_thresh, mid-thought pause) -> extend fallback timer so
+    //   fixed timers never cut the user off mid-sentence (normal smart-eos still checks at peek_ms).
+    // - Solo prosody fallback (when streaming STT peek is unavailable): close at p_eot >= solo_fire_thresh.
+    WyomingEosDecision on_srota_eot_result(
+        float p_eot,
+        bool  semantic_checked,
+        bool  semantic_complete,
+        float fire_thresh      = 0.16f,
+        float solo_fire_thresh = 0.48f,
+        float hold_thresh      = 0.10f) {
+        if (finished_) return decision_;
+        if (semantic_checked) {
+            smart_peek_done_for_pause_ = true;
+            if (semantic_complete && p_eot >= fire_thresh) {
+                finished_ = true;
+                decision_ = WyomingEosDecision::kSrotaSpeechEnded;
+                return decision_;
+            }
+            if (!semantic_complete) {
+                active_eos_silence_chunks_ = smart_dangling_chunks_;
+            }
+            return WyomingEosDecision::kContinue;
+        }
+        if (p_eot >= solo_fire_thresh) {
+            finished_ = true;
+            decision_ = WyomingEosDecision::kSrotaSpeechEnded;
+            return decision_;
+        }
+        if (p_eot < hold_thresh) {
+            active_eos_silence_chunks_ = std::max(active_eos_silence_chunks_, smart_dangling_chunks_);
+        }
+        return WyomingEosDecision::kContinue;
+    }
+
     bool               in_command() const { return in_command_; }
     bool               finished() const   { return finished_; }
     WyomingEosDecision decision() const   { return decision_; }
@@ -250,7 +305,11 @@ public:
     int                live_ms() const    { return live_chunks_ * cfg_.hop_ms; }
     int                live_speech_ms() const { return live_speech_chunks_ * cfg_.hop_ms; }
     int                command_ms() const { return cmd_chunks_ * cfg_.hop_ms; }
+    int                trailing_silence_ms() const { return trailing_sil_chunks_ * cfg_.hop_ms; }
     int                active_eos_silence_ms() const { return active_eos_silence_chunks_ * cfg_.hop_ms; }
+    bool               armed_only_by_preroll() const { return armed_only_by_preroll_; }
+    bool               has_preroll_command() const { return has_preroll_command_; }
+    bool               smart_peek_done_for_pause() const { return smart_peek_done_for_pause_; }
 
     // True for empty strings or single-word wake-tail / filler artifacts ("Yes.", "Okay.", "Uh.")
     // that must never allow smart-eos to prematurely terminate listening right after a wake pre-roll.
@@ -287,6 +346,7 @@ public:
             case WyomingEosDecision::kNoSpeechTimeout:  return "server-vad:timeout";
             case WyomingEosDecision::kMaxDuration:      return "server-vad:max-dur";
             case WyomingEosDecision::kSmartSpeechEnded: return "server-vad:smart-eos";
+            case WyomingEosDecision::kSrotaSpeechEnded: return "server-vad:srota-eos";
         }
         return "unknown";
     }

@@ -3,6 +3,7 @@
 #include "llama_voice/sidechat.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -189,7 +190,7 @@ inline std::string strip_leading_wake_phrase(
             // (and at least 2 command words follow), strip common distant-mic vocative mishears of "Jarvis".
             if (from_wake_preroll && word_idx + 2 < words.size()) {
                 static const char * const kJarvisPrerollVocative[] = {
-                    "jerry", "jeremy", "travis",
+                    "jerry", "jeremy", "travis", "driver", "drivers",
                 };
                 for (const char * v : kJarvisPrerollVocative) {
                     if (word == v) return true;
@@ -277,7 +278,9 @@ inline std::vector<int16_t> extract_one_breath_wake_handoff(
     int                              wake_preroll_ms,
     bool                             is_vad_spotter,
     bool                             is_weak_or_nearmiss,
-    const std::vector<std::string> & custom_phrases = {}) {
+    const std::vector<std::string> & custom_phrases    = {},
+    bool *                           out_includes_wake = nullptr) {
+    if (out_includes_wake) *out_includes_wake = false;
     if (full_pcm16.empty() || wake_preroll_ms <= 0) return {};
 
     auto count_alnum_words = [](const std::string & s) -> int {
@@ -293,10 +296,10 @@ inline std::vector<int16_t> extract_one_breath_wake_handoff(
         return n;
     };
 
-    const std::string post_wake_cmd = strip_leading_wake_phrase(wake_stt_text, model_name, custom_phrases);
+    const std::string post_wake_cmd = strip_leading_wake_phrase(wake_stt_text, model_name, custom_phrases, /*from_wake_preroll=*/true);
     const int wake_word_cnt = count_alnum_words(wake_stt_text);
     // Treat as a one-breath wake+command when either:
-    //  1) Leading wake phrase (exact or phonetic variant like "Jervis") was stripped leaving command words, OR
+    //  1) Leading wake phrase (exact or phonetic variant like "Jervis" / "Driver's") was stripped leaving command words, OR
     //  2) VAD-SPOTTER accepted via LLR/opening-prefix on a multi-word burst (>= 4 words, or >= 3 words over >= 1.25 s)
     //     that is NOT a pure wake phrase (pure wake phrases return empty post_wake_cmd).
     const bool has_post_wake_words =
@@ -325,6 +328,7 @@ inline std::vector<int16_t> extract_one_breath_wake_handoff(
                 }
             }
         }
+        if (out_includes_wake) *out_includes_wake = true;
         return std::vector<int16_t>(
             full_pcm16.begin() + static_cast<std::ptrdiff_t>(speech_start),
             full_pcm16.end());
@@ -334,6 +338,59 @@ inline std::vector<int16_t> extract_one_breath_wake_handoff(
         // VAD-SPOTTER detected a pure wake phrase (no trailing command words yet).
         // Keep only a short trailing margin if speech was still active at the end.
         return {};
+    }
+
+    // Active-tail one-breath guard for fast openWakeWord triggers (e.g. strong+owner prob=0.93 with
+    // settle=0 ms that bypass Stage-2 STT): openWakeWord fires ~160-240 ms after "Jarvis" ends, so
+    // on a continuous one-breath command ("Jarvis, turn on the lamp") the opening syllable "tur..."
+    // is ALREADY in the final 150-200 ms of full_pcm16!
+    // Slicing mid-wake (350-500 ms back) cuts "...vis, turn" into "Let's turn"; returning 0 ms chops
+    // "turn" into "on the lamp". Instead, when active speech continues right to the end of full_pcm16
+    // (tail150 >= 0.030 & tail150/peak50 >= 0.25 vs 0.07-0.11 when paused), preserve cleanly from the
+    // wake-burst onset (~1.0-1.5 s) so ASR decodes "Jarvis, turn on the lamp." intact and strips "Jarvis,".
+    const bool confirmed_pure_wake = !wake_stt_text.empty() && post_wake_cmd.empty();
+    if ((wake_stt_text.empty() || (is_weak_or_nearmiss && !confirmed_pure_wake)) && full_pcm16.size() >= 8000u) {
+        const size_t scan_n     = std::min<size_t>(full_pcm16.size(), 40000u); // last 2.5 s
+        const size_t scan_start = full_pcm16.size() - scan_n;
+        double peak50 = 0.0;
+        for (size_t i = scan_start; i + 800u <= full_pcm16.size(); i += 800u) {
+            double e = 0.0;
+            for (size_t j = 0; j < 800u; ++j) {
+                const double v = static_cast<double>(full_pcm16[i + j]) / 32768.0;
+                e += v * v;
+            }
+            const double r = std::sqrt(e / 800.0);
+            if (r > peak50) peak50 = r;
+        }
+        const size_t tail_n = std::min<size_t>(full_pcm16.size(), 2400u); // final 150 ms
+        double tail_e = 0.0;
+        for (size_t i = full_pcm16.size() - tail_n; i < full_pcm16.size(); ++i) {
+            const double v = static_cast<double>(full_pcm16[i]) / 32768.0;
+            tail_e += v * v;
+        }
+        const double tail150 = std::sqrt(tail_e / static_cast<double>(tail_n));
+        if (tail150 >= 0.030 && peak50 >= 0.045 && tail150 >= 0.25 * peak50) {
+            const size_t win_n     = std::min<size_t>(full_pcm16.size(), 24000u); // up to 1.50 s back
+            const size_t win_start = full_pcm16.size() - win_n;
+            const double onset_thr = std::max(0.025, 0.22 * peak50);
+            size_t speech_start    = win_start;
+            constexpr size_t kWin  = 320u; // 20 ms
+            for (size_t i = win_start; i + kWin <= full_pcm16.size(); i += kWin) {
+                double e = 0.0;
+                for (size_t j = 0; j < kWin; ++j) {
+                    const double v = static_cast<double>(full_pcm16[i + j]) / 32768.0;
+                    e += v * v;
+                }
+                if (std::sqrt(e / static_cast<double>(kWin)) >= onset_thr) {
+                    speech_start = (i > win_start + 4000u) ? (i - 4000u) : win_start; // 250 ms lead-in
+                    break;
+                }
+            }
+            if (out_includes_wake) *out_includes_wake = true;
+            return std::vector<int16_t>(
+                full_pcm16.begin() + static_cast<std::ptrdiff_t>(speech_start),
+                full_pcm16.end());
+        }
     }
 
     // Normal openWakeWord detection: preserve post-peak settle audio plus extra margin on weak/nearmiss

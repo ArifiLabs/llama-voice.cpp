@@ -347,6 +347,22 @@ int main() {
         CHECK(!rem_long.empty(), "long burst must still have remaining sentences to speak");
     }
 
+    // 14. Elliptical smart-home particle commands ("Kitchen light on.", "Lamp off.", "Volume up.")
+    //     are semantically complete while dangling clauses ("Turn on", "What is on", "I am working on") stay incomplete!
+    {
+        CHECK(StreamChunker::is_utterance_complete("Kitchen light on."), "elliptical 'Kitchen light on.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Living room lights off."), "elliptical 'Living room lights off.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Lamp on."), "elliptical 'Lamp on.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Volume up."), "elliptical 'Volume up.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("The kitchen light off."), "article + device + particle must be complete");
+        CHECK(!StreamChunker::is_utterance_complete("Turn on"), "bare 'Turn on' must remain dangling");
+        CHECK(!StreamChunker::is_utterance_complete("Please turn off"), "'Please turn off' must remain dangling");
+        CHECK(!StreamChunker::is_utterance_complete("What is on"), "'What is on' must remain dangling");
+        CHECK(!StreamChunker::is_utterance_complete("If the light is on"), "conditional clause must remain dangling");
+        CHECK(!StreamChunker::is_utterance_complete("I am working on"), "'I am working on' must remain dangling");
+        CHECK(!StreamChunker::is_utterance_complete("Turn off the kitchen and turn on"), "compound dangling verb must remain dangling");
+    }
+
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap, cohesive short-reply & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

@@ -401,11 +401,15 @@ int main() {
         CHECK(llama_voice::strip_leading_wake_phrase("Jervis.", "hey_jarvis").empty());
         CHECK(llama_voice::strip_leading_wake_phrase("Alixa, play jazz.", "alexa") ==
               "Play jazz.");
-        // Distant-mic wake-preroll vocative mishears ("Jerry, ...", "Jeremy, ...") strip ONLY when from_wake_preroll=true
+        // Distant-mic wake-preroll vocative mishears ("Jerry, ...", "Jeremy, ...", "Driver's ...") strip ONLY when from_wake_preroll=true
         CHECK(llama_voice::strip_leading_wake_phrase("Jerry, turn off the kitchen.", "hey_jarvis", {}, true) ==
               "Turn off the kitchen.");
         CHECK(llama_voice::strip_leading_wake_phrase("Jeremy, turn off the kitchen.", "hey_jarvis", {}, true) ==
               "Turn off the kitchen.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Driver's kitchen light on.", "hey_jarvis", {}, true) ==
+              "Kitchen light on.");
+        CHECK(llama_voice::strip_leading_wake_phrase("Driver's kitchen light on.", "hey_jarvis", {}, false) ==
+              "Driver's kitchen light on.");
         CHECK(llama_voice::strip_leading_wake_phrase("Jerry, turn off the kitchen.", "hey_jarvis", {}, false) ==
               "Jerry, turn off the kitchen.");
         // Common command words must NEVER be falsely stripped as phonetic wake variants
@@ -473,6 +477,30 @@ int main() {
             /*settle_delay_ms=*/0, /*wake_preroll_ms=*/350,
             /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/false);
         CHECK(h_2b.empty());
+
+        // Case 5 (Dec 16 16:43:01 regression): Strong+owner (settle=0, empty wake_stt_text) with active
+        // speech at the tail ("Jarvis, tur...") preserves from wake onset (inc_wake=true) instead of 0 ms;
+        // whereas paused strong+owner (quiet tail) stays empty (inc_wake=false)!
+        std::vector<int16_t> one_breath_tail(40000, 0); // 2.5 s: silence, "Jarvis" @ 1.7-2.2s, "tur..." @ 2.3-2.5s
+        for (size_t i = 27200; i < 35200; ++i) one_breath_tail[i] = static_cast<int16_t>((i % 2 == 0) ? 3200 : -3200);
+        for (size_t i = 36800; i < 40000; ++i) one_breath_tail[i] = static_cast<int16_t>((i % 2 == 0) ? 2400 : -2400);
+        bool inc_wake_ob = false;
+        auto h_strong_ob = llama_voice::extract_one_breath_wake_handoff(
+            one_breath_tail, "", "hey_jarvis",
+            /*settle_delay_ms=*/0, /*wake_preroll_ms=*/600,
+            /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/false, {}, &inc_wake_ob);
+        CHECK(inc_wake_ob);
+        CHECK(h_strong_ob.size() >= 14000 && h_strong_ob.size() <= 24000); // ~0.9-1.5 s intact "Jarvis, tur..."
+
+        std::vector<int16_t> paused_tail(40000, 0); // 2.5 s: "Jarvis" @ 1.4-2.0s, quiet tail @ 2.0-2.5s
+        for (size_t i = 22400; i < 32000; ++i) paused_tail[i] = static_cast<int16_t>((i % 2 == 0) ? 3200 : -3200);
+        bool inc_wake_paused = true;
+        auto h_strong_paused = llama_voice::extract_one_breath_wake_handoff(
+            paused_tail, "", "hey_jarvis",
+            /*settle_delay_ms=*/0, /*wake_preroll_ms=*/600,
+            /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/false, {}, &inc_wake_paused);
+        CHECK(!inc_wake_paused);
+        CHECK(h_strong_paused.empty());
     }
 
     // 9. L-063 Omarchy voice-lite compatibility: constant-time Bearer auth, voice aliases, LRU VAD sessions, health URL

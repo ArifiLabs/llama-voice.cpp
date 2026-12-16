@@ -1048,6 +1048,7 @@ struct ServerState {
     std::string                        wake_handoff_text;
     float                              wake_handoff_text_lp     = -10.0f;
     bool                               wake_handoff_has_cmd     = false;
+    bool                               wake_handoff_includes_wake = false;
     int64_t                            wake_handoff_ts_ms       = 0;
     mutable std::mutex                 wake_log_mu;
     llama_voice::ReverbLoadOptions     load_opts;
@@ -1646,12 +1647,16 @@ struct ServerState {
         touch_active_turn(10000);
     }
 
-    void begin_wake_handoff_capture(std::span<const int16_t> initial_post_peak = {}) {
+    void begin_wake_handoff_capture(
+        std::span<const int16_t> initial_post_peak = {},
+        bool                     has_cmd           = false,
+        bool                     includes_wake     = false) {
         std::lock_guard<std::mutex> lk(wake_handoff_mu);
         wake_handoff_pcm16.clear();
         wake_handoff_text.clear();
-        wake_handoff_text_lp = -10.0f;
-        wake_handoff_has_cmd = false;
+        wake_handoff_text_lp       = -10.0f;
+        wake_handoff_has_cmd       = has_cmd;
+        wake_handoff_includes_wake = includes_wake && !initial_post_peak.empty();
         if (!initial_post_peak.empty()) {
             const int eff_ms = std::max(wake_preroll_ms, 4500);
             const size_t max_samp = static_cast<size_t>(std::max(0, eff_ms)) * 16u;
@@ -1680,17 +1685,19 @@ struct ServerState {
         std::span<const int16_t> pcm16,
         const std::string &      verified_cmd_text = {},
         float                    verified_lp       = -10.0f,
-        bool                     has_cmd           = true) {
+        bool                     has_cmd           = true,
+        bool                     includes_wake     = false) {
         if (pcm16.empty()) return;
         const size_t max_samp = static_cast<size_t>(std::max(wake_preroll_ms, 4500)) * 16u;
         std::lock_guard<std::mutex> lk(wake_handoff_mu);
         const size_t take = std::min(pcm16.size(), max_samp);
         const size_t off  = pcm16.size() - take;
         wake_handoff_pcm16.assign(pcm16.begin() + static_cast<std::ptrdiff_t>(off), pcm16.end());
-        wake_handoff_text    = verified_cmd_text;
-        wake_handoff_text_lp = verified_lp;
-        wake_handoff_has_cmd = has_cmd || !verified_cmd_text.empty();
-        wake_handoff_ts_ms   = now_ms();
+        wake_handoff_text          = verified_cmd_text;
+        wake_handoff_text_lp       = verified_lp;
+        wake_handoff_has_cmd       = has_cmd || !verified_cmd_text.empty();
+        wake_handoff_includes_wake = includes_wake;
+        wake_handoff_ts_ms         = now_ms();
     }
 
     void record_agent_turn(const std::string & text) {
@@ -1802,15 +1809,17 @@ struct ServerState {
     }
 
     std::vector<int16_t> consume_wake_handoff_pcm16(
-        int64_t       max_age_ms  = 2200,
-        std::string * out_text    = nullptr,
-        float *       out_lp      = nullptr,
-        bool *        out_has_cmd = nullptr) {
+        int64_t       max_age_ms        = 2200,
+        std::string * out_text          = nullptr,
+        float *       out_lp            = nullptr,
+        bool *        out_has_cmd       = nullptr,
+        bool *        out_includes_wake = nullptr) {
         std::lock_guard<std::mutex> lk(wake_handoff_mu);
         std::vector<int16_t> out;
         if (out_text) out_text->clear();
         if (out_lp) *out_lp = -10.0f;
         if (out_has_cmd) *out_has_cmd = false;
+        if (out_includes_wake) *out_includes_wake = false;
         if (wake_handoff_pcm16.empty() || wake_handoff_ts_ms <= 0) return out;
         const int64_t age = now_ms() - wake_handoff_ts_ms;
         if (age >= -500 && age <= max_age_ms) {
@@ -1818,12 +1827,14 @@ struct ServerState {
             if (out_text) *out_text = std::move(wake_handoff_text);
             if (out_lp) *out_lp = wake_handoff_text_lp;
             if (out_has_cmd) *out_has_cmd = wake_handoff_has_cmd;
+            if (out_includes_wake) *out_includes_wake = wake_handoff_includes_wake;
         }
         wake_handoff_pcm16.clear();
         wake_handoff_text.clear();
-        wake_handoff_text_lp = -10.0f;
-        wake_handoff_has_cmd = false;
-        wake_handoff_ts_ms = 0;
+        wake_handoff_text_lp       = -10.0f;
+        wake_handoff_has_cmd       = false;
+        wake_handoff_includes_wake = false;
+        wake_handoff_ts_ms         = 0;
         return out;
     }
 
@@ -5473,6 +5484,141 @@ struct ServerState {
         maybe_shrink_gpu_scratch_locked();
         last_activity_ms.store(now_ms());
         return res;
+    }
+
+    // Wake-preroll forced-prefix continuation recovery (zero-reencode when Cohere encoder cache
+    // matches `audio_16k`, ~10-25 ms CPU / ~4 ms GPU, 0 extra VRAM, 100% wake-phrase-agnostic).
+    // Recovers far-field slurred wake+command utterances where unconstrained decoding misheard the
+    // leading wake phrase and corrupted the opening command word (e.g. "Jarvis, turn on the kitchen."
+    // -> "You are the stern of the kitchen." or "Jarvis, kitchen light on." -> "Driver's kitchen light on.").
+    struct WakePrefixRecoveryResult {
+        bool        recovered  = false;
+        std::string prefix_used;
+        std::string cmd_text;
+        float       prefix_margin = -100.0f;
+        float       cmd_logprob   = -100.0f;
+        double      ms            = 0.0;
+    };
+
+    WakePrefixRecoveryResult try_wake_prefix_decode_locked(
+        std::span<const float> audio_16k,
+        const std::string &    model_name,
+        const std::string &    lang_override = "") {
+        WakePrefixRecoveryResult out;
+        if (!stt_is_cohere || audio_16k.size() < 4800 || model_name.empty()) return out;
+        const auto candidates = build_wake_llr_phrases(model_name, wake_custom_phrases, /*allow_short_suffix=*/true);
+        if (candidates.empty()) return out;
+
+        std::lock_guard<std::mutex> lk(synth_mu);
+        if (!cohere_stt.is_loaded()) return out;
+        const auto t0 = std::chrono::steady_clock::now();
+
+        llama_voice::CohereAsrDecodeOptions dopts;
+        dopts.language      = !lang_override.empty() ? lang_override : stt_lang;
+        dopts.clean_mode    = stt_clean_mode;
+        dopts.beam_size     = stt_decode_opts.beam_size;
+        dopts.hotword_boost = stt_decode_opts.hotword_boost;
+        dopts.max_tokens    = 64;
+        dopts.phonetic_snap = true;
+
+        // Re-encode once if needed so cached encoder K/V is guaranteed to match `audio_16k` cleanly
+        // (and when called immediately after transcribe_locked on the same audio, check frame count first).
+        auto score_best = [&]() -> std::pair<std::string, llama_voice::CohereAsrPhraseScore> {
+            std::string best_ph;
+            llama_voice::CohereAsrPhraseScore best_sc;
+            float best_score = -200.0f;
+            for (const auto & cand : candidates) {
+                const auto toks = cohere_stt.encode_phrase(cand.phrase);
+                if (toks.empty()) continue;
+                auto sc = cohere_stt.score_phrase_cached(toks);
+                if (sc.tok_logprobs.empty()) continue;
+                const float metric = sc.avg_margin + 0.25f * sc.avg_logprob;
+                if (metric > best_score) {
+                    best_score = metric;
+                    best_ph    = cand.phrase;
+                    best_sc    = std::move(sc);
+                }
+            }
+            return {best_ph, best_sc};
+        };
+
+        // Ensure encoder cache matches this exact clip (re-encode cleanly to avoid any stale/padded cache)
+        {
+            llama_voice::CohereAsrDecodeOptions enc_opts = dopts;
+            enc_opts.beam_size     = 1;
+            enc_opts.max_tokens    = 1; // populate encoder K/V cache only (~0.5 ms decode)
+            enc_opts.hotword_boost = 0.0f;
+            enc_opts.phonetic_snap = false;
+            (void) cohere_stt.transcribe(audio_16k, 16000, enc_opts);
+        }
+
+        auto [best_ph, best_sc] = score_best();
+        if (best_ph.empty() || best_sc.avg_margin < -5.5f) {
+            out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            return out;
+        }
+
+        auto clean_continuation = [](std::string s) -> std::string {
+            size_t p = 0;
+            while (p < s.size()) {
+                const unsigned char c = static_cast<unsigned char>(s[p]);
+                if (std::isspace(c) || c == ',' || c == ':' || c == ';' || c == '.' || c == '-' || c == '!') {
+                    ++p;
+                } else {
+                    break;
+                }
+            }
+            s = s.substr(p);
+            while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+            if (!s.empty() && std::islower(static_cast<unsigned char>(s.front()))) {
+                s.front() = static_cast<char>(std::toupper(static_cast<unsigned char>(s.front())));
+            }
+            return s;
+        };
+
+        auto count_words = [](const std::string & s) -> int {
+            int n = 0;
+            bool in_w = false;
+            for (unsigned char c : s) {
+                if (std::isalnum(c)) { if (!in_w) { ++n; in_w = true; } }
+                else in_w = false;
+            }
+            return n;
+        };
+
+        // Evaluate both bare "<Wake>" and vocative "<Wake>," prefixes on the SAME cached encoder K/V
+        // (zero re-encode!) so slurred "Jarvis, turn on..." never glues the trailing 's' onto "turn".
+        const std::string tries[2] = { best_ph + ",", best_ph };
+        std::string best_cmd;
+        std::string best_pfx;
+        float       best_lp = -100.0f;
+        for (const std::string & pfx : tries) {
+            const auto ptoks = cohere_stt.encode_phrase(pfx);
+            if (ptoks.empty()) continue;
+            auto cr = cohere_stt.decode_with_prefix_cached(ptoks, dopts);
+            const std::string cmd = clean_continuation(cr.text);
+            if (cmd.empty() || cr.tokens.empty()) continue;
+            const int wc = count_words(cmd);
+            if (wc < 1) continue;
+            // Reject degenerate fragments (e.g. "'s turn..." where comma-less prefix split a word)
+            if (cmd.front() == '\'') continue;
+            if (best_cmd.empty() || cr.avg_logprob > best_lp + 0.02f) {
+                best_cmd = cmd;
+                best_pfx = pfx;
+                best_lp  = cr.avg_logprob;
+            }
+        }
+
+        out.ms            = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out.prefix_margin = best_sc.avg_margin;
+        if (!best_cmd.empty() && best_lp >= -0.65f) {
+            out.recovered   = true;
+            out.prefix_used = std::move(best_pfx);
+            out.cmd_text    = std::move(best_cmd);
+            out.cmd_logprob = best_lp;
+        }
+        last_activity_ms.store(now_ms());
+        return out;
     }
 
     bool stt_stream_acquire() {
@@ -12978,14 +13124,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
     std::vector<int16_t> pending_wake_preroll;
     std::string          pending_wake_handoff_text;
-    float                pending_wake_handoff_lp      = -10.0f;
-    bool                 pending_wake_handoff_has_cmd = false;
-    bool                 asr_first_chunk          = true;
-    bool                 asr_had_wake_preroll     = false;
-    int                  asr_preroll_speech_cnt   = 0;
-    bool                 asr_post_preroll_speech  = false;
-    int                  asr_handoff_ms_cur       = 0;
-    bool                 asr_has_cmd_cur          = false;
+    float                pending_wake_handoff_lp       = -10.0f;
+    bool                 pending_wake_handoff_has_cmd  = false;
+    bool                 pending_wake_handoff_inc_wake = false;
+    bool                 asr_first_chunk               = true;
+    bool                 asr_had_wake_preroll          = false;
+    bool                 asr_preroll_includes_wake     = false;
+    int                  asr_preroll_speech_cnt        = 0;
+    bool                 asr_post_preroll_speech       = false;
+    int                  asr_handoff_ms_cur            = 0;
+    bool                 asr_has_cmd_cur               = false;
+    llama_voice::SrotaTurnStream wyo_srota_stream;
+    bool                 wyo_srota_fed_preroll         = false;
+    int                  wyo_srota_last_eval_sil_ms    = -1;
+    float                wyo_srota_last_eot            = 0.0f;
     std::string          asr_req_lang;
     llama_voice::SpeakerLeaveTracker asr_spk_leave;
     std::vector<float>   asr_wake_ref_emb;
@@ -13095,10 +13247,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 handoff_stt, vs_model, state.wake_custom_phrases);
             const bool confirmed_pure_wake  = !handoff_stt.empty() && stripped_cmd.empty();
 
+            bool vs_inc_wake = false;
             auto vs_handoff = llama_voice::extract_one_breath_wake_handoff(
                 vs_speech_raw, handoff_stt, vs_model, /*settle_delay_ms=*/0,
                 state.wake_preroll_ms, /*is_vad_spotter=*/true, /*is_weak_or_nearmiss=*/true,
-                state.wake_custom_phrases);
+                state.wake_custom_phrases, &vs_inc_wake);
             bool vs_is_one_breath_cmd = !vs_handoff.empty();
 
             // Continuous unbroken speech past ~1.15 s (e.g. hitting the 52-frame burst cap mid-command)
@@ -13111,6 +13264,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     ? (vs_speech_raw.size() - kMaxHandoffSamp) : 0;
                 vs_handoff.assign(vs_speech_raw.begin() + static_cast<std::ptrdiff_t>(off), vs_speech_raw.end());
                 vs_is_one_breath_cmd = true;
+                vs_inc_wake          = true;
             } else if (vs_handoff.empty() && vs_sil_chunks < 4 && vs_speech_raw.size() > 16000) {
                 const size_t tail_samp = std::min<size_t>(
                     vs_speech_raw.size() - 12000,
@@ -13125,11 +13279,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (vs_is_one_breath_cmd && !vs_handoff.empty()) {
                 const std::string verified_cmd = (!stripped_cmd.empty() && stripped_cmd != handoff_stt)
                     ? stripped_cmd : std::string{};
-                state.seed_wake_handoff_pcm16(vs_handoff, verified_cmd, vver.stt_logprob, /*has_cmd=*/true);
+                state.seed_wake_handoff_pcm16(vs_handoff, verified_cmd, vver.stt_logprob, /*has_cmd=*/true, /*includes_wake=*/vs_inc_wake);
                 vs_handoff_ms_log = static_cast<int>(vs_handoff.size() / 16u);
                 vs_has_cmd_log    = true;
             } else {
-                state.begin_wake_handoff_capture(vs_handoff);
+                state.begin_wake_handoff_capture(vs_handoff, /*has_cmd=*/false, /*includes_wake=*/false);
                 vs_handoff_ms_log = static_cast<int>(vs_handoff.size() / 16u);
             }
             wake_handoff_capture = true;
@@ -13220,6 +13374,84 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         if (stt_stream_acq) {
             state.stt_stream_release();
             stt_stream_acq = false;
+        }
+    };
+
+    // Neural Prosodic End-of-Turn helper on Wyoming ASR (Engine #16 Srota-Turn, 0 VRAM under --aux-cpu).
+    // Evaluates during trailing silence pauses (>= 288 ms) every 160 ms: when prosody indicates turn
+    // completion, runs a single semantic peek (zero double-STT if complete!) and closes ~500-1,450 ms
+    // faster than fixed 850/1150/1800 ms timers; on mid-thought pauses (low P(EoT)), extends patience
+    // smoothly without wasting an STT peek. Kill-switch: GGML_ARIFI_WYOMING_SROTA_EOS=0.
+    static const bool wyo_srota_eos_enabled = []() {
+        const char * e = std::getenv("GGML_ARIFI_WYOMING_SROTA_EOS");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const float wyo_srota_fire_thresh = []() {
+        if (const char * e = std::getenv("GGML_ARIFI_WYOMING_SROTA_THRESH")) {
+            const float v = std::strtof(e, nullptr);
+            if (v >= 0.05f && v <= 0.95f) return v;
+        }
+        return 0.16f;
+    }();
+
+    auto maybe_run_srota_eos = [&]() {
+        if (!wyo_srota_eos_enabled || !state.has_srota_turn() || !state.wyoming_server_vad_active()) return;
+        if (asr_eos.trailing_silence_ms() == 0) {
+            wyo_srota_last_eval_sil_ms = -1;
+            return;
+        }
+        if (!wyo_srota_stream.ready() || !asr_eos.ready_for_srota_eval(/*min_sil_ms=*/288, /*min_cmd_ms=*/480)) return;
+        const int sil_ms = asr_eos.trailing_silence_ms();
+        if (wyo_srota_last_eval_sil_ms >= 0 && (sil_ms - wyo_srota_last_eval_sil_ms) < 160) return;
+        wyo_srota_last_eval_sil_ms = sil_ms;
+
+        llama_voice::SrotaTurnResult sres;
+        {
+            std::lock_guard<std::mutex> lk(state.use_gpu_for_srota_turn() ? state.synth_mu : state.srota_turn_mu);
+            sres = wyo_srota_stream.evaluate(state.srota_turn, state.srota_turn_va_hint);
+        }
+        if (sres.n_frames <= 0) return;
+        const float p_eot = sres.latest_user_eot();
+        wyo_srota_last_eot = p_eot;
+
+        if (p_eot >= wyo_srota_fire_thresh && stt_stream_acq && asr_stt_pushed >= 320) {
+            auto pres = state.stt_stream_peek_locked(32);
+            const std::string pnorm = state.transcript_rules.normalize(pres.text);
+            std::string cmd_norm = pnorm;
+            if (!cmd_norm.empty() && asr_had_wake_preroll) {
+                const std::string wmodel = state.get_recent_wake_model(15.0);
+                if (!wmodel.empty()) {
+                    cmd_norm = llama_voice::strip_leading_wake_phrase(cmd_norm, wmodel, state.wake_custom_phrases, /*from_wake_preroll=*/true);
+                }
+            }
+            const bool early_preroll_filler = asr_had_wake_preroll &&
+                asr_eos.live_ms() < 1200 &&
+                llama_voice::WyomingEosTracker::is_wake_preroll_filler_text(cmd_norm);
+            const bool complete = !early_preroll_filler && !cmd_norm.empty() &&
+                llama_voice::StreamChunker::is_utterance_complete(cmd_norm);
+            const auto dec = asr_eos.on_srota_eot_result(
+                p_eot, /*semantic_checked=*/true, complete,
+                wyo_srota_fire_thresh, /*solo_fire_thresh=*/0.48f, /*hold_thresh=*/0.10f);
+            if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
+                smart_peek_res     = std::move(pres);
+                has_smart_peek_res = true;
+                std::fprintf(stderr,
+                             "[Wyoming ASR] srota-eos closed (p_eot=%.2f, sil=%dms, srota=%.1f ms, peek=%.1f ms): \"%s\"\n",
+                             p_eot, sil_ms, sres.total_ms, smart_peek_res.total_ms, pnorm.c_str());
+            } else {
+                std::fprintf(stderr,
+                             "[Wyoming ASR] srota-eos %s (p_eot=%.2f, \"%s\", sil=%dms, srota=%.1f ms, peek=%.1f ms) -> patience %d ms\n",
+                             early_preroll_filler ? "preroll-filler-hold" : "semantic-dangling",
+                             p_eot, pnorm.c_str(), sil_ms, sres.total_ms, pres.total_ms, asr_eos.active_eos_silence_ms());
+            }
+        } else {
+            const auto dec = asr_eos.on_srota_eot_result(
+                p_eot, /*semantic_checked=*/false, false,
+                wyo_srota_fire_thresh, /*solo_fire_thresh=*/0.48f, /*hold_thresh=*/0.10f);
+            if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
+                std::fprintf(stderr, "[Wyoming ASR] srota-eos solo-closed (p_eot=%.2f, sil=%dms, srota=%.1f ms)\n",
+                             p_eot, sil_ms, sres.total_ms);
+            }
         }
     };
 
@@ -13334,10 +13566,19 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (prob >= cont_thresh) ++asr_vad_soft_cnt;
             const float push_thresh = asr_vad_in_speech ? cont_thresh : state.vad_threshold;
             if (prob >= push_thresh) {
-                if (!asr_vad_in_speech && !asr_vad_preroll.empty() && stt_stream_acq) {
-                    state.stt_stream_push_locked(asr_vad_preroll);
-                    asr_stt_pushed += asr_vad_preroll.size();
+                if (!asr_vad_in_speech && !asr_vad_preroll.empty()) {
+                    if (wyo_srota_eos_enabled && state.has_srota_turn() && !wyo_srota_fed_preroll) {
+                        wyo_srota_stream.push_audio(asr_vad_preroll, {}, false);
+                        wyo_srota_fed_preroll = true;
+                    }
+                    if (stt_stream_acq) {
+                        state.stt_stream_push_locked(asr_vad_preroll);
+                        asr_stt_pushed += asr_vad_preroll.size();
+                    }
                     asr_vad_preroll.clear();
+                }
+                if (wyo_srota_eos_enabled && state.has_srota_turn()) {
+                    wyo_srota_fed_preroll = true;
                 }
                 asr_vad_in_speech = true;
                 asr_vad_hangover  = 16; // 512 ms trailing silence tail (trims dead silence from Moonshine encoder!)
@@ -13363,9 +13604,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                           asr_vad_preroll.begin() + static_cast<std::ptrdiff_t>(asr_vad_preroll.size() - kPreRoll));
                 }
             }
+            if (wyo_srota_eos_enabled && state.has_srota_turn() && wyo_srota_fed_preroll) {
+                wyo_srota_stream.push_audio(frame, {}, false);
+            }
             pos += kWin;
             if (state.wyoming_server_vad_active()) {
                 (void) asr_eos.feed_prob(prob);
+                maybe_run_srota_eos();
+                if (asr_eos.finished()) break;
                 maybe_run_smart_eos_peek();
                 if (asr_eos.finished()) break;
             }
@@ -13387,8 +13633,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (prob > asr_vad_max_prob) asr_vad_max_prob = prob;
             if (prob >= std::max(0.15f, state.vad_threshold * 0.60f)) ++asr_vad_soft_cnt;
             if (prob >= state.vad_threshold) ++asr_vad_speech_cnt;
+            if (wyo_srota_eos_enabled && state.has_srota_turn()) {
+                if (prob >= state.vad_threshold || asr_eos.in_command()) wyo_srota_fed_preroll = true;
+                if (wyo_srota_fed_preroll) wyo_srota_stream.push_audio(frame, {}, false);
+            }
             (void) asr_eos.feed_prob(prob);
-            maybe_run_smart_eos_peek();
+            maybe_run_srota_eos();
+            if (!asr_eos.finished()) maybe_run_smart_eos_peek();
             pos += kWin;
             if (asr_eos.finished()) break;
         }
@@ -13669,6 +13920,41 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                      res_has_wake ? 1 : 0, raw_has_wake ? 1 : 0, r_raw.text.c_str());
                         res = std::move(r_raw);
                         asr_samples = std::move(raw_for_rescue);
+                    }
+                }
+            }
+            // Wake-preroll forced-prefix continuation recovery (100% wake-phrase-agnostic, 0 extra VRAM):
+            // When the prepended audio explicitly starts with a wake word (VAD-SPOTTER or active-tail
+            // one-breath handoff) yet unconstrained decoding misheard the wake phrase ("You are the stern
+            // of the kitchen." / "Driver's kitchen light on."), condition Cohere's decoder on the verified
+            // wake prefix so cross-attention aligns the wake word cleanly and recovers the true opening
+            // command word ("Turn on the kitchen." / "Kitchen light on."). Kill-switch: GGML_ARIFI_WAKE_PREFIX_DECODE=0.
+            static const bool wake_prefix_decode_enabled = []() {
+                const char * e = std::getenv("GGML_ARIFI_WAKE_PREFIX_DECODE");
+                return !(e && std::strcmp(e, "0") == 0);
+            }();
+            if (wake_prefix_decode_enabled && !vad_no_speech && state.stt_is_cohere &&
+                asr_had_wake_preroll && asr_preroll_includes_wake &&
+                !recent_wmodel.empty() && !res.text.empty() && asr_rate == 16000 && asr_samples.size() >= 8000) {
+                const bool exact_wake_missing =
+                    llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases, /*from_wake_preroll=*/false) == res.text;
+                if (exact_wake_missing) {
+                    const auto pr = state.try_wake_prefix_decode_locked(asr_samples, recent_wmodel, asr_req_lang);
+                    if (pr.recovered && pr.cmd_text != res.text) {
+                        const bool preroll_vocative_garble =
+                            llama_voice::strip_leading_wake_phrase(res.text, recent_wmodel, state.wake_custom_phrases, /*from_wake_preroll=*/true) != res.text;
+                        const bool accept_pr =
+                            preroll_vocative_garble ||
+                            (res.avg_logprob < -0.06f && pr.cmd_logprob >= -0.40f) ||
+                            (pr.cmd_logprob >= res.avg_logprob - 0.18f && pr.cmd_logprob >= -0.35f);
+                        if (accept_pr) {
+                            std::fprintf(stderr,
+                                         "[Wyoming ASR] Wake-prefix recovery (\"%s\" -> \"%s\" + \"%s\", margin=%.2f, lp=%.2f->%.2f, %.1f ms)\n",
+                                         res.text.c_str(), pr.prefix_used.c_str(), pr.cmd_text.c_str(),
+                                         pr.prefix_margin, res.avg_logprob, pr.cmd_logprob, pr.ms);
+                            res.text        = pr.cmd_text;
+                            res.avg_logprob = pr.cmd_logprob;
+                        }
                     }
                 }
             }
@@ -14490,14 +14776,15 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         // On weak/nearmiss wakes without post-wake text, add extra margin past settle_delay_ms
                         // so Stage-2 latency never chops "turn on" / "turn off".
                         const bool weak_or_nm = h.is_nearmiss || (h.probability < state.wake_strong_thresh);
+                        bool handoff_inc_wake = false;
                         auto handoff_pcm = llama_voice::extract_one_breath_wake_handoff(
                             recent_pcm, ver.stt_text, h.model, h.settle_delay_ms,
                             state.wake_preroll_ms, /*is_vad_spotter=*/false, weak_or_nm,
-                            state.wake_custom_phrases);
+                            state.wake_custom_phrases, &handoff_inc_wake);
                         wake_handoff_ms_log = static_cast<int>(handoff_pcm.size() / 16u);
-                        const std::string post_cmd = llama_voice::strip_leading_wake_phrase(ver.stt_text, h.model, state.wake_custom_phrases);
+                        const std::string post_cmd = llama_voice::strip_leading_wake_phrase(ver.stt_text, h.model, state.wake_custom_phrases, /*from_wake_preroll=*/true);
                         wake_has_cmd_log    = !ver.stt_text.empty() && !post_cmd.empty() && post_cmd != ver.stt_text;
-                        state.begin_wake_handoff_capture(handoff_pcm);
+                        state.begin_wake_handoff_capture(handoff_pcm, wake_has_cmd_log, handoff_inc_wake);
                         wake_handoff_capture = true;
                     }
                     {
@@ -14603,7 +14890,30 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             const std::string fu_model = !wake_primary_name.empty()
                                 ? wake_primary_name
                                 : (!state.wake.models().empty() ? state.wake.models().front().name : std::string("followup"));
-                            state.seed_wake_handoff_pcm16(fu_speech_pcm);
+                            if (wake_sess) wake_sess->mark_triggered(fu_model);
+                            const std::string fu_post_wake = llama_voice::strip_leading_wake_phrase(
+                                fver.stt_text, fu_model, state.wake_custom_phrases, /*from_wake_preroll=*/true);
+                            const bool fu_is_wake_only = !fver.stt_text.empty() && fu_post_wake.empty();
+                            int  fu_handoff_ms_log = 0;
+                            bool fu_has_cmd_log    = false;
+                            if (fu_is_wake_only) {
+                                // User said only the bare wake word ("Jarvis.") inside the post-TTS follow-up window:
+                                // do NOT seed it as a completed command pre-roll (avoids 1,824 ms preroll-filler-hold!).
+                                // Preserve onset only if active speech is already continuing at the clip tail.
+                                bool fu_inc_wake = false;
+                                auto fu_handoff = llama_voice::extract_one_breath_wake_handoff(
+                                    fu_speech_pcm, "", fu_model, /*settle_delay_ms=*/0,
+                                    state.wake_preroll_ms, /*is_vad_spotter=*/false, /*is_weak_or_nearmiss=*/false,
+                                    state.wake_custom_phrases, &fu_inc_wake);
+                                state.begin_wake_handoff_capture(fu_handoff, /*has_cmd=*/false, fu_inc_wake);
+                                fu_handoff_ms_log = static_cast<int>(fu_handoff.size() / 16u);
+                            } else {
+                                const bool fu_inc_wake = (!fu_post_wake.empty() && fu_post_wake != fver.stt_text);
+                                const std::string fu_verified_cmd = fu_inc_wake ? fu_post_wake : fver.stt_text;
+                                state.seed_wake_handoff_pcm16(fu_speech_pcm, fu_verified_cmd, fver.stt_logprob, /*has_cmd=*/true, fu_inc_wake);
+                                fu_handoff_ms_log = static_cast<int>(fu_speech_pcm.size() / 16u);
+                                fu_has_cmd_log    = true;
+                            }
                             wake_handoff_capture = true;
                             wake_detected        = true;
                             state.record_wake_state(0.45f, fver.verified_owner, fver.speaker, fver.speaker_cos, fu_model, "followup", fver.speaker_emb);
@@ -14626,8 +14936,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                 trec.speaker     = fver.speaker;
                                 trec.speaker_cos = fver.speaker_cos;
                                 trec.wake_stt    = fver.stt_text;
-                                trec.handoff_ms  = static_cast<int>(fu_speech_pcm.size() / 16u);
-                                trec.has_cmd     = true;
+                                trec.handoff_ms  = fu_handoff_ms_log;
+                                trec.has_cmd     = fu_has_cmd_log;
                                 trec.total_ms    = fver.ms;
                                 state.wake_asr_log.record(std::move(trec));
                             }
@@ -14915,12 +15225,17 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_stt_pushed     = 0;
             has_smart_peek_res = false;
             smart_peek_res     = {};
-            asr_first_chunk          = true;
-            asr_had_wake_preroll     = false;
-            asr_preroll_speech_cnt   = 0;
-            asr_post_preroll_speech  = false;
-            asr_handoff_ms_cur       = 0;
-            asr_has_cmd_cur          = false;
+            asr_first_chunk               = true;
+            asr_had_wake_preroll          = false;
+            asr_preroll_includes_wake     = false;
+            asr_preroll_speech_cnt        = 0;
+            asr_post_preroll_speech       = false;
+            asr_handoff_ms_cur            = 0;
+            asr_has_cmd_cur               = false;
+            wyo_srota_stream.reset();
+            wyo_srota_fed_preroll         = false;
+            wyo_srota_last_eval_sil_ms    = -1;
+            wyo_srota_last_eot            = 0.0f;
             asr_spk_leave.reset();
             asr_wake_ref_emb.clear();
             asr_wake_ref_name.clear();
@@ -14945,13 +15260,19 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             }
             asr_spk_leave_next_check = asr_spk_leave.config().min_arm_samples;
             pending_wake_handoff_text.clear();
-            pending_wake_handoff_lp      = -10.0f;
-            pending_wake_handoff_has_cmd = false;
+            pending_wake_handoff_lp       = -10.0f;
+            pending_wake_handoff_has_cmd  = false;
+            pending_wake_handoff_inc_wake = false;
             wyo_asr_aec_cursor = llama_voice::dsp::PlaybackRefRing::kCursorAuto;
             if (wyo_asr_dereverb) wyo_asr_dereverb->reset();
             pending_wake_preroll = ((state.wake_preroll_ms > 0 || state.wake_followup_s > 0.0f) && asr_rate == 16000)
-                ? state.consume_wake_handoff_pcm16(2200, &pending_wake_handoff_text, &pending_wake_handoff_lp, &pending_wake_handoff_has_cmd)
+                ? state.consume_wake_handoff_pcm16(
+                      2200, &pending_wake_handoff_text, &pending_wake_handoff_lp,
+                      &pending_wake_handoff_has_cmd, &pending_wake_handoff_inc_wake)
                 : std::vector<int16_t>{};
+            if (asr_is_cont_followup || !asr_has_direct_wake) {
+                state.trigger_wake_prewarm();
+            }
             if (state.has_stt() && asr_rate == 16000) {
                 if (state.iso_is_coupled_dpdfnet_16k()) {
                     if (!wyo_dpdf_state) wyo_dpdf_state = state.dpdfnet.make_state();
@@ -14994,14 +15315,16 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         auto stitched = ServerState::dedup_preroll_overlap(pending_wake_preroll, chunk_mono);
                         pending_wake_preroll.clear();
                         if (!stitched.empty()) {
-                            asr_had_wake_preroll = true;
+                            asr_had_wake_preroll      = true;
+                            asr_preroll_includes_wake = pending_wake_handoff_inc_wake;
                             const int preroll_vad_frames = static_cast<int>(stitched.size() / llama_voice::SileroVadModel::kWindowSamples);
-                            const bool has_preroll_cmd   = pending_wake_handoff_has_cmd || !pending_wake_handoff_text.empty() || (stitched.size() >= 14400u);
+                            const bool has_preroll_cmd   = pending_wake_handoff_has_cmd || !pending_wake_handoff_text.empty();
                             asr_handoff_ms_cur           = static_cast<int>(stitched.size() / 16u);
                             asr_has_cmd_cur              = has_preroll_cmd;
                             asr_eos.set_wake_preroll_info(preroll_vad_frames, has_preroll_cmd);
-                            std::fprintf(stderr, "[Wyoming ASR] Prepended %.0f ms one-breath wake handoff pre-roll (vad_frames=%d, has_cmd=%d)\n",
-                                         static_cast<double>(stitched.size()) / 16.0, preroll_vad_frames, has_preroll_cmd ? 1 : 0);
+                            std::fprintf(stderr, "[Wyoming ASR] Prepended %.0f ms one-breath wake handoff pre-roll (vad_frames=%d, has_cmd=%d, inc_wake=%d)\n",
+                                         static_cast<double>(stitched.size()) / 16.0, preroll_vad_frames,
+                                         has_preroll_cmd ? 1 : 0, asr_preroll_includes_wake ? 1 : 0);
                             stitched.insert(stitched.end(), chunk_mono.begin(), chunk_mono.end());
                             chunk_mono = std::move(stitched);
                         }

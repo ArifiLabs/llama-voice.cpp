@@ -448,6 +448,94 @@ int main() {
         std::printf("[PASS] 17. Soft far-field lead-in arms cleanly + single click in steady 0.38 hum rejected\n");
     }
 
-    std::printf("ALL 17 test_wyoming_eos CHECKS PASSED!\n");
+    // 18. Srota-Turn Wyoming ASR fast prosodic+semantic EOT closes at 288 ms (saving ~560 ms vs 850 ms Smart-EOS!)
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 850;
+        scfg.eos_silence_ms        = 1150;
+        scfg.smart_eos_dangling_ms = 1800;
+        WyomingEosTracker t(scfg);
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 45; ++i) d = t.feed_prob(0.92f); // "Turn off the kitchen and turn on the lamp."
+        int sil = 0;
+        while (d == WyomingEosDecision::kContinue && sil < 30) {
+            d = t.feed_prob(0.01f);
+            ++sil;
+            if (t.ready_for_srota_eval(288, 480)) {
+                d = t.on_srota_eot_result(/*p_eot=*/0.24f, /*semantic_checked=*/true, /*semantic_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSrotaSpeechEnded, "Srota-Turn prosody+semantics must fire kSrotaSpeechEnded");
+        CHECK(sil == 9, "Srota-Turn EOS must close at 9 frames (288 ms), saving 562 ms vs 850 ms Smart-EOS");
+        CHECK(std::string(WyomingEosTracker::decision_name(d)) == "server-vad:srota-eos", "decision_name must be server-vad:srota-eos");
+        std::printf("[PASS] 18. Srota-Turn Wyoming ASR closes complete command in %d ms -> %s (saved %d ms vs 850 ms)\n",
+                    sil * 32, WyomingEosTracker::decision_name(d), 850 - sil * 32);
+    }
+
+    // 19. Srota-Turn prosodic hold (p_eot < 0.10 on mid-sentence pause) extends fallback patience without premature cutoff
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 850;
+        scfg.eos_silence_ms        = 1150;
+        scfg.smart_eos_dangling_ms = 1800;
+        WyomingEosTracker t(scfg);
+        WyomingEosDecision d = WyomingEosDecision::kContinue;
+        for (int i = 0; i < 25; ++i) d = t.feed_prob(0.90f); // "Turn off the kitchen and..."
+        for (int i = 0; i < 22; ++i) {                       // 704 ms mid-sentence thinking pause
+            d = t.feed_prob(0.01f);
+            CHECK(d == WyomingEosDecision::kContinue, "704 ms pause must not cut off");
+            if (t.ready_for_srota_eval(288, 480) && (t.trailing_silence_ms() == 288 || t.trailing_silence_ms() == 448)) {
+                d = t.on_srota_eot_result(/*p_eot=*/0.03f, /*semantic_checked=*/false, false);
+                CHECK(d == WyomingEosDecision::kContinue, "low p_eot (0.03) must hold patiently");
+            }
+        }
+        CHECK(t.active_eos_silence_ms() >= 1800, "prosodic hold must extend fallback silence patience to >= 1800 ms");
+        // User resumes "...turn on the lamp." and finishes -> Srota-Turn closes cleanly at 288 ms!
+        for (int i = 0; i < 30; ++i) d = t.feed_prob(0.92f);
+        int sil2 = 0;
+        while (d == WyomingEosDecision::kContinue && sil2 < 20) {
+            d = t.feed_prob(0.01f);
+            ++sil2;
+            if (t.ready_for_srota_eval(288, 480)) {
+                d = t.on_srota_eot_result(/*p_eot=*/0.38f, /*semantic_checked=*/true, /*semantic_complete=*/true);
+            }
+        }
+        CHECK(d == WyomingEosDecision::kSrotaSpeechEnded && sil2 == 9, "resumed command must close via srota-eos in 288 ms");
+        std::printf("[PASS] 19. Srota-Turn prosodic hold survived 704 ms mid-sentence pause, then closed in %d ms\n", sil2 * 32);
+    }
+
+    // 20. Srota-Turn semantic veto (high p_eot but dangling phrase) + wake-only pre-roll safety guard
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 850;
+        scfg.eos_silence_ms        = 1150;
+        scfg.smart_eos_dangling_ms = 1800;
+        WyomingEosTracker t(scfg);
+        t.set_wake_preroll_info(/*preroll_chunks=*/30, /*has_preroll_command=*/false); // 960 ms wake-only pre-roll
+        for (int i = 0; i < 20; ++i) (void) t.feed_prob(0.92f);
+        for (int i = 0; i < 10; ++i) (void) t.feed_prob(0.01f);
+        // Live silence right after wake-only pre-roll: Srota-Turn must NEVER arm/close prematurely!
+        for (int i = 0; i < 20; ++i) {
+            auto d = t.feed_prob(0.01f);
+            CHECK(d == WyomingEosDecision::kContinue, "wake-only pre-roll pause must stay listening");
+            CHECK(!t.ready_for_srota_eval(288, 480), "Srota-Turn must stay blocked on wake-only pre-roll");
+        }
+        CHECK(!t.in_command(), "wake-only pre-roll must disarm cleanly back to patient listening");
+
+        // Now speak a dangling phrase where prosody peaked falsely -> semantic veto extends patience!
+        for (int i = 0; i < 20; ++i) (void) t.feed_prob(0.90f);
+        for (int i = 0; i < 9; ++i)  (void) t.feed_prob(0.01f);
+        CHECK(t.ready_for_srota_eval(288, 480), "real speech + 288 ms silence must be ready for srota eval");
+        auto dv = t.on_srota_eot_result(/*p_eot=*/0.55f, /*semantic_checked=*/true, /*semantic_complete=*/false);
+        CHECK(dv == WyomingEosDecision::kContinue, "semantic veto must override prosody on dangling text");
+        CHECK(t.active_eos_silence_ms() >= 1800, "semantic veto must extend patience to >= 1800 ms");
+        CHECK(!t.ready_for_srota_eval(288, 480), "must not spam peeks within the same silence pause");
+        std::printf("[PASS] 20. Srota-Turn wake-only pre-roll guard + semantic veto PASS\n");
+    }
+
+    std::printf("ALL 20 test_wyoming_eos CHECKS PASSED!\n");
     return 0;
 }

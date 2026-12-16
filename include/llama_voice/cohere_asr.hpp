@@ -299,6 +299,15 @@ public:
     // Conformer encoder cross-attention K/V from the most recent transcribe() call (~2 ms, 0 extra VRAM).
     CohereAsrPhraseScore score_phrase_cached(const std::vector<int32_t> & phrase_tokens);
 
+    // Zero-reencode forced-prefix continuation decoding on the ALREADY-CACHED 24-layer Conformer
+    // encoder K/V from the most recent transcribe() call (~10-25 ms CPU / ~4 ms GPU, 0 extra VRAM).
+    // Prefills [last_prompt..., prefix_tokens...] and decodes ONLY the continuation tokens following
+    // prefix_tokens (ideal for wake-preroll boundary recovery when far-field acoustic distortion causes
+    // unconstrained decoding to mishear the leading wake phrase and corrupt the first command word).
+    CohereAsrResult decode_with_prefix_cached(
+        const std::vector<int32_t> & prefix_tokens,
+        CohereAsrDecodeOptions       opts = {});
+
     // Zero-training AlignAtt + 0.32 s silence-padded streaming (never-revised monotonic output,
     // forced-prefix continuation, and automatic 30 s word-boundary window sliding).
     // Note: CohereAsrStreamState is caller-owned; calls on the same model instance must be serialized.

@@ -585,6 +585,7 @@ struct CohereAsrModel::Impl {
     CachedDecGraph dec_greedy_cache; // B=1 greedy with GPU argmax + best_p (8B readback!)
     CachedDecGraph dec_prefill_cache; // B=6 prompt prefill
     CachedDecGraph dec_score_cache;   // B=16/32 cached teacher-forced phrase LLR scorer (~2 ms!)
+    CachedDecGraph dec_prefix_cache;  // Forced-prefix wake-recovery continuation prefill (0 re-encode!)
     CachedDecGraph dec_stream_prefill_cache; // Bucketed AlignAtt forced-prefix prefill (B=8/16/32/64/...)
     CachedDecGraph dec_align_greedy_cache;   // B=1 AlignAtt greedy + averaged cross-attn probs (1.5 KB readback!)
     std::array<CachedDecGraph, 7> dec_beam_cache; // B=1..6 batched Tree-KV beam graphs!
@@ -647,6 +648,7 @@ struct CohereAsrModel::Impl {
         dec_greedy_cache.destroy();
         dec_prefill_cache.destroy();
         dec_score_cache.destroy();
+        dec_prefix_cache.destroy();
         dec_stream_prefill_cache.destroy();
         dec_align_greedy_cache.destroy();
         for (auto & c : dec_beam_cache) c.destroy();
@@ -3464,6 +3466,123 @@ CohereAsrPhraseScore CohereAsrModel::score_phrase_cached(const std::vector<int32
     out.min_tok_margin  = min_mg;
     out.ms              = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     return out;
+}
+
+CohereAsrResult CohereAsrModel::decode_with_prefix_cached(
+    const std::vector<int32_t> & prefix_tokens,
+    CohereAsrDecodeOptions       opts) {
+    CohereAsrResult res;
+    if (!is_loaded() || impl_->last_enc_L3 <= 0 || impl_->last_prompt.size() != 6 ||
+        prefix_tokens.empty() || impl_->last_enc_bucket <= 0) {
+        return res;
+    }
+
+    const int kv_win     = impl_->kv_max_dec_T;
+    const int enc_bucket = impl_->last_enc_bucket;
+    const int L3         = impl_->last_enc_L3;
+    std::vector<int32_t> full_prompt = impl_->last_prompt;
+    full_prompt.insert(full_prompt.end(), prefix_tokens.begin(), prefix_tokens.end());
+    const int seq_len = static_cast<int>(full_prompt.size());
+    if (seq_len + 16 >= kv_win) {
+        return res;
+    }
+
+    const bool use_beam = (opts.beam_size > 1) || (!impl_->hotword_trie.empty() && opts.hotword_boost > 0.0f);
+    const int  beam_w   = use_beam ? std::clamp(std::max(opts.beam_size, 2), 2, 6) : 1;
+    const int  cap_new  = std::max(1, (kv_win - seq_len - 16) / beam_w);
+    const int  max_new  = std::clamp(opts.max_tokens > 0 ? opts.max_tokens : 64, 1, cap_new);
+
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+
+    impl_->ensure_dec_graph(
+        impl_->dec_prefix_cache, seq_len, enc_bucket, kv_win,
+        /*want_logits=*/use_beam, /*last_only=*/true);
+    impl_->update_cmask_if_needed(impl_->dec_prefix_cache, L3);
+
+    std::vector<int32_t> pos(static_cast<size_t>(seq_len), 0);
+    std::vector<int64_t> slot(static_cast<size_t>(seq_len), 0);
+    for (int i = 0; i < seq_len; ++i) {
+        pos[static_cast<size_t>(i)]  = i;
+        slot[static_cast<size_t>(i)] = i;
+    }
+    const ggml_fp16_t z0   = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t ninf = ggml_fp32_to_fp16(-INFINITY);
+    std::vector<ggml_fp16_t> pmask(static_cast<size_t>(kv_win) * static_cast<size_t>(seq_len), ninf);
+    for (int r = 0; r < seq_len; ++r) {
+        ggml_fp16_t * row = pmask.data() + static_cast<size_t>(r) * static_cast<size_t>(kv_win);
+        for (int c = 0; c <= r; ++c) row[c] = z0;
+    }
+
+    ggml_backend_tensor_set(impl_->dec_prefix_cache.t_tok,   full_prompt.data(), 0, full_prompt.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(impl_->dec_prefix_cache.t_pos,   pos.data(),         0, pos.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(impl_->dec_prefix_cache.t_slot,  slot.data(),        0, slot.size() * sizeof(int64_t));
+    ggml_backend_tensor_set(impl_->dec_prefix_cache.t_smask, pmask.data(),       0, pmask.size() * sizeof(ggml_fp16_t));
+    if (ggml_backend_graph_compute(impl_->backend, impl_->dec_prefix_cache.gf) != GGML_STATUS_SUCCESS) {
+        return res;
+    }
+
+    std::vector<int32_t> gen_tokens;
+    double sum_lp = 0.0;
+    double sum_p  = 0.0;
+
+    if (!use_beam) {
+        int32_t tok  = 0;
+        float   prob = 1.0f;
+        ggml_backend_tensor_get(impl_->dec_prefix_cache.t_best, &tok,  0, sizeof(int32_t));
+        ggml_backend_tensor_get(impl_->dec_prefix_cache.t_prob, &prob, 0, sizeof(float));
+        if (tok != impl_->cfg.tok_eos) {
+            impl_->ensure_dec_graph(impl_->dec_greedy_cache, 1, enc_bucket, kv_win, /*want_logits=*/false, /*last_only=*/true);
+            impl_->update_cmask_if_needed(impl_->dec_greedy_cache, L3);
+            std::vector<ggml_fp16_t> sm(static_cast<size_t>(kv_win), ninf);
+            for (int c = 0; c < seq_len; ++c) sm[static_cast<size_t>(c)] = z0;
+
+            int cur_slot = seq_len;
+            for (int step = 0; step < max_new; ++step) {
+                if (tok == impl_->cfg.tok_eos) break;
+                gen_tokens.push_back(tok);
+                const double p_clamped = std::max(1e-12, static_cast<double>(prob));
+                sum_lp += std::log(p_clamped);
+                sum_p  += p_clamped;
+                if (step + 1 >= max_new || cur_slot >= kv_win) break;
+
+                sm[static_cast<size_t>(cur_slot)] = z0;
+                const int32_t pos_i  = cur_slot;
+                const int64_t slot_i = static_cast<int64_t>(cur_slot);
+                ggml_backend_tensor_set(impl_->dec_greedy_cache.t_tok,   &tok,     0, sizeof(int32_t));
+                ggml_backend_tensor_set(impl_->dec_greedy_cache.t_pos,   &pos_i,   0, sizeof(int32_t));
+                ggml_backend_tensor_set(impl_->dec_greedy_cache.t_slot,  &slot_i,  0, sizeof(int64_t));
+                ggml_backend_tensor_set(impl_->dec_greedy_cache.t_smask, sm.data(), 0, sm.size() * sizeof(ggml_fp16_t));
+                if (ggml_backend_graph_compute(impl_->backend, impl_->dec_greedy_cache.gf) != GGML_STATUS_SUCCESS) {
+                    break;
+                }
+                ggml_backend_tensor_get(impl_->dec_greedy_cache.t_best, &tok,  0, sizeof(int32_t));
+                ggml_backend_tensor_get(impl_->dec_greedy_cache.t_prob, &prob, 0, sizeof(float));
+                ++cur_slot;
+            }
+        }
+    } else {
+        const size_t V = impl_->cfg.dec_vocab_size;
+        std::vector<float> init_logits(V);
+        ggml_backend_tensor_get(impl_->dec_prefix_cache.t_logit, init_logits.data(), 0, init_logits.size() * sizeof(float));
+        impl_->run_beam_from_logits(
+            full_prompt, /*enc_off=*/0, L3, enc_bucket, kv_win, beam_w, max_new, opts,
+            std::move(init_logits), gen_tokens, sum_lp, sum_p);
+    }
+
+    res.enc_frames = L3;
+    res.decode_ms  = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    res.total_ms   = res.decode_ms;
+    res.tokens     = gen_tokens;
+    res.text       = impl_->vocab.decode(gen_tokens);
+    if (opts.phonetic_snap && !impl_->hotword_phrases.empty() && !res.text.empty()) {
+        res.text = apply_phonetic_keyterm_snap(res.text, impl_->hotword_phrases);
+    }
+    if (!gen_tokens.empty()) {
+        res.avg_logprob = static_cast<float>(sum_lp / static_cast<double>(gen_tokens.size()));
+        res.avg_prob    = static_cast<float>(sum_p / static_cast<double>(gen_tokens.size()));
+    }
+    return res;
 }
 
 namespace {
