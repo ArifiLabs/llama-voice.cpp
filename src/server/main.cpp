@@ -1017,6 +1017,9 @@ struct ServerState {
     int                                consecutive_followups    = 0;
     bool                               last_wake_allows_followup = false;
     std::vector<float>                 last_wake_speaker_emb;
+    std::vector<float>                 last_conv_speaker_emb;
+    std::string                        last_conv_speaker_name;
+    int64_t                            last_conv_ts_ms          = 0;
     std::deque<std::pair<int64_t, llama_voice::SidechatTurn>> recent_turns; // guarded by last_wake_mu
     std::vector<std::string>           wake_block_speakers;
     std::string                        wake_playback_flag_file;
@@ -1617,6 +1620,11 @@ struct ServerState {
             last_wake_speaker_emb     = std::move(spk_emb);
             last_wake_allows_followup = true;
         }
+        if (!last_wake_speaker_emb.empty() || (!spk.empty() && spk != "unknown")) {
+            if (!last_wake_speaker_emb.empty()) last_conv_speaker_emb = last_wake_speaker_emb;
+            if (!spk.empty() && spk != "unknown") last_conv_speaker_name = spk;
+            last_conv_ts_ms = last_wake_ms;
+        }
         flush_voice_context_file_locked();
         touch_active_turn(10000);
     }
@@ -1701,6 +1709,19 @@ struct ServerState {
             recent_turns.push_back({now, llama_voice::SidechatTurn{"", text, true}});
             while (recent_turns.size() > 6) recent_turns.pop_front();
         }
+        // Keep active conversation speaker alive across long TTS replies so HA cont=1 direct :10301
+        // follow-up turns inherit the speaker lock even >60 s after the original wake (INC-050).
+        if (last_conv_ts_ms > 0 && (now - last_conv_ts_ms) <= 120000LL) {
+            last_conv_ts_ms = now;
+        }
+    }
+
+    void record_conv_speaker_turn(const std::string & spk, const std::vector<float> & emb) {
+        if (spk.empty() && emb.empty()) return;
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        if (!spk.empty() && spk != "unknown") last_conv_speaker_name = spk;
+        if (!emb.empty()) last_conv_speaker_emb = emb;
+        last_conv_ts_ms = now_ms();
     }
 
     void record_user_turn(const std::string & speaker, const std::string & text) {
@@ -1857,6 +1878,17 @@ struct ServerState {
         return true;
     }
 
+    bool get_recent_conv_speaker_emb(double window_s, std::vector<float> & out_emb, std::string & out_spk) const {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        if (last_conv_ts_ms <= 0) return false;
+        if (last_conv_speaker_emb.empty() && last_conv_speaker_name.empty()) return false;
+        const double age_s = static_cast<double>(now_ms() - last_conv_ts_ms) / 1000.0;
+        if (age_s < -1.0 || age_s > window_s) return false;
+        out_emb = last_conv_speaker_emb;
+        out_spk = last_conv_speaker_name;
+        return true;
+    }
+
     // Record the waking speaker's audio clip for lazy speaker-locked VoxLock isolation (0.00 ms wake overhead!).
     // Works for both enrolled household speakers (reuses cached --voxlock-target if present) and arbitrary guests!
     void record_wake_voxlock_ref(
@@ -1865,7 +1897,9 @@ struct ServerState {
         std::span<const float>   clean_16k = {}) {
         if (!wake_voxlock_active()) return;
         std::vector<float> ref;
-        constexpr size_t kMaxRefSamp = 48000; // up to 3.0 s @ 16 kHz
+        // Keep trailing 1.4 s (actual wake phrase) rather than 3.0 s so pre-wake TV/Quran does not pollute
+        // cold-boot ephemeral VoxLock references (INC-050).
+        constexpr size_t kMaxRefSamp = 22400; // up to 1.4 s @ 16 kHz
         if (clean_16k.size() >= 6400) {
             const size_t off = clean_16k.size() > kMaxRefSamp ? (clean_16k.size() - kMaxRefSamp) : 0;
             ref.assign(clean_16k.begin() + static_cast<std::ptrdiff_t>(off), clean_16k.end());
@@ -1881,6 +1915,119 @@ struct ServerState {
         wake_voxlock_ref_f32 = std::move(ref);
         wake_voxlock_enr     = {};
         wake_voxlock_ts_ms   = now_ms();
+    }
+
+    // Zero-latency snapshot at ASR audio-start so long background-pinned turns NEVER lose their VoxLock lock (INC-050).
+    void snapshot_wake_voxlock(
+        double                           window_s,
+        const std::string &              preferred_spk,
+        bool &                           out_has_snap,
+        llama_voice::VoxLockEnrollment & out_enr,
+        std::vector<float> &             out_ref,
+        std::string &                    out_spk) {
+        out_has_snap = false;
+        out_enr      = {};
+        out_ref.clear();
+        out_spk.clear();
+        if (!wake_voxlock_active()) return;
+        std::lock_guard<std::mutex> lk(voxlock_mu);
+        // 1) Prefer clean pre-enrolled (--voxlock-target) or auto-cached clean target for preferred_spk
+        if (!preferred_spk.empty() && preferred_spk != "unknown") {
+            const std::string want = to_lower_ascii(preferred_spk);
+            for (const auto & kv : voxlock_enrollments) {
+                if (to_lower_ascii(kv.first) == want && kv.second.valid()) {
+                    out_enr      = kv.second;
+                    out_spk      = kv.first;
+                    out_has_snap = true;
+                    return;
+                }
+            }
+        }
+        // 2) Otherwise snapshot the recent wake enrollment or ephemeral wake audio ref
+        if (wake_voxlock_ts_ms <= 0) return;
+        const double age_s = static_cast<double>(now_ms() - wake_voxlock_ts_ms) / 1000.0;
+        if (age_s < -1.0 || age_s > window_s) return;
+        if (wake_voxlock_enr.valid()) {
+            out_enr      = wake_voxlock_enr;
+            out_spk      = wake_voxlock_speaker.empty() ? "wake_speaker" : wake_voxlock_speaker;
+            out_has_snap = true;
+            return;
+        }
+        if (!wake_voxlock_speaker.empty() && wake_voxlock_speaker != "unknown") {
+            const std::string want = to_lower_ascii(wake_voxlock_speaker);
+            for (const auto & kv : voxlock_enrollments) {
+                if (to_lower_ascii(kv.first) == want && kv.second.valid()) {
+                    out_enr      = kv.second;
+                    out_spk      = kv.first;
+                    out_has_snap = true;
+                    return;
+                }
+            }
+        }
+        if (wake_voxlock_ref_f32.size() >= 6400) {
+            out_ref      = wake_voxlock_ref_f32;
+            out_spk      = wake_voxlock_speaker.empty() ? "wake_speaker" : wake_voxlock_speaker;
+            out_has_snap = true;
+        }
+    }
+
+    // Resolve a snapshotted VoxLock reference lazily (~30 ms CPU once, 0.00 ms if cached) without expiry.
+    bool resolve_voxlock_enrollment(
+        llama_voice::VoxLockEnrollment & enr_inout,
+        const std::vector<float> &       ref_f32,
+        const std::string &              spk_name) {
+        if (!wake_voxlock_active()) return false;
+        if (enr_inout.valid()) return true;
+        std::lock_guard<std::mutex> lk(voxlock_mu);
+        if (!spk_name.empty() && spk_name != "unknown") {
+            const std::string want = to_lower_ascii(spk_name);
+            for (const auto & kv : voxlock_enrollments) {
+                if (to_lower_ascii(kv.first) == want && kv.second.valid()) {
+                    enr_inout = kv.second;
+                    return true;
+                }
+            }
+        }
+        if (ref_f32.size() >= 6400) {
+            auto enr = voxlock.enroll(ref_f32, 16000, spk_name.empty() ? "wake_speaker" : spk_name);
+            if (enr.valid()) {
+                enr_inout = enr;
+                if (wake_voxlock_speaker == spk_name && !wake_voxlock_enr.valid()) {
+                    wake_voxlock_enr = enr;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Auto-cache a pure clean in-memory VoxLock enrollment on the first high-SNR verified turn per enrolled
+    // speaker (zero audio saved to disk!) using strictly VAD-trimmed active speech (>= 1.5 s) so silence
+    // never weakens ECAPA speaker conditioning and noisy turns never rely on a polluted wake clip (INC-050).
+    void maybe_cache_clean_voxlock_target(const std::string & spk_name, std::span<const float> clean_16k) {
+        if (!wake_voxlock_active() || spk_name.empty() || spk_name == "unknown" || clean_16k.size() < 24000u) return;
+        const std::string want = to_lower_ascii(spk_name);
+        {
+            std::lock_guard<std::mutex> lk(voxlock_mu);
+            for (const auto & kv : voxlock_enrollments) {
+                if (to_lower_ascii(kv.first) == want && kv.second.valid()) return; // Already enrolled (manual or cached)
+            }
+        }
+        auto q = llama_voice::SpeakerIdModel::prepare_speech_clip(
+            clean_16k, 16000, has_vad() ? &vad : nullptr, vad_threshold, 1.50);
+        if (!q.accepted || q.speech_s < 1.50 || q.rms_dbfs < -32.0f || q.active_16k.size() < 24000u) return;
+        const size_t take = std::min<size_t>(q.active_16k.size(), 64000u); // 1.5..4.0 s pure dense speech
+        std::lock_guard<std::mutex> lk(voxlock_mu);
+        for (const auto & kv : voxlock_enrollments) {
+            if (to_lower_ascii(kv.first) == want && kv.second.valid()) return;
+        }
+        auto enr = voxlock.enroll(std::span<const float>(q.active_16k.data(), take), 16000, spk_name);
+        if (enr.valid()) {
+            const double ems = enr.enroll_ms;
+            voxlock_enrollments[spk_name] = std::move(enr);
+            std::fprintf(stderr, "[Server] Auto-cached clean VoxLock target for '%s' (%.2fs active speech, %.1f dBFS, %.0f ms, 0 disk)\n",
+                         spk_name.c_str(), static_cast<double>(take) / 16000.0, q.rms_dbfs, ems);
+        }
     }
 
     // Retrieve cached pre-enrolled VoxLock target matching the waking speaker (0.00 ms) OR lazily enroll
@@ -12845,6 +12992,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::string          asr_wake_ref_name;
     size_t               asr_spk_leave_next_check = 0;
     bool                 asr_spk_leave_trimmed    = false;
+    bool                 asr_has_direct_wake      = false;
+    bool                 asr_is_cont_followup     = false;
+    bool                 asr_vl_has_snap          = false;
+    llama_voice::VoxLockEnrollment asr_vl_enr_snap;
+    std::vector<float>   asr_vl_ref_snap;
+    std::string          asr_vl_spk_snap;
+    bool                 asr_vl_head_rescued      = false;
 
     // Wake-word streaming state (Wyoming Detect -> AudioStart -> AudioChunk* -> Detection / NotDetected)
     bool                                          wake_active          = false;
@@ -13590,109 +13744,186 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
             }
 
-            // Speaker-Locked VoxLock Multi-Person Isolation (L-074, 0 MiB VRAM, pure CPU AVX-512):
-            // Suppresses overlapping guests / background TV dialogue by +9..11 dB while adding 0.0 ms
+            // Speaker-Locked VoxLock Multi-Person Isolation (L-074 + INC-050, 0 MiB VRAM, pure CPU AVX-512):
+            // Suppresses overlapping guests / background TV / music dialogue by +9..15 dB while adding 0.0 ms
             // latency on crisp single-speaker turns in --wake-voxlock auto mode!
+            // INC-050 fixes: uses the turn's audio-start speaker/VoxLock snapshot (never expires during long clips),
+            // supports >15 s clips by isolating the opening 12 s command window on max-dur/overlap mixes, runs
+            // post-trim Silero VAD on isolated audio to kill suppressed background tails, and lets isolated target
+            // speech beat higher-logprob competing background speech.
             std::string voxlock_note;
-            if (!vad_no_speech && state.wake_voxlock_active() && asr_rate == 16000) {
-                std::vector<float> wake_emb;
-                std::string wake_spk_nm;
-                const bool has_wake_emb = state.get_recent_wake_speaker_emb(15.0, wake_emb, wake_spk_nm);
-                float mix_wake_cos = -1.0f;
-                if (has_wake_emb && !utt_emb.empty()) {
-                    mix_wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(utt_emb, wake_emb);
-                }
-                const bool same_verified_owner = utt_owner_match && !wake_spk_nm.empty() && (wake_spk_nm == utt_spk_name);
-                const bool low_conf     = !state.stt_is_whisper && res.avg_logprob < -0.18f;
-                const bool spk_mismatch = has_wake_emb && !same_verified_owner && mix_wake_cos >= 0.0f &&
-                                          (mix_wake_cos < 0.30f || (mix_wake_cos < 0.38f && !state.stt_is_whisper && res.avg_logprob < -0.10f));
-                const bool low_snr      = snr_db < 12.0f;
-                const bool want_vl      = (state.wake_voxlock_mode == "always") ||
-                                          transcript.empty() || low_conf || spk_mismatch || low_snr || speaker_blocked;
-                llama_voice::VoxLockEnrollment vl_enr;
-                std::string vl_spk;
-                if (want_vl && state.get_or_enroll_wake_voxlock(15.0, vl_enr, vl_spk)) {
-                    std::vector<float> vl_mix;
-                    if (!raw_asr_backup.empty()) {
-                        vl_mix = raw_asr_backup;
-                    } else if (!asr_pcm16.empty()) {
-                        vl_mix.resize(asr_pcm16.size());
-                        for (size_t i = 0; i < asr_pcm16.size(); ++i) {
-                            vl_mix[i] = static_cast<float>(asr_pcm16[i]) / 32768.0f;
+            const bool eos_is_max_dur = (eos_reason && std::strcmp(eos_reason, "server-vad:max-dur") == 0);
+            const bool has_turn_ref   = !asr_wake_ref_emb.empty() || !asr_wake_ref_name.empty();
+            float mix_wake_cos        = -1.0f;
+            if (has_turn_ref && !utt_emb.empty() && !asr_wake_ref_emb.empty()) {
+                mix_wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(utt_emb, asr_wake_ref_emb);
+            } else if (has_turn_ref && !asr_samples.empty() && asr_rate == 16000 && !vad_no_speech) {
+                const size_t probe_n = std::min<size_t>(asr_samples.size(), 16000u * 6u);
+                mix_wake_cos = state.score_audio_against_wake_speaker_locked(
+                    std::span<const float>(asr_samples.data(), probe_n), asr_wake_ref_emb, asr_wake_ref_name);
+            }
+            const bool same_verified_owner = utt_owner_match && !asr_wake_ref_name.empty() && (asr_wake_ref_name == utt_spk_name);
+            const bool spk_mismatch = has_turn_ref && !same_verified_owner && mix_wake_cos >= -0.5f &&
+                                      (mix_wake_cos < 0.30f || (mix_wake_cos < 0.38f && !state.stt_is_whisper && res.avg_logprob < -0.10f));
+
+            if (!vad_no_speech && state.wake_voxlock_active() && asr_rate == 16000 && asr_vl_has_snap) {
+                const bool low_conf = !state.stt_is_whisper && res.avg_logprob < -0.18f;
+                const bool low_snr  = snr_db < 12.0f;
+                const bool want_vl  = (state.wake_voxlock_mode == "always") ||
+                                      asr_vl_head_rescued || eos_is_max_dur ||
+                                      asr_spk_leave.unconfirmed_triggered() ||
+                                      (asr_is_cont_followup && !utt_owner_match) ||
+                                      transcript.empty() || low_conf || spk_mismatch || low_snr || speaker_blocked;
+                if (want_vl) {
+                    llama_voice::VoxLockStats vl_st{};
+                    std::vector<float> vl_audio;
+                    std::string vl_spk = asr_vl_spk_snap.empty() ? "wake_speaker" : asr_vl_spk_snap;
+                    if (state.resolve_voxlock_enrollment(asr_vl_enr_snap, asr_vl_ref_snap, vl_spk)) {
+                        std::vector<float> vl_mix;
+                        if (!raw_asr_backup.empty()) {
+                            vl_mix = raw_asr_backup;
+                        } else if (!asr_pcm16.empty()) {
+                            vl_mix.resize(asr_pcm16.size());
+                            for (size_t i = 0; i < asr_pcm16.size(); ++i) {
+                                vl_mix[i] = static_cast<float>(asr_pcm16[i]) / 32768.0f;
+                            }
+                        } else {
+                            vl_mix = asr_samples;
                         }
-                    } else {
-                        vl_mix = asr_samples;
-                    }
-                    if (vl_mix.size() >= 4800 && vl_mix.size() <= 16000u * 15u) {
-                        state.wake_voxlock_runs.fetch_add(1);
-                        llama_voice::VoxLockStats vl_st;
-                        std::vector<float> vl_audio;
-                        {
+                        // Never refuse long clips (>15 s): on max-dur / overlap, isolate the opening 12 s
+                        // command window; otherwise cap cleanly at 20 s.
+                        const size_t vl_max_samp = (eos_is_max_dur || spk_mismatch) ? (16000u * 12u) : (16000u * 20u);
+                        if (vl_mix.size() > vl_max_samp) {
+                            vl_mix.resize(vl_max_samp);
+                        }
+                        if (vl_mix.size() >= 4800) {
+                            state.wake_voxlock_runs.fetch_add(1);
                             std::lock_guard<std::mutex> vlk(state.voxlock_mu);
-                            vl_audio = state.voxlock.isolate(vl_mix, 16000, vl_enr, &vl_st);
+                            vl_audio = state.voxlock.isolate(vl_mix, 16000, asr_vl_enr_snap, &vl_st);
                         }
-                        if (vl_audio.size() >= 4800) {
-                            auto vl_res = state.transcribe_locked(vl_audio, 16000, 0, true, asr_req_lang);
-                            float vl_wake_cos = -1.0f;
-                            bool vl_spk_blocked = false;
-                            bool vl_owner_ok = false;
-                            llama_voice::SpeakerMatch vl_sm;
-                            std::vector<float> vl_emb;
-                            if (state.has_speaker_id() && (state.has_enrolled_speakers() || has_wake_emb)) {
-                                vl_owner_ok = state.identify_utterance_speaker_locked(vl_audio, 16000, vl_sm, &vl_spk_blocked, &vl_emb);
-                                if (has_wake_emb && !vl_emb.empty()) {
-                                    vl_wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(vl_emb, wake_emb);
+                    }
+
+                    // Run Silero VAD trim on the isolated target track to strip residual suppressed
+                    // background audio (e.g. Quran/TV tail) and detect pure target-speaker silence!
+                    bool vl_vad_no_speech = false;
+                    if (vl_audio.size() >= 4800 && state.has_vad()) {
+                        auto vst   = state.vad.make_state();
+                        auto probs = state.vad.process_stream(vl_audio, vst);
+                        const auto tb = llama_voice::compute_vad_speech_trim_bounds(
+                            probs, vl_audio.size(), std::max(0.30f, state.vad_threshold - 0.05f),
+                            llama_voice::SileroVadModel::kWindowSamples,
+                            /*min_clip_samples=*/4800, /*pre_pad_samples=*/4800,
+                            /*post_pad_samples=*/6400, /*min_trim_samples=*/3200,
+                            /*silence_floor=*/0.22f, /*allow_trim_start=*/true);
+                        if (tb.no_speech) {
+                            vl_vad_no_speech = true;
+                        } else if (tb.trimmed && tb.end_sample > tb.start_sample + 3200) {
+                            std::vector<float> trimmed(
+                                vl_audio.begin() + static_cast<std::ptrdiff_t>(tb.start_sample),
+                                vl_audio.begin() + static_cast<std::ptrdiff_t>(tb.end_sample));
+                            vl_audio = std::move(trimmed);
+                        }
+                    }
+
+                    if (vl_vad_no_speech) {
+                        if (asr_vl_head_rescued || spk_mismatch || asr_is_cont_followup || eos_is_max_dur) {
+                            state.wake_voxlock_wins.fetch_add(1);
+                            vad_no_speech = true;
+                            transcript.clear();
+                            voxlock_note = "voxlock=target-silent(" + vl_spk + ")";
+                        }
+                    } else if (vl_audio.size() >= 4800) {
+                        auto vl_res = state.transcribe_locked(vl_audio, 16000, 0, true, asr_req_lang);
+                        float vl_wake_cos = -1.0f;
+                        bool vl_spk_blocked = false;
+                        bool vl_owner_ok = false;
+                        llama_voice::SpeakerMatch vl_sm;
+                        std::vector<float> vl_emb;
+                        if (state.has_speaker_id() && (state.has_enrolled_speakers() || has_turn_ref)) {
+                            vl_owner_ok = state.identify_utterance_speaker_locked(vl_audio, 16000, vl_sm, &vl_spk_blocked, &vl_emb);
+                            if (has_turn_ref && !vl_emb.empty() && !asr_wake_ref_emb.empty()) {
+                                vl_wake_cos = llama_voice::SpeakerIdModel::cosine_similarity(vl_emb, asr_wake_ref_emb);
+                            } else if (has_turn_ref) {
+                                vl_wake_cos = state.score_audio_against_wake_speaker_locked(
+                                    vl_audio, asr_wake_ref_emb, asr_wake_ref_name);
+                            }
+                        }
+                        const bool strong_bio_win =
+                            (vl_owner_ok && !same_verified_owner) ||
+                            (mix_wake_cos >= -0.5f && vl_wake_cos >= std::max(0.28f, mix_wake_cos + 0.08f));
+                        const bool biometric_win = strong_bio_win ||
+                            (mix_wake_cos >= 0.0f && vl_wake_cos >= mix_wake_cos + 0.08f &&
+                             (state.stt_is_whisper || vl_res.avg_logprob >= res.avg_logprob - 0.18f));
+                        const bool conf_win      = !state.stt_is_whisper && (vl_res.avg_logprob > res.avg_logprob + 0.05f);
+                        const bool unblock_win   = speaker_blocked && !vl_spk_blocked && !vl_res.text.empty();
+                        const bool vl_wins       = !vl_res.text.empty() && (
+                            (state.wake_voxlock_mode == "always") ||
+                            res.text.empty() || unblock_win || biometric_win || conf_win);
+                        if (vl_wins) {
+                            state.wake_voxlock_wins.fetch_add(1);
+                            char vbuf[180];
+                            std::snprintf(vbuf, sizeof(vbuf), "voxlock=WIN(%s%s,cos %.2f->%.2f,lp %.2f->%.2f,%.0fms)",
+                                          vl_spk.c_str(), asr_vl_head_rescued ? ":overlap" : "",
+                                          mix_wake_cos, vl_wake_cos,
+                                          res.avg_logprob, vl_res.avg_logprob, vl_st.total_ms);
+                            voxlock_note = vbuf;
+                            res         = std::move(vl_res);
+                            asr_samples = std::move(vl_audio);
+                            utt_emb     = std::move(vl_emb);
+                            mix_wake_cos = vl_wake_cos;
+                            snr_db      = compute_audio_snr_db(asr_samples, rms_dbfs);
+                            transcript  = state.transcript_rules.normalize(res.text);
+                            if (!transcript.empty() && (asr_had_wake_preroll || asr_has_direct_wake || !state.get_recent_wake_model(4.0).empty())) {
+                                const std::string wmodel = state.get_recent_wake_model(60.0);
+                                if (!wmodel.empty()) {
+                                    const std::string stripped = llama_voice::strip_leading_wake_phrase(
+                                        transcript, wmodel, state.wake_custom_phrases, asr_had_wake_preroll);
+                                    if (!stripped.empty() && stripped != transcript) transcript = stripped;
                                 }
                             }
-                            const bool biometric_win = (mix_wake_cos >= 0.0f && vl_wake_cos >= mix_wake_cos + 0.08f &&
-                                                        (state.stt_is_whisper || vl_res.avg_logprob >= res.avg_logprob - 0.18f));
-                            const bool conf_win      = !state.stt_is_whisper && (vl_res.avg_logprob > res.avg_logprob + 0.05f);
-                            const bool unblock_win   = speaker_blocked && !vl_spk_blocked && !vl_res.text.empty();
-                            const bool vl_wins       = !vl_res.text.empty() && (
-                                (state.wake_voxlock_mode == "always") ||
-                                res.text.empty() || unblock_win || biometric_win || conf_win);
-                            if (vl_wins) {
-                                state.wake_voxlock_wins.fetch_add(1);
-                                char vbuf[160];
-                                std::snprintf(vbuf, sizeof(vbuf), "voxlock=WIN(%s,cos %.2f->%.2f,lp %.2f->%.2f,%.0fms)",
-                                              vl_spk.c_str(), mix_wake_cos, vl_wake_cos,
-                                              res.avg_logprob, vl_res.avg_logprob, vl_st.total_ms);
-                                voxlock_note = vbuf;
-                                res         = std::move(vl_res);
-                                asr_samples = std::move(vl_audio);
-                                snr_db      = compute_audio_snr_db(asr_samples, rms_dbfs);
-                                transcript  = state.transcript_rules.normalize(res.text);
-                                if (!transcript.empty() && (asr_had_wake_preroll || !state.get_recent_wake_model(4.0).empty())) {
-                                    const std::string wmodel = state.get_recent_wake_model(15.0);
-                                    if (!wmodel.empty()) {
-                                        const std::string stripped = llama_voice::strip_leading_wake_phrase(
-                                            transcript, wmodel, state.wake_custom_phrases, asr_had_wake_preroll);
-                                        if (!stripped.empty() && stripped != transcript) transcript = stripped;
-                                    }
-                                }
-                                speaker_blocked = vl_spk_blocked;
-                                utt_owner_match = vl_owner_ok;
-                                if (vl_owner_ok) {
-                                    utt_spk_name  = vl_sm.name;
-                                    utt_spk_score = vl_sm.score;
-                                    char sbuf[128];
-                                    std::snprintf(sbuf, sizeof(sbuf), "spk=%s(%.2f)", vl_sm.name.c_str(), vl_sm.score);
-                                    spk_note = sbuf;
-                                } else if (!vl_spk_blocked) {
-                                    spk_note.clear();
-                                }
-                            } else {
-                                char vbuf[128];
-                                std::snprintf(vbuf, sizeof(vbuf), "voxlock=keep-orig(cos %.2f->%.2f,%.0fms)",
-                                              mix_wake_cos, vl_wake_cos, vl_st.total_ms);
-                                voxlock_note = vbuf;
+                            speaker_blocked = vl_spk_blocked;
+                            utt_owner_match = vl_owner_ok;
+                            if (vl_owner_ok) {
+                                utt_spk_name  = vl_sm.name;
+                                utt_spk_score = vl_sm.score;
+                                char sbuf[128];
+                                std::snprintf(sbuf, sizeof(sbuf), "spk=%s(%.2f)", vl_sm.name.c_str(), vl_sm.score);
+                                spk_note = sbuf;
+                            } else if (!vl_spk_blocked) {
+                                spk_note.clear();
                             }
+                        } else {
+                            char vbuf[140];
+                            std::snprintf(vbuf, sizeof(vbuf), "voxlock=keep-orig(cos %.2f->%.2f,%.0fms)",
+                                          mix_wake_cos, vl_wake_cos, vl_st.total_ms);
+                            voxlock_note = vbuf;
                         }
                     }
                 }
             }
 
+            // Hard speaker-lock gate on HA cont=1 direct :10301 follow-up turns & 30s max-dur non-owner walls (INC-050):
+            // Runs BEFORE Sidechat-GGUF so pure background recitation/TV on a no-wake follow-up can never get
+            // scored as resp=0.997 against conversation history and sent to Tier 2.
+            static const bool cont_speaker_gate_enabled = []() {
+                const char * e = std::getenv("GGML_ARIFI_CONT_SPEAKER_GATE");
+                return !(e && std::strcmp(e, "0") == 0);
+            }();
             std::string gate_note = vad_no_speech ? "vad:no-speech" : "";
+            if (cont_speaker_gate_enabled && !transcript.empty() && has_turn_ref && !utt_owner_match) {
+                if (!asr_has_direct_wake && asr_is_cont_followup && mix_wake_cos >= -0.5f && mix_wake_cos < 0.28f) {
+                    char gbuf[96];
+                    std::snprintf(gbuf, sizeof(gbuf), "cont-followup:non-owner (cos=%.2f)", mix_wake_cos);
+                    gate_note = gbuf;
+                    transcript.clear();
+                } else if (eos_is_max_dur && mix_wake_cos >= -0.5f && mix_wake_cos < 0.22f) {
+                    char gbuf[96];
+                    std::snprintf(gbuf, sizeof(gbuf), "max-dur:non-owner (cos=%.2f)", mix_wake_cos);
+                    gate_note = gbuf;
+                    transcript.clear();
+                }
+            }
+
             if (state.chatter_gate && !transcript.empty()) {
                 llama_voice::ChatterGateContext gctx;
                 float w_peak = 0.0f;
@@ -13732,6 +13963,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             if (!transcript.empty()) {
                 state.record_stt_context(transcript, utt_spk_name, utt_spk_score);
                 state.record_user_turn(utt_owner_match ? utt_spk_name : "Speaker 1", transcript);
+                if (utt_owner_match) {
+                    state.record_conv_speaker_turn(utt_spk_name, utt_emb);
+                    if (utt_spk_score >= 0.50f && snr_db >= 14.0f && asr_rate == 16000 && asr_samples.size() >= 24000u) {
+                        state.maybe_cache_clean_voxlock_target(utt_spk_name, asr_samples);
+                    }
+                }
             }
             const double total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_asr0).count()
                                     + (used_smart_peek ? res.total_ms : 0.0);
@@ -14688,8 +14925,23 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_wake_ref_emb.clear();
             asr_wake_ref_name.clear();
             asr_spk_leave_trimmed    = false;
+            asr_has_direct_wake      = false;
+            asr_is_cont_followup     = false;
+            asr_vl_has_snap          = false;
+            asr_vl_enr_snap          = {};
+            asr_vl_ref_snap.clear();
+            asr_vl_spk_snap.clear();
+            asr_vl_head_rescued      = false;
             if (state.has_speaker_id()) {
-                (void) state.get_recent_wake_speaker_emb(15.0, asr_wake_ref_emb, asr_wake_ref_name);
+                asr_has_direct_wake = state.get_recent_wake_speaker_emb(15.0, asr_wake_ref_emb, asr_wake_ref_name);
+                if (!asr_has_direct_wake) {
+                    asr_is_cont_followup = state.get_recent_conv_speaker_emb(90.0, asr_wake_ref_emb, asr_wake_ref_name);
+                }
+            }
+            if (state.wake_voxlock_active()) {
+                state.snapshot_wake_voxlock(
+                    asr_has_direct_wake ? 15.0 : 90.0, asr_wake_ref_name,
+                    asr_vl_has_snap, asr_vl_enr_snap, asr_vl_ref_snap, asr_vl_spk_snap);
             }
             asr_spk_leave_next_check = asr_spk_leave.config().min_arm_samples;
             pending_wake_handoff_text.clear();
@@ -14831,6 +15083,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         const char * e = std::getenv("GGML_ARIFI_ASR_SPEAKER_LEAVE");
                         return !(e && std::strcmp(e, "0") == 0);
                     }();
+                    static const bool live_vl_eos_enabled = []() {
+                        const char * e = std::getenv("GGML_ARIFI_LIVE_VOXLOCK_EOS");
+                        return !(e && std::strcmp(e, "0") == 0);
+                    }();
                     const auto & scfg = asr_spk_leave.config();
                     asr_spk_leave_next_check = asr_samples.size() + scfg.step_samples;
                     if (live_spk_leave_enabled && asr_samples.size() >= scfg.min_arm_samples) {
@@ -14842,11 +15098,44 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         };
                         if (!asr_spk_leave.head_checked()) {
                             const size_t head_n = std::min(asr_samples.size(), scfg.head_samples);
-                            const float hcos = state.score_audio_against_wake_speaker_locked(
+                            float hcos = state.score_audio_against_wake_speaker_locked(
                                 std::span<const float>(asr_samples.data(), head_n), asr_wake_ref_emb, asr_wake_ref_name);
+                            // INC-050 simultaneous-overlap head rescue: if loud competing speech (TV/Quran)
+                            // overlapped the opening command so raw head_cos < min_head_cos, isolate ONLY the
+                            // short opening window with VoxLock once (~400 ms CPU, 0 VRAM) to confirm whether
+                            // the target speaker actually spoke underneath the competing audio!
+                            if (hcos < scfg.min_head_cos && live_vl_eos_enabled && state.wake_voxlock_active() &&
+                                asr_vl_has_snap && head_n >= 4800u) {
+                                std::string vl_spk = asr_vl_spk_snap.empty() ? "wake_speaker" : asr_vl_spk_snap;
+                                if (state.resolve_voxlock_enrollment(asr_vl_enr_snap, asr_vl_ref_snap, vl_spk)) {
+                                    std::vector<float> iso_head;
+                                    {
+                                        std::lock_guard<std::mutex> vlk(state.voxlock_mu);
+                                        iso_head = state.voxlock.isolate(
+                                            std::span<const float>(asr_samples.data(), head_n), 16000, asr_vl_enr_snap);
+                                    }
+                                    if (iso_head.size() >= 4800u) {
+                                        const float raw_hrms = calc_rms(std::span<const float>(asr_samples.data(), head_n));
+                                        const float iso_hrms = calc_rms(iso_head);
+                                        const float iso_hcos = state.score_audio_against_wake_speaker_locked(
+                                            iso_head, asr_wake_ref_emb, asr_wake_ref_name);
+                                        // Only rescue head if VoxLock preserved real target-speaker energy (>= 28% RMS)
+                                        // AND raised WeSpeaker similarity cleanly above 0.40 (prevents attenuated
+                                        // background speech from self-confirming via spectral masking bias).
+                                        if (iso_hrms >= std::max(scfg.min_window_rms, raw_hrms * 0.28f) &&
+                                            iso_hcos >= std::max(0.40f, hcos + 0.12f)) {
+                                            std::fprintf(stderr,
+                                                         "[Wyoming ASR] VoxLock overlap head rescue (%s: raw %.2f -> iso %.2f, rms %.3f/%.3f)\n",
+                                                         vl_spk.c_str(), hcos, iso_hcos, iso_hrms, raw_hrms);
+                                            hcos = iso_hcos;
+                                            asr_vl_head_rescued = true;
+                                        }
+                                    }
+                                }
+                            }
                             asr_spk_leave.set_head_cos(hcos);
                         }
-                        if (asr_spk_leave.head_confirmed() && asr_samples.size() >= scfg.window_samples) {
+                        if (asr_samples.size() >= scfg.window_samples) {
                             const size_t wstart = asr_samples.size() - scfg.window_samples;
                             std::span<const float> wsp(asr_samples.data() + wstart, scfg.window_samples);
                             const float wrms = calc_rms(wsp);
@@ -14856,7 +15145,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                 if (asr_spk_leave.observe_window(wstart, asr_samples.size(), wrms, wcos)) {
                                     const size_t cut = std::min(asr_spk_leave.trim_end_sample(), asr_samples.size());
                                     std::fprintf(stderr,
-                                                 "[Wyoming ASR] Live speaker-leave EOS (%.2fs->%.2fs, head=%.2f, tail=%.2f)\n",
+                                                 "[Wyoming ASR] Live speaker-leave EOS%s (%.2fs->%.2fs, head=%.2f, tail=%.2f)\n",
+                                                 asr_spk_leave.unconfirmed_triggered() ? " [unconfirmed-overlap]" : "",
                                                  static_cast<double>(asr_samples.size()) / 16000.0,
                                                  static_cast<double>(cut) / 16000.0,
                                                  asr_spk_leave.head_cos(), wcos);

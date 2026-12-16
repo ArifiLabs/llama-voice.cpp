@@ -460,6 +460,11 @@ struct SpeakerLeaveConfig {
     float  leave_cos_thresh        = 0.20f; // Active window below this counts as non-wake speaker (TV / other talker)
     float  rejoin_cos_thresh       = 0.26f; // Active window at/above this resets consecutive non-speaker count
     int    required_consec_non_spk = 2;     // Require 2 consecutive active non-speaker windows (2.0 s continuous)
+    // Simultaneous-overlap / unconfirmed-head pinned-VAD guard (INC-050):
+    // When continuous competing speech (TV/music/second talker) overlaps the opening command so raw head_cos
+    // falls below min_head_cos, prevent background audio from pinning Silero VAD open until the 30s max-dur wall.
+    size_t unconfirmed_min_samples = 80000; // 5.0 s minimum before closing an unconfirmed-head non-target stream
+    int    unconfirmed_consec      = 3;     // 3 consecutive active non-speaker windows (3.0 s continuous)
 };
 
 class SpeakerLeaveTracker {
@@ -467,14 +472,15 @@ public:
     explicit SpeakerLeaveTracker(SpeakerLeaveConfig cfg = {}) : cfg_(cfg) {}
 
     void reset() {
-        head_checked_    = false;
-        head_confirmed_  = false;
-        head_cos_        = -1.0f;
-        consec_non_spk_  = 0;
-        first_bad_start_ = 0;
-        triggered_       = false;
-        trim_end_sample_ = 0;
-        last_cos_        = -1.0f;
+        head_checked_      = false;
+        head_confirmed_    = false;
+        head_cos_          = -1.0f;
+        consec_non_spk_    = 0;
+        first_bad_start_   = 0;
+        triggered_         = false;
+        unconfirmed_trig_  = false;
+        trim_end_sample_   = 0;
+        last_cos_          = -1.0f;
     }
 
     const SpeakerLeaveConfig & config() const noexcept { return cfg_; }
@@ -483,7 +489,14 @@ public:
     float  head_cos() const noexcept { return head_cos_; }
     float  last_cos() const noexcept { return last_cos_; }
     bool   triggered() const noexcept { return triggered_; }
+    bool   unconfirmed_triggered() const noexcept { return unconfirmed_trig_; }
     size_t trim_end_sample() const noexcept { return trim_end_sample_; }
+
+    // True when raw opening speech failed target-speaker confirmation or a trailing non-target window appeared,
+    // signaling that simultaneous competing speech may be pinning raw VAD open (trigger for live VoxLock stream).
+    bool overlap_suspected() const noexcept {
+        return head_checked_ && (!head_confirmed_ || consec_non_spk_ >= 1);
+    }
 
     // Record the opening [0..head_samples] similarity to the waking speaker.
     void set_head_cos(float cos_sim) {
@@ -493,9 +506,10 @@ public:
     }
 
     // Observe one trailing [window_start, window_start + window_samples) audio window.
-    // Returns true on the transition that confirms the waking speaker has left.
+    // Returns true on the transition that confirms the waking speaker has left (or when an unconfirmed-head
+    // stream stays strictly non-target past unconfirmed_min_samples, INC-050).
     bool observe_window(size_t window_start, size_t total_samples, float window_rms, float cos_sim) {
-        if (triggered_ || !head_confirmed_) return false;
+        if (triggered_ || !head_checked_) return false;
         if (window_rms < cfg_.min_window_rms) {
             return false; // Quiet pause: do not count as another speaker
         }
@@ -505,32 +519,50 @@ public:
                 first_bad_start_ = window_start;
             }
             ++consec_non_spk_;
-            if (consec_non_spk_ >= cfg_.required_consec_non_spk) {
+            if (head_confirmed_) {
+                if (consec_non_spk_ >= cfg_.required_consec_non_spk) {
+                    const size_t cand_end = std::max(cfg_.min_trim_end_samples,
+                                                     std::min(total_samples, first_bad_start_ + cfg_.tail_keep_pad_samples));
+                    if (total_samples > cand_end && (total_samples - cand_end) >= cfg_.min_trim_savings) {
+                        triggered_       = true;
+                        trim_end_sample_ = cand_end;
+                        return true;
+                    }
+                }
+            } else if (total_samples >= cfg_.unconfirmed_min_samples &&
+                       consec_non_spk_ >= cfg_.unconfirmed_consec) {
+                // Continuous competing audio kept raw head_cos low AND stayed non-target for 3+ windows:
+                // close early instead of letting background audio pin VAD to 30s, keeping the opening window
+                // up to first_bad_start + pad so post-EOS VoxLock can still extract any overlapped opening command.
                 const size_t cand_end = std::max(cfg_.min_trim_end_samples,
                                                  std::min(total_samples, first_bad_start_ + cfg_.tail_keep_pad_samples));
-                if (total_samples > cand_end && (total_samples - cand_end) >= cfg_.min_trim_savings) {
-                    triggered_       = true;
-                    trim_end_sample_ = cand_end;
-                    return true;
-                }
+                triggered_        = true;
+                unconfirmed_trig_ = true;
+                trim_end_sample_  = cand_end;
+                return true;
             }
         } else if (cos_sim >= cfg_.rejoin_cos_thresh) {
             consec_non_spk_  = 0;
             first_bad_start_ = 0;
+            // If the target speaker clearly appeared in a later window after noisy opening overlap, confirm head!
+            if (!head_confirmed_ && cos_sim >= cfg_.min_head_cos) {
+                head_confirmed_ = true;
+            }
         }
         return false;
     }
 
 private:
     SpeakerLeaveConfig cfg_;
-    bool               head_checked_    = false;
-    bool               head_confirmed_  = false;
-    float              head_cos_        = -1.0f;
-    int                consec_non_spk_  = 0;
-    size_t             first_bad_start_ = 0;
-    bool               triggered_       = false;
-    size_t             trim_end_sample_ = 0;
-    float              last_cos_        = -1.0f;
+    bool               head_checked_     = false;
+    bool               head_confirmed_   = false;
+    float              head_cos_         = -1.0f;
+    int                consec_non_spk_   = 0;
+    size_t             first_bad_start_  = 0;
+    bool               triggered_        = false;
+    bool               unconfirmed_trig_ = false;
+    size_t             trim_end_sample_  = 0;
+    float              last_cos_         = -1.0f;
 };
 
 // Fail-open post-STT chatter gate (e.g. TV/room background speech filter) speaking JSONL over stdin/stdout:

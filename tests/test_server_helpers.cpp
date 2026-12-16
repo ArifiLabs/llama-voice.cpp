@@ -859,6 +859,26 @@ int main() {
             CHECK(!tr_long.observe_window(ws, ws + 24000, 0.05f, 0.44f));
         }
         CHECK(!tr_long.triggered());
+
+        // Case 6 (INC-050): Simultaneous overlap / continuous competing speech pinning VAD past 5 s
+        llama_voice::SpeakerLeaveTracker tr_ov;
+        tr_ov.set_head_cos(0.18f);
+        CHECK(!tr_ov.head_confirmed());
+        CHECK(tr_ov.overlap_suspected());
+        CHECK(!tr_ov.observe_window(32000, 56000, 0.06f, 0.08f)); // 3.5s (1)
+        CHECK(!tr_ov.observe_window(48000, 72000, 0.06f, 0.06f)); // 4.5s (2)
+        CHECK(tr_ov.observe_window(64000, 88000, 0.06f, 0.05f));  // 5.5s (3 >= unconfirmed_min_samples) -> fires!
+        CHECK(tr_ov.triggered() && tr_ov.unconfirmed_triggered());
+        CHECK(tr_ov.trim_end_sample() == 40000u); // keeps opening command window for post-EOS VoxLock
+
+        // Case 7 (INC-050): Noisy overlap opening where target speaker clearly speaks later -> confirms head & holds
+        llama_voice::SpeakerLeaveTracker tr_late;
+        tr_late.set_head_cos(0.22f);
+        CHECK(!tr_late.head_confirmed());
+        CHECK(!tr_late.observe_window(32000, 56000, 0.05f, 0.12f)); // noisy opening
+        CHECK(!tr_late.observe_window(48000, 72000, 0.05f, 0.45f)); // target speaks clearly -> confirms & resets!
+        CHECK(tr_late.head_confirmed());
+        CHECK(!tr_late.triggered());
     }
 
     // 14. L-090: High-bit-depth WAV export (24-bit PCM + 32-bit float) and Audiobook chapter parser
