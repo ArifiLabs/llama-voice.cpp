@@ -10833,6 +10833,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.edgein.is_loaded()) add_le("edgein_omni");
             if (state.overtone.is_loaded()) add_le("overtone");
             if (state.ap_bwe.is_loaded()) add_le("ap_bwe");
+            if (state.sava.is_loaded()) add_le("sava");
             if (state.srota_turn.is_loaded()) add_le("srota_turn");
             if (state.diarizer.is_loaded()) add_le("nemotron_diarizer");
             if (state.voxlock.is_loaded()) add_le("voxlock");
@@ -15477,7 +15478,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     bool                 asr_has_cmd_cur               = false;
     llama_voice::SavaState       wyo_sava_state;
     llama_voice::SavaFrameOut    wyo_sava_last;
+    bool                         wyo_sava_inited               = false;
     bool                         wyo_sava_has_frame            = false;
+    bool                         wyo_sava_closed_turn          = false;
     int                          wyo_sava_last_eval_sil_ms     = -1;
     llama_voice::SrotaTurnStream wyo_srota_stream;
     bool                 wyo_srota_fed_preroll         = false;
@@ -15736,8 +15739,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     }();
     auto step_wyo_sava = [&](std::span<const float> frame) {
         if (!state.has_sava() || (!wyo_sava_eos_enabled && !wyo_sava_vad_assist) || frame.empty()) return;
-        if (wyo_sava_state.frames() == 0 && !wyo_sava_has_frame) {
+        if (!wyo_sava_inited) {
             state.sava.reset_state(wyo_sava_state);
+            wyo_sava_inited = true;
         }
         auto outs = state.sava.push_samples(frame.data(), frame.size(), wyo_sava_state);
         if (!outs.empty()) {
@@ -15777,8 +15781,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 llama_voice::StreamChunker::is_utterance_complete(cmd_norm);
             const auto dec = asr_eos.on_srota_eot_result(p_eot, /*semantic_checked=*/true, complete, kFireThr, kSoloThr, kHoldThr);
             if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
-                smart_peek_res     = std::move(pres);
-                has_smart_peek_res = true;
+                wyo_sava_closed_turn = true;
+                smart_peek_res       = std::move(pres);
+                has_smart_peek_res   = true;
                 std::fprintf(stderr,
                              "[Wyoming ASR] sava-eos closed (p_eot=%.2f, h200=%.2f, sil=%dms, peek=%.1f ms): \"%s\"\n",
                              p_eot, wyo_sava_last.turn_horizons[1], sil_ms, smart_peek_res.total_ms, pnorm.c_str());
@@ -15791,6 +15796,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         } else {
             const auto dec = asr_eos.on_srota_eot_result(p_eot, /*semantic_checked=*/false, false, kFireThr, kSoloThr, kHoldThr);
             if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
+                wyo_sava_closed_turn = true;
                 std::fprintf(stderr, "[Wyoming ASR] sava-eos solo-closed (p_eot=%.2f, sil=%dms)\n", p_eot, sil_ms);
             }
         }
@@ -17671,9 +17677,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_post_preroll_speech       = false;
             asr_handoff_ms_cur            = 0;
             asr_has_cmd_cur               = false;
-            if (state.has_sava()) state.sava.reset_state(wyo_sava_state);
+            if (state.has_sava()) {
+                state.sava.reset_state(wyo_sava_state);
+                wyo_sava_inited = true;
+            }
             wyo_sava_last                 = {};
             wyo_sava_has_frame            = false;
+            wyo_sava_closed_turn          = false;
             wyo_sava_last_eval_sil_ms     = -1;
             wyo_srota_stream.reset();
             wyo_srota_fed_preroll         = false;
@@ -17846,7 +17856,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     const bool no_speech = (dec == llama_voice::WyomingEosDecision::kNoSpeechTimeout) &&
                                            (asr_vad_max_prob < 0.20f ||
                                             (asr_vad_speech_cnt < 3 && asr_vad_soft_cnt < 5));
-                    if (!finalize_wyoming_asr(llama_voice::WyomingEosTracker::decision_name(dec), no_speech)) break;
+                    const char * eos_tag = (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded && wyo_sava_closed_turn)
+                                               ? "server-vad:sava-eos"
+                                               : llama_voice::WyomingEosTracker::decision_name(dec);
+                    if (!finalize_wyoming_asr(eos_tag, no_speech)) break;
                 } else if (state.wyoming_server_vad_active() && asr_eos.in_command() &&
                            state.has_speaker_id() && (!asr_wake_ref_emb.empty() || !asr_wake_ref_name.empty()) &&
                            asr_rate == 16000 && asr_samples.size() >= asr_spk_leave_next_check) {

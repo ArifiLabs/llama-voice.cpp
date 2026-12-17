@@ -231,17 +231,21 @@ int main(int argc, char ** argv) {
             return out;
         };
         auto a = run_chunked(160);
-        auto b = run_chunked(640);
-        auto c = run_chunked(2000);
+        auto b = run_chunked(512); // Wyoming 32 ms Silero hop (< 640-sample SAVA frame)
+        auto c = run_chunked(640);
+        auto d = run_chunked(2000);
         float max_diff = 0.0f;
-        check(a.size() == b.size() && b.size() == c.size(), "streaming chunk sizes emit identical frame count");
-        for (size_t i = 0; i < std::min({a.size(), b.size(), c.size()}); ++i) {
+        check(a.size() == b.size() && b.size() == c.size() && c.size() == d.size(),
+              "streaming chunk sizes (160/512/640/2000) emit identical frame count");
+        for (size_t i = 0; i < std::min({a.size(), b.size(), c.size(), d.size()}); ++i) {
             max_diff = std::max(max_diff, std::fabs(a[i].speech - b[i].speech));
             max_diff = std::max(max_diff, std::fabs(a[i].turn - b[i].turn));
             max_diff = std::max(max_diff, std::fabs(a[i].speech - c[i].speech));
             max_diff = std::max(max_diff, std::fabs(a[i].turn - c[i].turn));
+            max_diff = std::max(max_diff, std::fabs(a[i].speech - d[i].speech));
+            max_diff = std::max(max_diff, std::fabs(a[i].turn - d[i].turn));
         }
-        check(max_diff < 1e-6f, "streaming chunk sizes are bit-exact invariant");
+        check(max_diff < 1e-6f, "streaming chunk sizes (incl. 512-sample Wyoming hop) are bit-exact invariant");
     }
 
     // 3. Long-stream sliding-window ring wraparound (> 512 frames = 24 s / 600 frames)
