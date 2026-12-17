@@ -195,11 +195,14 @@ struct BargeInStepResult {
 struct NeuralTurnDecision {
     TurnAction action                    = TurnAction::NA;
     float      p_eot                     = 0.0f;
+    float      p_eot_200ms               = 0.0f;
     float      p_int                     = 0.0f;
     bool       fire_barge_in             = false;
     bool       is_backchannel            = false;
     bool       fire_end_of_turn          = false;
     bool       speculative_prefill_ready = false;
+    bool       eager_end_of_turn         = false; // Fish-ATD-style revocable early draft trigger
+    bool       user_resumed              = false; // User resumed speaking after eager_end_of_turn
 };
 
 class TurnController {
@@ -228,6 +231,7 @@ public:
 
     void on_response_finished() noexcept {
         reset_barge_in_state();
+        eager_armed_ = false;
         deferred_.discard();
     }
 
@@ -359,6 +363,64 @@ public:
         return d;
     }
 
+    // Revocable 3-stage End-of-Turn controller powered by Engine #24 (Inworld SAVA, 0 MiB VRAM).
+    // Uses SAVA's multi-horizon EOT (0 ms + 200 ms) to implement the revocable eager-draft contract:
+    //   1. eager_end_of_turn: arms early silent LLM prefill / draft while user pauses near turn end
+    //   2. user_resumed:      revokes the silent draft cleanly if user resumes speaking
+    //   3. fire_end_of_turn:  commits playback when turn_0ms confirms completion
+    NeuralTurnDecision observe_sava_turn(
+        float  speech_prob,
+        float  p_eot_0ms,
+        float  p_eot_200ms,
+        bool   assistant_speaking,
+        bool   user_has_spoken,
+        double silence_ms) {
+        NeuralTurnDecision d;
+        d.p_eot       = std::clamp(p_eot_0ms, 0.0f, 1.0f);
+        d.p_eot_200ms = std::clamp(p_eot_200ms, 0.0f, 1.0f);
+
+        if (assistant_speaking || !user_has_spoken) {
+            eager_armed_ = false;
+            return d;
+        }
+
+        const bool speaking = (speech_prob >= 0.5f);
+        if (speaking) {
+            if (eager_armed_) {
+                d.user_resumed = true;
+                eager_armed_   = false;
+                ++eager_drafts_revoked_;
+            }
+            return d;
+        }
+
+        const float eager_thr = std::max(0.45f, cfg_.neural_eot_threshold - 0.18f);
+        const float commit_thr = cfg_.neural_eot_threshold;
+        if (silence_ms >= cfg_.neural_min_silence_ms && d.p_eot >= commit_thr) {
+            d.action                    = TurnAction::NTT;
+            d.fire_end_of_turn          = true;
+            d.speculative_prefill_ready = true;
+            eager_armed_                = false;
+            ++neural_eots_fired_;
+            return d;
+        }
+
+        if (!eager_armed_ && silence_ms >= 80.0 &&
+            (d.p_eot_200ms >= eager_thr || d.p_eot >= eager_thr)) {
+            d.eager_end_of_turn         = true;
+            d.speculative_prefill_ready = true;
+            eager_armed_                = true;
+            ++eager_drafts_armed_;
+        } else if (eager_armed_) {
+            d.speculative_prefill_ready = true;
+        }
+        return d;
+    }
+
+    bool eager_draft_armed() const noexcept { return eager_armed_; }
+    uint64_t eager_drafts_armed() const noexcept { return eager_drafts_armed_; }
+    uint64_t eager_drafts_revoked() const noexcept { return eager_drafts_revoked_; }
+
     DeferredAudioQueue & deferred() noexcept { return deferred_; }
     const DeferredAudioQueue & deferred() const noexcept { return deferred_; }
 
@@ -382,6 +444,9 @@ private:
     uint64_t             barge_ins_fired_      = 0;
     uint64_t             backchannels_ignored_ = 0;
     uint64_t             neural_eots_fired_    = 0;
+    bool                 eager_armed_          = false;
+    uint64_t             eager_drafts_armed_   = 0;
+    uint64_t             eager_drafts_revoked_ = 0;
 };
 
 } // namespace llama_voice

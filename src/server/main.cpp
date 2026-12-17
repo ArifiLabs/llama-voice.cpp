@@ -32,6 +32,7 @@
 #include "llama_voice/speaker_id.hpp"
 #include "llama_voice/speaker_memory.hpp"
 #include "llama_voice/voice_directives.hpp"
+#include "llama_voice/sava.hpp"
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
@@ -846,6 +847,16 @@ struct ServerState {
     bool                                            breeze_actor_auto   = false; // --breeze-actor-auto
     bool                                            qwen3_actor_auto    = false; // --qwen3-actor-auto
     llama_voice::WakeAsrTurnLog                     wake_asr_log;                // Live last-32 wake + ASR incident ring buffer
+    llama_voice::SavaModel                          sava;
+    std::string                                     sava_path;
+    struct SavaHttpSession {
+        llama_voice::SavaState    st;
+        llama_voice::SavaFrameOut last;
+        bool                      has_frame = false;
+        int64_t                   last_used_ms = 0;
+    };
+    std::mutex                                      sava_http_mu;
+    std::unordered_map<std::string, SavaHttpSession> sava_http_sessions;
     llama_voice::SrotaTurnModel                     srota_turn;
     std::string                                     srota_turn_path;
     bool                                            srota_turn_force_cpu = false;
@@ -1249,6 +1260,7 @@ struct ServerState {
     bool has_restorer() const noexcept         { return !restorer_path.empty() && restorer.is_loaded(); }
     bool has_overtone() const noexcept         { return !overtone_path.empty(); }
     bool has_ap_bwe() const noexcept           { return !ap_bwe_path.empty(); }
+    bool has_sava() const noexcept             { return !sava_path.empty() && sava.is_loaded(); }
     bool has_srota_turn() const noexcept       { return !srota_turn_path.empty() && srota_turn.is_loaded(); }
     bool has_diarizer() const noexcept         { return !diarizer_path.empty() && diarizer.is_loaded(); }
     bool has_voxlock() const noexcept          { return !voxlock_path.empty() && voxlock.is_loaded(); }
@@ -10693,6 +10705,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"proactive_turns_spoken\":" << state.proactive_turns_spoken.load()
            << ",\"active_delegated_tasks\":" << state.task_delegator.active_count()
            << ",\"delegated_tasks_spoken\":" << state.delegated_tasks_spoken.load()
+           << ",\"sava_enabled\":" << (state.has_sava() ? "true" : "false")
+           << ",\"sava_backend\":\"" << (state.has_sava() ? state.sava.backend_name() : "none") << "\""
            << ",\"srota_turn_enabled\":" << (state.has_srota_turn() ? "true" : "false")
            << ",\"srota_turn_backend\":\"" << (state.has_srota_turn() ? state.srota_turn.backend_name() : "none") << "\""
            << ",\"live_diarize_stream\":" << ((state.has_diarizer() && state.has_stt() && state.stt_is_cohere) ? "true" : "false")
@@ -10897,10 +10911,15 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.has_kale())      add_t("kale-nano");
         }
         js << "],\"vad\":[";
-        if (state.has_vad()) js << "\"silero-vad-v5\"";
+        {
+            bool vf_vad = true;
+            if (state.has_sava()) { js << "\"sava\""; vf_vad = false; }
+            if (state.has_vad())  { if (!vf_vad) js << ","; js << "\"silero-vad-v5\""; }
+        }
         js << "],\"turn\":[";
-        if (state.has_srota_turn()) js << "\"srota-turn\"";
-        else if (state.has_vad())   js << "\"silero-vad-turn\"";
+        if (state.has_sava())            js << "\"sava\"";
+        else if (state.has_srota_turn()) js << "\"srota-turn\"";
+        else if (state.has_vad())        js << "\"silero-vad-turn\"";
         js << "]},\"backend\":\"llama-voice.cpp\""
            << ",\"device\":\"" << json_escape(bname) << "\""
            << ",\"alias\":\"" << json_escape(state.server_alias) << "\""
@@ -11729,10 +11748,92 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         return false;
     };
 
+    // Engine #24 (Inworld SAVA): POST /v1/audio/sava
+    // Accepts WAV/FLAC/MP3/Opus or raw s16le PCM (?sample_rate=16000) and returns unified VAD + 4-horizon EOT + turns.
+    if (method == "POST" && path == "/v1/audio/sava") {
+        if (!state.has_sava()) {
+            const std::string e = "{\"error\":\"sava model not loaded (pass --sava <sava.gguf>)\"}";
+            send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        uint32_t def_sr = 16000;
+        const std::string sr_q = get_query_param("sample_rate");
+        if (!sr_q.empty()) {
+            try {
+                const int v = std::stoi(sr_q);
+                if (v >= 8000 && v <= 48000) def_sr = static_cast<uint32_t>(v);
+            } catch (...) {}
+        }
+        std::vector<float> samples;
+        uint32_t sr = def_sr;
+        if (!extract_audio_payload(samples, sr, def_sr) || samples.empty()) {
+            const std::string e = "{\"error\":\"invalid or empty audio payload\"}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::vector<float> pcm_16k;
+        std::span<const float> in_16k = samples;
+        if (sr != 16000 && sr > 0) {
+            const size_t n16 = std::max<size_t>(1, static_cast<size_t>((static_cast<uint64_t>(samples.size()) * 16000ULL) / sr));
+            pcm_16k.resize(n16);
+            for (size_t i = 0; i < n16; ++i) {
+                const double pos = (static_cast<double>(i) * static_cast<double>(sr)) / 16000.0;
+                const size_t i0 = std::min(samples.size() - 1, static_cast<size_t>(pos));
+                const size_t i1 = std::min(samples.size() - 1, i0 + 1);
+                const double fr = pos - static_cast<double>(i0);
+                pcm_16k[i] = static_cast<float>(samples[i0] * (1.0 - fr) + samples[i1] * fr);
+            }
+            in_16k = pcm_16k;
+        }
+        const auto res = state.sava.analyze(in_16k.data(), in_16k.size());
+        size_t sp_cnt = 0;
+        float max_sp = 0.0f;
+        for (float v : res.speech) {
+            if (v >= 0.5f) ++sp_cnt;
+            if (v > max_sp) max_sp = v;
+        }
+        const double sp_ratio = res.speech.empty() ? 0.0 : (static_cast<double>(sp_cnt) / static_cast<double>(res.speech.size()));
+        const float final_sp  = res.speech.empty() ? 0.0f : res.speech.back();
+        const float final_ot  = res.speech_ontime.empty() ? 0.0f : res.speech_ontime.back();
+        const float final_tu  = res.turn.empty() ? 0.0f : res.turn.back();
+        const auto  final_h   = res.turn_horizons.empty() ? std::array<float, 4>{} : res.turn_horizons.back();
+        std::ostringstream js;
+        js << "{\"backend\":\"" << json_escape(state.sava.backend_name()) << "\""
+           << ",\"frames\":" << res.speech.size()
+           << ",\"audio_sec\":" << res.audio_sec
+           << ",\"elapsed_ms\":" << res.total_ms
+           << ",\"rtf\":" << res.rtf
+           << ",\"speech_ratio\":" << sp_ratio
+           << ",\"max_speech\":" << max_sp
+           << ",\"final_speech\":" << final_sp
+           << ",\"final_speech_ontime\":" << final_ot
+           << ",\"final_turn\":" << final_tu
+           << ",\"turn_horizons\":[" << final_h[0] << "," << final_h[1] << "," << final_h[2] << "," << final_h[3] << "]"
+           << ",\"turns\":[";
+        for (size_t i = 0; i < res.turns.size(); ++i) {
+            const auto & t = res.turns[i];
+            if (i > 0) js << ",";
+            js << "{\"start_s\":" << t.start_seconds()
+               << ",\"end_s\":" << t.end_seconds()
+               << ",\"speech_ms\":" << t.speech_ms
+               << ",\"reason\":\"" << json_escape(t.reason) << "\""
+               << ",\"kept\":" << (t.kept ? "true" : "false") << "}";
+        }
+        js << "]}";
+        const std::string out = js.str();
+        send_http_response(fd, 200, "OK", "application/json", out.data(), out.size());
+        close_socket(fd);
+        return;
+    }
+
     // Omarchy voice-lite stateful streaming VAD endpoint: POST /v1/audio/vad
-    // Accepts raw 16 kHz s16le PCM (or empty body with ?reset=1), X-Voice-Session header, optional ?threshold=0.5.
+    // Accepts raw 16 kHz s16le PCM (or empty body with ?reset=1), X-Voice-Session header, optional ?threshold=0.5&engine=sava|silero.
     if (method == "POST" && path == "/v1/audio/vad") {
-        if (!state.has_vad()) {
+        const std::string eng_q = to_lower_ascii(get_query_param("engine"));
+        const bool use_sava_vad = state.has_sava() && (eng_q == "sava" || (eng_q.empty() && !state.has_vad()));
+        if (!use_sava_vad && !state.has_vad()) {
             const std::string e = "{\"error\":\"vad model not loaded\"}";
             send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
             close_socket(fd);
@@ -11747,6 +11848,74 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
                 const float v = std::stof(thr_q);
                 if (std::isfinite(v)) thr = std::clamp(v, 0.0f, 1.0f);
             } catch (...) {}
+        }
+        if (use_sava_vad) {
+            const std::string skey = voice_session_hdr.empty() ? "default" : voice_session_hdr;
+            if (body.empty() && do_reset) {
+                std::lock_guard<std::mutex> lk(state.sava_http_mu);
+                state.sava_http_sessions.erase(skey);
+                const std::string ok = "{\"prob\":0.0,\"speech\":false,\"speech_ontime\":0.0,\"turn\":0.0,\"turn_horizons\":[0,0,0,0],\"pending\":false,\"engine\":\"sava\"}";
+                send_http_response(fd, 200, "OK", "application/json", ok.data(), ok.size());
+                close_socket(fd);
+                return;
+            }
+            std::vector<float> pcm;
+            if (!body.empty()) {
+                if ((body.size() % 2) != 0) {
+                    const std::string e = "{\"error\":\"odd PCM16 byte count\"}";
+                    send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+                    close_socket(fd);
+                    return;
+                }
+                const size_t n = body.size() / 2;
+                pcm.resize(n);
+                const auto * s16 = reinterpret_cast<const int16_t *>(body.data());
+                for (size_t i = 0; i < n; ++i) pcm[i] = static_cast<float>(s16[i]) / 32768.0f;
+            }
+            llama_voice::SavaFrameOut fr;
+            bool pending = true;
+            {
+                std::lock_guard<std::mutex> lk(state.sava_http_mu);
+                auto it = state.sava_http_sessions.find(skey);
+                if (it == state.sava_http_sessions.end() || do_reset) {
+                    if (state.sava_http_sessions.size() >= 32u && it == state.sava_http_sessions.end()) {
+                        auto oldest = state.sava_http_sessions.begin();
+                        for (auto jt = state.sava_http_sessions.begin(); jt != state.sava_http_sessions.end(); ++jt) {
+                            if (jt->second.last_used_ms < oldest->second.last_used_ms) oldest = jt;
+                        }
+                        state.sava_http_sessions.erase(oldest);
+                    }
+                    auto & sess = state.sava_http_sessions[skey];
+                    sess.st = state.sava.create_state();
+                    sess.last = {};
+                    sess.has_frame = false;
+                    it = state.sava_http_sessions.find(skey);
+                }
+                auto & sess = it->second;
+                sess.last_used_ms = ServerState::now_ms();
+                auto frames = state.sava.push_samples(pcm.data(), pcm.size(), sess.st);
+                if (!frames.empty()) {
+                    sess.last = frames.back();
+                    sess.has_frame = true;
+                    pending = false;
+                } else {
+                    pending = !sess.has_frame;
+                }
+                fr = sess.last;
+            }
+            const float prob = fr.speech_ontime;
+            char out[256];
+            std::snprintf(out, sizeof(out),
+                          "{\"prob\":%.4f,\"speech\":%s,\"speech_lookahead\":%.4f,\"turn\":%.4f,"
+                          "\"turn_horizons\":[%.4f,%.4f,%.4f,%.4f],\"pending\":%s,\"engine\":\"sava\"}",
+                          static_cast<double>(prob), (prob >= thr) ? "true" : "false",
+                          static_cast<double>(fr.speech), static_cast<double>(fr.turn),
+                          static_cast<double>(fr.turn_horizons[0]), static_cast<double>(fr.turn_horizons[1]),
+                          static_cast<double>(fr.turn_horizons[2]), static_cast<double>(fr.turn_horizons[3]),
+                          pending ? "true" : "false");
+            send_http_response(fd, 200, "OK", "application/json", out, std::strlen(out));
+            close_socket(fd);
+            return;
         }
         if (body.empty() && do_reset) {
             state.vad_sessions.reset(voice_session_hdr);
@@ -11778,14 +11947,15 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
     }
 
     // Omarchy voice-lite turn completion endpoint: POST /v1/audio/turn
-    // Accepts WAV or raw s16le PCM (?sample_rate=16000, ?threshold=0.55); uses Srota-Turn when loaded, else Silero VAD EOT fallback.
+    // Accepts WAV or raw s16le PCM (?sample_rate=16000, ?threshold=0.55, ?engine=sava|srota|silero).
     if (method == "POST" && path == "/v1/audio/turn") {
-        if (!state.has_srota_turn() && !state.has_vad()) {
+        if (!state.has_sava() && !state.has_srota_turn() && !state.has_vad()) {
             const std::string e = "{\"error\":\"turn model not loaded\"}";
             send_http_response(fd, 503, "Service Unavailable", "application/json", e.data(), e.size());
             close_socket(fd);
             return;
         }
+        const std::string eng_req = to_lower_ascii(get_query_param("engine"));
         float thr = 0.55f;
         const std::string thr_q = get_query_param("threshold");
         if (!thr_q.empty()) {
@@ -11827,7 +11997,19 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         const auto t0 = std::chrono::steady_clock::now();
         float prob = 0.0f;
         const char * eng = "silero-vad";
-        if (state.has_srota_turn()) {
+        std::array<float, 4> hor = {0.0f, 0.0f, 0.0f, 0.0f};
+        bool has_hor = false;
+        const bool pick_sava  = state.has_sava() && (eng_req.empty() || eng_req == "sava");
+        const bool pick_srota = !pick_sava && state.has_srota_turn() && (eng_req.empty() || eng_req == "srota" || eng_req == "srota-turn");
+        if (pick_sava) {
+            const auto sr_res = state.sava.analyze(in_16k.data(), in_16k.size());
+            if (!sr_res.turn.empty()) {
+                prob = sr_res.turn.back();
+                hor  = sr_res.turn_horizons.back();
+                has_hor = true;
+            }
+            eng = "sava";
+        } else if (pick_srota) {
             std::vector<float> u_vec(in_16k.begin(), in_16k.end());
             std::lock_guard<std::mutex> lk(state.use_gpu_for_srota_turn() ? state.synth_mu : state.srota_turn_mu);
             const auto tr = state.srota_turn.infer_stereo(u_vec, {});
@@ -11837,10 +12019,19 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             prob = llama_voice::estimate_silero_turn_eot_prob(state.vad, in_16k);
         }
         const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        char out[192];
-        std::snprintf(out, sizeof(out),
-                      "{\"complete\":%s,\"probability\":%.4f,\"elapsed_ms\":%.2f,\"engine\":\"%s\"}",
-                      (prob >= thr) ? "true" : "false", static_cast<double>(prob), elapsed_ms, eng);
+        char out[256];
+        if (has_hor) {
+            std::snprintf(out, sizeof(out),
+                          "{\"complete\":%s,\"probability\":%.4f,\"turn_horizons\":[%.4f,%.4f,%.4f,%.4f],\"elapsed_ms\":%.2f,\"engine\":\"%s\"}",
+                          (prob >= thr) ? "true" : "false", static_cast<double>(prob),
+                          static_cast<double>(hor[0]), static_cast<double>(hor[1]),
+                          static_cast<double>(hor[2]), static_cast<double>(hor[3]),
+                          elapsed_ms, eng);
+        } else {
+            std::snprintf(out, sizeof(out),
+                          "{\"complete\":%s,\"probability\":%.4f,\"elapsed_ms\":%.2f,\"engine\":\"%s\"}",
+                          (prob >= thr) ? "true" : "false", static_cast<double>(prob), elapsed_ms, eng);
+        }
         send_http_response(fd, 200, "OK", "application/json", out, std::strlen(out));
         close_socket(fd);
         return;
@@ -15284,6 +15475,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     bool                 asr_post_preroll_speech       = false;
     int                  asr_handoff_ms_cur            = 0;
     bool                 asr_has_cmd_cur               = false;
+    llama_voice::SavaState       wyo_sava_state;
+    llama_voice::SavaFrameOut    wyo_sava_last;
+    bool                         wyo_sava_has_frame            = false;
+    int                          wyo_sava_last_eval_sil_ms     = -1;
     llama_voice::SrotaTurnStream wyo_srota_stream;
     bool                 wyo_srota_fed_preroll         = false;
     int                  wyo_srota_last_eval_sil_ms    = -1;
@@ -15527,6 +15722,81 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         }
     };
 
+    // Engine #24 (Inworld SAVA) lock-free streaming VAD assist & instant prosodic EOT on Wyoming ASR.
+    // Runs incrementally at ~1.35 ms per 40 ms frame (0 MiB VRAM), preventing 0 dB fan speech drop
+    // and closing complete turns at ~200-240 ms silence without 80 ms Srota-Turn CPU eval spikes.
+    // Kill-switches: GGML_ARIFI_WYOMING_SAVA_EOS=0, GGML_ARIFI_WYOMING_SAVA_VAD=0.
+    static const bool wyo_sava_eos_enabled = []() {
+        const char * e = std::getenv("GGML_ARIFI_WYOMING_SAVA_EOS");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    static const bool wyo_sava_vad_assist = []() {
+        const char * e = std::getenv("GGML_ARIFI_WYOMING_SAVA_VAD");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    auto step_wyo_sava = [&](std::span<const float> frame) {
+        if (!state.has_sava() || (!wyo_sava_eos_enabled && !wyo_sava_vad_assist) || frame.empty()) return;
+        if (wyo_sava_state.frames() == 0 && !wyo_sava_has_frame) {
+            state.sava.reset_state(wyo_sava_state);
+        }
+        auto outs = state.sava.push_samples(frame.data(), frame.size(), wyo_sava_state);
+        if (!outs.empty()) {
+            wyo_sava_last      = outs.back();
+            wyo_sava_has_frame = true;
+        }
+    };
+    auto maybe_run_sava_eos = [&]() -> bool {
+        if (!wyo_sava_eos_enabled || !state.has_sava() || !state.wyoming_server_vad_active()) return false;
+        if (asr_eos.trailing_silence_ms() == 0) {
+            wyo_sava_last_eval_sil_ms = -1;
+            return true;
+        }
+        if (!wyo_sava_has_frame || !asr_eos.ready_for_srota_eval(/*min_sil_ms=*/200, /*min_cmd_ms=*/360)) return true;
+        const int sil_ms = asr_eos.trailing_silence_ms();
+        if (wyo_sava_last_eval_sil_ms >= 0 && (sil_ms - wyo_sava_last_eval_sil_ms) < 80) return true;
+        wyo_sava_last_eval_sil_ms = sil_ms;
+
+        const float p_eot = wyo_sava_last.turn;
+        constexpr float kFireThr = 0.55f;
+        constexpr float kSoloThr = 0.88f;
+        constexpr float kHoldThr = 0.25f;
+        if (p_eot >= kFireThr && stt_stream_acq && asr_stt_pushed >= 320) {
+            auto pres = state.stt_stream_peek_locked(32);
+            const std::string pnorm = state.transcript_rules.normalize(pres.text);
+            std::string cmd_norm = pnorm;
+            if (!cmd_norm.empty() && asr_had_wake_preroll) {
+                const std::string wmodel = state.get_recent_wake_model(15.0);
+                if (!wmodel.empty()) {
+                    cmd_norm = llama_voice::strip_leading_wake_phrase(cmd_norm, wmodel, state.wake_custom_phrases, /*from_wake_preroll=*/true);
+                }
+            }
+            const bool early_preroll_filler = asr_had_wake_preroll &&
+                asr_eos.live_ms() < 1200 &&
+                llama_voice::WyomingEosTracker::is_wake_preroll_filler_text(cmd_norm);
+            const bool complete = !early_preroll_filler && !cmd_norm.empty() &&
+                llama_voice::StreamChunker::is_utterance_complete(cmd_norm);
+            const auto dec = asr_eos.on_srota_eot_result(p_eot, /*semantic_checked=*/true, complete, kFireThr, kSoloThr, kHoldThr);
+            if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
+                smart_peek_res     = std::move(pres);
+                has_smart_peek_res = true;
+                std::fprintf(stderr,
+                             "[Wyoming ASR] sava-eos closed (p_eot=%.2f, h200=%.2f, sil=%dms, peek=%.1f ms): \"%s\"\n",
+                             p_eot, wyo_sava_last.turn_horizons[1], sil_ms, smart_peek_res.total_ms, pnorm.c_str());
+            } else {
+                std::fprintf(stderr,
+                             "[Wyoming ASR] sava-eos %s (p_eot=%.2f, \"%s\", sil=%dms) -> patience %d ms\n",
+                             early_preroll_filler ? "preroll-filler-hold" : "semantic-dangling",
+                             p_eot, pnorm.c_str(), sil_ms, asr_eos.active_eos_silence_ms());
+            }
+        } else {
+            const auto dec = asr_eos.on_srota_eot_result(p_eot, /*semantic_checked=*/false, false, kFireThr, kSoloThr, kHoldThr);
+            if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
+                std::fprintf(stderr, "[Wyoming ASR] sava-eos solo-closed (p_eot=%.2f, sil=%dms)\n", p_eot, sil_ms);
+            }
+        }
+        return true;
+    };
+
     // Neural Prosodic End-of-Turn helper on Wyoming ASR (Engine #16 Srota-Turn, 0 VRAM under --aux-cpu).
     // Evaluates during trailing silence pauses (>= 288 ms) every 160 ms: when prosody indicates turn
     // completion, runs a single semantic peek (zero double-STT if complete!) and closes ~500-1,450 ms
@@ -15711,7 +15981,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         size_t pos = 0;
         while (pos + kWin <= asr_vad_buf.size()) {
             std::span<const float> frame(asr_vad_buf.data() + pos, kWin);
-            const float prob = eval_asr_vad_frame(frame, /*allow_quiet_boost=*/true);
+            step_wyo_sava(frame);
+            float prob = eval_asr_vad_frame(frame, /*allow_quiet_boost=*/true);
+            if (wyo_sava_vad_assist && wyo_sava_has_frame && asr_vad_in_speech && wyo_sava_last.speech_ontime >= 0.65f) {
+                prob = std::max(prob, wyo_sava_last.speech_ontime);
+            }
             if (prob > asr_vad_max_prob) asr_vad_max_prob = prob;
             if (prob >= cont_thresh) ++asr_vad_soft_cnt;
             const float push_thresh = asr_vad_in_speech ? cont_thresh : state.vad_threshold;
@@ -15760,7 +16034,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             pos += kWin;
             if (state.wyoming_server_vad_active()) {
                 (void) asr_eos.feed_prob(prob);
-                maybe_run_srota_eos();
+                if (!maybe_run_sava_eos()) maybe_run_srota_eos();
                 if (asr_eos.finished()) break;
                 maybe_run_smart_eos_peek();
                 if (asr_eos.finished()) break;
@@ -15779,7 +16053,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         size_t pos = 0;
         while (pos + kWin <= asr_vad_buf.size()) {
             std::span<const float> frame(asr_vad_buf.data() + pos, kWin);
-            const float prob = eval_asr_vad_frame(frame, /*allow_quiet_boost=*/false);
+            step_wyo_sava(frame);
+            float prob = eval_asr_vad_frame(frame, /*allow_quiet_boost=*/false);
+            if (wyo_sava_vad_assist && wyo_sava_has_frame && asr_eos.in_command() && wyo_sava_last.speech_ontime >= 0.65f) {
+                prob = std::max(prob, wyo_sava_last.speech_ontime);
+            }
             if (prob > asr_vad_max_prob) asr_vad_max_prob = prob;
             if (prob >= std::max(0.15f, state.vad_threshold * 0.60f)) ++asr_vad_soft_cnt;
             if (prob >= state.vad_threshold) ++asr_vad_speech_cnt;
@@ -15788,7 +16066,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 if (wyo_srota_fed_preroll) wyo_srota_stream.push_audio(frame, {}, false);
             }
             (void) asr_eos.feed_prob(prob);
-            maybe_run_srota_eos();
+            if (!maybe_run_sava_eos()) maybe_run_srota_eos();
             if (!asr_eos.finished()) maybe_run_smart_eos_peek();
             pos += kWin;
             if (asr_eos.finished()) break;
@@ -17393,6 +17671,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_post_preroll_speech       = false;
             asr_handoff_ms_cur            = 0;
             asr_has_cmd_cur               = false;
+            if (state.has_sava()) state.sava.reset_state(wyo_sava_state);
+            wyo_sava_last                 = {};
+            wyo_sava_has_frame            = false;
+            wyo_sava_last_eval_sil_ms     = -1;
             wyo_srota_stream.reset();
             wyo_srota_fed_preroll         = false;
             wyo_srota_last_eval_sil_ms    = -1;
@@ -17904,6 +18186,7 @@ void print_usage(const char * prog) {
         "  --breeze-voices <csv|all>  Route listed personas (or 'all') with sibling -ref.wav to Engine #21 Breeze-TTS-2 (Dual-CFG + streaming BigVGAN)\n"
         "  --breeze-actor-auto        Auto-route utterances with inline (laugh)/(sigh)/[laugh] or [instruct:...] to Breeze-TTS-2 when loaded\n"
         "  --qwen3-actor-auto         Auto-route non-cloned [instruct:...] utterances to Qwen3-TTS-12Hz when Breeze-TTS-2 is not selected\n"
+        "  --sava <gguf>              Engine #24 Inworld SAVA unified streaming VAD + 4-horizon EOT GGUF (25.5M CPU, 0 MiB VRAM)\n"
         "  --srota-turn <gguf>        Engine #16 Srota-Turn causal stereo full-duplex turn/barge-in GGUF\n"
         "  --srota-turn-cpu           Pin Engine #16 Srota-Turn strictly to CPU (0 MiB VRAM)\n"
         "  --srota-turn-stereo        Evaluate full stereo user+assistant audio (default: fast va-hint mode)\n"
@@ -18120,6 +18403,7 @@ int main(int argc, char ** argv) {
     bool                           ap_bwe_pause_gate      = false;
     bool                           tts_ap_bwe_enabled     = false;
     std::string                    omni_voices_spec;
+    std::string                    sava_path;
     std::string                    srota_turn_path;
     bool                           srota_turn_force_cpu = false;
     bool                           srota_turn_va_hint   = true;
@@ -18464,6 +18748,7 @@ int main(int argc, char ** argv) {
             else if (a == "--breeze-voices" && i + 1 < argc) breeze_voices_spec = argv[++i];
             else if (a == "--breeze-actor-auto") breeze_actor_auto = true;
             else if (a == "--qwen3-actor-auto") qwen3_actor_auto = true;
+            else if (a == "--sava" && i + 1 < argc) sava_path = argv[++i];
             else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
             else if (a == "--srota-turn-cpu") srota_turn_force_cpu = true;
             else if (a == "--srota-turn-stereo") srota_turn_va_hint = false;
@@ -18557,11 +18842,12 @@ int main(int argc, char ** argv) {
     const bool want_rest   = !restorer_path.empty();
     const bool want_over   = !overtone_path.empty();
     const bool want_ap_bwe = !ap_bwe_path.empty();
+    const bool want_sava   = !sava_path.empty();
     const bool want_srota  = !srota_turn_path.empty();
     const bool want_diar   = !diarizer_path.empty();
     const bool want_vox    = !voxlock_path.empty();
     const bool want_edgein = !edgein_dir.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_over && !want_ap_bwe && !want_srota && !want_diar && !want_vox && !want_edgein && audio_filter_model.empty()) {
+    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_over && !want_ap_bwe && !want_sava && !want_srota && !want_diar && !want_vox && !want_edgein && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -18685,6 +18971,7 @@ int main(int argc, char ** argv) {
         }
         push_bv(cur);
     }
+    state.sava_path           = sava_path;
     state.srota_turn_path     = srota_turn_path;
     state.srota_turn_force_cpu = srota_turn_force_cpu;
     state.srota_turn_va_hint  = srota_turn_va_hint;
@@ -19305,6 +19592,15 @@ int main(int argc, char ** argv) {
                 return EXIT_FAILURE;
             }
         }
+    }
+    if (want_sava) {
+        if (!state.sava.load(sava_path)) {
+            std::fprintf(stderr, "Failed to load Inworld SAVA (Engine #24): %s\n", sava_path.c_str());
+            return EXIT_FAILURE;
+        }
+        std::fprintf(stderr, "[Server] Loaded Engine #24 Inworld SAVA (%s, %.2f MiB, 0 MiB VRAM)\n",
+                     state.sava.backend_name().c_str(),
+                     static_cast<double>(state.sava.weight_bytes()) / (1024.0 * 1024.0));
     }
     if (want_srota) {
         const bool sr_gpu = state.use_gpu_for_srota_turn();

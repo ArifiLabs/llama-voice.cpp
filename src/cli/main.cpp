@@ -23,6 +23,7 @@
 #include "llama_voice/speech_restorer.hpp"
 #include "llama_voice/overtone.hpp"
 #include "llama_voice/ap_bwe.hpp"
+#include "llama_voice/sava.hpp"
 #include "llama_voice/srota_turn.hpp"
 #include "llama_voice/nemotron_diarizer.hpp"
 #include "llama_voice/voxlock.hpp"
@@ -69,6 +70,7 @@ void print_usage(const char * prog) {
         "  Speaker ID: %s --speaker-id <wespeaker.gguf> --in <audio.wav> [--speaker name=ref.wav ...] [--stt <whisper.gguf> --diarize]\n"
         "  Diarizer:   %s --diarizer <nemotron-3-diarization.gguf> --in <meeting.wav> [--diarizer-preset offline|streaming|low_latency] [--out <out.rttm|.srt|.json>] [--speaker-id <wespeaker.gguf> --speaker name=ref.wav]\n"
         "  Isolate:    %s --voxlock <voxlock.gguf> --target-wav <ref.wav> --in <mix.wav> --out <isolated.wav> [--voxlock-chunk 64]\n"
+        "  SAVA VAD:   %s --sava <sava.gguf> --in <audio.wav>\n"
         "  Models Hub: %s --download <preset|tier1-cpu|tier2-allrounder|tier3-studio|tier3-actor|overtone-pack|smart-home-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
         "  --download <preset>      Download pre-converted GGUF or pack (tier1-cpu, tier2-allrounder, tier3-studio, tier3-actor, overtone-pack, smart-home-pack, dictation-pack)\n"
@@ -146,6 +148,7 @@ void print_usage(const char * prog) {
         "  --voxlock <gguf>         Engine #19 VoxLock target-speaker voice isolator GGUF (24 ms causal, 0 VRAM)\n"
         "  --target-wav <ref.wav>   Target speaker 2-5 s enrollment clip for --voxlock\n"
         "  --voxlock-chunk <int>    VoxLock streaming chunk frames (default: 64; 3 = 24 ms live chunk)\n"
+        "  --sava <gguf>            Engine #24 Inworld SAVA unified streaming VAD + 4-horizon EOT GGUF (25.5M CPU, 0 VRAM)\n"
         "  --word <name>            Wake word model to scan (default: all models in bundle)\n"
         "  --threshold <float>      Wake-word detection threshold (default: 0.50)\n"
         "  --room-filter            Enable RoomNoiseFilter dual-path for wake-word scanning\n"
@@ -168,7 +171,7 @@ void print_usage(const char * prog) {
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
         "  --json-stats             Print machine-readable JSON stats to stdout\n",
-        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
+        prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog, prog);
 }
 
 double max_rss_mb() {
@@ -238,6 +241,7 @@ int main(int argc, char ** argv) {
     bool        ap_bwe_stereo_ms    = false;
     bool        ap_bwe_force_mono   = false;
     std::string srota_turn_path;
+    std::string sava_path;
     std::string agent_wav_path;
     std::string diarizer_path;
     std::string diarizer_preset  = "offline";
@@ -357,6 +361,7 @@ int main(int argc, char ** argv) {
         else if (a == "--ap-bwe-stereo-ms") ap_bwe_stereo_ms = true;
         else if (a == "--ap-bwe-mono") ap_bwe_force_mono = true;
         else if (a == "--srota-turn" && i + 1 < argc) srota_turn_path = argv[++i];
+        else if (a == "--sava" && i + 1 < argc) sava_path = argv[++i];
         else if (a == "--agent-in" && i + 1 < argc) agent_wav_path = argv[++i];
         else if (a == "--diarizer" && i + 1 < argc) diarizer_path = argv[++i];
         else if (a == "--diarizer-preset" && i + 1 < argc) diarizer_preset = argv[++i];
@@ -586,6 +591,63 @@ int main(int argc, char ** argv) {
                      (dr.audio_duration_s * 1000.0) / std::max(1e-3, dr.total_ms),
                      dr.detected_speakers, dr.max_concurrent_speakers, dr.segments.size(),
                      dr.overlap_ratio * 100.0);
+        return EXIT_SUCCESS;
+    }
+
+    // Engine #24: Standalone Inworld SAVA unified streaming VAD + 4-horizon End-of-Turn evaluation
+    if (!sava_path.empty()) {
+        if (in_wav_path.empty()) {
+            std::fprintf(stderr, "Error: --sava requires --in <audio.wav>\n");
+            return EXIT_FAILURE;
+        }
+        std::vector<float> audio;
+        uint32_t sr = 0;
+        if (!llama_voice::io::read_audio_file(in_wav_path, audio, sr)) {
+            std::fprintf(stderr, "Error reading audio: %s\n", in_wav_path.c_str());
+            return EXIT_FAILURE;
+        }
+        if (sr != 16000 && !audio.empty()) {
+            const double ratio = 16000.0 / static_cast<double>(sr);
+            std::vector<float> rs(static_cast<size_t>(std::llround(static_cast<double>(audio.size()) * ratio)));
+            for (size_t i = 0; i < rs.size(); ++i) {
+                const double p = static_cast<double>(i) / ratio;
+                const size_t i0 = std::min(audio.size() - 1, static_cast<size_t>(p));
+                const size_t i1 = std::min(audio.size() - 1, i0 + 1);
+                const float f = static_cast<float>(p - static_cast<double>(i0));
+                rs[i] = audio[i0] * (1.0f - f) + audio[i1] * f;
+            }
+            audio = std::move(rs);
+        }
+        llama_voice::SavaModel sm;
+        if (!sm.load(sava_path)) {
+            std::fprintf(stderr, "Error loading SAVA GGUF: %s\n", sava_path.c_str());
+            return EXIT_FAILURE;
+        }
+        auto r = sm.analyze(audio.data(), audio.size());
+        size_t sp_cnt = 0;
+        float max_sp = 0.0f;
+        for (float v : r.speech) {
+            if (v >= 0.5f) ++sp_cnt;
+            if (v > max_sp) max_sp = v;
+        }
+        const double sp_pct = r.speech.empty() ? 0.0 : (100.0 * static_cast<double>(sp_cnt) / static_cast<double>(r.speech.size()));
+        const float end_t0 = r.turn.empty() ? 0.0f : r.turn.back();
+        const auto  end_h  = r.turn_horizons.empty() ? std::array<float, 4>{} : r.turn_horizons.back();
+        std::printf("[SAVA %s] %.2f MiB | %.2fs (%zu frames) in %.1f ms (%.2f ms/frame, %.1fx RT) | speech=%.1f%% peak=%.3f | eot=[%.3f, %.3f, %.3f, %.3f] | turns=%zu\n",
+                    sm.backend_name().c_str(),
+                    static_cast<double>(sm.weight_bytes()) / (1024.0 * 1024.0),
+                    r.audio_sec, r.speech.size(), r.total_ms,
+                    r.speech.empty() ? 0.0 : r.total_ms / static_cast<double>(r.speech.size()),
+                    r.rtf, sp_pct, static_cast<double>(max_sp),
+                    static_cast<double>(end_t0), static_cast<double>(end_h[1]),
+                    static_cast<double>(end_h[2]), static_cast<double>(end_h[3]),
+                    r.turns.size());
+        for (size_t i = 0; i < r.turns.size(); ++i) {
+            const auto & t = r.turns[i];
+            std::printf("  turn[%zu]: %.2fs .. %.2fs (speech=%dms, reason=%s, kept=%s)\n",
+                        i, t.start_seconds(), t.end_seconds(), t.speech_ms,
+                        t.reason.c_str(), t.kept ? "true" : "false");
+        }
         return EXIT_SUCCESS;
     }
 

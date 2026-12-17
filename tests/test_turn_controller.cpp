@@ -158,6 +158,29 @@ int main() {
         }
     }
 
+    // 7. Revocable 3-stage SAVA eager-draft state machine (eager_end_of_turn -> user_resumed -> commit)
+    {
+        TurnController tc(TurnControllerConfig::for_style(TurnStyle::Balanced));
+        // Short pause with high 200 ms lookahead EOT -> arms eager_end_of_turn without committing
+        auto e1 = tc.observe_sava_turn(/*speech=*/0.05f, /*t0=*/0.35f, /*t200=*/0.72f, false, true, 100.0);
+        if (!e1.eager_end_of_turn || e1.fire_end_of_turn || e1.user_resumed || !tc.eager_draft_armed()) {
+            std::fprintf(stderr, "FAIL: SAVA 200ms horizon must arm eager_end_of_turn\n");
+            return EXIT_FAILURE;
+        }
+        // User resumes speaking -> must emit user_resumed and disarm eager draft
+        auto r1 = tc.observe_sava_turn(/*speech=*/0.92f, /*t0=*/0.05f, /*t200=*/0.10f, false, true, 0.0);
+        if (!r1.user_resumed || tc.eager_draft_armed() || tc.eager_drafts_revoked() != 1) {
+            std::fprintf(stderr, "FAIL: resuming speech must revoke eager draft cleanly\n");
+            return EXIT_FAILURE;
+        }
+        // Final pause with high turn_0ms -> commits NTT cleanly
+        auto c1 = tc.observe_sava_turn(/*speech=*/0.02f, /*t0=*/0.92f, /*t200=*/0.96f, false, true, 200.0);
+        if (!c1.fire_end_of_turn || c1.action != TurnAction::NTT || tc.eager_draft_armed()) {
+            std::fprintf(stderr, "FAIL: confirmed SAVA turn_0ms must commit NTT\n");
+            return EXIT_FAILURE;
+        }
+    }
+
     std::printf("PASS: test_turn_controller (6/6 suites: styles, backchannel filter, sustained BI, grace window, FIFO defer, Srota-Turn neural)\n");
     return EXIT_SUCCESS;
 }
