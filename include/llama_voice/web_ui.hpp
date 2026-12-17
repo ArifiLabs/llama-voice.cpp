@@ -745,20 +745,21 @@ audio{width:100%;margin-top:10px}
             <label for="dxVoice">Voice Output</label>
             <select id="dxVoice">
               <option value="edgein">EdgeIn Native (~70 ms, built-in voice)</option>
-              <option value="jarvis_studio">Jarvis (Hybrid custom voice)</option>
-              <option value="joker">Joker (Hybrid Breeze acting)</option>
-              <option value="atlas">Atlas (Hybrid broadcast baritone)</option>
-              <option value="dimitri">Dimitri (Hybrid French narrator)</option>
-              <option value="smith">Agent Smith (Hybrid custom voice)</option>
-              <option value="noir">Noir (Hybrid custom voice)</option>
-              <option value="hal9000">HAL 9000 (Hybrid custom voice)</option>
+              <option value="jarvis_studio">Jarvis (Fast OmniVoice)</option>
+              <option value="joker">Joker (Fast OmniVoice)</option>
+              <option value="atlas">Atlas (Fast broadcast baritone)</option>
+              <option value="dimitri">Dimitri (Fast French narrator)</option>
+              <option value="smith">Agent Smith (Fast OmniVoice)</option>
+              <option value="noir">Noir (Fast OmniVoice)</option>
+              <option value="hal9000">HAL 9000 (Fast OmniVoice)</option>
             </select>
           </div>
           <div>
             <label for="dxBrain">Thinking Brain</label>
             <select id="dxBrain">
-              <option value="agent">Jarvis Agent (Web Search + Home + Memory)</option>
-              <option value="edgein">EdgeIn-2B (Instant local omni)</option>
+              <option value="auto">Auto (Instant EdgeIn + Web/Home Agent)</option>
+              <option value="edgein">EdgeIn-2B Only (Instant local omni)</option>
+              <option value="agent">Jarvis Agent Always (Web Search + Home + Memory)</option>
               <option value="llm">Qwen4-35B (:8080 direct LLM)</option>
             </select>
           </div>
@@ -2488,12 +2489,14 @@ audio{width:100%;margin-top:10px}
         let m; try { m = JSON.parse(ev.data); } catch { return; }
         if (m.type === 'session.ready') {
           $('dxStatus').textContent = 'Connected (' + m.backend + ')';
+          const optAuto = $('dxBrain').querySelector('option[value="auto"]');
+          if (optAuto) optAuto.disabled = !m.agent;
           const optAg = $('dxBrain').querySelector('option[value="agent"]');
           if (optAg) optAg.disabled = !m.agent;
           const optLlm = $('dxBrain').querySelector('option[value="llm"]');
           if (optLlm) optLlm.disabled = !m.llm;
           if (!DX.brainTouched) {
-            $('dxBrain').value = m.agent ? 'agent' : 'edgein';
+            $('dxBrain').value = m.agent ? 'auto' : 'edgein';
             dxSendCfg();
           }
           if (m.mic_tap) {

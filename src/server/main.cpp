@@ -9262,10 +9262,13 @@ bool proxy_tts_speech_wav(
     const std::string req_path = base_path + "/v1/audio/speech";
 
     const std::string v_low = to_lower_ascii(voice);
-    const std::string model_hint = (v_low == "atlas" || v_low == "joker") ? "breeze-tts-2" : "tts-1";
+    // Real-time Duplex Talk must ALWAYS use low-latency hot OmniVoice/Reverb (~0.5-1.0 s/clause),
+    // never offline 3B Breeze-TTS-2 (~15-29 s/clause). Append _fast on atlas to bypass --breeze-voices.
+    const std::string eff_voice  = (v_low == "atlas") ? "atlas_fast" : voice;
+    const std::string model_hint = "tts-1";
     std::ostringstream jb;
     jb << "{\"model\":\"" << model_hint
-       << "\",\"voice\":\"" << json_escape(voice)
+       << "\",\"voice\":\"" << json_escape(eff_voice)
        << "\",\"response_format\":\"wav\",\"input\":\"" << json_escape(text) << "\"}";
     const std::string body = jb.str();
 
@@ -9421,7 +9424,7 @@ bool stream_agent_unix_sock(
     bool got_done = false;
     bool ok = true;
     char rbuf[4096];
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    auto idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
 
     auto process_line = [&](const std::string & line) -> bool {
         if (line.empty()) return true;
@@ -9487,7 +9490,7 @@ bool stream_agent_unix_sock(
     };
 
     while (!cancel_flag.load() && !closing_flag.load() && !g_stop.load()) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (std::chrono::steady_clock::now() >= idle_deadline) {
             ok = false;
             if (out_err) *out_err = "agent request timed out";
             break;
@@ -9511,6 +9514,7 @@ bool stream_agent_unix_sock(
             break;
         }
         if (n == 0) break;
+        idle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
         line_buf.append(rbuf, static_cast<size_t>(n));
         bool keep_going = true;
         for (;;) {
@@ -9666,10 +9670,38 @@ void handle_edgein_duplex_websocket(
     // Session state (owned by WS reader thread; worker snapshots config & history safely)
     std::mutex cfg_mu;
     std::string cfg_voice = "edgein";
-    std::string cfg_brain = agent_avail ? "agent" : "edgein";
+    std::string cfg_brain = agent_avail ? "auto" : "edgein";
     std::string cfg_sys_prompt = "You are a natural, concise voice assistant in a live two-way spoken conversation. Reply in 1 to 2 crisp spoken sentences without markdown or bullet lists.";
     std::vector<llama_voice::ChatMessage> chat_history;
     std::atomic<uint64_t> agent_conv_epoch{0};
+
+    auto is_meaningful_transcript = [](const std::string & s) -> bool {
+        int alnum = 0;
+        for (unsigned char c : s) {
+            if (std::isalnum(c)) ++alnum;
+        }
+        return alnum >= 2;
+    };
+
+    auto needs_live_agent = [](const std::string & s) -> bool {
+        const std::string low = to_lower_ascii(s);
+        static const char * kTriggers[] = {
+            "search", "web", "internet", "online", "google", "look up", "lookup",
+            "news", "headline", "weather", "forecast", "temperature", "rain", "snow",
+            "score", "stock", "price", "bitcoin", "crypto", "today", "right now",
+            "currently", "latest", "recent", "2026", "2027", "who won", "what happened",
+            "check the", "find out", "release", "version",
+            "turn on", "turn off", "switch on", "switch off", "light", "lights", "lamp",
+            "chandelier", "kitchen", "bedroom", "bathroom", "living room", "office",
+            "thermostat", "heater", "cooling", "volume", "speaker", "music", "tv",
+            "shopping list", "remind", "remember", "memory", "ser7", "vram", "gpu", "ram",
+            "home assistant", "nutrition", "shazam"
+        };
+        for (const char * kw : kTriggers) {
+            if (low.find(kw) != std::string::npos) return true;
+        }
+        return false;
+    };
 
     std::atomic<bool>     cfg_echo_guard{tap_avail};
     std::atomic<bool>     assistant_playing{false};
@@ -9702,9 +9734,10 @@ void handle_edgein_duplex_websocket(
             sys_p     = cfg_sys_prompt;
             hist_snap = chat_history;
         }
-        if (voice != "edgein" && !tts_avail)  voice = "edgein";
-        if (brain == "agent" && !agent_avail) brain = llm_avail ? "llm" : "edgein";
-        if (brain == "llm" && !llm_avail)     brain = "edgein";
+        if (voice != "edgein" && !tts_avail)   voice = "edgein";
+        if (brain == "auto"  && !agent_avail)  brain = "edgein";
+        if (brain == "agent" && !agent_avail)  brain = llm_avail ? "llm" : "edgein";
+        if (brain == "llm"   && !llm_avail)    brain = "edgein";
         const std::string agent_conv_id = session_id + "_" + std::to_string(agent_conv_epoch.load());
 
         gen_worker = std::thread([&, gid, voice, brain, sys_p, hist_snap, agent_conv_id,
@@ -9746,6 +9779,7 @@ void handle_edgein_duplex_websocket(
                 return true;
             };
 
+            std::string eff_brain = brain;
             // Path 1: Native EdgeIn-Omni-2B end-to-end (lowest latency, ~70 ms TTFA!)
             if (voice == "edgein" && brain == "edgein") {
                 llama_voice::EdgeInGenOptions gopts;
@@ -9782,7 +9816,7 @@ void handle_edgein_duplex_websocket(
                 reply_text = r.text;
                 if (r.ttfa_ms > 0.0) ttfa_ms = r.ttfa_ms;
             } else {
-                // Path 2: Hybrid Full-Duplex (EdgeIn verbatim ASR -> EdgeIn-2B or Qwen4-35B -> EdgeIn or Custom Voice!)
+                // Path 2: Hybrid / Auto Full-Duplex (EdgeIn English ASR -> Auto/EdgeIn/Agent/LLM -> EdgeIn or Fast Custom Voice)
                 if (user_text.empty() && !utt.empty()) {
                     llama_voice::EdgeInGenOptions aopts;
                     aopts.max_new_tokens    = 96;
@@ -9792,11 +9826,14 @@ void handle_edgein_duplex_websocket(
                     {
                         std::lock_guard<std::mutex> lk(state.edgein_mu);
                         if (!cancel_gen.load()) {
-                            asr = state.edgein.generate_from_audio(utt, "Transcribe the speech verbatim.", aopts);
+                            asr = state.edgein.generate_from_audio(
+                                utt,
+                                "Transcribe the English speech verbatim. If there are no clear spoken English words, output nothing.",
+                                aopts);
                         }
                     }
                     user_text = llama_voice::VoiceDirectives::trim(asr.text);
-                    if (user_text.empty() || cancel_gen.load()) {
+                    if (!is_meaningful_transcript(user_text) || cancel_gen.load()) {
                         gen_active.store(false);
                         return;
                     }
@@ -9805,6 +9842,10 @@ void handle_edgein_duplex_websocket(
                 } else if (!user_text.empty()) {
                     (void) send_json("{\"type\":\"turn.user\",\"gen_id\":" + std::to_string(gid) +
                                      ",\"text\":\"" + json_escape(user_text) + "\"}");
+                }
+
+                if (eff_brain == "auto") {
+                    eff_brain = (agent_avail && needs_live_agent(user_text)) ? "agent" : "edgein";
                 }
 
                 auto speak_clause = [&](const std::string & cl) -> bool {
@@ -9832,7 +9873,7 @@ void handle_edgein_duplex_websocket(
                     return emit_chunk(pcm, sr);
                 };
 
-                if (brain == "agent" && agent_avail) {
+                if (eff_brain == "agent" && agent_avail) {
                     std::string chunk_buf;
                     bool first_cl = true;
                     const llama_voice::StreamChunkerConfig sc_cfg;
@@ -9877,7 +9918,7 @@ void handle_edgein_duplex_websocket(
                     } else if (!ok && !cancel_gen.load() && !agent_err.empty()) {
                         (void) send_json("{\"type\":\"error\",\"message\":\"Agent: " + json_escape(agent_err) + "\",\"fatal\":false}");
                     }
-                } else if (brain == "llm" && llm_avail) {
+                } else if (eff_brain == "llm" && llm_avail) {
                     std::vector<llama_voice::ChatMessage> msgs;
                     msgs.push_back({"system", sys_p});
                     const size_t start = (hist_snap.size() > 10u) ? (hist_snap.size() - 10u) : 0u;
@@ -9917,6 +9958,26 @@ void handle_edgein_duplex_websocket(
                     } else if (!ok && !cancel_gen.load() && !llm_err.empty()) {
                         (void) send_json("{\"type\":\"error\",\"message\":\"LLM: " + json_escape(llm_err) + "\",\"fatal\":false}");
                     }
+                } else if (voice == "edgein") {
+                    // Instant local EdgeIn-2B text + speech (~70 ms TTFA)
+                    llama_voice::EdgeInGenOptions topts;
+                    topts.max_new_tokens        = 96;
+                    topts.temperature           = 0.3f;
+                    topts.synthesize_speech     = true;
+                    topts.normalize_spoken_text = true;
+                    topts.stream_chunk_f        = 4;
+                    topts.system_prompt         = build_hist_prompt();
+                    llama_voice::EdgeInGenResult tr;
+                    {
+                        std::lock_guard<std::mutex> lk(state.edgein_mu);
+                        if (!cancel_gen.load()) {
+                            tr = state.edgein.generate_text(user_text, topts, [&](std::span<const float> ch, bool) -> bool {
+                                return emit_chunk(ch, 24000u);
+                            });
+                        }
+                    }
+                    reply_text = llama_voice::VoiceDirectives::trim(tr.text);
+                    if (tr.ttfa_ms > 0.0) ttfa_ms = tr.ttfa_ms;
                 } else {
                     llama_voice::EdgeInGenOptions topts;
                     topts.max_new_tokens    = 96;
@@ -9957,11 +10018,12 @@ void handle_edgein_duplex_websocket(
                     }
                 }
                 const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_turn0).count();
+                const std::string brain_tag = (brain == "auto") ? (eff_brain + " (auto)") : eff_brain;
                 std::ostringstream ds;
                 ds << "{\"type\":\"turn.assistant.done\",\"gen_id\":" << gid
                    << ",\"text\":\"" << json_escape(reply_text)
                    << "\",\"voice\":\"" << json_escape(voice)
-                   << "\",\"brain\":\"" << json_escape(brain)
+                   << "\",\"brain\":\"" << json_escape(brain_tag)
                    << "\",\"ttfa_ms\":" << ttfa_ms
                    << ",\"total_ms\":" << tot_ms << "}";
                 (void) send_json(ds.str());
@@ -10048,6 +10110,16 @@ void handle_edgein_duplex_websocket(
             char sbuf[180];
             std::snprintf(sbuf, sizeof(sbuf),
                           "{\"type\":\"duplex.state\",\"state\":\"echo_cooldown\",\"probs\":[1,0,0,0,0,0],\"rms\":%.4f,\"playing\":false,\"speech_s\":0}",
+                          rms);
+            (void) send_json(sbuf);
+            return;
+        }
+
+        // Yield Vulkan0 completely while an LLM/Agent turn is thinking (not yet speaking) so Qwen4-35B runs at full tok/s!
+        if (!playing && gen_active.load()) {
+            char sbuf[160];
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "{\"type\":\"duplex.state\",\"state\":\"thinking\",\"busy\":true,\"rms\":%.4f,\"playing\":false,\"speech_s\":0}",
                           rms);
             (void) send_json(sbuf);
             return;
