@@ -30,13 +30,15 @@ struct DpdfNetConfig {
 };
 
 struct DpdfNetStats {
-    double resample_ms = 0.0;
-    double stft_ms     = 0.0;
-    double infer_ms    = 0.0;
-    double istft_ms    = 0.0;
-    double total_ms    = 0.0;
-    double audio_s     = 0.0;
-    int    n_frames    = 0;
+    double resample_ms           = 0.0;
+    double stft_ms               = 0.0;
+    double infer_ms              = 0.0;
+    double istft_ms              = 0.0;
+    double total_ms              = 0.0;
+    double audio_s               = 0.0;
+    int    n_frames              = 0;
+    float  mean_adaptive_attn_db = 0.0f; // Mean applied STFT attenuation limit on active frames (0 dB = clean pass-through)
+    float  max_adaptive_attn_db  = 0.0f; // Peak applied STFT attenuation limit across active frames
 };
 
 // Physics-based Perceptual Naturalness Post-Filter (v3) executed directly inside
@@ -159,7 +161,10 @@ public:
     // Causal incremental streaming API for PCM16 at `sample_rate` (default 16 kHz for STT).
     void stream_reset(State & state, int input_sample_rate = 16000) const;
     // Enable/disable per-frame adaptive STFT dry-floor masking inside streaming push/finish.
-    void stream_set_adaptive(State & state, bool enable, const DpdfNetAdaptiveOptions & opts = {}) const;
+    void  stream_set_adaptive(State & state, bool enable, const DpdfNetAdaptiveOptions & opts = {}) const;
+    bool  stream_adaptive_enabled(const State & state) const noexcept;
+    float stream_mean_adaptive_attn_db(const State & state) const noexcept;
+    float stream_max_adaptive_attn_db(const State & state) const noexcept;
     void stream_push_pcm16(std::span<const int16_t> pcm16, State & state) const;
     std::vector<int16_t> stream_finish_pcm16(
         State &        state,

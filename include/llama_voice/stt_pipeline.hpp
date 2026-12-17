@@ -111,6 +111,58 @@ inline bool is_stage2_stt_wake_confirmed_reason(const std::string & reason) noex
     return false;
 }
 
+struct AdaptiveFilterRescueDecision {
+    bool         run_12db_floor = false;
+    bool         run_raw_rescue = false;
+    const char * skip_reason    = nullptr;
+};
+
+// Decide whether post-Pass-1 adaptive filter rescue should run (100% domain/language agnostic).
+// When per-frame adaptive DPDFNet is active, clean pass-through turns (local_snr_db >= 18 dB OR
+// mean_applied_attn_db < 1.2 dB) already sent clean dry speech into Pass 1, so re-decoding raw
+// audio against itself only rolls dice between OOV / proper-noun / foreign spellings on shifted
+// VAD trim bounds. Keeps raw rescue active for empty transcripts, one-breath lost-wake recovery,
+// legacy hard-wet DPDFNet, and genuinely attenuated far-field/noisy speech (5..18 dB, >= 1.2 dB attn).
+inline AdaptiveFilterRescueDecision decide_adaptive_filter_rescue(
+    bool  pass1_empty,
+    bool  low_conf_for_rescue,
+    float pass1_avg_logprob,
+    bool  one_breath_lost_wake,
+    float local_snr_db,
+    bool  per_frame_adaptive_active,
+    float dpdf_mean_attn_db,
+    bool  clean_gate_enabled = true) noexcept {
+    AdaptiveFilterRescueDecision d;
+    if (!pass1_empty && !low_conf_for_rescue && !one_breath_lost_wake) {
+        d.skip_reason = "high_conf";
+        return d;
+    }
+    if (local_snr_db < 5.0f && (pass1_empty || pass1_avg_logprob < -0.50f)) {
+        d.run_12db_floor = true;
+        return d;
+    }
+    if (pass1_empty || one_breath_lost_wake) {
+        d.run_raw_rescue = true;
+        return d;
+    }
+    if (local_snr_db < 5.0f) {
+        d.skip_reason = "harsh_noise";
+        return d;
+    }
+    if (clean_gate_enabled && per_frame_adaptive_active) {
+        if (local_snr_db >= 18.0f) {
+            d.skip_reason = "clean_room_passthrough";
+            return d;
+        }
+        if (dpdf_mean_attn_db < 1.2f) {
+            d.skip_reason = "near_zero_dpdf_attn";
+            return d;
+        }
+    }
+    d.run_raw_rescue = true;
+    return d;
+}
+
 // Returns true ONLY when an enrolled owner wake may skip Stage-2 phonetic STT/LLR confirmation:
 // - Strong Stage-1 wake (wake_prob >= strong_thresh, e.g. 0.62), OR
 // - Active external playback barge-in (playback_on), OR

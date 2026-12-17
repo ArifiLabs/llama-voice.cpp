@@ -3010,8 +3010,11 @@ struct DpdfNetModel::State {
     std::vector<float>     stream_spec_in_ring; // [4 * freq_bins * 2]
     int                    stream_spec_ring_pos = 0;
     int                    stream_spec_ring_seen = 0;
-    float                  stream_adapt_snr_db_ema = 12.0f;
-    bool                   stream_adapt_snr_init   = false;
+    float                  stream_adapt_snr_db_ema   = 12.0f;
+    bool                   stream_adapt_snr_init     = false;
+    double                 stream_adapt_attn_sum_db  = 0.0;
+    int                    stream_adapt_active_frames = 0;
+    float                  stream_adapt_max_attn_db  = 0.0f;
 };
 
 struct DpdfNetModel::Impl {
@@ -4618,8 +4621,11 @@ void DpdfNetModel::reset_state(State & st) const {
     std::fill(st.stream_spec_in_ring.begin(), st.stream_spec_in_ring.end(), 0.0f);
     st.stream_spec_ring_pos    = 0;
     st.stream_spec_ring_seen   = 0;
-    st.stream_adapt_snr_db_ema = 12.0f;
-    st.stream_adapt_snr_init   = false;
+    st.stream_adapt_snr_db_ema    = 12.0f;
+    st.stream_adapt_snr_init      = false;
+    st.stream_adapt_attn_sum_db   = 0.0;
+    st.stream_adapt_active_frames = 0;
+    st.stream_adapt_max_attn_db   = 0.0f;
 }
 
 void DpdfNetModel::process_spec_frames(
@@ -4967,7 +4973,7 @@ void apply_natural_stft_postfilter(
 //   - Clean frames stay near-transparent dry passthrough (0% consonant loss)
 //   - Far-field / moderate frames get a gentle 0.5..6.0 dB floor (preserves /f/, /t/, /s/)
 //   - Sudden mid-sentence harsh fan/TV frames smoothly lock onto 6..9 dB within ~30 ms!
-inline void apply_adaptive_stft_floor_frame(
+inline float apply_adaptive_stft_floor_frame(
     const float *                  X_aligned,
     float *                        Y_out,
     int                            freq_bins,
@@ -4975,8 +4981,10 @@ inline void apply_adaptive_stft_floor_frame(
     int                            n_fft,
     const DpdfNetAdaptiveOptions & opt,
     float &                        snr_db_ema,
-    bool &                         snr_init) {
-    if (!opt.enabled || !X_aligned || !Y_out || freq_bins < 5) return;
+    bool &                         snr_init,
+    bool *                         out_active = nullptr) {
+    if (out_active) *out_active = false;
+    if (!opt.enabled || !X_aligned || !Y_out || freq_bins < 5) return 0.0f;
     const float df_hz = static_cast<float>(model_sr) / static_cast<float>(n_fft);
     int k_lo = 1, k_hi = freq_bins - 1;
     const float f_max = std::min(4200.0f, static_cast<float>(model_sr) * 0.44f);
@@ -5001,6 +5009,8 @@ inline void apply_adaptive_stft_floor_frame(
         noi_e += static_cast<double>(dm * dm);
     }
 
+    const bool active_frame = (sig_e + noi_e > 1e-6);
+    if (out_active) *out_active = active_frame;
     if (sig_e + noi_e > 1e-8) {
         const float snr_inst_db = std::clamp(
             static_cast<float>(10.0 * std::log10((sig_e + 1e-12) / (noi_e + 1e-12))),
@@ -5032,6 +5042,7 @@ inline void apply_adaptive_stft_floor_frame(
     for (size_t i = 0; i < F2; ++i) {
         Y_out[i] = alpha * X_aligned[i] + one_m * Y_out[i];
     }
+    return attn_db;
 }
 
 } // namespace
@@ -5250,12 +5261,23 @@ std::vector<float> DpdfNetModel::denoise_adaptive(
         const size_t F2 = static_cast<size_t>(F_bins) * 2u;
         float snr_ema = 12.0f;
         bool  snr_init = false;
+        double attn_sum = 0.0;
+        int    active_cnt = 0;
+        float  max_attn = 0.0f;
         for (int f = kOffset; f < n_frames; ++f) {
-            apply_adaptive_stft_floor_frame(
+            bool active = false;
+            const float applied = apply_adaptive_stft_floor_frame(
                 spec_in.data()  + static_cast<size_t>(f - kOffset) * F2,
                 spec_out.data() + static_cast<size_t>(f) * F2,
-                F_bins, cfg.sample_rate, n_fft, adaptive_opts, snr_ema, snr_init);
+                F_bins, cfg.sample_rate, n_fft, adaptive_opts, snr_ema, snr_init, &active);
+            if (active) {
+                attn_sum += static_cast<double>(applied);
+                ++active_cnt;
+                if (applied > max_attn) max_attn = applied;
+            }
         }
+        st_out.mean_adaptive_attn_db = active_cnt > 0 ? static_cast<float>(attn_sum / static_cast<double>(active_cnt)) : 0.0f;
+        st_out.max_adaptive_attn_db  = max_attn;
     }
     const auto t3 = Clock::now();
     st_out.infer_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
@@ -5342,6 +5364,19 @@ void DpdfNetModel::stream_set_adaptive(State & st, bool enable, const DpdfNetAda
     st.stream_adaptive_opts.enabled = enable;
 }
 
+bool DpdfNetModel::stream_adaptive_enabled(const State & st) const noexcept {
+    return st.stream_adaptive_enabled && st.stream_adaptive_opts.enabled;
+}
+
+float DpdfNetModel::stream_mean_adaptive_attn_db(const State & st) const noexcept {
+    if (st.stream_adapt_active_frames <= 0) return 0.0f;
+    return static_cast<float>(st.stream_adapt_attn_sum_db / static_cast<double>(st.stream_adapt_active_frames));
+}
+
+float DpdfNetModel::stream_max_adaptive_attn_db(const State & st) const noexcept {
+    return st.stream_adapt_max_attn_db;
+}
+
 void DpdfNetModel::stream_push_pcm16(std::span<const int16_t> pcm16, State & st) const {
     if (!is_loaded() || pcm16.empty()) return;
     const auto & cfg = impl_->cfg;
@@ -5405,9 +5440,15 @@ void DpdfNetModel::stream_push_pcm16(std::span<const int16_t> pcm16, State & st)
             float *       y_cur = spec_out + static_cast<size_t>(f) * F2;
             if (st.stream_spec_ring_seen >= 4) {
                 const float * x_del = st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2;
-                apply_adaptive_stft_floor_frame(
+                bool active = false;
+                const float applied = apply_adaptive_stft_floor_frame(
                     x_del, y_cur, F_bins, cfg.sample_rate, n_fft,
-                    st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init);
+                    st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init, &active);
+                if (active) {
+                    st.stream_adapt_attn_sum_db += static_cast<double>(applied);
+                    ++st.stream_adapt_active_frames;
+                    if (applied > st.stream_adapt_max_attn_db) st.stream_adapt_max_attn_db = applied;
+                }
             }
             std::memcpy(st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2,
                         x_cur, F2 * sizeof(float));
@@ -5477,9 +5518,15 @@ std::vector<int16_t> DpdfNetModel::stream_finish_pcm16(
                 float *       y_cur = spec_out.data() + static_cast<size_t>(f) * F2;
                 if (st.stream_spec_ring_seen >= 4) {
                     const float * x_del = st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2;
-                    apply_adaptive_stft_floor_frame(
+                    bool active = false;
+                    const float applied = apply_adaptive_stft_floor_frame(
                         x_del, y_cur, F_bins, cfg.sample_rate, n_fft,
-                        st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init);
+                        st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init, &active);
+                    if (active) {
+                        st.stream_adapt_attn_sum_db += static_cast<double>(applied);
+                        ++st.stream_adapt_active_frames;
+                        if (applied > st.stream_adapt_max_attn_db) st.stream_adapt_max_attn_db = applied;
+                    }
                 }
                 std::memcpy(st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2,
                             x_cur, F2 * sizeof(float));
@@ -5524,10 +5571,12 @@ std::vector<int16_t> DpdfNetModel::stream_finish_pcm16(
 
     const double eos_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     if (stats) {
-        stats->audio_s  = static_cast<double>(st.stream_raw_in.size()) / static_cast<double>(st.stream_in_sr);
-        stats->n_frames = st.stream_frames_done;
-        stats->infer_ms = st.stream_infer_ms + eos_ms;
-        stats->total_ms = eos_ms; // EOS tail latency!
+        stats->audio_s               = static_cast<double>(st.stream_raw_in.size()) / static_cast<double>(st.stream_in_sr);
+        stats->n_frames              = st.stream_frames_done;
+        stats->infer_ms              = st.stream_infer_ms + eos_ms;
+        stats->total_ms              = eos_ms; // EOS tail latency!
+        stats->mean_adaptive_attn_db = stream_mean_adaptive_attn_db(st);
+        stats->max_adaptive_attn_db  = stream_max_adaptive_attn_db(st);
     }
     return out;
 }
@@ -5615,9 +5664,15 @@ std::vector<float> DpdfNetModel::stream_finish_pop_f32(
                 float *       y_cur = spec_out.data() + static_cast<size_t>(f) * F2;
                 if (st.stream_spec_ring_seen >= 4) {
                     const float * x_del = st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2;
-                    apply_adaptive_stft_floor_frame(
+                    bool active = false;
+                    const float applied = apply_adaptive_stft_floor_frame(
                         x_del, y_cur, F_bins, cfg.sample_rate, n_fft,
-                        st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init);
+                        st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init, &active);
+                    if (active) {
+                        st.stream_adapt_attn_sum_db += static_cast<double>(applied);
+                        ++st.stream_adapt_active_frames;
+                        if (applied > st.stream_adapt_max_attn_db) st.stream_adapt_max_attn_db = applied;
+                    }
                 }
                 std::memcpy(st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2,
                             x_cur, F2 * sizeof(float));
@@ -5672,10 +5727,12 @@ std::vector<float> DpdfNetModel::stream_finish_pop_f32(
 
     const double eos_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     if (stats) {
-        stats->audio_s  = static_cast<double>(st.stream_raw_in.size()) / static_cast<double>(st.stream_in_sr);
-        stats->n_frames = st.stream_frames_done;
-        stats->infer_ms = st.stream_infer_ms + eos_ms;
-        stats->total_ms = eos_ms;
+        stats->audio_s               = static_cast<double>(st.stream_raw_in.size()) / static_cast<double>(st.stream_in_sr);
+        stats->n_frames              = st.stream_frames_done;
+        stats->infer_ms              = st.stream_infer_ms + eos_ms;
+        stats->total_ms              = eos_ms;
+        stats->mean_adaptive_attn_db = stream_mean_adaptive_attn_db(st);
+        stats->max_adaptive_attn_db  = stream_max_adaptive_attn_db(st);
     }
     return out;
 }

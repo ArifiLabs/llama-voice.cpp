@@ -466,6 +466,27 @@ int main(int argc, char ** argv) {
                             test_sr, tilt_raw_db, tilt_nat_db, lo_shift_db);
                 check(lo_shift_db <= 0.5, "natural post-filter does not bloat 80-300 Hz bass under fan noise");
                 check(tilt_nat_db >= tilt_raw_db - 0.1, "natural post-filter does not darken/muffle high-to-low tonal tilt");
+
+                // 5. Per-frame adaptive attenuation telemetry gate (zero-overhead stream/batch reporting):
+                //    Verify clean pass-through curve reports ~0 dB while strict attenuation curve reports >= moderate_attn_db.
+                llama_voice::DpdfNetAdaptiveOptions opt_dry{};
+                opt_dry.enabled       = true;
+                opt_dry.clean_snr_db  = -15.0f; // Force clean pass-through branch on all active frames
+                opt_dry.clean_attn_db = 0.0f;
+                llama_voice::DpdfNetAdaptiveOptions opt_att{};
+                opt_att.enabled          = true;
+                opt_att.clean_snr_db     = 40.0f; // Force attenuated branch across active frames
+                opt_att.moderate_snr_db  = 35.0f;
+                opt_att.moderate_attn_db = 3.5f;
+                opt_att.harsh_attn_db    = 6.0f;
+                llama_voice::DpdfNetStats st_dry_ad{}, st_att_ad{};
+                (void) model.denoise_adaptive(clean_f, test_sr, opt_dry, {}, &st_dry_ad);
+                (void) model.denoise_adaptive(fan_noisy, test_sr, opt_att, {}, &st_att_ad);
+                std::printf("[test_dpdfnet] adaptive attn telemetry (%d Hz): dry_mean=%.2f dB vs att_mean=%.2f dB (max=%.2f dB)\n",
+                            test_sr, st_dry_ad.mean_adaptive_attn_db, st_att_ad.mean_adaptive_attn_db, st_att_ad.max_adaptive_attn_db);
+                check(st_dry_ad.mean_adaptive_attn_db <= 0.05f, "adaptive telemetry reports 0 dB on clean pass-through frames");
+                check(st_att_ad.mean_adaptive_attn_db >= 3.0f && st_att_ad.max_adaptive_attn_db >= st_att_ad.mean_adaptive_attn_db,
+                      "adaptive telemetry reports real applied attenuation on noisy frames");
             }
         }
     }

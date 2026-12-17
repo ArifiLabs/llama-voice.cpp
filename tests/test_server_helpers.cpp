@@ -1054,6 +1054,48 @@ int main() {
         CHECK(saw_overtone && saw_breeze && saw_lavasr && saw_omnivoice);
     }
 
+    // 17. Adaptive filter rescue clean-room gate (zero OOV/proper-noun double-STT overwrite on 0 dB pass-through)
+    {
+        // 17a. Quiet room (21.2 dB) + per-frame adaptive 0.0 dB pass-through + OOV low logprob (-0.57) -> SKIP raw rescue
+        const auto d_clean = llama_voice::decide_adaptive_filter_rescue(
+            /*pass1_empty=*/false, /*low_conf=*/true, /*lp=*/-0.57f, /*lost_wake=*/false,
+            /*local_snr_db=*/21.2f, /*per_frame_adaptive=*/true, /*mean_attn_db=*/0.1f, /*clean_gate=*/true);
+        CHECK(!d_clean.run_raw_rescue && !d_clean.run_12db_floor);
+        CHECK(d_clean.skip_reason && std::strcmp(d_clean.skip_reason, "clean_room_passthrough") == 0);
+
+        // 17b. Moderate room (14 dB) where DPDFNet still applied near-zero attenuation (0.4 dB) -> SKIP raw rescue
+        const auto d_zero_attn = llama_voice::decide_adaptive_filter_rescue(
+            false, true, -0.45f, false, 14.0f, true, 0.4f, true);
+        CHECK(!d_zero_attn.run_raw_rescue && !d_zero_attn.run_12db_floor);
+        CHECK(d_zero_attn.skip_reason && std::strcmp(d_zero_attn.skip_reason, "near_zero_dpdf_attn") == 0);
+
+        // 17c. Genuine far-field room (10.5 dB) where DPDFNet attenuated 2.4 dB -> ALLOW raw rescue
+        const auto d_ff = llama_voice::decide_adaptive_filter_rescue(
+            false, true, -0.35f, false, 10.5f, true, 2.4f, true);
+        CHECK(d_ff.run_raw_rescue && !d_ff.run_12db_floor);
+
+        // 17d. Harsh noise (< 5 dB) + very low confidence (-0.65) -> run 12 dB floor + AGC rescue
+        const auto d_harsh = llama_voice::decide_adaptive_filter_rescue(
+            false, true, -0.65f, false, 2.5f, true, 5.2f, true);
+        CHECK(d_harsh.run_12db_floor && !d_harsh.run_raw_rescue);
+
+        // 17e. Empty Pass 1 or one-breath lost wake ALWAYS allows raw rescue even in clean room
+        const auto d_empty = llama_voice::decide_adaptive_filter_rescue(
+            true, true, -1.0f, false, 28.0f, true, 0.0f, true);
+        CHECK(d_empty.run_raw_rescue);
+        const auto d_wake = llama_voice::decide_adaptive_filter_rescue(
+            false, false, -0.05f, true, 28.0f, true, 0.0f, true);
+        CHECK(d_wake.run_raw_rescue);
+
+        // 17f. Legacy hard-wet DPDFNet (per_frame_adaptive=false) OR kill-switch off preserves legacy rescue
+        const auto d_wet = llama_voice::decide_adaptive_filter_rescue(
+            false, true, -0.57f, false, 21.2f, false, 6.0f, true);
+        CHECK(d_wet.run_raw_rescue);
+        const auto d_kill = llama_voice::decide_adaptive_filter_rescue(
+            false, true, -0.57f, false, 21.2f, true, 0.0f, false);
+        CHECK(d_kill.run_raw_rescue);
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }
