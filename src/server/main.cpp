@@ -65,12 +65,18 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifndef _WIN32
+#include <poll.h>
+#include <sys/un.h>
+#endif
 
 namespace {
 
@@ -118,12 +124,19 @@ std::string json_escape(const std::string & s) {
 // Lightweight JSON field extractors (zero external dependencies)
 bool json_get_string(const std::string & src, const std::string & key, std::string & out) {
     const std::string needle = "\"" + key + "\"";
-    size_t pos = src.find(needle);
+    size_t search_from = 0;
+    size_t pos = std::string::npos;
+    while ((pos = src.find(needle, search_from)) != std::string::npos) {
+        size_t p = pos + needle.size();
+        while (p < src.size() && std::isspace(static_cast<unsigned char>(src[p]))) ++p;
+        if (p < src.size() && src[p] == ':') {
+            pos = p + 1;
+            break;
+        }
+        search_from = pos + needle.size();
+        pos = std::string::npos;
+    }
     if (pos == std::string::npos) return false;
-    pos += needle.size();
-    while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
-    if (pos >= src.size() || src[pos] != ':') return false;
-    ++pos;
     while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) ++pos;
     if (pos >= src.size() || src[pos] != '"') return false;
     ++pos;
@@ -890,8 +903,9 @@ struct ServerState {
     std::string                                     wake_voxlock_mode    = "off"; // "off" | "auto" | "always"
     llama_voice::EdgeInOmniModel                    edgein;
     std::string                                     edgein_dir;
-    std::string                                     tts_proxy_url; // Optional remote /v1/audio/speech base URL for hybrid custom voices
-    std::string                                     mic_tap_url;   // Optional remote /v1/audio/mic/tap 16 kHz PCM stream (e.g. room ReSpeaker)
+    std::string                                     tts_proxy_url;   // Optional remote /v1/audio/speech base URL for hybrid custom voices
+    std::string                                     mic_tap_url;     // Optional remote /v1/audio/mic/tap 16 kHz PCM stream (e.g. room ReSpeaker)
+    std::string                                     agent_sock_path; // Optional Unix domain socket for streaming tool/web-search agent bridge
     std::mutex                                      edgein_mu;
     bool has_edgein() const noexcept                { return edgein.is_loaded(); }
 
@@ -9342,6 +9356,192 @@ bool proxy_tts_speech_wav(
     return !out_pcm.empty();
 }
 
+// Stream a turn through a local Unix-domain-socket JSON-lines agent bridge (e.g. web search,
+// home automation, and memory harness). Closing the socket on cancel aborts the upstream turn.
+bool stream_agent_unix_sock(
+    const std::string &                                                                         sock_path,
+    const std::string &                                                                         conversation_id,
+    const std::string &                                                                         user_text,
+    const std::function<bool(const std::string &)> &                                            on_delta,
+    const std::function<void(const std::string &, const std::string &, const std::string &)> &  on_progress,
+    const std::atomic<bool> &                                                                   cancel_flag,
+    const std::atomic<bool> &                                                                   closing_flag,
+    std::string *                                                                               out_full_text,
+    std::string *                                                                               out_err) {
+#ifdef _WIN32
+    (void) sock_path; (void) conversation_id; (void) user_text;
+    (void) on_delta; (void) on_progress; (void) cancel_flag; (void) closing_flag; (void) out_full_text;
+    if (out_err) *out_err = "Unix domain socket agent bridge is not supported on Windows";
+    return false;
+#else
+    if (sock_path.empty()) {
+        if (out_err) *out_err = "agent socket path is empty";
+        return false;
+    }
+    sockaddr_un addr{};
+    if (sock_path.size() >= sizeof(addr.sun_path)) {
+        if (out_err) *out_err = "agent socket path exceeds sun_path limit";
+        return false;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        if (out_err) *out_err = "failed to create AF_UNIX socket";
+        return false;
+    }
+    auto close_u = [&](int s) { if (s >= 0) ::close(s); };
+    timeval snd_tv{5, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock_path.c_str(), sock_path.size() + 1);
+    if (::connect(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+        const int e = errno;
+        close_u(fd);
+        if (out_err) *out_err = std::string("failed to connect to agent socket: ") + std::strerror(e);
+        return false;
+    }
+
+    const std::string req =
+        "{\"op\":\"prompt\",\"conversation\":\"" + json_escape(conversation_id) +
+        "\",\"text\":\"" + json_escape(user_text) +
+        "\",\"stream\":true,\"include_ha_mcp\":true,\"reply_temperature\":0.74}\n";
+    size_t sent = 0;
+    while (sent < req.size()) {
+        const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            close_u(fd);
+            if (out_err) *out_err = "failed to send prompt to agent socket";
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::string line_buf;
+    std::string accum;
+    bool got_done = false;
+    bool ok = true;
+    char rbuf[4096];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+
+    auto process_line = [&](const std::string & line) -> bool {
+        if (line.empty()) return true;
+        std::string ev_type;
+        (void) json_get_string(line, "type", ev_type);
+        if (ev_type == "progress") {
+            std::string kind, tool, label;
+            (void) json_get_string(line, "kind", kind);
+            (void) json_get_string(line, "tool", tool);
+            (void) json_get_string(line, "label", label);
+            if (on_progress && !label.empty()) on_progress(kind, tool, label);
+            return true;
+        }
+        if (ev_type == "delta") {
+            std::string delta;
+            if (json_get_string(line, "text", delta) && !delta.empty()) {
+                if (!accum.empty() && (accum.back() == '.' || accum.back() == '!' || accum.back() == '?') &&
+                    std::isalnum(static_cast<unsigned char>(delta.front()))) {
+                    delta.insert(delta.begin(), ' ');
+                }
+                accum += delta;
+                if (on_delta && !on_delta(delta)) return false;
+            }
+            return true;
+        }
+        if (ev_type == "done") {
+            got_done = true;
+            std::string done_text, done_state;
+            (void) json_get_string(line, "text", done_text);
+            (void) json_get_string(line, "state", done_state);
+            if (done_state == "cancelled") {
+                return false;
+            }
+            if (done_state == "unavailable" || done_state == "error" || done_state == "busy") {
+                if (accum.empty()) {
+                    ok = false;
+                    if (out_err) *out_err = !done_text.empty() ? done_text : ("agent state: " + done_state);
+                }
+                return false;
+            }
+            if (accum.empty() && !done_text.empty()) {
+                accum = done_text;
+                if (on_delta) (void) on_delta(done_text);
+            }
+            return false;
+        }
+        // Single-line non-streamed error/busy response (no "type" key)
+        std::string st, txt;
+        (void) json_get_string(line, "state", st);
+        (void) json_get_string(line, "text", txt);
+        if (!st.empty() && st != "end_turn" && st != "max_tokens" && st != "ok") {
+            ok = false;
+            if (out_err) *out_err = !txt.empty() ? txt : ("agent state: " + st);
+            return false;
+        }
+        if (!txt.empty() && accum.empty()) {
+            accum = txt;
+            if (on_delta) (void) on_delta(txt);
+            got_done = true;
+            return false;
+        }
+        return true;
+    };
+
+    while (!cancel_flag.load() && !closing_flag.load() && !g_stop.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            ok = false;
+            if (out_err) *out_err = "agent request timed out";
+            break;
+        }
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1, 100);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            if (out_err) *out_err = "poll failed on agent socket";
+            break;
+        }
+        if (pr == 0) continue;
+        const ssize_t n = ::recv(fd, rbuf, sizeof(rbuf), 0);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            ok = false;
+            if (out_err) *out_err = "read failed on agent socket";
+            break;
+        }
+        if (n == 0) break;
+        line_buf.append(rbuf, static_cast<size_t>(n));
+        bool keep_going = true;
+        for (;;) {
+            const size_t nl = line_buf.find('\n');
+            if (nl == std::string::npos) break;
+            std::string line = line_buf.substr(0, nl);
+            line_buf.erase(0, nl + 1);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (cancel_flag.load() || closing_flag.load() || g_stop.load()) {
+                keep_going = false;
+                break;
+            }
+            if (!process_line(line)) {
+                keep_going = false;
+                break;
+            }
+        }
+        if (!keep_going) break;
+    }
+
+    if (!got_done && !line_buf.empty() && !cancel_flag.load() && !closing_flag.load() && !g_stop.load()) {
+        if (line_buf.back() == '\r') line_buf.pop_back();
+        (void) process_line(line_buf);
+    }
+
+    close_u(fd);
+    if (out_full_text) *out_full_text = accum;
+    return ok && !cancel_flag.load() && !closing_flag.load() && !g_stop.load();
+#endif
+}
+
 // Native Full-Duplex EdgeIn-Omni-2B + Hybrid Cloned-Voice WebSocket (GET /v1/realtime/edgein).
 // Runs live 160 ms neural StateHead + DecisionHead acoustic duplex ticks (~62 ms on Radeon 780M)
 // for true human turn-taking, mid-sentence pause holding, backchannel immunity, and barge-in yield,
@@ -9436,16 +9636,18 @@ void handle_edgein_duplex_websocket(
         return;
     }
 
-    const bool llm_avail = !state.llm_cfg.base_url.empty();
-    const bool tts_avail = !state.tts_proxy_url.empty();
-    const bool tap_avail = !state.mic_tap_url.empty();
-    const bool dpdf_avail = state.dpdfnet.is_loaded() && state.dpdfnet.config().sample_rate == 16000;
-    const bool spk_avail  = state.has_speaker_id() && state.speaker_id.gallery_size() > 0;
+    const bool llm_avail   = !state.llm_cfg.base_url.empty();
+    const bool agent_avail = !state.agent_sock_path.empty();
+    const bool tts_avail   = !state.tts_proxy_url.empty();
+    const bool tap_avail   = !state.mic_tap_url.empty();
+    const bool dpdf_avail  = state.dpdfnet.is_loaded() && state.dpdfnet.config().sample_rate == 16000;
+    const bool spk_avail   = state.has_speaker_id() && state.speaker_id.gallery_size() > 0;
     {
         std::ostringstream rs;
         rs << "{\"type\":\"session.ready\",\"session_id\":\"" << session_id
            << "\",\"edgein\":true,\"backend\":\"" << json_escape(state.edgein.backend_name())
            << "\",\"llm\":" << (llm_avail ? "true" : "false")
+           << ",\"agent\":" << (agent_avail ? "true" : "false")
            << ",\"tts_proxy\":" << (tts_avail ? "true" : "false")
            << ",\"mic_tap\":" << (tap_avail ? "true" : "false")
            << ",\"dpdfnet\":" << (dpdf_avail ? "true" : "false")
@@ -9457,16 +9659,17 @@ void handle_edgein_duplex_websocket(
         rs << "]}";
         (void) send_json(rs.str());
     }
-    std::fprintf(stderr, "[WS] /v1/realtime/edgein connected (%s backend=%s llm=%d tts_proxy=%d mic_tap=%d dpdf=%d spk=%d)\n",
+    std::fprintf(stderr, "[WS] /v1/realtime/edgein connected (%s backend=%s llm=%d agent=%d tts_proxy=%d mic_tap=%d dpdf=%d spk=%d)\n",
                  session_id.c_str(), state.edgein.backend_name().c_str(),
-                 llm_avail ? 1 : 0, tts_avail ? 1 : 0, tap_avail ? 1 : 0, dpdf_avail ? 1 : 0, spk_avail ? 1 : 0);
+                 llm_avail ? 1 : 0, agent_avail ? 1 : 0, tts_avail ? 1 : 0, tap_avail ? 1 : 0, dpdf_avail ? 1 : 0, spk_avail ? 1 : 0);
 
     // Session state (owned by WS reader thread; worker snapshots config & history safely)
     std::mutex cfg_mu;
     std::string cfg_voice = "edgein";
-    std::string cfg_brain = "edgein";
+    std::string cfg_brain = agent_avail ? "agent" : "edgein";
     std::string cfg_sys_prompt = "You are a natural, concise voice assistant in a live two-way spoken conversation. Reply in 1 to 2 crisp spoken sentences without markdown or bullet lists.";
     std::vector<llama_voice::ChatMessage> chat_history;
+    std::atomic<uint64_t> agent_conv_epoch{0};
 
     std::atomic<bool>     cfg_echo_guard{tap_avail};
     std::atomic<bool>     assistant_playing{false};
@@ -9499,10 +9702,12 @@ void handle_edgein_duplex_websocket(
             sys_p     = cfg_sys_prompt;
             hist_snap = chat_history;
         }
-        if (voice != "edgein" && !tts_avail) voice = "edgein";
-        if (brain == "llm" && !llm_avail)    brain = "edgein";
+        if (voice != "edgein" && !tts_avail)  voice = "edgein";
+        if (brain == "agent" && !agent_avail) brain = llm_avail ? "llm" : "edgein";
+        if (brain == "llm" && !llm_avail)     brain = "edgein";
+        const std::string agent_conv_id = session_id + "_" + std::to_string(agent_conv_epoch.load());
 
-        gen_worker = std::thread([&, gid, voice, brain, sys_p, hist_snap,
+        gen_worker = std::thread([&, gid, voice, brain, sys_p, hist_snap, agent_conv_id,
                                   utt = std::move(utt_pcm),
                                   txt_in = std::move(text_override)]() mutable {
             const auto t_turn0 = std::chrono::steady_clock::now();
@@ -9627,7 +9832,52 @@ void handle_edgein_duplex_websocket(
                     return emit_chunk(pcm, sr);
                 };
 
-                if (brain == "llm" && llm_avail) {
+                if (brain == "agent" && agent_avail) {
+                    std::string chunk_buf;
+                    bool first_cl = true;
+                    const llama_voice::StreamChunkerConfig sc_cfg;
+                    std::string agent_full, agent_err;
+                    const bool ok = stream_agent_unix_sock(
+                        state.agent_sock_path, agent_conv_id, user_text,
+                        [&](const std::string & delta) -> bool {
+                            if (cancel_gen.load() || closing.load() || g_stop.load()) return false;
+                            if (!delta.empty()) {
+                                (void) send_json("{\"type\":\"turn.assistant.delta\",\"gen_id\":" + std::to_string(gid) +
+                                                 ",\"delta\":\"" + json_escape(delta) + "\"}");
+                                chunk_buf += delta;
+                                for (;;) {
+                                    std::string cl = llama_voice::StreamChunker::pop_ready_clause(chunk_buf, first_cl, sc_cfg);
+                                    if (cl.empty()) break;
+                                    first_cl = false;
+                                    if (!speak_clause(cl)) return false;
+                                }
+                            }
+                            return !cancel_gen.load();
+                        },
+                        [&](const std::string & kind, const std::string & tool, const std::string & label) {
+                            if (cancel_gen.load() || closing.load() || g_stop.load()) return;
+                            (void) send_json("{\"type\":\"turn.progress\",\"gen_id\":" + std::to_string(gid) +
+                                             ",\"kind\":\"" + json_escape(kind) +
+                                             "\",\"tool\":\"" + json_escape(tool) +
+                                             "\",\"label\":\"" + json_escape(label) + "\"}");
+                            if (kind == "tool") {
+                                const std::string pre = llama_voice::VoiceDirectives::trim(chunk_buf);
+                                if (!pre.empty() && (pre.back() == '.' || pre.back() == '!' || pre.back() == '?')) {
+                                    chunk_buf.clear();
+                                    first_cl = false;
+                                    (void) speak_clause(pre);
+                                }
+                            }
+                        },
+                        cancel_gen, closing, &agent_full, &agent_err);
+                    reply_text = llama_voice::VoiceDirectives::trim(agent_full);
+                    if (ok && !cancel_gen.load()) {
+                        const std::string tail = llama_voice::VoiceDirectives::trim(chunk_buf);
+                        if (!tail.empty()) (void) speak_clause(tail);
+                    } else if (!ok && !cancel_gen.load() && !agent_err.empty()) {
+                        (void) send_json("{\"type\":\"error\",\"message\":\"Agent: " + json_escape(agent_err) + "\",\"fatal\":false}");
+                    }
+                } else if (brain == "llm" && llm_avail) {
                     std::vector<llama_voice::ChatMessage> msgs;
                     msgs.push_back({"system", sys_p});
                     const size_t start = (hist_snap.size() > 10u) ? (hist_snap.size() - 10u) : 0u;
@@ -10133,6 +10383,7 @@ void handle_edgein_duplex_websocket(
             stop_active_turn("cancel");
         } else if (ev_type == "turn.clear") {
             stop_active_turn("clear");
+            agent_conv_epoch.fetch_add(1);
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 chat_history.clear();
@@ -10451,6 +10702,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"realtime_ws\":true,\"webrtc_signaling\":true,\"batch_transcriptions\":true,\"mcp_endpoint\":true"
            << ",\"edgein_enabled\":" << (state.has_edgein() ? "true" : "false")
            << ",\"tts_proxy_enabled\":" << (!state.tts_proxy_url.empty() ? "true" : "false")
+           << ",\"agent_sock_enabled\":" << (!state.agent_sock_path.empty() ? "true" : "false")
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.get_default_voice())
            << "\",\"rss_mb\":" << cur_rss_mb()
@@ -17605,6 +17857,7 @@ void print_usage(const char * prog) {
         "  --edgein-dir <dir>         Native full-duplex EdgeIn-Omni-2B GGUF directory (enables GET /v1/realtime/edgein + Duplex Talk UI)\n"
         "  --tts-proxy-url <url>      Optional remote /v1/audio/speech base URL for hybrid custom voices on /v1/realtime/edgein\n"
         "  --mic-tap-url <url>        Optional remote /v1/audio/mic/tap 16 kHz PCM stream (e.g. live room ReSpeaker XVF3800)\n"
+        "  --agent-sock <path>        Optional local Unix domain socket for streaming tool/web-search agent brain on /v1/realtime/edgein\n"
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
         "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|parallel|on|off|server (default: auto; parallel enables 2-slot Think-While-Talking + Verdict Guard)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
@@ -17819,6 +18072,7 @@ int main(int argc, char ** argv) {
     std::string                    edgein_dir;
     std::string                    tts_proxy_url;
     std::string                    mic_tap_url;
+    std::string                    agent_sock_path;
     std::vector<std::pair<std::string, std::string>> voxlock_targets;
     bool                           npu_sidecar_enable   = false;
     bool                           llm_bridge_ack       = true;
@@ -18161,6 +18415,7 @@ int main(int argc, char ** argv) {
             else if (a == "--edgein-dir" && i + 1 < argc) edgein_dir = argv[++i];
             else if (a == "--tts-proxy-url" && i + 1 < argc) tts_proxy_url = argv[++i];
             else if (a == "--mic-tap-url" && i + 1 < argc) mic_tap_url = argv[++i];
+            else if (a == "--agent-sock" && i + 1 < argc) agent_sock_path = argv[++i];
             else if (a == "--wake-voxlock") {
                 if (i + 1 < argc && argv[i + 1][0] != '-') {
                     wake_voxlock_mode = to_lower_ascii(argv[++i]);
@@ -18382,6 +18637,7 @@ int main(int argc, char ** argv) {
     state.edgein_dir          = edgein_dir;
     state.tts_proxy_url       = tts_proxy_url;
     state.mic_tap_url         = mic_tap_url;
+    state.agent_sock_path     = agent_sock_path;
     state.llm_bridge_ack        = llm_bridge_ack;
     state.speculative_prefill   = speculative_prefill;
     state.cohere_alignatt       = cohere_alignatt;
@@ -18891,10 +19147,11 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "Failed to load EdgeIn-Omni-2B from %s: %s\n", edgein_dir.c_str(), err.c_str());
             return EXIT_FAILURE;
         }
-        std::fprintf(stderr, "[Server] Loaded EdgeIn-Omni-2B on %s (%.1f MiB weights, ws=/v1/realtime/edgein, tts_proxy=%s)\n",
+        std::fprintf(stderr, "[Server] Loaded EdgeIn-Omni-2B on %s (%.1f MiB weights, ws=/v1/realtime/edgein, tts_proxy=%s, agent_sock=%s)\n",
                      state.edgein.backend_name().c_str(),
                      static_cast<double>(state.edgein.weight_bytes()) / (1024.0 * 1024.0),
-                     state.tts_proxy_url.empty() ? "none" : state.tts_proxy_url.c_str());
+                     state.tts_proxy_url.empty() ? "none" : state.tts_proxy_url.c_str(),
+                     state.agent_sock_path.empty() ? "none" : state.agent_sock_path.c_str());
     }
     state.sync_voices_meta_locked();
     if (want_spkid) state.sync_speaker_cards_cache_unlocked();

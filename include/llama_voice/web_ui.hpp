@@ -757,8 +757,9 @@ audio{width:100%;margin-top:10px}
           <div>
             <label for="dxBrain">Thinking Brain</label>
             <select id="dxBrain">
+              <option value="agent">Jarvis Agent (Web Search + Home + Memory)</option>
               <option value="edgein">EdgeIn-2B (Instant local omni)</option>
-              <option value="llm">Qwen4-35B (:8080 smart brain)</option>
+              <option value="llm">Qwen4-35B (:8080 direct LLM)</option>
             </select>
           </div>
           <div>
@@ -2366,7 +2367,8 @@ audio{width:100%;margin-top:10px}
     ws: null, callOn: false, ctx: null, stream: null, proc: null, rs: null,
     playCtx: null, nextPlay: 0, activeSrcs: [], curGen: 0, playing: false,
     youHist: new Array(44).fill(0), aiHist: new Array(44).fill(0),
-    msgEls: new Map(), sendBuf: new Int16Array(0), playTimer: null
+    msgEls: new Map(), sendBuf: new Int16Array(0), playTimer: null,
+    brainTouched: false, progressGen: 0
   };
   function dxNote(m) { const el = $('dxNote'); if (el) el.textContent = m; }
   function dxDrawWave(cvId, hist, colorA, colorB) {
@@ -2486,6 +2488,14 @@ audio{width:100%;margin-top:10px}
         let m; try { m = JSON.parse(ev.data); } catch { return; }
         if (m.type === 'session.ready') {
           $('dxStatus').textContent = 'Connected (' + m.backend + ')';
+          const optAg = $('dxBrain').querySelector('option[value="agent"]');
+          if (optAg) optAg.disabled = !m.agent;
+          const optLlm = $('dxBrain').querySelector('option[value="llm"]');
+          if (optLlm) optLlm.disabled = !m.llm;
+          if (!DX.brainTouched) {
+            $('dxBrain').value = m.agent ? 'agent' : 'edgein';
+            dxSendCfg();
+          }
           if (m.mic_tap) {
             $('dxMicSrc').value = 'tap';
             $('dxEchoGuard').checked = true;
@@ -2493,8 +2503,9 @@ audio{width:100%;margin-top:10px}
             $('dxMicSrc').value = 'browser';
           }
           const extras = [m.dpdfnet ? 'DPDFNet denoise' : '', m.owner_barge_in ? 'owner-verified barge-in' : ''].filter(Boolean).join(' + ');
-          if (!m.tts_proxy) dxNote('Running standalone EdgeIn-Omni-2B.');
-          else dxNote('Ready! Room ReSpeaker mic' + (extras ? ' (' + extras + ')' : '') + ' + EdgeIn + custom voices' + (m.llm ? ' + Qwen4-35B' : '') + '.');
+          const brains = [m.agent ? 'Jarvis Agent (Web Search + Home + Memory)' : '', m.llm ? 'Qwen4-35B' : ''].filter(Boolean).join(' + ');
+          if (!m.tts_proxy && !m.agent) dxNote('Running standalone EdgeIn-Omni-2B.');
+          else dxNote('Ready! Room ReSpeaker mic' + (extras ? ' (' + extras + ')' : '') + ' + EdgeIn' + (m.tts_proxy ? ' + custom voices' : '') + (brains ? ' + ' + brains : '') + '.');
         } else if (m.type === 'mic.active') {
           dxNote('Live ReSpeaker room mic streaming! Talk naturally to the ReSpeaker.');
         } else if (m.type === 'duplex.state') {
@@ -2517,11 +2528,21 @@ audio{width:100%;margin-top:10px}
           if (m.reason === 'barge_in') dxNote('Barge-in triggered. Listening to you...');
         } else if (m.type === 'turn.user') {
           dxAppendMsg('user', m.gen_id, m.text, 'You');
+        } else if (m.type === 'turn.progress') {
+          const lbl = (m.label || 'Working') + '...';
+          $('dxStatus').textContent = lbl;
+          const el = DX.msgEls.get('ai:' + m.gen_id);
+          if (!el || DX.progressGen === m.gen_id) {
+            DX.progressGen = m.gen_id;
+            dxAppendMsg('ai', m.gen_id, lbl, $('dxVoice').value + ' / ' + $('dxBrain').value + ' | ' + (m.tool || m.kind || 'agent'));
+          }
         } else if (m.type === 'turn.assistant.delta') {
           const el = DX.msgEls.get('ai:' + m.gen_id);
-          const prev = el ? el.querySelector('.dx-body').textContent : '';
+          const prev = (el && DX.progressGen !== m.gen_id) ? el.querySelector('.dx-body').textContent : '';
+          if (DX.progressGen === m.gen_id) DX.progressGen = 0;
           dxAppendMsg('ai', m.gen_id, prev + (m.delta || ''), $('dxVoice').value + ' / ' + $('dxBrain').value);
         } else if (m.type === 'turn.assistant.done') {
+          if (DX.progressGen === m.gen_id) DX.progressGen = 0;
           const meta = m.voice + ' / ' + m.brain + ' | TTFA ' + Math.round(m.ttfa_ms || 0) + ' ms | total ' + Math.round(m.total_ms || 0) + ' ms';
           dxAppendMsg('ai', m.gen_id, m.text, meta);
         } else if (m.type === 'error') {
@@ -2602,7 +2623,7 @@ audio{width:100%;margin-top:10px}
     if (DX.ws && DX.ws.readyState === 1) DX.ws.send(JSON.stringify({ type: 'turn.clear' }));
   };
   $('dxVoice').onchange = dxSendCfg;
-  $('dxBrain').onchange = dxSendCfg;
+  $('dxBrain').onchange = () => { DX.brainTouched = true; dxSendCfg(); };
   $('dxEchoGuard').onchange = dxSendCfg;
   $('dxMicSrc').onchange = () => { $('dxEchoGuard').checked = ($('dxMicSrc').value === 'tap'); dxSendCfg(); };
   async function dxSendText() {
