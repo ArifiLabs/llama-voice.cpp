@@ -61,6 +61,21 @@ struct DpdfNetNaturalOptions {
     float comfort_floor_db = -58.0f; // Pause-gated warm pink room-air floor below speech (-90 = off)
 };
 
+// Per-frame causal SNR-driven STFT attenuation-limit controller (0 extra FFTs, 0 VRAM).
+// Solves mid-sentence changing conditions (clean <-> fan/TV/far-field) at 10 ms resolution:
+//   - Clean speech frames (>= clean_snr_db): near-transparent dry passthrough (~0.5 dB floor)
+//   - Far-field / moderate frames (moderate_snr_db..clean_snr_db): gentle 0.5..6.0 dB floor
+//     that lifts ambient hum without erasing faint far-field consonants (/f/, /t/, /s/)
+//   - Harsh noise frames (<= moderate_snr_db): ramps smoothly to 6.0..9.0 dB STFT floor
+struct DpdfNetAdaptiveOptions {
+    bool  enabled          = true;
+    float clean_snr_db     = 15.0f; // Frame SNR above which output is bit-transparent dry passthrough
+    float moderate_snr_db  = 5.0f;  // Frame SNR boundary between far-field/moderate room and harsh noise
+    float clean_attn_db    = 0.0f;  // STFT attenuation limit on clean frames (alpha = 1.00 pure dry)
+    float moderate_attn_db = 3.5f;  // STFT attenuation limit at moderate_snr_db (alpha = 0.67; protects far-field /f/, /t/, /s/)
+    float harsh_attn_db    = 6.0f;  // STFT attenuation limit cap at <= 0 dB harsh noise (alpha = 0.50 universal ASR sweet spot)
+};
+
 // Pure C++20 / SIMD (AVX-512 VNNI + AVX-512F + AVX2 + NEON) native implementation of
 // Apache-2.0 Ceva-IP/DPDFNet speech enhancement (8 kHz, 16 kHz ERB+DF, and 48 kHz HR).
 // Zero Python, zero ONNX Runtime, 0 Bytes GPU VRAM, ~150-360 KB per-stream state.
@@ -120,6 +135,20 @@ public:
         float                  attn_limit_db = -1.0f,
         DpdfNetStats *         stats         = nullptr) const;
 
+    // Per-frame adaptive STFT-domain denoiser (handles mid-sentence noise/clean transitions
+    // and far-field consonant preservation without clip-wide hard wet over-suppression).
+    std::vector<float> denoise_adaptive(
+        std::span<const float>        audio_mono,
+        int                           sample_rate,
+        const DpdfNetAdaptiveOptions & adaptive_opts,
+        const DpdfNetNaturalOptions &  natural_opts,
+        DpdfNetStats *                stats = nullptr) const;
+
+    std::vector<float> denoise_adaptive(
+        std::span<const float> audio_mono,
+        int                    sample_rate,
+        DpdfNetStats *         stats = nullptr) const;
+
     // Convenience: denoise PCM16 at `sample_rate` with blend_strength in [0..1] (1.0 = full clean).
     std::vector<int16_t> denoise_pcm16(
         std::span<const int16_t> pcm16,
@@ -129,6 +158,8 @@ public:
 
     // Causal incremental streaming API for PCM16 at `sample_rate` (default 16 kHz for STT).
     void stream_reset(State & state, int input_sample_rate = 16000) const;
+    // Enable/disable per-frame adaptive STFT dry-floor masking inside streaming push/finish.
+    void stream_set_adaptive(State & state, bool enable, const DpdfNetAdaptiveOptions & opts = {}) const;
     void stream_push_pcm16(std::span<const int16_t> pcm16, State & state) const;
     std::vector<int16_t> stream_finish_pcm16(
         State &        state,

@@ -218,6 +218,39 @@ int main() {
         CHECK(corr > 0.9999, "strength=0.0 must be WOLA identity");
     }
 
-    std::printf("ALL 5 test_dereverb CHECKS PASSED!\n");
+    // 6. Long-duration active speech stability (25 seconds continuous speech -> zero RLS P-matrix NaN blowup!)
+    {
+        std::vector<float> long_sp;
+        long_sp.reserve(dry.size() * 10);
+        for (int rep = 0; rep < 10; ++rep) {
+            long_sp.insert(long_sp.end(), dry.begin(), dry.end());
+        }
+        DereverbConfig cfg;
+        cfg.sample_rate = kSr;
+        OnlineDereverberator dr(cfg);
+        DereverbStats st{};
+        auto out = dr.process_offline(long_sp, &st);
+        CHECK(out.size() == long_sp.size(), "25s output size mismatch");
+        bool all_finite = true;
+        for (float v : out) {
+            if (!std::isfinite(v)) { all_finite = false; break; }
+        }
+        CHECK(all_finite, "25s dereverb output must remain 100% finite (zero RLS NaN blowup)");
+        // Verify final 2.5 s tail still carries healthy speech energy and correlation (not collapsed to 0!)
+        const size_t tail_off = long_sp.size() - dry.size();
+        std::vector<float> tail_ref(long_sp.begin() + static_cast<ptrdiff_t>(tail_off), long_sp.end());
+        std::vector<float> tail_out(out.begin() + static_cast<ptrdiff_t>(tail_off), out.end());
+        const double tail_corr = correlation(tail_ref, tail_out, 0);
+        double tail_rms = 0.0;
+        for (float v : tail_out) tail_rms += static_cast<double>(v) * v;
+        tail_rms = std::sqrt(tail_rms / static_cast<double>(tail_out.size()));
+        std::printf("[TEST 6] 25s active speech stability: finite=%d, tail_rms=%.4f, tail_corr=%.4f, avg_gain=%.2f dB\n",
+                    all_finite ? 1 : 0, tail_rms, tail_corr, st.avg_gain_db);
+        CHECK(tail_rms > 0.02, "25s active speech tail must never collapse to silence");
+        CHECK(tail_corr > 0.85, "25s dry active speech tail must preserve high correlation");
+        CHECK(st.avg_gain_db > -4.5, "dry active speech must not suffer heavy gain attenuation");
+    }
+
+    std::printf("ALL 6 test_dereverb CHECKS PASSED!\n");
     return 0;
 }

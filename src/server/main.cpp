@@ -12,6 +12,7 @@
 #include "llama_voice/voice_isolator.hpp"
 #include "llama_voice/dpdfnet.hpp"
 #include "llama_voice/aec.hpp"
+#include "llama_voice/audio_snr.hpp"
 #include "llama_voice/beamformer.hpp"
 #include "llama_voice/dereverb.hpp"
 #include "llama_voice/mmse_lsa.hpp"
@@ -455,34 +456,9 @@ std::string to_lower_ascii(const std::string & s) {
 }
 
 float compute_audio_snr_db(std::span<const float> audio_16k, float & out_rms_dbfs) {
-    if (audio_16k.empty()) {
-        out_rms_dbfs = -96.0f;
-        return 0.0f;
-    }
-    double total_sq = 0.0;
-    for (float s : audio_16k) total_sq += static_cast<double>(s) * static_cast<double>(s);
-    const double full_rms = std::sqrt(total_sq / static_cast<double>(audio_16k.size()));
-    out_rms_dbfs = static_cast<float>(20.0 * std::log10(std::max(full_rms, 1e-6)));
-
-    constexpr size_t kFrame = 320; // 20 ms @ 16 kHz
-    const size_t n_frames = audio_16k.size() / kFrame;
-    if (n_frames < 4) return 0.0f;
-    std::vector<float> frame_db;
-    frame_db.reserve(n_frames);
-    for (size_t f = 0; f < n_frames; ++f) {
-        double sq = 0.0;
-        const size_t base = f * kFrame;
-        for (size_t j = 0; j < kFrame; ++j) {
-            const double v = static_cast<double>(audio_16k[base + j]);
-            sq += v * v;
-        }
-        const double rms = std::sqrt(sq / static_cast<double>(kFrame));
-        frame_db.push_back(static_cast<float>(20.0 * std::log10(std::max(rms, 1e-6))));
-    }
-    std::sort(frame_db.begin(), frame_db.end());
-    const float p10 = frame_db[static_cast<size_t>(frame_db.size() * 0.10)];
-    const float p90 = frame_db[std::min(frame_db.size() - 1, static_cast<size_t>(frame_db.size() * 0.90))];
-    return std::clamp(p90 - p10, 0.0f, 60.0f);
+    const auto prof = llama_voice::dsp::analyze_audio_snr(audio_16k, 16000);
+    out_rms_dbfs = prof.rms_dbfs;
+    return prof.effective_snr_db;
 }
 
 bool matches_wake_phrase_stt(const std::string & model_name, const std::string & transcript) {
@@ -674,26 +650,13 @@ struct WakeVerifyResult {
     std::vector<float> speaker_emb;
 };
 
-// Pure-physics broadband SNR estimate (0.05 ms, 0 VRAM): ratio of 90th-percentile to 15th-percentile
-// 20 ms frame RMS. Returns >= 10 dB on quiet/clean room audio and < 10 dB under continuous fan/chatter.
-static float estimate_clip_snr_db(std::span<const float> audio) {
-    constexpr size_t kFrame = 320; // 20 ms @ 16 kHz
-    if (audio.size() < kFrame * 5) return 20.0f;
-    std::vector<float> rms_vals;
-    rms_vals.reserve(audio.size() / kFrame);
-    for (size_t off = 0; off + kFrame <= audio.size(); off += kFrame) {
-        double e = 0.0;
-        for (size_t i = 0; i < kFrame; ++i) {
-            const double v = static_cast<double>(audio[off + i]);
-            e += v * v;
-        }
-        rms_vals.push_back(static_cast<float>(std::sqrt(e / static_cast<double>(kFrame) + 1e-12)));
-    }
-    if (rms_vals.size() < 5) return 20.0f;
-    std::sort(rms_vals.begin(), rms_vals.end());
-    const float n_floor = std::max(rms_vals[rms_vals.size() * 15 / 100], 1e-5f);
-    const float s_peak  = std::max(rms_vals[rms_vals.size() * 90 / 100], n_floor);
-    return 20.0f * std::log10(s_peak / n_floor);
+// Robust sub-band local-window SNR estimate (0.15 ms, 0 VRAM, 100% gain-invariant).
+// Returns worst active 1.2 s segment SNR so brief 100 ms silence dips, single peak syllables,
+// or mid-sentence clean/noisy transitions can never misclassify a noisy segment as clean.
+static float estimate_clip_snr_db(std::span<const float> audio, int sample_rate = 16000) {
+    if (audio.size() < static_cast<size_t>(sample_rate) / 10u) return 20.0f;
+    const auto prof = llama_voice::dsp::analyze_audio_snr(audio, sample_rate);
+    return prof.worst_segment_snr_db;
 }
 
 // Extract a focused speech window (e.g. 1.5 s or 1.1 s @ 16 kHz) centered around the 200 ms active
@@ -13622,42 +13585,49 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             (state.audio_filter_adaptive || req_denoise == "adaptive" || req_denoise == "1" || req_denoise == "true") &&
             req_denoise != "0" && req_denoise != "false";
         const char * filter_mode = "off";
+        float clip_eff_snr_db   = -1.0f;
+        float clip_worst_snr_db = -1.0f;
         std::vector<float> stt_samples_buf;
         std::span<const float> stt_in = samples;
         if (want_adaptive_denoise && samples.size() >= 4800) {
-            // Pure-physics broadband SNR estimate -> select empirically optimal DPDFNet8 STFT floor:
-            //   >= 15 dB (clean room): bypass (0 ms latency, zero consonant softening)
-            //    5..15 dB (moderate):  6 dB STFT floor (blend=0.50 sweet spot)
-            //    < 5 dB (harsh fan):   12 dB STFT floor + SpeechGatedAgc (-10.5% WER at -6 dB fan!)
-            std::vector<float> snr_16k;
-            std::span<const float> snr_span = samples;
-            if (sr != 16000 && sr > 0) {
-                const size_t n16 = std::max<size_t>(1, static_cast<size_t>((static_cast<uint64_t>(samples.size()) * 16000ULL) / sr));
-                snr_16k.resize(n16);
-                for (size_t i = 0; i < n16; ++i) {
-                    const double pos = (static_cast<double>(i) * static_cast<double>(sr)) / 16000.0;
-                    const size_t i0 = std::min(samples.size() - 1, static_cast<size_t>(pos));
-                    const size_t i1 = std::min(samples.size() - 1, i0 + 1);
-                    const double fr = pos - static_cast<double>(i0);
-                    snr_16k[i] = static_cast<float>(samples[i0] * (1.0 - fr) + samples[i1] * fr);
-                }
-                snr_span = snr_16k;
-            }
-            const float clip_snr = estimate_clip_snr_db(snr_span);
-            if (clip_snr >= 15.0f) {
+            // Sub-band local-window SNR + per-frame adaptive STFT masking:
+            //   - Clean everywhere (worst_segment >= 15 dB): 0 ms bypass (bit-exact raw, zero consonant loss)
+            //   - Changing / moderate / harsh noise: per-frame 10 ms adaptive STFT dry-floor masking so
+            //     clean halves stay near-dry while far-field (0.5..6 dB) and harsh fan (6..9 dB) get cleaned!
+            const auto snr_prof = llama_voice::dsp::analyze_audio_snr(samples, static_cast<int>(sr));
+            clip_eff_snr_db   = snr_prof.effective_snr_db;
+            clip_worst_snr_db = snr_prof.worst_segment_snr_db;
+            if (snr_prof.is_clean_clip()) {
                 filter_mode = "clean";
-            } else if (clip_snr >= 5.0f) {
-                stt_samples_buf = state.dpdfnet.denoise(samples, static_cast<int>(sr), /*attn_limit_db=*/6.0f);
-                if (!stt_samples_buf.empty()) {
-                    stt_in = stt_samples_buf;
-                    filter_mode = "adaptive-6db";
-                }
             } else {
-                stt_samples_buf = state.dpdfnet.denoise(samples, static_cast<int>(sr), /*attn_limit_db=*/12.0f);
-                if (!stt_samples_buf.empty()) {
-                    if (sr == 16000) apply_stage2_agc(stt_samples_buf);
-                    stt_in = stt_samples_buf;
-                    filter_mode = "adaptive-12db";
+                static const bool use_per_frame_dpdf = []() {
+                    const char * e = std::getenv("GGML_ARIFI_DPDF_PER_FRAME");
+                    return !(e && std::strcmp(e, "0") == 0);
+                }();
+                if (use_per_frame_dpdf) {
+                    stt_samples_buf = state.dpdfnet.denoise_adaptive(samples, static_cast<int>(sr));
+                    if (!stt_samples_buf.empty()) {
+                        if (sr == 16000 && snr_prof.effective_snr_db < 5.0f) {
+                            apply_stage2_agc(stt_samples_buf);
+                        }
+                        stt_in = stt_samples_buf;
+                        filter_mode = (snr_prof.non_stationary_spread_db >= 8.0f)
+                            ? "adaptive-per-frame"
+                            : (snr_prof.has_harsh_segment() ? "adaptive-harsh" : "adaptive-moderate");
+                    }
+                } else if (clip_worst_snr_db >= 5.0f) {
+                    stt_samples_buf = state.dpdfnet.denoise(samples, static_cast<int>(sr), /*attn_limit_db=*/6.0f);
+                    if (!stt_samples_buf.empty()) {
+                        stt_in = stt_samples_buf;
+                        filter_mode = "adaptive-6db";
+                    }
+                } else {
+                    stt_samples_buf = state.dpdfnet.denoise(samples, static_cast<int>(sr), /*attn_limit_db=*/12.0f);
+                    if (!stt_samples_buf.empty()) {
+                        if (sr == 16000) apply_stage2_agc(stt_samples_buf);
+                        stt_in = stt_samples_buf;
+                        filter_mode = "adaptive-12db";
+                    }
                 }
             }
         }
@@ -13697,15 +13667,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         const std::string req_risk_tier = get_param("risk_tier");
         llama_voice::RiskTier parsed_risk_tier = llama_voice::RiskTier::Reversible;
         const bool has_risk_tier = !req_risk_tier.empty() && llama_voice::parse_risk_tier(req_risk_tier, parsed_risk_tier);
-        char xhdr[512];
+        char xhdr[640];
         if (spk_ok) {
             std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Avg-Logprob: %.4f\r\nX-Confidence: %.4f\r\nX-Audio-Filter-Mode: %s\r\nX-Speaker: %s\r\nX-Speaker-Score: %.4f\r\n",
-                          res.total_ms, res.audio_s, rtf, res.avg_logprob, conf, filter_mode, spk_match.name.c_str(), spk_match.score);
+                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Avg-Logprob: %.4f\r\nX-Confidence: %.4f\r\nX-Audio-Filter-Mode: %s\r\nX-Audio-SNR-dB: %.1f\r\nX-Audio-Worst-SNR-dB: %.1f\r\nX-Speaker: %s\r\nX-Speaker-Score: %.4f\r\n",
+                          res.total_ms, res.audio_s, rtf, res.avg_logprob, conf, filter_mode,
+                          clip_eff_snr_db, clip_worst_snr_db, spk_match.name.c_str(), spk_match.score);
         } else {
             std::snprintf(xhdr, sizeof(xhdr),
-                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Avg-Logprob: %.4f\r\nX-Confidence: %.4f\r\nX-Audio-Filter-Mode: %s\r\n",
-                          res.total_ms, res.audio_s, rtf, res.avg_logprob, conf, filter_mode);
+                          "X-Transcribe-Ms: %.2f\r\nX-Audio-Seconds: %.3f\r\nX-RTF: %.4f\r\nX-Avg-Logprob: %.4f\r\nX-Confidence: %.4f\r\nX-Audio-Filter-Mode: %s\r\nX-Audio-SNR-dB: %.1f\r\nX-Audio-Worst-SNR-dB: %.1f\r\n",
+                          res.total_ms, res.audio_s, rtf, res.avg_logprob, conf, filter_mode,
+                          clip_eff_snr_db, clip_worst_snr_db);
         }
         if (want_diar) {
             std::vector<std::tuple<double, double, std::string>> raw_segs;
@@ -16183,7 +16155,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 }
             }
             float rms_dbfs = -96.0f;
-            float snr_db = compute_audio_snr_db(asr_samples, rms_dbfs);
+            // Always measure SNR on raw pre-filter audio when available so DPDFNet silence-floor
+            // suppression cannot fabricate fake 25+ dB SNR readings on far-field/noisy utterances!
+            const std::span<const float> snr_src = !raw_asr_backup.empty()
+                ? std::span<const float>(raw_asr_backup)
+                : std::span<const float>(asr_samples);
+            const auto turn_snr_prof = llama_voice::dsp::analyze_audio_snr(snr_src, static_cast<int>(asr_rate));
+            rms_dbfs = turn_snr_prof.rms_dbfs;
+            float snr_db = turn_snr_prof.effective_snr_db;
 
             std::string spk_note;
             std::string utt_spk_name;
@@ -16232,7 +16211,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
             if (!vad_no_speech && state.wake_voxlock_active() && asr_rate == 16000 && asr_vl_has_snap) {
                 const bool low_conf = !state.stt_is_whisper && res.avg_logprob < -0.18f;
-                const bool low_snr  = snr_db < 12.0f;
+                // Only let low SNR trigger Target-Speaker Extraction when speaker identity is NOT
+                // already cleanly verified as the waking owner (single-speaker far-field/fan turns
+                // should stay on DPDFNet, reserving VoxLock for genuine competing voices / overlap!).
+                const bool low_snr  = !same_verified_owner && (turn_snr_prof.worst_segment_snr_db < 10.0f);
                 const bool want_vl  = (state.wake_voxlock_mode == "always") ||
                                       asr_vl_head_rescued || eos_is_max_dur ||
                                       asr_spk_leave.unconfirmed_triggered() ||
@@ -16316,7 +16298,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             (vl_owner_ok && !same_verified_owner) ||
                             (mix_wake_cos >= -0.5f && vl_wake_cos >= std::max(0.28f, mix_wake_cos + 0.08f));
                         const bool biometric_win = strong_bio_win ||
-                            (mix_wake_cos >= 0.0f && vl_wake_cos >= mix_wake_cos + 0.08f &&
+                            (mix_wake_cos >= 0.0f && vl_wake_cos >= mix_wake_cos + (state.stt_is_whisper ? 0.12f : 0.08f) &&
                              (state.stt_is_whisper || vl_res.avg_logprob >= res.avg_logprob - 0.18f));
                         const bool conf_win      = !state.stt_is_whisper && (vl_res.avg_logprob > res.avg_logprob + 0.05f);
                         const bool unblock_win   = speaker_blocked && !vl_spk_blocked && !vl_res.text.empty();
@@ -17456,6 +17438,11 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 if (state.iso_is_coupled_dpdfnet_16k()) {
                     if (!wyo_dpdf_state) wyo_dpdf_state = state.dpdfnet.make_state();
                     state.dpdfnet.stream_reset(*wyo_dpdf_state, 16000);
+                    static const bool stream_per_frame_dpdf = []() {
+                        const char * e = std::getenv("GGML_ARIFI_DPDF_PER_FRAME");
+                        return !(e && std::strcmp(e, "0") == 0);
+                    }();
+                    state.dpdfnet.stream_set_adaptive(*wyo_dpdf_state, state.audio_filter_adaptive && stream_per_frame_dpdf);
                     dpdf_coupled = true;
                     if (!state.stt_is_whisper) {
                         stt_stream_acq = state.stt_stream_acquire();

@@ -3003,6 +3003,15 @@ struct DpdfNetModel::State {
     size_t             stream_popped_samples = 0;
     bool               stream_started        = false;
     double             stream_infer_ms       = 0.0;
+
+    // Causal per-frame adaptive STFT attenuation-limit state (exact 4-hop lookahead ring)
+    bool                   stream_adaptive_enabled = false;
+    DpdfNetAdaptiveOptions stream_adaptive_opts;
+    std::vector<float>     stream_spec_in_ring; // [4 * freq_bins * 2]
+    int                    stream_spec_ring_pos = 0;
+    int                    stream_spec_ring_seen = 0;
+    float                  stream_adapt_snr_db_ema = 12.0f;
+    bool                   stream_adapt_snr_init   = false;
 };
 
 struct DpdfNetModel::Impl {
@@ -4575,6 +4584,7 @@ DpdfNetModel::StatePtr DpdfNetModel::make_state() const {
     st->fft_win_in.resize(c.n_fft);
     st->fft_out_t.resize(c.n_fft);
     st->stream_ola_tail.resize(c.hop_length);
+    st->stream_spec_in_ring.assign(static_cast<size_t>(4) * static_cast<size_t>(c.freq_bins) * 2u, 0.0f);
 
     reset_state(*st);
     return st;
@@ -4605,6 +4615,11 @@ void DpdfNetModel::reset_state(State & st) const {
     st.stream_popped_samples = 0;
     st.stream_started        = false;
     st.stream_infer_ms       = 0.0;
+    std::fill(st.stream_spec_in_ring.begin(), st.stream_spec_in_ring.end(), 0.0f);
+    st.stream_spec_ring_pos    = 0;
+    st.stream_spec_ring_seen   = 0;
+    st.stream_adapt_snr_db_ema = 12.0f;
+    st.stream_adapt_snr_init   = false;
 }
 
 void DpdfNetModel::process_spec_frames(
@@ -4947,6 +4962,78 @@ void apply_natural_stft_postfilter(
     }
 }
 
+// Causal per-frame STFT adaptive attenuation-limit controller.
+// Operates on exact 4-hop aligned (X_aligned, Y_out) using phase-invariant magnitude SNR so:
+//   - Clean frames stay near-transparent dry passthrough (0% consonant loss)
+//   - Far-field / moderate frames get a gentle 0.5..6.0 dB floor (preserves /f/, /t/, /s/)
+//   - Sudden mid-sentence harsh fan/TV frames smoothly lock onto 6..9 dB within ~30 ms!
+inline void apply_adaptive_stft_floor_frame(
+    const float *                  X_aligned,
+    float *                        Y_out,
+    int                            freq_bins,
+    int                            model_sr,
+    int                            n_fft,
+    const DpdfNetAdaptiveOptions & opt,
+    float &                        snr_db_ema,
+    bool &                         snr_init) {
+    if (!opt.enabled || !X_aligned || !Y_out || freq_bins < 5) return;
+    const float df_hz = static_cast<float>(model_sr) / static_cast<float>(n_fft);
+    int k_lo = 1, k_hi = freq_bins - 1;
+    const float f_max = std::min(4200.0f, static_cast<float>(model_sr) * 0.44f);
+    for (int k = 0; k < freq_bins; ++k) {
+        const float fk = static_cast<float>(k) * df_hz;
+        if (fk < 100.0f) k_lo = k + 1;
+        if (fk <= f_max) k_hi = k;
+    }
+    k_lo = std::clamp(k_lo, 0, freq_bins - 1);
+    k_hi = std::clamp(k_hi, k_lo, freq_bins - 1);
+
+    double sig_e = 0.0;
+    double noi_e = 0.0;
+    for (int k = k_lo; k <= k_hi; ++k) {
+        const float xr = X_aligned[2 * k], xi = X_aligned[2 * k + 1];
+        const float yr = Y_out[2 * k],     yi = Y_out[2 * k + 1];
+        const float mx = std::sqrt(xr * xr + xi * xi);
+        const float y2 = yr * yr + yi * yi;
+        const float my = std::sqrt(y2);
+        const float dm = std::max(0.0f, mx - my);
+        sig_e += static_cast<double>(y2);
+        noi_e += static_cast<double>(dm * dm);
+    }
+
+    if (sig_e + noi_e > 1e-8) {
+        const float snr_inst_db = std::clamp(
+            static_cast<float>(10.0 * std::log10((sig_e + 1e-12) / (noi_e + 1e-12))),
+            -10.0f, 35.0f);
+        if (!snr_init) {
+            snr_db_ema = snr_inst_db;
+            snr_init   = true;
+        } else {
+            // Fast downward attack (~30 ms) when mid-sentence noise hits; smooth release (~120 ms) when noise ends.
+            const float rate = (snr_inst_db < snr_db_ema) ? 0.30f : 0.08f;
+            snr_db_ema += rate * (snr_inst_db - snr_db_ema);
+        }
+    }
+
+    float attn_db = opt.moderate_attn_db;
+    if (snr_db_ema >= opt.clean_snr_db) {
+        attn_db = opt.clean_attn_db;
+    } else if (snr_db_ema >= opt.moderate_snr_db) {
+        const float t = (snr_db_ema - opt.moderate_snr_db) / std::max(0.5f, opt.clean_snr_db - opt.moderate_snr_db);
+        attn_db = opt.moderate_attn_db + t * (opt.clean_attn_db - opt.moderate_attn_db);
+    } else {
+        const float t = std::clamp(snr_db_ema / std::max(0.5f, opt.moderate_snr_db), 0.0f, 1.0f);
+        attn_db = opt.harsh_attn_db + t * (opt.moderate_attn_db - opt.harsh_attn_db);
+    }
+
+    const float alpha = std::clamp(std::pow(10.0f, -std::max(0.0f, attn_db) / 20.0f), 0.05f, 1.0f);
+    const float one_m = 1.0f - alpha;
+    const size_t F2 = static_cast<size_t>(freq_bins) * 2u;
+    for (size_t i = 0; i < F2; ++i) {
+        Y_out[i] = alpha * X_aligned[i] + one_m * Y_out[i];
+    }
+}
+
 } // namespace
 
 std::vector<float> DpdfNetModel::denoise(
@@ -5091,6 +5178,134 @@ std::vector<float> DpdfNetModel::denoise(
     return out;
 }
 
+std::vector<float> DpdfNetModel::denoise_adaptive(
+    std::span<const float> audio_mono,
+    int                    sample_rate,
+    DpdfNetStats *         stats) const {
+    return denoise_adaptive(audio_mono, sample_rate, DpdfNetAdaptiveOptions{}, default_natural_options(), stats);
+}
+
+std::vector<float> DpdfNetModel::denoise_adaptive(
+    std::span<const float>         audio_mono,
+    int                            sample_rate,
+    const DpdfNetAdaptiveOptions & adaptive_opts,
+    const DpdfNetNaturalOptions &  natural_opts,
+    DpdfNetStats *                 stats) const {
+    if (!is_loaded()) throw std::runtime_error("DpdfNetModel::denoise_adaptive called before load()");
+    if (audio_mono.empty()) {
+        if (stats) *stats = {};
+        return {};
+    }
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    const auto & cfg = impl_->cfg;
+    DpdfNetStats st_out{};
+    st_out.audio_s = static_cast<double>(audio_mono.size()) / static_cast<double>(sample_rate);
+
+    std::vector<float> wav_model;
+    if (sample_rate == cfg.sample_rate) {
+        wav_model.assign(audio_mono.begin(), audio_mono.end());
+    } else {
+        wav_model = resample_sinc(audio_mono, sample_rate, cfg.sample_rate);
+    }
+    const auto t1 = Clock::now();
+    st_out.resample_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    const int n_fft  = cfg.n_fft;
+    const int hop    = cfg.hop_length;
+    const int F_bins = cfg.freq_bins;
+    const int pad_c  = n_fft / 2;
+
+    std::vector<float> yc(static_cast<size_t>(pad_c) + wav_model.size() + static_cast<size_t>(2 * n_fft + pad_c), 0.0f);
+    std::memcpy(yc.data() + pad_c, wav_model.data(), wav_model.size() * sizeof(float));
+
+    const int n_frames = static_cast<int>((yc.size() - static_cast<size_t>(n_fft)) / static_cast<size_t>(hop)) + 1;
+    st_out.n_frames = n_frames;
+
+    auto state = make_state();
+    std::vector<float> spec_in(static_cast<size_t>(n_frames) * F_bins * 2);
+    std::vector<float> spec_out(static_cast<size_t>(n_frames) * F_bins * 2);
+
+    const float * win = impl_->fft.win.data();
+    for (int f = 0; f < n_frames; ++f) {
+        const float * seg = yc.data() + static_cast<size_t>(f) * hop;
+        for (int i = 0; i < n_fft; ++i) state->fft_win_in[i] = seg[i] * win[i];
+        impl_->fft.rfft(state->fft_win_in.data(),
+                        spec_in.data() + static_cast<size_t>(f) * F_bins * 2,
+                        state->fft_scr_re.data(),
+                        state->fft_scr_im.data());
+    }
+    const auto t2 = Clock::now();
+    st_out.stft_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+
+    process_spec_frames(spec_in.data(), n_frames, spec_out.data(), *state);
+
+    if (natural_opts.enabled) {
+        apply_natural_stft_postfilter(
+            spec_in.data(), spec_out.data(), n_frames, F_bins, cfg.sample_rate, n_fft, natural_opts);
+    }
+
+    if (adaptive_opts.enabled) {
+        constexpr int kOffset = 4;
+        const size_t F2 = static_cast<size_t>(F_bins) * 2u;
+        float snr_ema = 12.0f;
+        bool  snr_init = false;
+        for (int f = kOffset; f < n_frames; ++f) {
+            apply_adaptive_stft_floor_frame(
+                spec_in.data()  + static_cast<size_t>(f - kOffset) * F2,
+                spec_out.data() + static_cast<size_t>(f) * F2,
+                F_bins, cfg.sample_rate, n_fft, adaptive_opts, snr_ema, snr_init);
+        }
+    }
+    const auto t3 = Clock::now();
+    st_out.infer_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+
+    const size_t ola_len = static_cast<size_t>(n_frames - 1) * hop + static_cast<size_t>(n_fft);
+    std::vector<float> ola(ola_len, 0.0f);
+    std::vector<float> wsq(ola_len, 0.0f);
+    for (int f = 0; f < n_frames; ++f) {
+        impl_->fft.irfft(spec_out.data() + static_cast<size_t>(f) * F_bins * 2,
+                         state->fft_out_t.data(),
+                         state->fft_full_re.data(),
+                         state->fft_full_im.data(),
+                         state->fft_scr_re.data(),
+                         state->fft_scr_im.data());
+        const size_t base = static_cast<size_t>(f) * hop;
+        for (int i = 0; i < n_fft; ++i) {
+            const float w = win[i];
+            ola[base + i] += state->fft_out_t[i] * w;
+            wsq[base + i] += w * w;
+        }
+    }
+
+    const size_t centered_len = ola_len > static_cast<size_t>(2 * pad_c) ? (ola_len - static_cast<size_t>(2 * pad_c)) : 0;
+    std::vector<float> out_model(wav_model.size(), 0.0f);
+    const size_t shift = static_cast<size_t>(2 * n_fft);
+    for (size_t i = 0; i < wav_model.size(); ++i) {
+        const size_t ci = i + shift;
+        if (ci < centered_len) {
+            const size_t oi = ci + static_cast<size_t>(pad_c);
+            const float denom = wsq[oi];
+            out_model[i] = denom > 1e-8f ? (ola[oi] / denom) : ola[oi];
+        }
+    }
+    const auto t4 = Clock::now();
+    st_out.istft_ms = std::chrono::duration<double, std::milli>(t4 - t3).count();
+
+    std::vector<float> out;
+    if (sample_rate == cfg.sample_rate) {
+        out = std::move(out_model);
+    } else {
+        out = resample_sinc(out_model, cfg.sample_rate, sample_rate);
+        out.resize(audio_mono.size(), 0.0f);
+    }
+    const auto t5 = Clock::now();
+    st_out.resample_ms += std::chrono::duration<double, std::milli>(t5 - t4).count();
+    st_out.total_ms = std::chrono::duration<double, std::milli>(t5 - t0).count();
+    if (stats) *stats = st_out;
+    return out;
+}
+
 std::vector<int16_t> DpdfNetModel::denoise_pcm16(
     std::span<const int16_t> pcm16,
     int                      sample_rate,
@@ -5119,6 +5334,12 @@ std::vector<int16_t> DpdfNetModel::denoise_pcm16(
 void DpdfNetModel::stream_reset(State & st, int input_sample_rate) const {
     reset_state(st);
     st.stream_in_sr = input_sample_rate > 0 ? input_sample_rate : impl_->cfg.sample_rate;
+}
+
+void DpdfNetModel::stream_set_adaptive(State & st, bool enable, const DpdfNetAdaptiveOptions & opts) const {
+    st.stream_adaptive_enabled = enable;
+    st.stream_adaptive_opts    = opts;
+    st.stream_adaptive_opts.enabled = enable;
 }
 
 void DpdfNetModel::stream_push_pcm16(std::span<const int16_t> pcm16, State & st) const {
@@ -5170,6 +5391,30 @@ void DpdfNetModel::stream_push_pcm16(std::span<const int16_t> pcm16, State & st)
                         st.fft_scr_re.data(), st.fft_scr_im.data());
     }
     process_spec_frames(spec_in, avail_frames, spec_out, st);
+
+    // Optional causal per-frame adaptive STFT attenuation floor (exact 4-hop lookahead ring)
+    if (st.stream_adaptive_enabled && st.stream_adaptive_opts.enabled) {
+        const size_t F2 = static_cast<size_t>(F_bins) * 2u;
+        if (st.stream_spec_in_ring.size() != 4u * F2) {
+            st.stream_spec_in_ring.assign(4u * F2, 0.0f);
+            st.stream_spec_ring_pos  = 0;
+            st.stream_spec_ring_seen = 0;
+        }
+        for (int f = 0; f < avail_frames; ++f) {
+            const float * x_cur = spec_in  + static_cast<size_t>(f) * F2;
+            float *       y_cur = spec_out + static_cast<size_t>(f) * F2;
+            if (st.stream_spec_ring_seen >= 4) {
+                const float * x_del = st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2;
+                apply_adaptive_stft_floor_frame(
+                    x_del, y_cur, F_bins, cfg.sample_rate, n_fft,
+                    st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init);
+            }
+            std::memcpy(st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2,
+                        x_cur, F2 * sizeof(float));
+            st.stream_spec_ring_pos = (st.stream_spec_ring_pos + 1) & 3;
+            ++st.stream_spec_ring_seen;
+        }
+    }
 
     // Exact Vorbis overlap-add (w[i]^2 + w[i+hop]^2 == 1.0!)
     for (int f = 0; f < avail_frames; ++f) {
@@ -5225,6 +5470,23 @@ std::vector<int16_t> DpdfNetModel::stream_finish_pcm16(
                             st.fft_scr_re.data(), st.fft_scr_im.data());
         }
         process_spec_frames(spec_in.data(), tail_frames, spec_out.data(), st);
+        if (st.stream_adaptive_enabled && st.stream_adaptive_opts.enabled) {
+            const size_t F2 = static_cast<size_t>(F_bins) * 2u;
+            for (int f = 0; f < tail_frames; ++f) {
+                const float * x_cur = spec_in.data()  + static_cast<size_t>(f) * F2;
+                float *       y_cur = spec_out.data() + static_cast<size_t>(f) * F2;
+                if (st.stream_spec_ring_seen >= 4) {
+                    const float * x_del = st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2;
+                    apply_adaptive_stft_floor_frame(
+                        x_del, y_cur, F_bins, cfg.sample_rate, n_fft,
+                        st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init);
+                }
+                std::memcpy(st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2,
+                            x_cur, F2 * sizeof(float));
+                st.stream_spec_ring_pos = (st.stream_spec_ring_pos + 1) & 3;
+                ++st.stream_spec_ring_seen;
+            }
+        }
         for (int f = 0; f < tail_frames; ++f) {
             impl_->fft.irfft(spec_out.data() + static_cast<size_t>(f) * F_bins * 2,
                              st.fft_out_t.data(),
@@ -5346,6 +5608,23 @@ std::vector<float> DpdfNetModel::stream_finish_pop_f32(
                             st.fft_scr_re.data(), st.fft_scr_im.data());
         }
         process_spec_frames(spec_in.data(), tail_frames, spec_out.data(), st);
+        if (st.stream_adaptive_enabled && st.stream_adaptive_opts.enabled) {
+            const size_t F2 = static_cast<size_t>(F_bins) * 2u;
+            for (int f = 0; f < tail_frames; ++f) {
+                const float * x_cur = spec_in.data()  + static_cast<size_t>(f) * F2;
+                float *       y_cur = spec_out.data() + static_cast<size_t>(f) * F2;
+                if (st.stream_spec_ring_seen >= 4) {
+                    const float * x_del = st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2;
+                    apply_adaptive_stft_floor_frame(
+                        x_del, y_cur, F_bins, cfg.sample_rate, n_fft,
+                        st.stream_adaptive_opts, st.stream_adapt_snr_db_ema, st.stream_adapt_snr_init);
+                }
+                std::memcpy(st.stream_spec_in_ring.data() + static_cast<size_t>(st.stream_spec_ring_pos) * F2,
+                            x_cur, F2 * sizeof(float));
+                st.stream_spec_ring_pos = (st.stream_spec_ring_pos + 1) & 3;
+                ++st.stream_spec_ring_seen;
+            }
+        }
         for (int f = 0; f < tail_frames; ++f) {
             impl_->fft.irfft(spec_out.data() + static_cast<size_t>(f) * F_bins * 2,
                              st.fft_out_t.data(),

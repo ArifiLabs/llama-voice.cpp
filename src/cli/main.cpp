@@ -207,6 +207,7 @@ int main(int argc, char ** argv) {
     std::string denoise_path;
     float       denoise_blend    = 1.0f;
     float       denoise_attn_db  = -1.0f;
+    bool        denoise_adaptive = false;
     llama_voice::DpdfNetNaturalOptions denoise_natural;
     bool        use_aec          = false;
     std::string aec_ref_path;
@@ -339,6 +340,7 @@ int main(int argc, char ** argv) {
         else if (a == "--denoise" && i + 1 < argc) denoise_path = argv[++i];
         else if (a == "--blend" && i + 1 < argc) denoise_blend = std::strtof(argv[++i], nullptr);
         else if (a == "--attn-limit-db" && i + 1 < argc) denoise_attn_db = std::strtof(argv[++i], nullptr);
+        else if (a == "--denoise-adaptive") denoise_adaptive = true;
         else if (a == "--denoise-natural") denoise_natural.enabled = true;
         else if (a == "--restore" && i + 1 < argc) restore_path = argv[++i];
         else if ((a == "--restore-cutoff" || a == "--restore-cutoff-hz") && i + 1 < argc) restore_cutoff_hz = std::strtof(argv[++i], nullptr);
@@ -1383,7 +1385,9 @@ int main(int argc, char ** argv) {
                 const float alpha = std::clamp(1.0f - denoise_blend, 1e-4f, 1.0f);
                 eff_attn_db = -20.0f * std::log10(alpha);
             }
-            auto clean_f = dp.denoise(audio, static_cast<int>(sr), eff_attn_db, denoise_natural, &st);
+            auto clean_f = denoise_adaptive
+                ? dp.denoise_adaptive(audio, static_cast<int>(sr), llama_voice::DpdfNetAdaptiveOptions{}, denoise_natural, &st)
+                : dp.denoise(audio, static_cast<int>(sr), eff_attn_db, denoise_natural, &st);
             std::vector<int16_t> clean_pcm(clean_f.size());
             for (size_t i = 0; i < clean_f.size(); ++i) {
                 clean_pcm[i] = static_cast<int16_t>(std::lrintf(std::clamp(clean_f[i], -1.0f, 1.0f) * 32767.0f));

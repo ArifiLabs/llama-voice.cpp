@@ -232,8 +232,10 @@ struct OnlineDereverberator::Impl {
             while (s < 0) s += hist_len;
             slot_idx[k] = s;
         }
-        // Delayed frame for Lebart late-reverb model (starts after WPE prediction delay)
-        const int late_slot = slot_idx[0];
+        // Delayed frame for Lebart late-reverb model (starts >= 48 ms behind current frame so direct
+        // speech attacks stay crisp while true >48 ms late room tails are suppressed cleanly!)
+        const int late_tap_idx = std::min(K - 1, 3);
+        const int late_slot    = slot_idx[late_tap_idx];
 
         // Compute current-frame spectrum before mutating fft_buf (stored into ring after processing)
         for (int f = 0; f < n_bins; ++f) {
@@ -295,50 +297,95 @@ struct OnlineDereverberator::Impl {
                                  y_tilde[static_cast<size_t>(r)].im * acc.im;
                     }
                     const float denom = alpha * lambda_f + std::max(0.0f, y_p_y) + 1e-6f;
-                    const float inv_denom = 1.0f / denom;
+                    const float inv_denom = (std::isfinite(denom) && denom > 1e-9f) ? (1.0f / denom) : 0.0f;
 
                     // k_vec = u / denom, g <- g + k_vec * conj(e_cur)
                     float g_norm2 = 0.0f;
-                    for (int r = 0; r < K; ++r) {
-                        const ComplexF kr = c_scale(u_vec[static_cast<size_t>(r)], inv_denom);
-                        k_vec[static_cast<size_t>(r)] = kr;
-                        gf[r] = c_add(gf[r], c_mul_conj(kr, e_cur));
-                        // Gentle weight leakage keeps dry speech correlation near unity
-                        gf[r].re *= 0.9985f;
-                        gf[r].im *= 0.9985f;
-                        g_norm2 += c_mag2(gf[r]);
-                    }
-                    // Unconditional norm cap prevents runaway filter feedback on tonal/clipped inputs
-                    constexpr float kMaxFilterNorm2 = 1.2f;
-                    if (g_norm2 > kMaxFilterNorm2) {
-                        const float sc = std::sqrt(kMaxFilterNorm2 / g_norm2);
+                    bool finite_ok = std::isfinite(e_cur.re) && std::isfinite(e_cur.im) && inv_denom > 0.0f;
+                    if (finite_ok) {
                         for (int r = 0; r < K; ++r) {
-                            gf[r].re *= sc;
-                            gf[r].im *= sc;
+                            const ComplexF kr = c_scale(u_vec[static_cast<size_t>(r)], inv_denom);
+                            k_vec[static_cast<size_t>(r)] = kr;
+                            gf[r] = c_add(gf[r], c_mul_conj(kr, e_cur));
+                            // Gentle weight leakage keeps dry speech correlation near unity
+                            gf[r].re *= 0.9980f;
+                            gf[r].im *= 0.9980f;
+                            if (!std::isfinite(gf[r].re) || !std::isfinite(gf[r].im)) {
+                                finite_ok = false;
+                                break;
+                            }
+                            g_norm2 += c_mag2(gf[r]);
                         }
                     }
-
-                    // P <- (1/alpha) * (P - k * u^H) + tiny diagonal regularization
-                    constexpr float kDiagFloor = 1e-4f;
-                    constexpr float kDiagCap   = 5.0f;
-                    for (int r = 0; r < K; ++r) {
-                        ComplexF * prow = pf + static_cast<size_t>(r) * static_cast<size_t>(K);
-                        const ComplexF kr = k_vec[static_cast<size_t>(r)];
-                        for (int c = 0; c < K; ++c) {
-                            const ComplexF ku = c_mul_conj(kr, u_vec[static_cast<size_t>(c)]);
-                            prow[c].re = (prow[c].re - ku.re) * inv_alpha;
-                            prow[c].im = (prow[c].im - ku.im) * inv_alpha;
+                    if (!finite_ok) {
+                        // Unconditional self-healing reset if numerical instability ever occurs
+                        for (int r = 0; r < K; ++r) {
+                            gf[r] = {0.0f, 0.0f};
+                            ComplexF * prow = pf + static_cast<size_t>(r) * static_cast<size_t>(K);
+                            for (int c = 0; c < K; ++c) prow[c] = {(r == c) ? 0.05f : 0.0f, 0.0f};
                         }
-                        prow[r].im = 0.0f;
-                        prow[r].re = std::clamp(prow[r].re + kDiagFloor, kDiagFloor, kDiagCap);
+                        e_cur = x_cur;
+                    } else {
+                        // Unconditional norm cap prevents runaway filter feedback on tonal/clipped inputs
+                        constexpr float kMaxFilterNorm2 = 1.0f;
+                        if (g_norm2 > kMaxFilterNorm2) {
+                            const float sc = std::sqrt(kMaxFilterNorm2 / g_norm2);
+                            for (int r = 0; r < K; ++r) {
+                                gf[r].re *= sc;
+                                gf[r].im *= sc;
+                            }
+                        }
+
+                        // P <- (1/alpha) * (P - k * u^H) + diagonal regularization,
+                        // followed by exact Hermitian symmetrization + Cauchy-Schwarz off-diagonal clamp
+                        // so P remains strictly positive-semidefinite & finite over 24/7 infinite streams!
+                        constexpr float kDiagFloor = 1e-3f;
+                        constexpr float kDiagCap   = 2.0f;
+                        for (int r = 0; r < K; ++r) {
+                            ComplexF * prow = pf + static_cast<size_t>(r) * static_cast<size_t>(K);
+                            const ComplexF kr = k_vec[static_cast<size_t>(r)];
+                            for (int c = 0; c < K; ++c) {
+                                const ComplexF ku = c_mul_conj(kr, u_vec[static_cast<size_t>(c)]);
+                                prow[c].re = (prow[c].re - ku.re) * inv_alpha;
+                                prow[c].im = (prow[c].im - ku.im) * inv_alpha;
+                            }
+                            prow[r].im = 0.0f;
+                            prow[r].re = std::isfinite(prow[r].re)
+                                ? std::clamp(prow[r].re + kDiagFloor, kDiagFloor, kDiagCap)
+                                : 0.05f;
+                        }
+                        for (int r = 0; r < K; ++r) {
+                            const float dr = pf[r * K + r].re;
+                            for (int c = r + 1; c < K; ++c) {
+                                const float dc = pf[c * K + c].re;
+                                ComplexF & prc = pf[r * K + c];
+                                ComplexF & pcr = pf[c * K + r];
+                                float sym_re = 0.5f * (prc.re + pcr.re);
+                                float sym_im = 0.5f * (prc.im - pcr.im);
+                                if (!std::isfinite(sym_re) || !std::isfinite(sym_im)) {
+                                    sym_re = 0.0f;
+                                    sym_im = 0.0f;
+                                }
+                                const float max_mag = 0.88f * std::sqrt(dr * dc);
+                                const float mag2    = sym_re * sym_re + sym_im * sym_im;
+                                if (mag2 > max_mag * max_mag && mag2 > 1e-18f) {
+                                    const float sc = max_mag / std::sqrt(mag2);
+                                    sym_re *= sc;
+                                    sym_im *= sc;
+                                }
+                                prc = {sym_re, sym_im};
+                                pcr = {sym_re, -sym_im};
+                            }
+                        }
                     }
                 }
             }
 
-            // Stage-2: Causal Lebart spectral late-reverb tail suppression (catches >100 ms RT60 tails
-            // immediately from utterance #1 while leaving dry direct speech & sustained vowels untouched!)
+            // Stage-2: Causal Lebart spectral late-reverb tail suppression (catches >60 ms RT60 tails
+            // while scaling delayed energy by a realistic diffuse-reverb coupling factor so dry speech
+            // consonants and clean close-mic utterances stay near 0 dB gain!)
             float post_gain = 1.0f;
-            if (late_beta > 0.0f && strength > 0.0f && frames_seen >= delay) {
+            if (late_beta > 0.0f && strength > 0.0f && frames_seen >= delay + late_tap_idx) {
                 const ComplexF x_del = spec_hist[static_cast<size_t>(late_slot) * static_cast<size_t>(n_bins) + static_cast<size_t>(f)];
                 const float del_pow = c_mag2(x_del);
                 const float e_pow   = c_mag2(e_cur);
@@ -347,17 +394,17 @@ struct OnlineDereverberator::Impl {
                 const float sm_cur = 0.45f * cur_psd_ema[static_cast<size_t>(f)] + 0.55f * e_pow;
                 cur_psd_ema[static_cast<size_t>(f)] = sm_cur;
 
-                // Track exponentially decaying reverberant envelope from delayed frames
+                // Track exponentially decaying reverberant tail envelope from >=48 ms delayed energy
                 const float decayed = late_decay * late_psd[static_cast<size_t>(f)];
-                late_psd[static_cast<size_t>(f)] = std::max(decayed, del_pow);
+                late_psd[static_cast<size_t>(f)] = std::max(decayed, 0.95f * del_pow);
 
                 // Dry vowel / attack guard: ONLY suppress when smoothed current bin energy is clearly
-                // decaying below the delayed envelope (tail regime: ref_late > 1.25 * sm_cur).
+                // inside a decaying late-reverb tail (ref_late > 1.35 * sm_cur).
                 const float ref_late = late_psd[static_cast<size_t>(f)];
-                if (sm_cur > 1e-10f && ref_late > sm_cur * 1.25f) {
+                if (sm_cur > 1e-10f && ref_late > sm_cur * 1.35f) {
                     const float ratio     = ref_late / (sm_cur + 1e-9f);
-                    const float tail_conf = std::clamp((ratio - 1.25f) / 0.75f, 0.0f, 1.0f);
-                    const float sub       = std::min(0.98f, tail_conf * late_beta * std::min(ratio, 4.0f));
+                    const float tail_conf = std::clamp((ratio - 1.35f) / 0.80f, 0.0f, 1.0f);
+                    const float sub       = std::min(0.96f, tail_conf * late_beta * std::min(ratio, 3.8f));
                     const float raw_g     = std::sqrt(std::max(min_gain * min_gain, 1.0f - sub));
                     post_gain = std::clamp(raw_g, min_gain, 1.0f);
                 }

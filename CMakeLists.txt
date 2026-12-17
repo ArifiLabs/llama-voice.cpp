@@ -264,6 +264,10 @@ if(LLAMA_VOICE_BUILD_TESTS)
     target_link_libraries(test_dereverb PRIVATE llama_voice_dsp)
     add_test(NAME test_dereverb COMMAND test_dereverb)
 
+    add_executable(test_audio_snr tests/test_audio_snr.cpp)
+    target_link_libraries(test_audio_snr PRIVATE llama_voice_dsp)
+    add_test(NAME test_audio_snr COMMAND test_audio_snr)
+
     add_executable(test_mmse_lsa tests/test_mmse_lsa.cpp)
     target_link_libraries(test_mmse_lsa PRIVATE llama_voice_dsp)
     add_test(NAME test_mmse_lsa COMMAND test_mmse_lsa)

@@ -14,11 +14,11 @@ struct DereverbConfig {
     int   hop_size          = 128;    // STFT hop size (8 ms @ 16 kHz -> 75% WOLA overlap)
     int   prediction_delay  = 3;      // Delay Delta in STFT frames (24 ms: preserves direct speech + early reflections)
     int   filter_taps       = 10;     // Online RLS-WPE taps K (80 ms span: 24..104 ms late reflections)
-    float forgetting_factor = 0.990f; // RLS exponential forgetting factor alpha (0.95..0.999)
-    float strength          = 0.85f;  // Wet dereverberation blend [0.0 = bypass, 1.0 = full dereverb]
-    float late_suppress     = 0.45f;  // Causal Lebart late-tail (>100 ms) Wiener strength [0.0..0.85]
+    float forgetting_factor = 0.992f; // RLS exponential forgetting factor alpha (0.95..0.999)
+    float strength          = 0.70f;  // Wet dereverberation blend [0.0 = bypass, 1.0 = full dereverb]
+    float late_suppress     = 0.40f;  // Causal Lebart late-tail (>48 ms) Wiener strength [0.0..0.85]
     float estimated_rt60_s  = 0.55f;  // Nominal room RT60 (seconds) for late-tail decay model (0.2..1.5 s)
-    float min_gain_db       = -14.0f; // Floor for late-tail spectral gain (prevents musical noise / speech dropouts)
+    float min_gain_db       = -12.0f; // Floor for late-tail spectral gain (prevents musical noise / speech dropouts)
 };
 
 struct DereverbStats {
