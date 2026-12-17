@@ -955,6 +955,12 @@ int main(int argc, char ** argv) {
             targets = {"ap-bwe-8k", "ap-bwe-16k", "ap-bwe-24k"};
         } else if (download_preset == "edgein-pack") {
             targets = {"edgein-thinker", "edgein-audio", "edgein-duplex", "edgein-decoder"};
+        } else if (download_preset == "omnivoice-pack") {
+            targets = {"omnivoice", "higgs-dac"};
+        } else if (download_preset == "omnivoice-clone-pack") {
+            targets = {"omnivoice", "higgs-dac", "higgs-encoder"};
+        } else if (download_preset == "reverb-pack") {
+            targets = {"reverb-tts", "higgs-dac"};
         } else {
             targets.push_back(download_preset);
         }

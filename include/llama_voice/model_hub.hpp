@@ -141,6 +141,36 @@ inline const std::vector<ModelPreset> & builtin_presets() {
         {"edgein-decoder", "ArifiLabs/EdgeIn-Omni-2B-GGUF", "edgein-omni-2b-decoder-12hz-q8_0.gguf", "CC-BY-NC-SA", "190.4 MiB",
          "55be3674fec99933a3a8f29f1e156f1fabe96a236f93ed0a0b6e8e34633a4818",
          "EdgeIn-Omni-2B stateful 12.5 Hz -> 24 kHz CodecStream decoder Q8_0 (part 4/4 of edgein-pack)"},
+        {"higgs-dac", "ArifiLabs/Higgs-Audio-V2-Codec-GGUF", "higgs-dac-decoder-f16.gguf", "Boson-Comm", "42.7 MiB",
+         "4e1a72caa3ef410054fa6af89a5dcfadc74738cd5521d1254cd5c9242a6a00ba",
+         "Higgs Audio V2 24 kHz DAC vocoder F16 (282x RT Vulkan, required by OmniVoice & Reverb-TTS)"},
+        {"higgs-dac-f32", "ArifiLabs/Higgs-Audio-V2-Codec-GGUF", "higgs-dac-decoder-f32.gguf", "Boson-Comm", "85.2 MiB",
+         "549291a9e03d0d1fd30c6f955be008e4bae89e6e13a3cfcbeb39750d0a240d20",
+         "Higgs Audio V2 24 kHz DAC vocoder F32 bit-exact reference"},
+        {"higgs-encoder", "ArifiLabs/Higgs-Audio-V2-Codec-GGUF", "higgs-codec-encoder-f16.gguf", "Boson-Comm", "316.5 MiB",
+         "3e096f9c3408b0ffcd62831741f75aad99603b24b7cf69729ad23f58dddc722b",
+         "Higgs Audio V2 DAC + HuBERT semantic RVQ encoder F16 for zero-shot .voice cloning"},
+        {"kale-nano", "ArifiLabs/Kale-TTS-1-Nano-GGUF", "kale-nano.gguf", "Apache-2.0", "22.6 MiB",
+         "5cebbf01a6584ec02a3da837a4cd71c7ee3a938e4db3204aa244874df6424da3",
+         "Kale-TTS-1-Nano all-in-one pure-CPU TTS (10 US/UK voices + CMUdict + KG2P, 118.5x RT, 0 VRAM)"},
+        {"sidechat", "ArifiLabs/Sidechat-GGUF", "sidechat.gguf", "BSD-2", "37.3 MiB",
+         "bde1eaa9568ed585f5b2eafcba049536a5213b3a0f94f6a83bfe26469ad78f99",
+         "Pipecat Sidechat Ettin-32M ambient chatter vs direct-command classifier (0 MiB VRAM)"},
+        {"reverb-tts", "ArifiLabs/Reverb-TTS-GGUF", "reverb-tts-q8_0.gguf", "CC-BY-NC", "311.2 MiB",
+         "3db42bdd738ac0f78476332f5c9407c6735d10610b3c884e4a397cecf8dcb9c8",
+         "Reverb-TTS Q8_0 masked-diffusion multilingual voice-cloning TTS (12x RT Vulkan, shares HiggsDAC)"},
+        {"reverb-tts-q5", "ArifiLabs/Reverb-TTS-GGUF", "reverb-tts-q5_0.gguf", "CC-BY-NC", "227.9 MiB",
+         "5a0baf338aa629ff56136b018b54144385e60c21abb99a4b69667329a1fe7073",
+         "Reverb-TTS Q5_0 compact masked-diffusion multilingual TTS (shares HiggsDAC)"},
+        {"reverb-tts-f16", "ArifiLabs/Reverb-TTS-GGUF", "reverb-tts-f16.gguf", "CC-BY-NC", "569.1 MiB",
+         "3ca2cf64d1c89fafa0488f2ef37cd6a20183e2675952c66c58b9d5f752dd2188",
+         "Reverb-TTS F16 unquantized reference weights (shares HiggsDAC)"},
+        {"moonshine", "ArifiLabs/Moonshine-Streaming-Medium-GGUF", "moonshine-streaming-medium-q8_0.gguf", "MIT", "282.1 MiB",
+         "83434a61ccf27fa4c786f8e81ac095c1fcc87f318436942d335176ffa182d47b",
+         "Moonshine Streaming Medium 266M English streaming Conformer STT Q8_0 (30-36x RT Vulkan)"},
+        {"moonshine-q5", "ArifiLabs/Moonshine-Streaming-Medium-GGUF", "moonshine-streaming-medium-q5_0.gguf", "MIT", "199.9 MiB",
+         "d1274c851ffc741e4367f2c2e07aa513edbf881b23160355466ffe8f787901c1",
+         "Moonshine Streaming Medium 266M compact Q5_0 English streaming STT"},
     };
     return kPresets;
 }
@@ -383,6 +413,12 @@ inline void print_presets() {
                 "Engine #23 AP-BWE 48 kHz speech bandwidth extension (all 3 rates): ap-bwe-8k + ap-bwe-16k + ap-bwe-24k");
     std::printf("  %-19s %-10s %-11s %s\n", "edgein-pack", "~1.63 GiB", "CC-BY-NC-SA",
                 "Full-duplex EdgeIn-Omni-2B bundle (70.9 ms TTFA, 3.95x RT): edgein-thinker + edgein-audio + edgein-duplex + edgein-decoder");
+    std::printf("  %-19s %-10s %-11s %s\n", "omnivoice-pack", "~456 MiB", "Apache/Bos",
+                "Complete 600+ language OmniVoice TTS ready to run: omnivoice + higgs-dac");
+    std::printf("  %-19s %-10s %-11s %s\n", "omnivoice-clone-pack", "~773 MiB", "Apache/Bos",
+                "Complete 600+ language OmniVoice TTS + zero-shot .voice cloner: omnivoice + higgs-dac + higgs-encoder");
+    std::printf("  %-19s %-10s %-11s %s\n", "reverb-pack", "~354 MiB", "CC-BY-NC*",
+                "Fast masked-diffusion multilingual voice-cloning TTS: reverb-tts + higgs-dac");
     std::printf("\nUsage:\n  llama-voice-cli --download tier2-allrounder --models-dir models\n"
                 "  llama-voice-server --profile smart-home --models-dir models\n"
                 "  llama-voice-cli --hf <org/repo:filename.gguf> [--models-dir models]\n");
