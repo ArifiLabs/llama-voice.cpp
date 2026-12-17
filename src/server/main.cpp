@@ -1050,8 +1050,11 @@ struct ServerState {
     mutable bool                       wake_playback_cached  = false;
     mutable std::mutex                 last_wake_mu;
     int64_t                            last_wake_ms             = 0;
-    float                              last_wake_peak           = 0.0f;
-    bool                               last_wake_verified_owner = false;
+    float                              last_wake_peak             = 0.0f;
+    bool                               last_wake_verified_owner   = false;
+    bool                               last_wake_stage2_confirmed = false;
+    bool                               last_wake_during_playback  = false;
+    bool                               last_wake_stage2_consumed  = false;
     std::string                        last_wake_model;
     std::string                        last_wake_source;
     std::string                        last_wake_speaker;
@@ -1617,9 +1620,11 @@ struct ServerState {
         bool                verified_owner,
         const std::string & spk,
         float               spk_cos,
-        const std::string & model  = "",
-        const std::string & source = "raw",
-        std::vector<float>  spk_emb = {}) {
+        const std::string & model            = "",
+        const std::string & source           = "raw",
+        std::vector<float>  spk_emb          = {},
+        bool                stage2_confirmed = false,
+        bool                during_playback  = false) {
         std::lock_guard<std::mutex> lk(last_wake_mu);
         last_wake_ms             = now_ms();
         last_wake_peak           = peak;
@@ -1631,16 +1636,22 @@ struct ServerState {
             ++consecutive_followups;
             // Preserve the original waking speaker identity/embedding across follow-up turns
             // so random background speakers cannot drift or hijack the session.
-            last_wake_verified_owner = last_wake_verified_owner || verified_owner;
+            last_wake_verified_owner   = last_wake_verified_owner || verified_owner;
+            last_wake_stage2_confirmed = false;
+            last_wake_during_playback  = during_playback;
+            last_wake_stage2_consumed  = true;
             if (last_wake_speaker_emb.empty() && !spk_emb.empty()) {
                 last_wake_speaker_emb = std::move(spk_emb);
             }
             last_wake_allows_followup = (consecutive_followups < wake_followup_max_turns);
         } else {
-            consecutive_followups     = 0;
-            last_wake_verified_owner  = verified_owner;
-            last_wake_speaker_emb     = std::move(spk_emb);
-            last_wake_allows_followup = true;
+            consecutive_followups      = 0;
+            last_wake_verified_owner   = verified_owner;
+            last_wake_stage2_confirmed = stage2_confirmed;
+            last_wake_during_playback  = during_playback;
+            last_wake_stage2_consumed  = false;
+            last_wake_speaker_emb      = std::move(spk_emb);
+            last_wake_allows_followup  = true;
         }
         if (!last_wake_speaker_emb.empty() || (!spk.empty() && spk != "unknown")) {
             if (!last_wake_speaker_emb.empty()) last_conv_speaker_emb = last_wake_speaker_emb;
@@ -1897,6 +1908,29 @@ struct ServerState {
         if (age_s < -1.0 || age_s > window_s) return false;
         out_peak           = last_wake_peak;
         out_verified_owner = last_wake_verified_owner;
+        return true;
+    }
+
+    // Snapshot recent wake metadata at Wyoming ASR audio-start and single-use consume
+    // the Stage-2 wake-word confirmation token so a subsequent HA cont=1 direct follow-up
+    // turn (< 15 s later) never inherits the previous direct wake's Stage-2 confirmation (INC-054).
+    bool consume_recent_wake_for_asr(
+        double  window_s,
+        float & out_peak,
+        bool &  out_verified_owner,
+        bool &  out_stage2_confirmed,
+        bool &  out_during_playback,
+        bool &  out_is_followup) {
+        std::lock_guard<std::mutex> lk(last_wake_mu);
+        if (last_wake_ms <= 0) return false;
+        const double age_s = static_cast<double>(now_ms() - last_wake_ms) / 1000.0;
+        if (age_s < -1.0 || age_s > window_s) return false;
+        out_peak             = last_wake_peak;
+        out_verified_owner   = last_wake_verified_owner;
+        out_during_playback  = last_wake_during_playback;
+        out_is_followup      = (last_wake_source == "followup");
+        out_stage2_confirmed = !out_is_followup && last_wake_stage2_confirmed && !last_wake_stage2_consumed;
+        last_wake_stage2_consumed = true;
         return true;
     }
 
@@ -15503,8 +15537,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     std::string          asr_wake_ref_name;
     size_t               asr_spk_leave_next_check = 0;
     bool                 asr_spk_leave_trimmed    = false;
-    bool                 asr_has_direct_wake      = false;
-    bool                 asr_is_cont_followup     = false;
+    bool                 asr_has_direct_wake       = false;
+    bool                 asr_is_cont_followup      = false;
+    bool                 asr_wake_has_snap         = false;
+    float                asr_wake_peak_snap        = 0.0f;
+    bool                 asr_wake_owner_snap       = false;
+    bool                 asr_wake_stage2_snap      = false;
+    bool                 asr_wake_playback_snap    = false;
+    bool                 asr_wake_followup_snap    = false;
     bool                 asr_vl_has_snap          = false;
     llama_voice::VoxLockEnrollment asr_vl_enr_snap;
     std::vector<float>   asr_vl_ref_snap;
@@ -15596,7 +15636,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
     // Shared VAD-SPOTTER detection + lossless one-breath wake-to-ASR handoff helper (used by both
     // live chunk processing and audio-stop eos-flush so one-breath commands are NEVER truncated!).
-    auto emit_vad_spotter_detection = [&](const std::string & vs_model, const WakeVerifyResult & vver, int64_t now_ts, bool is_eos_flush) -> bool {
+    auto emit_vad_spotter_detection = [&](const std::string & vs_model, const WakeVerifyResult & vver, int64_t now_ts, bool is_eos_flush, bool playback_on) -> bool {
         state.wake_vad_rescued.fetch_add(1);
         if (wake_sess) wake_sess->mark_triggered(vs_model);
         wake_detected = true;
@@ -15646,7 +15686,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 vs_handoff_ms_log = static_cast<int>(vs_handoff.size() / 16u);
             }
             wake_handoff_capture = true;
-            state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
+            state.record_wake_state(
+                0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter",
+                vver.speaker_emb, llama_voice::is_stage2_stt_wake_confirmed_reason(vver.reason), playback_on);
             state.record_wake_voxlock_ref(vver.verified_owner ? vver.speaker : "unknown", vs_speech_raw, vs_speech_clean);
             llama_voice::WakeWordDetection vdet;
             vdet.model         = vs_model;
@@ -15676,7 +15718,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 state.wake_asr_log.record(std::move(trec));
             }
         } else {
-            state.record_wake_state(0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter", vver.speaker_emb);
+            state.record_wake_state(
+                0.50f, vver.verified_owner, vver.speaker, vver.speaker_cos, vs_model, "vad_spotter",
+                vver.speaker_emb, llama_voice::is_stage2_stt_wake_confirmed_reason(vver.reason), playback_on);
             state.record_wake_voxlock_ref(vver.verified_owner ? vver.speaker : "unknown", vs_speech_raw, vs_speech_clean);
             llama_voice::WakeWordDetection vdet;
             vdet.model         = vs_model;
@@ -16667,9 +16711,18 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
 
             if (state.chatter_gate && !transcript.empty()) {
                 llama_voice::ChatterGateContext gctx;
-                float w_peak = 0.0f;
+                float w_peak  = 0.0f;
                 bool  w_owner = false;
-                if (state.get_recent_wake_state(15.0, w_peak, w_owner)) {
+                if (asr_wake_has_snap) {
+                    gctx.has_wake_context      = true;
+                    gctx.wake_peak             = asr_wake_peak_snap;
+                    gctx.wake_verified_owner   = asr_wake_owner_snap || utt_owner_match;
+                    // Stage-2 literal wake-word bypass requires wake-time owner verification,
+                    // direct non-followup wake, and pb=0 (INC-054).
+                    gctx.wake_stage2_confirmed = asr_wake_stage2_snap && asr_wake_owner_snap &&
+                                                 !asr_is_cont_followup && !asr_wake_followup_snap;
+                    gctx.wake_during_playback  = asr_wake_playback_snap;
+                } else if (state.get_recent_wake_state(15.0, w_peak, w_owner)) {
                     gctx.has_wake_context    = true;
                     gctx.wake_peak           = w_peak;
                     gctx.wake_verified_owner = w_owner || utt_owner_match;
@@ -16677,11 +16730,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     gctx.has_wake_context    = true;
                     gctx.wake_verified_owner = true;
                 }
+                gctx.utt_owner_mismatch = (state.has_speaker_id() && state.has_enrolled_speakers() &&
+                                           !utt_owner_match && asr_samples.size() >= 12000u &&
+                                           mix_wake_cos >= -0.5f && mix_wake_cos < 0.28f);
                 gctx.speaker_blocked    = speaker_blocked;
                 gctx.asr_has_confidence = !state.stt_is_whisper && !res.tokens.empty();
                 gctx.asr_avg_logprob    = res.avg_logprob;
                 gctx.audio_snr_db       = snr_db;
-                gctx.in_followup_window = state.was_recent_followup_wake(15.0);
+                gctx.in_followup_window = asr_wake_followup_snap || state.was_recent_followup_wake(15.0);
                 gctx.speaker            = utt_owner_match ? utt_spk_name : "Speaker 1";
                 gctx.history            = state.get_recent_turns(90.0);
 
@@ -17214,11 +17270,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             wake_sess->mark_triggered(h.model);
                         }
                         state.log_wake_detection(h, recent_pcm, &ver);
-                        state.record_wake_state(h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos, h.model, wake_src, ver.speaker_emb);
+                        state.record_wake_state(
+                            h.probability, ver.verified_owner, ver.speaker, ver.speaker_cos, h.model, wake_src,
+                            ver.speaker_emb, llama_voice::is_stage2_stt_wake_confirmed_reason(ver.reason), playback_on);
                         state.record_wake_voxlock_ref(ver.verified_owner ? ver.speaker : "unknown", recent_pcm, recent_clean_f32);
                     } else {
                         state.log_wake_detection(h, recent_pcm, nullptr);
-                        state.record_wake_state(h.probability, false, "unknown", 0.0f, h.model, wake_src);
+                        state.record_wake_state(h.probability, false, "unknown", 0.0f, h.model, wake_src, {}, false, playback_on);
                         state.record_wake_voxlock_ref("unknown", recent_pcm, recent_clean_f32);
                     }
                     wake_detected  = true;
@@ -17372,7 +17430,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             }
                             wake_handoff_capture = true;
                             wake_detected        = true;
-                            state.record_wake_state(0.45f, fver.verified_owner, fver.speaker, fver.speaker_cos, fu_model, "followup", fver.speaker_emb);
+                            state.record_wake_state(0.45f, fver.verified_owner, fver.speaker, fver.speaker_cos, fu_model, "followup", fver.speaker_emb, false, playback_on);
                             state.record_wake_voxlock_ref(fver.verified_owner ? fver.speaker : "unknown", fu_speech_pcm);
                             llama_voice::WakeWordDetection fdet;
                             fdet.model        = fu_model;
@@ -17593,7 +17651,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             state.wake_vad_checked.fetch_add(1);
                             auto vver = state.verify_vad_spotter(vs_model, vs_speech_raw, vs_speech_clean, playback_on);
                             if (vver.accepted) {
-                                if (!emit_vad_spotter_detection(vs_model, vver, fu_now, /*is_eos_flush=*/false)) break;
+                                if (!emit_vad_spotter_detection(vs_model, vver, fu_now, /*is_eos_flush=*/false, playback_on)) break;
                             } else {
                                 if (vs_debug) {
                                     std::fprintf(stderr,
@@ -17633,7 +17691,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     state.wake_vad_checked.fetch_add(1);
                     auto vver = state.verify_vad_spotter(vs_model, vs_speech_raw, vs_speech_clean, playback_on);
                     if (vver.accepted) {
-                        if (!emit_vad_spotter_detection(vs_model, vver, stop_now, /*is_eos_flush=*/true)) break;
+                        if (!emit_vad_spotter_detection(vs_model, vver, stop_now, /*is_eos_flush=*/true, playback_on)) break;
                     } else if (vs_debug) {
                         std::fprintf(stderr,
                                      "[Wyoming Wake] VAD-SPOTTER EOS-DROP (reason=%s, sp=%d, sil=%d, stt=%s)\n",
@@ -17704,8 +17762,17 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             asr_wake_ref_emb.clear();
             asr_wake_ref_name.clear();
             asr_spk_leave_trimmed    = false;
-            asr_has_direct_wake      = false;
-            asr_is_cont_followup     = false;
+            asr_has_direct_wake       = false;
+            asr_is_cont_followup      = false;
+            asr_wake_has_snap         = false;
+            asr_wake_peak_snap        = 0.0f;
+            asr_wake_owner_snap       = false;
+            asr_wake_stage2_snap      = false;
+            asr_wake_playback_snap    = false;
+            asr_wake_followup_snap    = false;
+            asr_wake_has_snap = state.consume_recent_wake_for_asr(
+                15.0, asr_wake_peak_snap, asr_wake_owner_snap,
+                asr_wake_stage2_snap, asr_wake_playback_snap, asr_wake_followup_snap);
             asr_vl_has_snap          = false;
             asr_vl_enr_snap          = {};
             asr_vl_ref_snap.clear();

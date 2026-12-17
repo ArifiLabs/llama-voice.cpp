@@ -599,15 +599,39 @@ std::pair<std::string, std::string> ChatterGate::check(
         has_strong_wake = true;
     }
 
-    // 2. Only strong wakes (>= strong_wake_peak) bypass Sidechat-GGUF immediately.
-    // Weak or rescued owner wakes (< strong_wake_peak) still pass through Sidechat-GGUF
-    // so owner room/call chatter cannot bypass chatter filtering.
+    // 2. Strong wakes (>= strong_wake_peak) bypass Sidechat-GGUF immediately.
     if (has_strong_wake) {
         char buf[80];
         std::snprintf(buf, sizeof(buf),
                       ctx.wake_verified_owner ? "ChatterGate: pass (strong owner wake %.2f)"
                                               : "ChatterGate: pass (strong wake %.2f)",
                       wake_peak);
+        return {text, buf};
+    }
+
+    // 2b. Explicit Stage-2 literal wake-word confirmation (stt_confirm* / VAD-SPOTTER STT)
+    //     + verified owner voice in clean speech (pb=0, clean SNR/logprob, non-followup,
+    //     no utterance speaker mismatch) bypasses Sidechat-GGUF drop (INC-054).
+    //     Unverified weak wakes (INC-028), non-owner/guest wakes, low-SNR/low-conf turns,
+    //     playback wakes, and follow-up turns still run Sidechat-GGUF in full.
+    static const bool stage2_owner_bypass_env = []() {
+        const char * e = std::getenv("GGML_ARIFI_STAGE2_OWNER_SIDECHAT_BYPASS");
+        return !(e && std::strcmp(e, "0") == 0);
+    }();
+    if (cfg_.bypass_stage2_confirmed_owner &&
+        stage2_owner_bypass_env &&
+        ctx.has_wake_context &&
+        ctx.wake_stage2_confirmed &&
+        ctx.wake_verified_owner &&
+        !ctx.wake_during_playback &&
+        !ctx.in_followup_window &&
+        !ctx.utt_owner_mismatch &&
+        ctx.audio_snr_db >= cfg_.stage2_owner_min_snr_db &&
+        (!ctx.asr_has_confidence || ctx.asr_avg_logprob >= cfg_.stage2_owner_min_logprob)) {
+        char buf[112];
+        std::snprintf(buf, sizeof(buf),
+                      "ChatterGate: pass (stage2-confirmed owner wake %.2f, snr=%.1fdB)",
+                      wake_peak, ctx.audio_snr_db);
         return {text, buf};
     }
 

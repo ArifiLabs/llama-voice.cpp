@@ -78,18 +78,38 @@ private:
 };
 
 struct ChatterGateContext {
-    bool                      has_wake_context    = false; // True when caller supplies live wake metadata
-    float                     wake_peak           = 0.0f;  // Latest wake probability (0 if unknown / follow-up)
-    bool                      wake_verified_owner = false; // True if Speaker-ID matched an enrolled household speaker on the wake
-    bool                      speaker_blocked     = false; // True if Speaker-ID matched a blocked self/TTS voice on the utterance
-    bool                      asr_has_confidence  = false; // True when ASR confidence score is populated
-    float                     asr_avg_logprob     = 0.0f;  // Mean token log-probability (closer to 0 = higher confidence)
-    float                     audio_snr_db        = 20.0f; // Estimated waveform SNR (P90 - P10 dB)
-    bool                      in_followup_window  = false; // True during zero-wake conversational follow-up window
-    std::string               speaker;                     // Optional current speaker label for multi-turn rhythm
-    int                       over_agent          = -1;    // -1=unknown, 0=false, 1=true (barge-in over assistant)
-    std::vector<SidechatTurn> history;                     // Recent conversation turns for two-tower Sidechat context
+    bool                      has_wake_context      = false; // True when caller supplies live wake metadata
+    float                     wake_peak             = 0.0f;  // Latest wake probability (0 if unknown / follow-up)
+    bool                      wake_verified_owner   = false; // True if Speaker-ID matched an enrolled household speaker on the wake
+    bool                      wake_stage2_confirmed = false; // True ONLY when Stage-2 literal STT / VAD-SPOTTER confirmed the wake phrase (single-use per direct wake)
+    bool                      wake_during_playback  = false; // True if external speaker playback was active when the wake fired (pb=1)
+    bool                      utt_owner_mismatch    = false; // True if enrolled Speaker-ID ran on the utterance and rejected owner match
+    bool                      speaker_blocked       = false; // True if Speaker-ID matched a blocked self/TTS voice on the utterance
+    bool                      asr_has_confidence    = false; // True when ASR confidence score is populated
+    float                     asr_avg_logprob       = 0.0f;  // Mean token log-probability (closer to 0 = higher confidence)
+    float                     audio_snr_db          = 20.0f; // Estimated waveform SNR (P90 - P10 dB)
+    bool                      in_followup_window    = false; // True during zero-wake conversational follow-up window
+    std::string               speaker;                       // Optional current speaker label for multi-turn rhythm
+    int                       over_agent            = -1;    // -1=unknown, 0=false, 1=true (barge-in over assistant)
+    std::vector<SidechatTurn> history;                       // Recent conversation turns for two-tower Sidechat context
 };
+
+// Returns true ONLY when a Stage-2 wake verification reason represents explicit literal STT
+// wake-phrase confirmation (e.g. stt_confirm_clean, nearmiss_stt_rescue_clean, cascade2_stt,
+// vad_stt_spotter, vad_stt_prefix, stage1_floor15_stt). Never matches unverified wakes,
+// stt_error_* fallbacks, follow-up wakes, playback bypasses, or fuzzy LLR-only hits.
+inline bool is_stage2_stt_wake_confirmed_reason(const std::string & reason) noexcept {
+    if (reason.empty()) return false;
+    if (reason.find("stt_error") != std::string::npos) return false;
+    if (reason.find("followup") != std::string::npos) return false;
+    if (reason.find("playback") != std::string::npos) return false;
+    if (reason.find("stt_confirm") != std::string::npos) return true;
+    if (reason.find("nearmiss_stt_") != std::string::npos) return true;
+    if (reason.find("cascade2_stt") != std::string::npos) return true;
+    if (reason.find("vad_stt_") != std::string::npos) return true;
+    if (reason.size() >= 4 && reason.compare(reason.size() - 4, 4, "_stt") == 0) return true;
+    return false;
+}
 
 // Returns true ONLY when an enrolled owner wake may skip Stage-2 phonetic STT/LLR confirmation:
 // - Strong Stage-1 wake (wake_prob >= strong_thresh, e.g. 0.62), OR
@@ -639,8 +659,11 @@ public:
         size_t                   max_keyword_bypass_words = 10;    // Never keyword-bypass long monologues
         int                      timeout_ms               = 500;
         std::string              wake_events_path;
-        float                    strong_wake_peak         = 0.62f;
-        double                   wake_window_s            = 15.0;
+        float                    strong_wake_peak              = 0.62f;
+        double                   wake_window_s                 = 15.0;
+        bool                     bypass_stage2_confirmed_owner = true;   // Bypass Sidechat drop on Stage-2 literal-confirmed clean owner wakes (INC-054)
+        float                    stage2_owner_min_snr_db       = 10.0f;  // Min utterance SNR (dB) for Stage-2 owner bypass
+        float                    stage2_owner_min_logprob      = -0.60f; // Min ASR avg logprob for Stage-2 owner bypass
     };
 
     explicit ChatterGate(Config cfg);

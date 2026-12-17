@@ -206,6 +206,77 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // 6. INC-054: Stage-2 literal wake-word confirmation + verified owner in clean speech (pb=0)
+    //    bypasses Sidechat-GGUF drop even when wake_peak < strong_wake_peak and wake prefix was stripped,
+    //    while keeping Sidechat-GGUF strictly active on unverified wakes, non-owner, pb=1, low SNR/lp,
+    //    utterance owner mismatch, and follow-up turns.
+    {
+        // 6a. Exact Stage-2 literal STT confirmation reason matcher
+        for (const char * pos : {
+                 "stt_confirm", "stt_confirm_clean", "stt_confirm_crop", "stt_confirm_raw", "stt_confirm_raw_agc",
+                 "nearmiss_stt_rescue", "nearmiss_stt_rescue_clean", "cascade2_stt", "nearmiss_cascade2_stt",
+                 "vad_stt_spotter", "vad_stt_prefix", "vad_stt_raw", "vad_stt_raw_agc", "vad_floor15_stt",
+                 "stage1_floor15_stt"}) {
+            if (!llama_voice::is_stage2_stt_wake_confirmed_reason(pos)) {
+                std::fprintf(stderr, "FAIL: expected Stage-2 literal STT confirm true for '%s'\n", pos);
+                return EXIT_FAILURE;
+            }
+        }
+        for (const char * neg : {
+                 "", "unverified", "stt_error_owner", "stt_error_open", "followup_sidechat",
+                 "playback_owner", "owner_strong", "stt_llr_confirm", "vad_llr_spotter",
+                 "nearmiss_llr_rescue", "cascade2_strong", "vad_floor15_oww"}) {
+            if (llama_voice::is_stage2_stt_wake_confirmed_reason(neg)) {
+                std::fprintf(stderr, "FAIL: expected Stage-2 literal STT confirm false for '%s'\n", neg);
+                return EXIT_FAILURE;
+            }
+        }
+
+        const std::string casual_addressed = "You know, I used to bodybuild, right?";
+
+        // 6b. Exact INC-054 positive scenario: Stage-2 confirmed owner wake in clean room (pb=0) MUST PASS
+        llama_voice::ChatterGateContext ok_ctx;
+        ok_ctx.has_wake_context      = true;
+        ok_ctx.wake_peak             = 0.442f;
+        ok_ctx.wake_verified_owner   = true;
+        ok_ctx.wake_stage2_confirmed = true;
+        ok_ctx.wake_during_playback  = false;
+        ok_ctx.utt_owner_mismatch    = false;
+        ok_ctx.asr_has_confidence    = true;
+        ok_ctx.asr_avg_logprob       = -0.03f;
+        ok_ctx.audio_snr_db          = 28.4f;
+        ok_ctx.in_followup_window    = false;
+        {
+            auto [kept, note] = cg.check(casual_addressed, nullptr, ok_ctx);
+            std::printf("  [INC-054 Stage2 owner clean] -> kept=%zu (%s)\n", kept.size(), note.c_str());
+            if (kept.empty() || note.find("stage2-confirmed owner wake") == std::string::npos) {
+                std::fprintf(stderr, "FAIL: Stage-2 confirmed clean owner wake must pass, got kept=%zu (%s)\n",
+                             kept.size(), note.c_str());
+                return EXIT_FAILURE;
+            }
+        }
+
+        // 6c. Safety boundaries: ALL 6 negative cases on the same casual utterance MUST STILL DROP via Sidechat
+        auto expect_drop = [&](const char * label, llama_voice::ChatterGateContext c) -> bool {
+            auto [kept, note] = cg.check(casual_addressed, nullptr, c);
+            std::printf("  [INC-054 guard %-15s] -> kept=%zu (%s)\n", label, kept.size(), note.c_str());
+            if (!kept.empty()) {
+                std::fprintf(stderr, "FAIL: guard '%s' should drop via Sidechat, got '%s' (%s)\n",
+                             label, kept.c_str(), note.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        { auto c = ok_ctx; c.wake_stage2_confirmed = false; if (!expect_drop("no-stage2", c)) return EXIT_FAILURE; }
+        { auto c = ok_ctx; c.wake_verified_owner   = false; if (!expect_drop("non-owner", c)) return EXIT_FAILURE; }
+        { auto c = ok_ctx; c.wake_during_playback  = true;  if (!expect_drop("playback-on", c)) return EXIT_FAILURE; }
+        { auto c = ok_ctx; c.audio_snr_db          = 6.5f;  if (!expect_drop("low-snr", c)) return EXIT_FAILURE; }
+        { auto c = ok_ctx; c.asr_avg_logprob       = -0.85f; if (!expect_drop("low-logprob", c)) return EXIT_FAILURE; }
+        { auto c = ok_ctx; c.in_followup_window    = true;  if (!expect_drop("followup", c)) return EXIT_FAILURE; }
+        { auto c = ok_ctx; c.utt_owner_mismatch    = true;  if (!expect_drop("utt-mismatch", c)) return EXIT_FAILURE; }
+    }
+
     std::printf("PASS: test_sidechat + ChatterGate multi-turn checks (peak_rss=%.1f MB)\n",
                 llama_voice::platform::peak_rss_mb());
     return EXIT_SUCCESS;
