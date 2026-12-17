@@ -163,6 +163,76 @@ inline AdaptiveFilterRescueDecision decide_adaptive_filter_rescue(
     return d;
 }
 
+struct VoxLockOverrideInput {
+    bool  always_mode          = false;
+    bool  stt_is_whisper       = false;
+    bool  orig_empty           = false;
+    bool  vl_empty             = false;
+    bool  speaker_blocked      = false;
+    bool  vl_speaker_blocked   = false;
+    bool  same_verified_owner  = false;
+    bool  vl_owner_ok          = false;
+    bool  spk_mismatch         = false;
+    bool  overlap_head_rescued = false;
+    bool  eos_is_max_dur       = false;
+    float mix_wake_cos         = -1.0f;
+    float vl_wake_cos          = -1.0f;
+    float orig_avg_logprob     = 0.0f;
+    float vl_avg_logprob       = 0.0f;
+    float local_snr_db         = 20.0f;
+    bool  lp_guard_enabled     = true; // GGML_ARIFI_VOXLOCK_LP_GUARD=0 reverts to legacy behavior
+};
+
+struct VoxLockOverrideDecision {
+    bool         accept = false;
+    const char * reason = "keep_orig";
+};
+
+// Decide whether post-Pass-1 VoxLock Target-Speaker Extraction should overwrite Pass 1 (100% agnostic).
+// Preserves full INC-050 competing-voice / overlap / non-owner overrides while preventing a modest
+// cosine wiggle (e.g. 0.37 -> 0.45) on an already verified clean-room owner turn from overwriting a
+// confident Pass 1 transcript when isolated ASR suffers a large logprob collapse (e.g. -0.24 -> -1.33).
+inline VoxLockOverrideDecision decide_voxlock_override(const VoxLockOverrideInput & in) noexcept {
+    if (in.vl_empty) return {false, "vl_empty"};
+    if (in.always_mode) return {true, "always"};
+    if (in.orig_empty) return {true, "orig_empty"};
+    if (in.speaker_blocked && !in.vl_speaker_blocked) return {true, "unblock"};
+
+    const bool competing_or_overlap =
+        !in.same_verified_owner || in.spk_mismatch || in.overlap_head_rescued ||
+        in.eos_is_max_dur || in.local_snr_db < 10.0f;
+    const float lp_drop = in.orig_avg_logprob - in.vl_avg_logprob;
+
+    if (in.lp_guard_enabled && !in.stt_is_whisper) {
+        if (!competing_or_overlap && in.vl_avg_logprob < in.orig_avg_logprob - 0.18f) {
+            return {false, "lp_drop"};
+        }
+        const bool clean_non_overlap =
+            !in.spk_mismatch && !in.overlap_head_rescued && !in.eos_is_max_dur &&
+            in.local_snr_db >= 12.0f && in.mix_wake_cos >= 0.30f;
+        if (clean_non_overlap && lp_drop > 0.45f && in.vl_avg_logprob < -0.75f) {
+            return {false, "lp_collapse"};
+        }
+    }
+
+    const bool allow_strong_bio = (!in.lp_guard_enabled) || competing_or_overlap;
+    const bool strong_bio_win = allow_strong_bio && (
+        (in.vl_owner_ok && !in.same_verified_owner) ||
+        (in.mix_wake_cos >= -0.5f && in.vl_wake_cos >= std::max(0.28f, in.mix_wake_cos + 0.08f)));
+    if (strong_bio_win) return {true, "strong_bio"};
+
+    const bool biometric_win =
+        in.mix_wake_cos >= 0.0f &&
+        in.vl_wake_cos >= in.mix_wake_cos + (in.stt_is_whisper ? 0.12f : 0.08f) &&
+        (in.stt_is_whisper || in.vl_avg_logprob >= in.orig_avg_logprob - 0.18f);
+    if (biometric_win) return {true, "biometric"};
+
+    const bool conf_win = !in.stt_is_whisper && (in.vl_avg_logprob > in.orig_avg_logprob + 0.05f);
+    if (conf_win) return {true, "conf"};
+
+    return {false, "keep_orig"};
+}
+
 // Returns true ONLY when an enrolled owner wake may skip Stage-2 phonetic STT/LLR confirmation:
 // - Strong Stage-1 wake (wake_prob >= strong_thresh, e.g. 0.62), OR
 // - Active external playback barge-in (playback_on), OR

@@ -517,9 +517,16 @@ const UnitInfo * lookup_unit(const std::string & raw_unit, bool allow_single_let
         static constexpr UnitInfo kS{"second", "seconds"};
         return &kS;
     }
+    if (raw_unit == "g" && allow_single_letter) {
+        static constexpr UnitInfo kG{"gram", "grams"};
+        return &kG;
+    }
     if (low == "x" && allow_single_letter) {
         static constexpr UnitInfo kX{"times", "times"};
         return &kX;
+    }
+    if (raw_unit == "ML") {
+        return nullptr; // Keep uppercase "ML" (Machine Learning) distinct from "ml" / "mL"
     }
     static const std::unordered_map<std::string, UnitInfo> kUnits = {
         {"ms",   {"millisecond", "milliseconds"}},
@@ -552,6 +559,8 @@ const UnitInfo * lookup_unit(const std::string & raw_unit, bool allow_single_let
         {"km",   {"kilometer", "kilometers"}},
         {"kg",   {"kilogram", "kilograms"}},
         {"mg",   {"milligram", "milligrams"}},
+        {"ml",   {"milliliter", "milliliters"}},
+        {"kcal", {"kilocalorie", "kilocalories"}},
         {"lb",   {"pound", "pounds"}},
         {"lbs",  {"pound", "pounds"}},
         {"oz",   {"ounce", "ounces"}},
@@ -1839,9 +1848,9 @@ std::string TextNormalizer::normalize(const std::string & text, const std::strin
                 }
             }
 
-            // C) Numeric token or numeric range followed by standalone unit ("24 kHz", "2-8 kHz", "+3.0 dB", "35 W")
+            // C) Numeric token or numeric range followed by standalone unit ("24 kHz", "2-8 kHz", "+3.0 dB", "35 W", "241.3 g")
             if (st0.sfx.empty() && st1.pfx.empty()) {
-                if (const UnitInfo * ui = lookup_unit(st1.core, st1.core == "s")) {
+                if (const UnitInfo * ui = lookup_unit(st1.core, st1.core == "s" || st1.core == "g")) {
                     int sign = 0;
                     std::string clean_num;
                     size_t num_end = 0;

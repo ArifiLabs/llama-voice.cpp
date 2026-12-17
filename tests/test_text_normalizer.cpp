@@ -103,6 +103,11 @@ int main() {
         // 14. Spoken math, exponents, C++20, hardware memory/compute units & Greek symbols
         {"en", "In C++20, x^2 + sqrt(16) => 55 TOPS and 123 MiB at +/- 0.5 ms.",
          "In C plus plus twenty, x squared plus square root of sixteen implies fifty five TOPS and one hundred twenty three mebibytes at plus or minus zero point five milliseconds."},
+        // 15. Attached & spaced nutrition units (g, ml/mL, kcal) without breaking 5G or ML
+        {"en", "Today: 241.3g protein, 1g salt, 500ml water, 1mL extract, 1454kcal total.",
+         "Today: two hundred forty one point three grams protein, one gram salt, five hundred milliliters water, one milliliter extract, one thousand four hundred fifty four kilocalories total."},
+        {"en", "Spaced: 241.3 g, 500 mL, 1454 kcal, 10-20g carbs; keep 5G and 2 ML models.",
+         "Spaced: two hundred forty one point three grams, five hundred milliliters, one thousand four hundred fifty four kilocalories, ten to twenty grams carbs; keep five G and two M L models."},
     };
 
     bool ok = true;

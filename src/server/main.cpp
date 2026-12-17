@@ -16652,17 +16652,30 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                     vl_audio, asr_wake_ref_emb, asr_wake_ref_name);
                             }
                         }
-                        const bool strong_bio_win =
-                            (vl_owner_ok && !same_verified_owner) ||
-                            (mix_wake_cos >= -0.5f && vl_wake_cos >= std::max(0.28f, mix_wake_cos + 0.08f));
-                        const bool biometric_win = strong_bio_win ||
-                            (mix_wake_cos >= 0.0f && vl_wake_cos >= mix_wake_cos + (state.stt_is_whisper ? 0.12f : 0.08f) &&
-                             (state.stt_is_whisper || vl_res.avg_logprob >= res.avg_logprob - 0.18f));
-                        const bool conf_win      = !state.stt_is_whisper && (vl_res.avg_logprob > res.avg_logprob + 0.05f);
-                        const bool unblock_win   = speaker_blocked && !vl_spk_blocked && !vl_res.text.empty();
-                        const bool vl_wins       = !vl_res.text.empty() && (
-                            (state.wake_voxlock_mode == "always") ||
-                            res.text.empty() || unblock_win || biometric_win || conf_win);
+                        static const bool vl_lp_guard_enabled = []() {
+                            const char * e = std::getenv("GGML_ARIFI_VOXLOCK_LP_GUARD");
+                            return !(e && std::strcmp(e, "0") == 0);
+                        }();
+                        llama_voice::VoxLockOverrideInput vl_in;
+                        vl_in.always_mode          = (state.wake_voxlock_mode == "always");
+                        vl_in.stt_is_whisper       = state.stt_is_whisper;
+                        vl_in.orig_empty           = res.text.empty();
+                        vl_in.vl_empty             = vl_res.text.empty();
+                        vl_in.speaker_blocked      = speaker_blocked;
+                        vl_in.vl_speaker_blocked   = vl_spk_blocked;
+                        vl_in.same_verified_owner  = same_verified_owner;
+                        vl_in.vl_owner_ok          = vl_owner_ok;
+                        vl_in.spk_mismatch         = spk_mismatch;
+                        vl_in.overlap_head_rescued = asr_vl_head_rescued;
+                        vl_in.eos_is_max_dur       = eos_is_max_dur;
+                        vl_in.mix_wake_cos         = mix_wake_cos;
+                        vl_in.vl_wake_cos          = vl_wake_cos;
+                        vl_in.orig_avg_logprob     = res.avg_logprob;
+                        vl_in.vl_avg_logprob       = vl_res.avg_logprob;
+                        vl_in.local_snr_db         = std::min(turn_snr_prof.effective_snr_db, turn_snr_prof.worst_segment_snr_db);
+                        vl_in.lp_guard_enabled     = vl_lp_guard_enabled;
+                        const auto vl_dec = llama_voice::decide_voxlock_override(vl_in);
+                        const bool vl_wins = vl_dec.accept;
                         if (vl_wins) {
                             state.wake_voxlock_wins.fetch_add(1);
                             char vbuf[180];
@@ -16697,9 +16710,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                 spk_note.clear();
                             }
                         } else {
-                            char vbuf[140];
-                            std::snprintf(vbuf, sizeof(vbuf), "voxlock=keep-orig(cos %.2f->%.2f,%.0fms)",
-                                          mix_wake_cos, vl_wake_cos, vl_st.total_ms);
+                            char vbuf[180];
+                            std::snprintf(vbuf, sizeof(vbuf), "voxlock=keep-orig:%s(cos %.2f->%.2f,lp %.2f->%.2f,%.0fms)",
+                                          vl_dec.reason, mix_wake_cos, vl_wake_cos,
+                                          res.avg_logprob, vl_res.avg_logprob, vl_st.total_ms);
                             voxlock_note = vbuf;
                         }
                     }

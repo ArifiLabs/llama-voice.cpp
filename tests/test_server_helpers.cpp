@@ -1096,6 +1096,56 @@ int main() {
         CHECK(d_kill.run_raw_rescue);
     }
 
+    // 18. VoxLock logprob-drop guard (prevents clean-room verified-owner override on huge logprob collapse)
+    {
+        // 18a. Exact 17:35:44 incident: clean room verified owner ("Play title.", lp=-0.24), VoxLock cos 0.37->0.45 but lp -0.24->-1.33 -> KEEP ORIG
+        llama_voice::VoxLockOverrideInput inc;
+        inc.same_verified_owner = true;
+        inc.vl_owner_ok         = true;
+        inc.mix_wake_cos        = 0.37f;
+        inc.vl_wake_cos         = 0.45f;
+        inc.orig_avg_logprob    = -0.24f;
+        inc.vl_avg_logprob      = -1.33f;
+        inc.local_snr_db        = 22.0f;
+        const auto d_inc = llama_voice::decide_voxlock_override(inc);
+        CHECK(!d_inc.accept);
+        CHECK(d_inc.reason && std::strcmp(d_inc.reason, "lp_drop") == 0);
+
+        // 18b. Clean room unverified-label edge case with severe logprob collapse (cos 0.37->0.45, lp -0.24->-1.33, SNR 22 dB) -> KEEP ORIG
+        llama_voice::VoxLockOverrideInput collapse = inc;
+        collapse.same_verified_owner = false;
+        const auto d_col = llama_voice::decide_voxlock_override(collapse);
+        CHECK(!d_col.accept);
+        CHECK(d_col.reason && std::strcmp(d_col.reason, "lp_collapse") == 0);
+
+        // 18c. Real INC-050 competing speech / overlap (spk_mismatch=true, mix_cos 0.14 -> vl_cos 0.52) -> VOXLOCK WINS even if background had higher lp
+        llama_voice::VoxLockOverrideInput ov;
+        ov.same_verified_owner  = false;
+        ov.vl_owner_ok          = true;
+        ov.spk_mismatch         = true;
+        ov.overlap_head_rescued = true;
+        ov.mix_wake_cos         = 0.14f;
+        ov.vl_wake_cos          = 0.52f;
+        ov.orig_avg_logprob     = -0.05f;
+        ov.vl_avg_logprob       = -0.62f;
+        ov.local_snr_db         = 6.0f;
+        const auto d_ov = llama_voice::decide_voxlock_override(ov);
+        CHECK(d_ov.accept);
+
+        // 18d. Verified owner turn where VoxLock genuinely IMPROVES both cosine & logprob -> VOXLOCK WINS
+        llama_voice::VoxLockOverrideInput win = inc;
+        win.orig_avg_logprob = -0.45f;
+        win.vl_avg_logprob   = -0.18f;
+        const auto d_win = llama_voice::decide_voxlock_override(win);
+        CHECK(d_win.accept);
+
+        // 18e. Kill-switch off (lp_guard_enabled=false) preserves legacy strong_bio_win override
+        llama_voice::VoxLockOverrideInput kill = inc;
+        kill.lp_guard_enabled = false;
+        const auto d_kill = llama_voice::decide_voxlock_override(kill);
+        CHECK(d_kill.accept);
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }
