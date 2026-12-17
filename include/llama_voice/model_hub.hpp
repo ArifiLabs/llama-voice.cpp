@@ -111,6 +111,36 @@ inline const std::vector<ModelPreset> & builtin_presets() {
         {"overtone-base", "ArifiLabs/Overtone-GGUF", "overtone-base-q8_0.gguf", "Apache-2.0", "35.2 MiB",
          "2f964cb33abb7d40f0887f305b62bb5deea0078b5313f8e5ae7cf2c69e2c8b16",
          "Engine #22 Overtone Base Q8_0 48 kHz generative audio restorer (full 0-24 kHz studio air reconstruction)"},
+        {"ap-bwe-8k", "ArifiLabs/AP-BWE-GGUF", "ap-bwe-8k-48k-q8_0.gguf", "MIT", "33.8 MiB",
+         "63ade16a1a69bd46a75d5628a3f173ee40a2fb405a023b58ffa07f345b365986",
+         "Engine #23 AP-BWE Q8_0 zero-hiss 8 kHz -> 48 kHz Amplitude+Phase speech bandwidth extension"},
+        {"ap-bwe-16k", "ArifiLabs/AP-BWE-GGUF", "ap-bwe-16k-48k-q8_0.gguf", "MIT", "33.8 MiB",
+         "54e9b3ea20025accedff60981bd88ac757778d098cb819d2cc598397ccc99c52",
+         "Engine #23 AP-BWE Q8_0 zero-hiss 16 kHz -> 48 kHz Amplitude+Phase speech bandwidth extension"},
+        {"ap-bwe-24k", "ArifiLabs/AP-BWE-GGUF", "ap-bwe-24k-48k-q8_0.gguf", "MIT", "33.8 MiB",
+         "f9baa5993b27aba64d7161531880d4d67e5cf9ad52e9714777e310fa3c91f544",
+         "Engine #23 AP-BWE Q8_0 zero-hiss 24 kHz -> 48 kHz TTS/speech bandwidth extension"},
+        {"sava", "ArifiLabs/SAVA-GGUF", "sava-q8_0.gguf", "Apache-2.0", "26.4 MiB",
+         "d6fde89547328f59e9c4b071d4a90201fb8d1eb972137e6efada5b26d14d5d35",
+         "Engine #24 Inworld SAVA Q8_0 unified streaming VAD + 4-horizon EOT (29.3x RT 1-core CPU, 0 VRAM)"},
+        {"sava-f16", "ArifiLabs/SAVA-GGUF", "sava-f16.gguf", "Apache-2.0", "48.8 MiB",
+         "e7646bbd856fca1cd181fc6111fea2a63f9811646cc4f9e1317e1a99735ba3a1",
+         "Engine #24 Inworld SAVA F16 lossless reference (corr=1.000000 vs PyTorch, 0 VRAM)"},
+        {"whisper-large-v3-turbo", "ArifiLabs/Whisper-Large-v3-Turbo-GGUF", "whisper-large-v3-turbo-q5_0.gguf", "MIT", "581.7 MiB",
+         "96f01f3f5a70b6be83cea04d0c504895b091df7f3d759f29b94eda9a49ce45bf",
+         "OpenAI Whisper Large v3 Turbo Q5_0 (99-language fallback STT + timestamps)"},
+        {"edgein-thinker", "ArifiLabs/EdgeIn-Omni-2B-GGUF", "edgein-omni-2b-thinker-q4_k.gguf", "CC-BY-NC-SA", "1.00 GiB",
+         "dd3092c59380ebd4e28caac5f19ea294580ee57662f59adfa995d5ea651006cb",
+         "EdgeIn-Omni-2B 24L Qwen3.5-2B Thinker Q4_K[head=Q6_K] (part 1/4 of edgein-pack)"},
+        {"edgein-audio", "ArifiLabs/EdgeIn-Omni-2B-GGUF", "edgein-omni-2b-audio-q5_0.gguf", "CC-BY-NC-SA", "261.2 MiB",
+         "9ee3582de0d579719b2504305038146a670082fd463bc483bb3693c76cb4cdb5",
+         "EdgeIn-Omni-2B 24L causal audio encoder Q5_0 (part 2/4 of edgein-pack)"},
+        {"edgein-duplex", "ArifiLabs/EdgeIn-Omni-2B-GGUF", "edgein-omni-2b-duplex-q5_0.gguf", "CC-BY-NC-SA", "191.6 MiB",
+         "3fd8f1a3a536613c11886389283050115fed773c5ae45c2d99d742432abd19ef",
+         "EdgeIn-Omni-2B Talker + StateHead/DecisionHead Q5_0 (part 3/4 of edgein-pack)"},
+        {"edgein-decoder", "ArifiLabs/EdgeIn-Omni-2B-GGUF", "edgein-omni-2b-decoder-12hz-q8_0.gguf", "CC-BY-NC-SA", "190.4 MiB",
+         "55be3674fec99933a3a8f29f1e156f1fabe96a236f93ed0a0b6e8e34633a4818",
+         "EdgeIn-Omni-2B stateful 12.5 Hz -> 24 kHz CodecStream decoder Q8_0 (part 4/4 of edgein-pack)"},
     };
     return kPresets;
 }
@@ -349,6 +379,10 @@ inline void print_presets() {
                 "Engine #20 Qwen3-TTS-12Hz streaming expressive TTS: qwen3-tts-1b7 + qwen3-tts-decoder");
     std::printf("  %-19s %-10s %-11s %s\n", "actor-tts-pack", "~1.96 GiB", "Breeze-NC*",
                 "Engine #21 Breeze-TTS-2 actor pack (Design/Clone/Dual-CFG): breeze-tts-2 + qwen3-tts-decoder + breeze-tts-encoder");
+    std::printf("  %-19s %-10s %-11s %s\n", "ap-bwe-pack", "~101 MiB", "MIT",
+                "Engine #23 AP-BWE 48 kHz speech bandwidth extension (all 3 rates): ap-bwe-8k + ap-bwe-16k + ap-bwe-24k");
+    std::printf("  %-19s %-10s %-11s %s\n", "edgein-pack", "~1.63 GiB", "CC-BY-NC-SA",
+                "Full-duplex EdgeIn-Omni-2B bundle (70.9 ms TTFA, 3.95x RT): edgein-thinker + edgein-audio + edgein-duplex + edgein-decoder");
     std::printf("\nUsage:\n  llama-voice-cli --download tier2-allrounder --models-dir models\n"
                 "  llama-voice-server --profile smart-home --models-dir models\n"
                 "  llama-voice-cli --hf <org/repo:filename.gguf> [--models-dir models]\n");

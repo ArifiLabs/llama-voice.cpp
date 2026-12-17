@@ -951,6 +951,10 @@ int main(int argc, char ** argv) {
             targets = {"qwen3-tts-1b7", "qwen3-tts-decoder"};
         } else if (download_preset == "actor-tts-pack") {
             targets = {"breeze-tts-2", "qwen3-tts-decoder", "breeze-tts-encoder"};
+        } else if (download_preset == "ap-bwe-pack") {
+            targets = {"ap-bwe-8k", "ap-bwe-16k", "ap-bwe-24k"};
+        } else if (download_preset == "edgein-pack") {
+            targets = {"edgein-thinker", "edgein-audio", "edgein-duplex", "edgein-decoder"};
         } else {
             targets.push_back(download_preset);
         }
