@@ -25,7 +25,7 @@ Local-first, pure C++20 + `ggml-vulkan` unified voice/audio AI inference engine 
 
 ## HQ, Lanes & Commits
 
-Start every session at `00-lanes/BOARD.md`, then the active HQ file in `00-lanes/hq/`, and follow `docs/TOOLING-AND-METHODOLOGY.md` (GGML Vulkan perf profiling, `RADV_DEBUG=shaders`, `GGML_ARIFI_*` kill-switches, ABBA proof, voice parity gates, GPU exclusivity lock, receipts) and `docs/VOICE-PRODUCTION-PLAYBOOK.md` (canonical engine/language routing matrix, 2-stage EN acting bridge, reference extraction SOP, mastering rules, and locked persona recipes).
+Start every session at `00-lanes/BOARD.md`, then check `docs/ENGINEERING-LEDGER.md` (as-is state, incident/regression post-mortems, rejected experiments with numbers, frontier paper radar, open gaps, and 4-gate review workflow) and the active HQ file in `00-lanes/hq/`, and follow `docs/TOOLING-AND-METHODOLOGY.md` (GGML Vulkan perf profiling, `RADV_DEBUG=shaders`, `GGML_ARIFI_*` kill-switches, ABBA proof, voice parity gates, GPU exclusivity lock, receipts) and `docs/VOICE-PRODUCTION-PLAYBOOK.md` (canonical engine/language routing matrix, 2-stage EN acting bridge, reference extraction SOP, mastering rules, and locked persona recipes).
 - HQ lanes: `HQ-NNN` (`00-lanes/hq/hq-NNN.md`)
 - Work lanes: `L-NNN` (`00-lanes/work/lane-NNN-<topic>.md`)
 - Runs: `R-NNN` (`00-lanes/runs/RUNS.md`)
