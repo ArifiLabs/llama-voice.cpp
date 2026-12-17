@@ -719,7 +719,7 @@ audio{width:100%;margin-top:10px}
       .dx-orb{width:38px;height:38px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff;box-shadow:0 0 18px rgba(0,0,0,.35)}
       .dx-orb.you{background:radial-gradient(circle at 35% 30%,#6ee7b7,#059669)}
       .dx-orb.ai{background:radial-gradient(circle at 35% 30%,#fdba74,#ea580c)}
-      .dx-cv{width:100%;height:56px;display:block;border-radius:8px;background:rgba(0,0,0,.22)}
+      .dx-cv{flex:1;min-width:0;width:100%;height:56px;display:block;border-radius:8px;background:rgba(0,0,0,.22)}
       .dx-bars{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
       .dx-bar{background:rgba(255,255,255,.03);border:1px solid var(--border);border-radius:10px;padding:7px 9px;font-size:12px}
       .dx-bar-track{height:6px;background:rgba(255,255,255,.08);border-radius:4px;overflow:hidden;margin-top:5px}
@@ -2495,7 +2495,7 @@ audio{width:100%;margin-top:10px}
         } else if (m.type === 'audio.stop') {
           DX.curGen = Math.max(DX.curGen, m.gen_id || 0);
           dxStopAudio(false);
-          dxNote('Barge-in triggered (' + (m.reason || 'yield') + '). Listening to you...');
+          if (m.reason === 'barge_in') dxNote('Barge-in triggered. Listening to you...');
         } else if (m.type === 'turn.user') {
           dxAppendMsg('user', m.gen_id, m.text, 'You');
         } else if (m.type === 'turn.assistant.delta') {
@@ -2514,6 +2514,9 @@ audio{width:100%;margin-top:10px}
   async function dxStartCall() {
     try {
       await dxEnsureWs();
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Browser blocked mic API here (open in Brave/Chrome over localhost or HTTPS).');
+      }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       const ctx = new (window.AudioContext || window.webkitAudioContext)();
       const src = ctx.createMediaStreamSource(stream);
@@ -2538,12 +2541,16 @@ audio{width:100%;margin-top:10px}
       $('dxBtnCall').className = 'danger fit';
       dxNote('Live full-duplex call active. Speak naturally or try interrupting mid-sentence!');
     } catch (err) {
-      dxStopCall('Mic error: ' + err.message);
+      const hint = (err && err.name === 'NotFoundError')
+        ? 'No microphone detected on this machine (SER7 has no mic plugged in). Plug in a mic, open from your laptop/phone with a mic, or use Send Text above.'
+        : ('Mic error: ' + (err && err.message ? err.message : String(err)));
+      dxStopCall(hint, false);
     }
   }
-  function dxStopCall(msg) {
+  function dxStopCall(msg, sendCancel = true) {
+    const wasActive = DX.callOn || DX.playing;
     DX.callOn = false;
-    dxStopAudio(true);
+    dxStopAudio(sendCancel && wasActive);
     try { if (DX.stream) DX.stream.getTracks().forEach(t => t.stop()); } catch {}
     try { if (DX.proc) { DX.proc.onaudioprocess = null; DX.proc.disconnect(); } } catch {}
     try { if (DX.ctx) DX.ctx.close(); } catch {}

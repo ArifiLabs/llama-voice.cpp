@@ -10037,7 +10037,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
     if (method == "GET" && (path == "/health" || path == "/v1/audio/voices")) {
         const std::string bname = !state.gpu_backend_name.empty()
             ? state.gpu_backend_name
-            : ((state.has_kale() || state.has_wake() || state.dpdfnet.is_loaded()) ? "CPU" : "none");
+            : (state.has_edgein() ? state.edgein.backend_name()
+            : ((state.has_kale() || state.has_wake() || state.dpdfnet.is_loaded()) ? "CPU" : "none"));
         const uint32_t srate = state.has_tts() ? 24000 : 16000;
         const bool has_any_gpu_cfg = state.has_reverb() || state.has_kokoro() || state.has_stt() ||
                                      (state.has_isolator() && !state.isolator_is_dpdfnet) ||
@@ -10223,6 +10224,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (state.wake.is_loaded()) add_le("wake");
             if (state.vad.is_loaded()) add_le("silero_vad");
             if (state.restorer.is_loaded()) add_le("restorer");
+            if (state.edgein.is_loaded()) add_le("edgein_omni");
             if (state.overtone.is_loaded()) add_le("overtone");
             if (state.ap_bwe.is_loaded()) add_le("ap_bwe");
             if (state.srota_turn.is_loaded()) add_le("srota_turn");
@@ -14005,7 +14007,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             if (tool_name == "server_status") {
                 const std::string bname = !state.gpu_backend_name.empty()
                     ? state.gpu_backend_name
-                    : ((state.has_kale() || state.has_wake() || state.dpdfnet.is_loaded()) ? "CPU" : "none");
+                    : (state.has_edgein() ? state.edgein.backend_name()
+            : ((state.has_kale() || state.has_wake() || state.dpdfnet.is_loaded()) ? "CPU" : "none"));
                 size_t vcount = 0;
                 std::string def_v;
                 {
