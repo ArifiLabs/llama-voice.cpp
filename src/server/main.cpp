@@ -891,8 +891,32 @@ struct ServerState {
     llama_voice::EdgeInOmniModel                    edgein;
     std::string                                     edgein_dir;
     std::string                                     tts_proxy_url; // Optional remote /v1/audio/speech base URL for hybrid custom voices
+    std::string                                     mic_tap_url;   // Optional remote /v1/audio/mic/tap 16 kHz PCM stream (e.g. room ReSpeaker)
     std::mutex                                      edgein_mu;
     bool has_edgein() const noexcept                { return edgein.is_loaded(); }
+
+    // Passive zero-overhead read-only tap of live 16 kHz mono PCM from Wyoming :10400 wake stream
+    struct LiveMicTap {
+        static constexpr size_t kCap = 64000u; // 4 s @ 16 kHz
+        std::mutex              mu;
+        std::condition_variable cv;
+        std::atomic<int>        subscribers{0};
+        std::vector<int16_t>    ring;
+        uint64_t                total_written = 0;
+
+        void push(std::span<const int16_t> pcm) {
+            if (subscribers.load(std::memory_order_relaxed) <= 0 || pcm.empty()) return;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (ring.size() != kCap) ring.assign(kCap, 0);
+                for (int16_t s : pcm) {
+                    ring[static_cast<size_t>(total_written % kCap)] = s;
+                    ++total_written;
+                }
+            }
+            cv.notify_all();
+        }
+    } mic_tap;
     std::map<std::string, llama_voice::VoxLockEnrollment> voxlock_enrollments;
     std::vector<float>                              wake_voxlock_ref_f32;
     std::string                                     wake_voxlock_speaker;
@@ -9414,12 +9438,14 @@ void handle_edgein_duplex_websocket(
 
     const bool llm_avail = !state.llm_cfg.base_url.empty();
     const bool tts_avail = !state.tts_proxy_url.empty();
+    const bool tap_avail = !state.mic_tap_url.empty();
     {
         std::ostringstream rs;
         rs << "{\"type\":\"session.ready\",\"session_id\":\"" << session_id
            << "\",\"edgein\":true,\"backend\":\"" << json_escape(state.edgein.backend_name())
            << "\",\"llm\":" << (llm_avail ? "true" : "false")
            << ",\"tts_proxy\":" << (tts_avail ? "true" : "false")
+           << ",\"mic_tap\":" << (tap_avail ? "true" : "false")
            << ",\"voices\":[\"edgein\"";
         if (tts_avail) {
             rs << ",\"jarvis_studio\",\"joker\",\"atlas\",\"dimitri\",\"smith\",\"noir\",\"hal9000\"";
@@ -9427,8 +9453,9 @@ void handle_edgein_duplex_websocket(
         rs << "]}";
         (void) send_json(rs.str());
     }
-    std::fprintf(stderr, "[WS] /v1/realtime/edgein connected (%s backend=%s llm=%d tts_proxy=%d)\n",
-                 session_id.c_str(), state.edgein.backend_name().c_str(), llm_avail ? 1 : 0, tts_avail ? 1 : 0);
+    std::fprintf(stderr, "[WS] /v1/realtime/edgein connected (%s backend=%s llm=%d tts_proxy=%d mic_tap=%d)\n",
+                 session_id.c_str(), state.edgein.backend_name().c_str(),
+                 llm_avail ? 1 : 0, tts_avail ? 1 : 0, tap_avail ? 1 : 0);
 
     // Session state (owned by WS reader thread; worker snapshots config & history safely)
     std::mutex cfg_mu;
@@ -9691,6 +9718,7 @@ void handle_edgein_duplex_websocket(
     // Rolling 3.84 s buffer (61,440 samples @ 16 kHz) + active utterance accumulator
     constexpr size_t kWin384   = 24u * 2560u; // 61,440
     constexpr size_t kTickSamp = 2560u;       // 160 ms
+    std::mutex tick_mu;
     std::vector<float> ring_384(kWin384, 0.0f);
     std::vector<float> pending_16k;
     std::vector<float> utt_buf;
@@ -9701,7 +9729,11 @@ void handle_edgein_duplex_websocket(
     int  interrupt_streak  = 0;
     int  busy_loud_streak  = 0;
 
+    std::atomic<bool> tap_stop{true};
+    std::thread       tap_thread;
+
     auto process_tick_160ms = [&](const float * frame2560) {
+        std::unique_lock<std::mutex> tlk(tick_mu);
         // Shift rolling 3.84 s ring
         std::memmove(ring_384.data(), ring_384.data() + kTickSamp, (kWin384 - kTickSamp) * sizeof(float));
         std::memcpy(ring_384.data() + (kWin384 - kTickSamp), frame2560, kTickSamp * sizeof(float));
@@ -9769,8 +9801,8 @@ void handle_edgein_duplex_websocket(
                 (void) send_json("{\"type\":\"duplex.decision\",\"action\":\"continue\",\"probs\":[0,1,0],\"head_ms\":0,\"reason\":\"backchannel ignored\"}");
                 return;
             }
-            // Active interruption candidate during playback -> verify with DecisionHead
-            if ((st.top_state == 4 || st.top_state == 1) && rms > 0.012f) {
+            // Active interruption candidate during playback -> verify with DecisionHead (ignore room speaker echo!)
+            if ((st.top_state == 4 || st.top_state == 1) && st.probs[5] < 0.35f && rms > 0.015f) {
                 ++interrupt_streak;
                 if (st.top_state == 4 || interrupt_streak >= 2) {
                     const size_t take = std::min<size_t>(ring_384.size(), 16000u * 2u);
@@ -9826,6 +9858,7 @@ void handle_edgein_duplex_websocket(
                 speech_active = false;
                 silence_ticks = 0;
                 elk.unlock();
+                tlk.unlock();
                 launch_turn(std::move(ready), {});
             } else if (dec.action == "ignore" && silence_ticks >= 4) {
                 utt_buf.clear();
@@ -9833,6 +9866,112 @@ void handle_edgein_duplex_websocket(
                 silence_ticks = 0;
             }
         }
+    };
+
+    auto stop_mic_tap = [&]() {
+        tap_stop.store(true);
+        if (tap_thread.joinable()) tap_thread.join();
+    };
+    auto start_mic_tap = [&]() {
+        stop_mic_tap();
+        if (state.mic_tap_url.empty()) {
+            (void) send_json("{\"type\":\"error\",\"message\":\"Room mic tap not configured (pass --mic-tap-url)\",\"fatal\":false}");
+            return;
+        }
+        tap_stop.store(false);
+        tap_thread = std::thread([&]() {
+            std::string host, port, path;
+            if (!llama_voice::detail::parse_raw_http_url(state.mic_tap_url, host, port, path)) {
+                (void) send_json("{\"type\":\"error\",\"message\":\"Invalid --mic-tap-url\",\"fatal\":false}");
+                return;
+            }
+            if (path.empty()) path = "/v1/audio/mic/tap";
+            addrinfo hints{};
+            hints.ai_family   = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            addrinfo * res = nullptr;
+            if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+                (void) send_json("{\"type\":\"error\",\"message\":\"Could not resolve room mic tap host\",\"fatal\":false}");
+                return;
+            }
+#if defined(_WIN32)
+            SOCKET sock = INVALID_SOCKET;
+            auto close_t = [](SOCKET s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+#else
+            int sock = -1;
+            auto close_t = [](int s) { if (s >= 0) ::close(s); };
+#endif
+            for (addrinfo * rp = res; rp != nullptr; rp = rp->ai_next) {
+                sock = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+#if defined(_WIN32)
+                if (sock == INVALID_SOCKET) continue;
+                DWORD tv = 500;
+                ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+#else
+                if (sock < 0) continue;
+                timeval tv{0, 500000};
+                ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+                if (::connect(sock, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) break;
+                close_t(sock);
+#if defined(_WIN32)
+                sock = INVALID_SOCKET;
+#else
+                sock = -1;
+#endif
+            }
+            ::freeaddrinfo(res);
+#if defined(_WIN32)
+            if (sock == INVALID_SOCKET) {
+#else
+            if (sock < 0) {
+#endif
+                (void) send_json("{\"type\":\"error\",\"message\":\"Could not connect to room ReSpeaker mic tap\",\"fatal\":false}");
+                return;
+            }
+            const std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host + ":" + port + "\r\nConnection: close\r\n\r\n";
+            if (::send(sock, req.data(), static_cast<int>(req.size()), 0) <= 0) {
+                close_t(sock);
+                return;
+            }
+            // Read HTTP response header
+            std::string hdr;
+            char ch = 0;
+            while (!tap_stop.load() && !closing.load() && !g_stop.load() && hdr.size() < 4096u) {
+                const auto r = ::recv(sock, &ch, 1, 0);
+                if (r < 0 && is_recv_retryable()) continue;
+                if (r <= 0) { close_t(sock); return; }
+                hdr.push_back(ch);
+                if (hdr.size() >= 4u && hdr.compare(hdr.size() - 4u, 4u, "\r\n\r\n") == 0) break;
+            }
+            if (hdr.find("200") == std::string::npos) {
+                close_t(sock);
+                (void) send_json("{\"type\":\"error\",\"message\":\"Room mic tap returned non-200 HTTP status\",\"fatal\":false}");
+                return;
+            }
+            (void) send_json("{\"type\":\"mic.active\",\"source\":\"tap\"}");
+
+            std::vector<uint8_t> raw_buf;
+            raw_buf.reserve(kTickSamp * 4u);
+            uint8_t tmp[4096];
+            std::vector<float> f2560(kTickSamp);
+            while (!tap_stop.load() && !closing.load() && !g_stop.load()) {
+                const auto r = ::recv(sock, reinterpret_cast<char *>(tmp), sizeof(tmp), 0);
+                if (r < 0 && is_recv_retryable()) continue;
+                if (r <= 0) break;
+                raw_buf.insert(raw_buf.end(), tmp, tmp + r);
+                const size_t need = kTickSamp * 2u;
+                size_t off = 0;
+                while (raw_buf.size() - off >= need && !tap_stop.load() && !closing.load() && !g_stop.load()) {
+                    const auto * s16 = reinterpret_cast<const int16_t *>(raw_buf.data() + off);
+                    for (size_t i = 0; i < kTickSamp; ++i) f2560[i] = static_cast<float>(s16[i]) / 32768.0f;
+                    process_tick_160ms(f2560.data());
+                    off += need;
+                }
+                if (off > 0) raw_buf.erase(raw_buf.begin(), raw_buf.begin() + static_cast<ptrdiff_t>(off));
+            }
+            close_t(sock);
+        });
     };
 
     llama_voice::ws::Opcode op = llama_voice::ws::Opcode::Text;
@@ -9873,6 +10012,10 @@ void handle_edgein_duplex_websocket(
             if (json_get_bool(payload, "playing", pl)) {
                 assistant_playing.store(pl);
             }
+        } else if (ev_type == "mic.start") {
+            start_mic_tap();
+        } else if (ev_type == "mic.stop") {
+            stop_mic_tap();
         } else if (ev_type == "turn.text") {
             std::string t;
             if (json_get_string(payload, "text", t) && !t.empty()) {
@@ -9882,17 +10025,23 @@ void handle_edgein_duplex_websocket(
             stop_active_turn("cancel");
         } else if (ev_type == "turn.clear") {
             stop_active_turn("clear");
-            std::lock_guard<std::mutex> lk(cfg_mu);
-            chat_history.clear();
-            utt_buf.clear();
-            speech_active = false;
-            silence_ticks = 0;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                chat_history.clear();
+            }
+            {
+                std::lock_guard<std::mutex> tlk(tick_mu);
+                utt_buf.clear();
+                speech_active = false;
+                silence_ticks = 0;
+            }
         } else if (ev_type == "ping") {
             (void) send_json("{\"type\":\"pong\"}");
         }
     }
 
     closing.store(true);
+    stop_mic_tap();
     cancel_gen.store(true);
     if (gen_worker.joinable()) gen_worker.join();
     if (peer_closed || !closing.load()) {
@@ -10024,6 +10173,54 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
         }
         if (r <= 0) break;
         body.append(buf, static_cast<size_t>(r));
+    }
+
+    // Passive read-only live 16 kHz PCM16LE tap of the incoming Wyoming :10400 room microphone stream
+    if (method == "GET" && path == "/v1/audio/mic/tap") {
+        const std::string hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "X-Sample-Rate: 16000\r\n"
+            "X-Channels: 1\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: close\r\n\r\n";
+        if (!send_all(fd, hdr.data(), hdr.size())) { close_socket(fd); return; }
+        state.mic_tap.subscribers.fetch_add(1, std::memory_order_relaxed);
+        uint64_t read_pos = 0;
+        {
+            std::lock_guard<std::mutex> lk(state.mic_tap.mu);
+            read_pos = state.mic_tap.total_written;
+        }
+        std::vector<int16_t> chunk;
+        chunk.reserve(4096u);
+        while (!g_stop.load()) {
+            chunk.clear();
+            {
+                std::unique_lock<std::mutex> lk(state.mic_tap.mu);
+                state.mic_tap.cv.wait_for(lk, std::chrono::milliseconds(100), [&]() {
+                    return g_stop.load() || state.mic_tap.total_written > read_pos;
+                });
+                if (g_stop.load()) break;
+                const uint64_t avail = state.mic_tap.total_written - read_pos;
+                if (avail > 0) {
+                    const uint64_t take = std::min<uint64_t>(avail, ServerState::LiveMicTap::kCap);
+                    if (avail > ServerState::LiveMicTap::kCap) {
+                        read_pos = state.mic_tap.total_written - ServerState::LiveMicTap::kCap;
+                    }
+                    chunk.resize(static_cast<size_t>(take));
+                    for (uint64_t i = 0; i < take; ++i) {
+                        chunk[static_cast<size_t>(i)] = state.mic_tap.ring[static_cast<size_t>((read_pos + i) % ServerState::LiveMicTap::kCap)];
+                    }
+                    read_pos += take;
+                }
+            }
+            if (!chunk.empty()) {
+                if (!send_all(fd, chunk.data(), chunk.size() * sizeof(int16_t))) break;
+            }
+        }
+        state.mic_tap.subscribers.fetch_sub(1, std::memory_order_relaxed);
+        close_socket(fd);
+        return;
     }
 
     if (method == "GET" && (path == "/" || path == "/ui" || path == "/index.html")) {
@@ -16238,6 +16435,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     }
                 }
                 std::vector<int16_t> derev_wake_pcm;
+                state.mic_tap.push(feed_span);
                 if (wyo_wake_dereverb && !feed_span.empty()) {
                     derev_wake_pcm = wyo_wake_dereverb->process_pcm16(feed_span);
                     if (derev_wake_pcm.empty()) continue;
@@ -17298,6 +17496,7 @@ void print_usage(const char * prog) {
         "  --wake-voxlock [mode]      Speaker-locked VoxLock on Wyoming ASR: off|auto|always (default: off; auto adds 0 ms on clean single-speaker turns)\n"
         "  --edgein-dir <dir>         Native full-duplex EdgeIn-Omni-2B GGUF directory (enables GET /v1/realtime/edgein + Duplex Talk UI)\n"
         "  --tts-proxy-url <url>      Optional remote /v1/audio/speech base URL for hybrid custom voices on /v1/realtime/edgein\n"
+        "  --mic-tap-url <url>        Optional remote /v1/audio/mic/tap 16 kHz PCM stream (e.g. live room ReSpeaker XVF3800)\n"
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
         "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|parallel|on|off|server (default: auto; parallel enables 2-slot Think-While-Talking + Verdict Guard)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
@@ -17511,6 +17710,7 @@ int main(int argc, char ** argv) {
     std::string                    wake_voxlock_mode    = "off";
     std::string                    edgein_dir;
     std::string                    tts_proxy_url;
+    std::string                    mic_tap_url;
     std::vector<std::pair<std::string, std::string>> voxlock_targets;
     bool                           npu_sidecar_enable   = false;
     bool                           llm_bridge_ack       = true;
@@ -17852,6 +18052,7 @@ int main(int argc, char ** argv) {
             else if (a == "--voxlock" && i + 1 < argc) voxlock_path = argv[++i];
             else if (a == "--edgein-dir" && i + 1 < argc) edgein_dir = argv[++i];
             else if (a == "--tts-proxy-url" && i + 1 < argc) tts_proxy_url = argv[++i];
+            else if (a == "--mic-tap-url" && i + 1 < argc) mic_tap_url = argv[++i];
             else if (a == "--wake-voxlock") {
                 if (i + 1 < argc && argv[i + 1][0] != '-') {
                     wake_voxlock_mode = to_lower_ascii(argv[++i]);
@@ -18072,6 +18273,7 @@ int main(int argc, char ** argv) {
     state.wake_voxlock_mode   = wake_voxlock_mode;
     state.edgein_dir          = edgein_dir;
     state.tts_proxy_url       = tts_proxy_url;
+    state.mic_tap_url         = mic_tap_url;
     state.llm_bridge_ack        = llm_bridge_ack;
     state.speculative_prefill   = speculative_prefill;
     state.cohere_alignatt       = cohere_alignatt;

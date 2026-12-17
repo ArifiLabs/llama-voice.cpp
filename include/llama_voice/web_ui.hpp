@@ -761,6 +761,13 @@ audio{width:100%;margin-top:10px}
               <option value="llm">Qwen4-35B (:8080 smart brain)</option>
             </select>
           </div>
+          <div>
+            <label for="dxMicSrc">Microphone</label>
+            <select id="dxMicSrc">
+              <option value="tap">Room ReSpeaker Mic (live tap)</option>
+              <option value="browser">Browser Mic (headset / laptop)</option>
+            </select>
+          </div>
         </div>
 
         <div class="dx-track">
@@ -2476,8 +2483,15 @@ audio{width:100%;margin-top:10px}
         let m; try { m = JSON.parse(ev.data); } catch { return; }
         if (m.type === 'session.ready') {
           $('dxStatus').textContent = 'Connected (' + m.backend + ')';
+          if (m.mic_tap) {
+            $('dxMicSrc').value = 'tap';
+          } else {
+            $('dxMicSrc').value = 'browser';
+          }
           if (!m.tts_proxy) dxNote('Running standalone EdgeIn-Omni-2B (pass --tts-proxy-url to enable custom cloned voices).');
-          else dxNote('Connected! Native EdgeIn (~70 ms) + custom cloned voices + ' + (m.llm ? 'Qwen4-35B brain' : 'EdgeIn-2B brain') + ' ready.');
+          else dxNote('Ready! Room ReSpeaker mic' + (m.mic_tap ? ' wired' : ' off') + ' + EdgeIn (~70 ms) + custom cloned voices' + (m.llm ? ' + Qwen4-35B' : '') + '.');
+        } else if (m.type === 'mic.active') {
+          dxNote('Live ReSpeaker room mic streaming! Talk naturally to the ReSpeaker.');
         } else if (m.type === 'duplex.state') {
           if (typeof m.rms === 'number') dxPushHist(DX.youHist, m.rms);
           if (!DX.playing) dxPushHist(DX.aiHist, 0);
@@ -2513,9 +2527,20 @@ audio{width:100%;margin-top:10px}
   }
   async function dxStartCall() {
     try {
-      await dxEnsureWs();
+      const ws = await dxEnsureWs();
+      if (!DX.playCtx) DX.playCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (DX.playCtx.state === 'suspended') await DX.playCtx.resume();
+      const srcMode = $('dxMicSrc').value;
+      if (srcMode === 'tap') {
+        DX.callOn = true;
+        ws.send(JSON.stringify({ type: 'mic.start', source: 'tap' }));
+        $('dxBtnCall').textContent = 'Hang Up';
+        $('dxBtnCall').className = 'danger fit';
+        dxNote('Connecting to live room ReSpeaker mic...');
+        return;
+      }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('Browser blocked mic API here (open in Brave/Chrome over localhost or HTTPS).');
+        throw new Error('Browser blocked mic API here (switch Microphone to Room ReSpeaker Mic, or open in Brave/Chrome).');
       }
       const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
       const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -2550,6 +2575,9 @@ audio{width:100%;margin-top:10px}
   function dxStopCall(msg, sendCancel = true) {
     const wasActive = DX.callOn || DX.playing;
     DX.callOn = false;
+    if (DX.ws && DX.ws.readyState === 1) {
+      try { DX.ws.send(JSON.stringify({ type: 'mic.stop' })); } catch {}
+    }
     dxStopAudio(sendCancel && wasActive);
     try { if (DX.stream) DX.stream.getTracks().forEach(t => t.stop()); } catch {}
     try { if (DX.proc) { DX.proc.onaudioprocess = null; DX.proc.disconnect(); } } catch {}
