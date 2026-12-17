@@ -779,10 +779,13 @@ audio{width:100%;margin-top:10px}
           <canvas id="dxCvAi" class="dx-cv" width="520" height="56"></canvas>
         </div>
 
-        <div class="row" style="margin-top:12px;gap:8px">
+        <div class="row" style="margin-top:12px;gap:8px;align-items:center">
           <button class="fit" id="dxBtnCall" style="min-width:140px">Start Call</button>
           <button class="sec fit" id="dxBtnStop" disabled>Stop Speaking</button>
           <button class="sec fit" id="dxBtnClear">Clear Chat</button>
+          <label class="fit" style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;font-size:12px" title="Blocks open-air speaker echo from interrupting AI; uses your enrolled voiceprint for barge-in">
+            <input type="checkbox" id="dxEchoGuard" checked style="width:auto"> Room Speaker Echo Guard
+          </label>
           <span class="pill" id="dxTickPill">Tick: -- ms</span>
           <span class="pill" id="dxDecPill">Decision: --</span>
         </div>
@@ -2390,11 +2393,11 @@ audio{width:100%;margin-top:10px}
   }
   function dxPushHist(arr, val) { arr.shift(); arr.push(val); dxRedraw(); }
   function dxSendCfg() {
-    const v = $('dxVoice').value, b = $('dxBrain').value;
+    const v = $('dxVoice').value, b = $('dxBrain').value, eg = $('dxEchoGuard').checked;
     $('dxModePill').textContent = v + ' / ' + b;
     $('dxAiOrb').textContent = v === 'edgein' ? 'EI' : v.slice(0, 3).toUpperCase();
     if (DX.ws && DX.ws.readyState === 1) {
-      DX.ws.send(JSON.stringify({ type: 'session.config', voice: v, brain: b }));
+      DX.ws.send(JSON.stringify({ type: 'session.config', voice: v, brain: b, echo_guard: eg }));
     }
   }
   function dxStopAudio(sendCancel) {
@@ -2485,11 +2488,13 @@ audio{width:100%;margin-top:10px}
           $('dxStatus').textContent = 'Connected (' + m.backend + ')';
           if (m.mic_tap) {
             $('dxMicSrc').value = 'tap';
+            $('dxEchoGuard').checked = true;
           } else {
             $('dxMicSrc').value = 'browser';
           }
-          if (!m.tts_proxy) dxNote('Running standalone EdgeIn-Omni-2B (pass --tts-proxy-url to enable custom cloned voices).');
-          else dxNote('Ready! Room ReSpeaker mic' + (m.mic_tap ? ' wired' : ' off') + ' + EdgeIn (~70 ms) + custom cloned voices' + (m.llm ? ' + Qwen4-35B' : '') + '.');
+          const extras = [m.dpdfnet ? 'DPDFNet denoise' : '', m.owner_barge_in ? 'owner-verified barge-in' : ''].filter(Boolean).join(' + ');
+          if (!m.tts_proxy) dxNote('Running standalone EdgeIn-Omni-2B.');
+          else dxNote('Ready! Room ReSpeaker mic' + (extras ? ' (' + extras + ')' : '') + ' + EdgeIn + custom voices' + (m.llm ? ' + Qwen4-35B' : '') + '.');
         } else if (m.type === 'mic.active') {
           dxNote('Live ReSpeaker room mic streaming! Talk naturally to the ReSpeaker.');
         } else if (m.type === 'duplex.state') {
@@ -2598,6 +2603,8 @@ audio{width:100%;margin-top:10px}
   };
   $('dxVoice').onchange = dxSendCfg;
   $('dxBrain').onchange = dxSendCfg;
+  $('dxEchoGuard').onchange = dxSendCfg;
+  $('dxMicSrc').onchange = () => { $('dxEchoGuard').checked = ($('dxMicSrc').value === 'tap'); dxSendCfg(); };
   async function dxSendText() {
     const t = $('dxTextIn').value.trim();
     if (!t) return;

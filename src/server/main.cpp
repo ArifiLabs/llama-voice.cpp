@@ -9439,6 +9439,8 @@ void handle_edgein_duplex_websocket(
     const bool llm_avail = !state.llm_cfg.base_url.empty();
     const bool tts_avail = !state.tts_proxy_url.empty();
     const bool tap_avail = !state.mic_tap_url.empty();
+    const bool dpdf_avail = state.dpdfnet.is_loaded() && state.dpdfnet.config().sample_rate == 16000;
+    const bool spk_avail  = state.has_speaker_id() && state.speaker_id.gallery_size() > 0;
     {
         std::ostringstream rs;
         rs << "{\"type\":\"session.ready\",\"session_id\":\"" << session_id
@@ -9446,6 +9448,8 @@ void handle_edgein_duplex_websocket(
            << "\",\"llm\":" << (llm_avail ? "true" : "false")
            << ",\"tts_proxy\":" << (tts_avail ? "true" : "false")
            << ",\"mic_tap\":" << (tap_avail ? "true" : "false")
+           << ",\"dpdfnet\":" << (dpdf_avail ? "true" : "false")
+           << ",\"owner_barge_in\":" << (spk_avail ? "true" : "false")
            << ",\"voices\":[\"edgein\"";
         if (tts_avail) {
             rs << ",\"jarvis_studio\",\"joker\",\"atlas\",\"dimitri\",\"smith\",\"noir\",\"hal9000\"";
@@ -9453,9 +9457,9 @@ void handle_edgein_duplex_websocket(
         rs << "]}";
         (void) send_json(rs.str());
     }
-    std::fprintf(stderr, "[WS] /v1/realtime/edgein connected (%s backend=%s llm=%d tts_proxy=%d mic_tap=%d)\n",
+    std::fprintf(stderr, "[WS] /v1/realtime/edgein connected (%s backend=%s llm=%d tts_proxy=%d mic_tap=%d dpdf=%d spk=%d)\n",
                  session_id.c_str(), state.edgein.backend_name().c_str(),
-                 llm_avail ? 1 : 0, tts_avail ? 1 : 0, tap_avail ? 1 : 0);
+                 llm_avail ? 1 : 0, tts_avail ? 1 : 0, tap_avail ? 1 : 0, dpdf_avail ? 1 : 0, spk_avail ? 1 : 0);
 
     // Session state (owned by WS reader thread; worker snapshots config & history safely)
     std::mutex cfg_mu;
@@ -9464,6 +9468,7 @@ void handle_edgein_duplex_websocket(
     std::string cfg_sys_prompt = "You are a natural, concise voice assistant in a live two-way spoken conversation. Reply in 1 to 2 crisp spoken sentences without markdown or bullet lists.";
     std::vector<llama_voice::ChatMessage> chat_history;
 
+    std::atomic<bool>     cfg_echo_guard{tap_avail};
     std::atomic<bool>     assistant_playing{false};
     std::atomic<bool>     cancel_gen{false};
     std::atomic<bool>     gen_active{false};
@@ -9715,26 +9720,54 @@ void handle_edgein_duplex_websocket(
         });
     };
 
-    // Rolling 3.84 s buffer (61,440 samples @ 16 kHz) + active utterance accumulator
+    // Rolling 3.84 s buffer (61,440 samples @ 16 kHz) + active utterance accumulator + per-session DPDFNet-8
     constexpr size_t kWin384   = 24u * 2560u; // 61,440
     constexpr size_t kTickSamp = 2560u;       // 160 ms
     std::mutex tick_mu;
     std::vector<float> ring_384(kWin384, 0.0f);
+    std::vector<float> raw_ring_384(kWin384, 0.0f);
     std::vector<float> pending_16k;
     std::vector<float> utt_buf;
-    bool speech_active     = false;
-    int  silence_ticks     = 0;
-    int  since_stop_ticks  = 50;
-    int  since_bc_ticks    = 50;
-    int  interrupt_streak  = 0;
-    int  busy_loud_streak  = 0;
+    llama_voice::DpdfNetModel::StatePtr dpdf_st;
+    if (dpdf_avail) {
+        dpdf_st = state.dpdfnet.make_state();
+        state.dpdfnet.stream_reset(*dpdf_st, 16000);
+    }
+    bool speech_active      = false;
+    int  speech_ticks       = 0;
+    int  silence_ticks      = 0;
+    int  since_stop_ticks   = 50;
+    int  since_bc_ticks     = 50;
+    int  interrupt_streak   = 0;
+    int  busy_loud_streak   = 0;
+    bool prev_playing       = false;
+    int  post_play_cooldown = 0;
 
     std::atomic<bool> tap_stop{true};
     std::thread       tap_thread;
 
-    auto process_tick_160ms = [&](const float * frame2560) {
+    auto process_tick_160ms = [&](const float * raw_frame2560) {
         std::unique_lock<std::mutex> tlk(tick_mu);
-        // Shift rolling 3.84 s ring
+
+        // Shift raw ring (for undistorted WeSpeaker owner verification)
+        std::memmove(raw_ring_384.data(), raw_ring_384.data() + kTickSamp, (kWin384 - kTickSamp) * sizeof(float));
+        std::memcpy(raw_ring_384.data() + (kWin384 - kTickSamp), raw_frame2560, kTickSamp * sizeof(float));
+
+        // Optional lock-free CPU DPDFNet-8 denoising (wipes shower/fan noise in <3 ms, 0 MiB VRAM!)
+        std::vector<float> clean_buf;
+        const float * frame2560 = raw_frame2560;
+        if (dpdf_st) {
+            std::vector<int16_t> s16(kTickSamp);
+            for (size_t i = 0; i < kTickSamp; ++i) {
+                s16[i] = static_cast<int16_t>(std::lrintf(std::clamp(raw_frame2560[i], -1.0f, 1.0f) * 32767.0f));
+            }
+            clean_buf = state.dpdfnet.stream_push_and_pop_f32(s16, *dpdf_st, 0.90f);
+            if (clean_buf.size() >= kTickSamp) {
+                frame2560 = clean_buf.data() + (clean_buf.size() - kTickSamp);
+            }
+        }
+
+        // Shift denoised rolling 3.84 s ring
         std::memmove(ring_384.data(), ring_384.data() + kTickSamp, (kWin384 - kTickSamp) * sizeof(float));
         std::memcpy(ring_384.data() + (kWin384 - kTickSamp), frame2560, kTickSamp * sizeof(float));
 
@@ -9742,10 +9775,33 @@ void handle_edgein_duplex_websocket(
         for (size_t i = 0; i < kTickSamp; ++i) e += static_cast<double>(frame2560[i]) * frame2560[i];
         const float rms = static_cast<float>(std::sqrt(e / static_cast<double>(kTickSamp)));
 
-        const bool playing = assistant_playing.load();
+        const bool echo_guard = cfg_echo_guard.load();
+        const bool playing    = assistant_playing.load();
+        if (prev_playing && !playing && echo_guard) {
+            // Drain Bluetooth A2DP speaker buffer tail + room echo (~800 ms) so AI never hears its own last word!
+            post_play_cooldown = 5;
+            speech_active      = false;
+            speech_ticks       = 0;
+            silence_ticks      = 0;
+            interrupt_streak   = 0;
+            utt_buf.clear();
+            std::fill(ring_384.begin(), ring_384.end(), 0.0f);
+        }
+        prev_playing = playing;
+
         if (!playing) since_stop_ticks = std::min(51, since_stop_ticks + 1);
         else          since_stop_ticks = 0;
         since_bc_ticks = std::min(50, since_bc_ticks + 1);
+
+        if (!playing && post_play_cooldown > 0) {
+            --post_play_cooldown;
+            char sbuf[180];
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "{\"type\":\"duplex.state\",\"state\":\"echo_cooldown\",\"probs\":[1,0,0,0,0,0],\"rms\":%.4f,\"playing\":false,\"speech_s\":0}",
+                          rms);
+            (void) send_json(sbuf);
+            return;
+        }
 
         if (speech_active) {
             if (utt_buf.size() < 16000u * 18u) {
@@ -9756,12 +9812,13 @@ void handle_edgein_duplex_websocket(
         // Try-lock EdgeIn for live 62 ms neural StateHead + DecisionHead check (never stalls WS reads!)
         std::unique_lock<std::mutex> elk(state.edgein_mu, std::try_to_lock);
         if (!elk.owns_lock()) {
-            // Brief burst while EdgeIn is synthesizing; keep RMS barge-in guard active
-            if (playing && rms > 0.045f) {
+            // Only use raw RMS barge-in in headphone mode (echo_guard=false); open-air speaker waits for owner check!
+            if (playing && !echo_guard && rms > 0.045f) {
                 if (++busy_loud_streak >= 3) {
                     busy_loud_streak = 0;
                     stop_active_turn("barge_in");
                     speech_active = true;
+                    speech_ticks  = 2;
                     silence_ticks = 0;
                     utt_buf.assign(ring_384.end() - static_cast<ptrdiff_t>(kTickSamp * 3u), ring_384.end());
                     (void) send_json("{\"type\":\"duplex.decision\",\"action\":\"yield\",\"probs\":[1,0,0],\"head_ms\":0,\"reason\":\"sustained voice barge-in\"}");
@@ -9801,23 +9858,53 @@ void handle_edgein_duplex_websocket(
                 (void) send_json("{\"type\":\"duplex.decision\",\"action\":\"continue\",\"probs\":[0,1,0],\"head_ms\":0,\"reason\":\"backchannel ignored\"}");
                 return;
             }
-            // Active interruption candidate during playback -> verify with DecisionHead (ignore room speaker echo!)
+            // Active interruption candidate during playback -> verify with DecisionHead + Owner VoicePrint!
             if ((st.top_state == 4 || st.top_state == 1) && st.probs[5] < 0.35f && rms > 0.015f) {
                 ++interrupt_streak;
                 if (st.top_state == 4 || interrupt_streak >= 2) {
+                    if (echo_guard) {
+                        // Open-air room speaker guard: NEVER let AI's own voice coming out of Pebble X self-interrupt!
+                        if (!spk_avail) {
+                            interrupt_streak = 0;
+                            (void) send_json("{\"type\":\"duplex.decision\",\"action\":\"continue\",\"probs\":[0,1,0],\"head_ms\":0,\"reason\":\"speaker echo guard\"}");
+                            return;
+                        }
+                        const size_t n_spk = std::min<size_t>(raw_ring_384.size(), 16000u * 12u / 10u); // 1.2 s
+                        std::span<const float> spk_seg(raw_ring_384.data() + (raw_ring_384.size() - n_spk), n_spk);
+                        llama_voice::SpeakerMatch sm;
+                        {
+                            std::lock_guard<std::mutex> slk(state.speaker_id_mutex());
+                            auto er = state.speaker_id.embed(spk_seg, 16000);
+                            if (!er.embedding.empty()) {
+                                sm = state.speaker_id.identify(er.embedding, 0.36f, 0.05f);
+                            }
+                        }
+                        const bool is_owner = !sm.name.empty() && sm.name != "unknown" && sm.name != "jarvis_self";
+                        if (!is_owner) {
+                            interrupt_streak = 0;
+                            char ebuf[196];
+                            std::snprintf(ebuf, sizeof(ebuf),
+                                          "{\"type\":\"duplex.decision\",\"action\":\"continue\",\"probs\":[0,1,0],\"head_ms\":0,\"reason\":\"AI echo ignored (%s:%.2f)\"}",
+                                          sm.name.empty() ? "unknown" : sm.name.c_str(), sm.score);
+                            (void) send_json(ebuf);
+                            return;
+                        }
+                    }
                     const size_t take = std::min<size_t>(ring_384.size(), 16000u * 2u);
                     std::span<const float> seg(ring_384.data() + (ring_384.size() - take), take);
                     auto dec = state.edgein.evaluate_duplex_decision(seg, st, true, 0, 0);
                     char dbuf[256];
                     std::snprintf(dbuf, sizeof(dbuf),
-                                  "{\"type\":\"duplex.decision\",\"action\":\"%s\",\"probs\":[%.3f,%.3f,%.3f],\"head_ms\":%.2f,\"reason\":\"playback check\"}",
-                                  dec.action.c_str(), dec.probs[0], dec.probs[1], dec.probs[2], dec.head_ms);
+                                  "{\"type\":\"duplex.decision\",\"action\":\"%s\",\"probs\":[%.3f,%.3f,%.3f],\"head_ms\":%.2f,\"reason\":\"%s\"}",
+                                  dec.action.c_str(), dec.probs[0], dec.probs[1], dec.probs[2], dec.head_ms,
+                                  echo_guard ? "owner barge-in verified" : "playback check");
                     (void) send_json(dbuf);
                     if (dec.action == "yield") {
                         elk.unlock();
                         interrupt_streak = 0;
                         stop_active_turn("barge_in");
                         speech_active = true;
+                        speech_ticks  = 2;
                         silence_ticks = 0;
                         utt_buf.assign(ring_384.end() - static_cast<ptrdiff_t>(kTickSamp * 4u), ring_384.end());
                     }
@@ -9828,16 +9915,21 @@ void handle_edgein_duplex_websocket(
             return;
         }
 
-        // At rest: trust neural StateHead (never treat room fan / noise_echo probs[5] as speech!)
+        // Don't start recording a new turn while previous turn is actively generating its opening words
+        if (gen_active.load()) return;
+
+        // At rest: trust neural StateHead (never treat room fan / shower / noise_echo probs[5] as speech!)
         const bool active_vox = (st.top_state == 1 || st.top_state == 4 ||
                                  ((st.probs[1] + st.probs[4]) >= 0.40f && st.probs[5] < 0.40f));
         if (active_vox) {
             if (!speech_active) {
                 speech_active = true;
+                speech_ticks  = 1;
                 silence_ticks = 0;
                 const size_t pre = std::min<size_t>(ring_384.size(), kTickSamp * 3u); // 480 ms pre-roll
                 utt_buf.assign(ring_384.end() - static_cast<ptrdiff_t>(pre), ring_384.end());
             } else {
+                ++speech_ticks;
                 silence_ticks = 0;
             }
             return;
@@ -9845,6 +9937,16 @@ void handle_edgein_duplex_websocket(
         if (!speech_active) return;
 
         ++silence_ticks;
+        if (speech_ticks < 2) {
+            // Single isolated 160 ms water splash / click -> drop cleanly
+            if (silence_ticks >= 2) {
+                utt_buf.clear();
+                speech_active = false;
+                speech_ticks  = 0;
+                silence_ticks = 0;
+            }
+            return;
+        }
         if (utt_buf.size() >= 6400u && (st.top_state == 2 || silence_ticks >= 2)) {
             auto dec = state.edgein.evaluate_duplex_decision(utt_buf, st, false, silence_ticks, since_stop_ticks);
             char dbuf[256];
@@ -9857,6 +9959,7 @@ void handle_edgein_duplex_websocket(
                 std::vector<float> ready = std::move(utt_buf);
                 utt_buf.clear();
                 speech_active = false;
+                speech_ticks  = 0;
                 silence_ticks = 0;
                 elk.unlock();
                 tlk.unlock();
@@ -9864,6 +9967,7 @@ void handle_edgein_duplex_websocket(
             } else if (dec.action == "ignore" && silence_ticks >= 4) {
                 utt_buf.clear();
                 speech_active = false;
+                speech_ticks  = 0;
                 silence_ticks = 0;
             }
         }
@@ -10003,11 +10107,14 @@ void handle_edgein_duplex_websocket(
         if (ev_type == "session.config") {
             std::lock_guard<std::mutex> lk(cfg_mu);
             std::string s;
+            bool b = false;
             if (json_get_string(payload, "voice", s) && !s.empty()) cfg_voice = s;
             if (json_get_string(payload, "brain", s) && !s.empty()) cfg_brain = s;
             if (json_get_string(payload, "system_prompt", s) && !s.empty()) cfg_sys_prompt = s;
+            if (json_get_bool(payload, "echo_guard", b)) cfg_echo_guard.store(b);
             (void) send_json("{\"type\":\"session.configured\",\"voice\":\"" + json_escape(cfg_voice) +
-                             "\",\"brain\":\"" + json_escape(cfg_brain) + "\"}");
+                             "\",\"brain\":\"" + json_escape(cfg_brain) +
+                             "\",\"echo_guard\":" + (cfg_echo_guard.load() ? "true" : "false") + "}");
         } else if (ev_type == "playback.state") {
             bool pl = false;
             if (json_get_bool(payload, "playing", pl)) {
