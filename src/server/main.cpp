@@ -49,6 +49,7 @@
 #include "llama_voice/omarchy_compat.hpp"
 #include "llama_voice/think_while_talking.hpp"
 #include "llama_voice/web_ui.hpp"
+#include "llama_voice/live_diarize.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -8381,6 +8382,819 @@ void handle_realtime_websocket(
     std::fprintf(stderr, "[WS] /v1/realtime closed (%s)\n", session_id.c_str());
 }
 
+// Live Speaker-Attributed Streaming Transcription WebSocket (GET /v1/audio/diarize/stream).
+// Cohere Transcribe 2.0 AlignAtt (synth_mu) + Nemotron-3-Diarization AOSC streaming
+// (diarizer_mu under --aux-cpu / --diarizer-cpu, else synth_mu) + WeSpeaker slot probes
+// (speaker_id_mutex) + optional per-connection DPDFNet state (lock-free CPU, 0 VRAM).
+// Engine locks are never nested. A reader thread parses WS frames into an ordered queue;
+// one worker thread owns all per-session engine state and emits JSON events.
+void handle_diarize_stream_websocket(
+    SocketHandle        fd,
+    ServerState &       state,
+    const std::string & ws_key,
+    const std::string & query,
+    const std::string & preread) {
+    const std::string accept = llama_voice::ws::accept_key(ws_key);
+    {
+        const std::string hs = "HTTP/1.1 101 Switching Protocols\r\n"
+                               "Upgrade: websocket\r\n"
+                               "Connection: Upgrade\r\n"
+                               "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        if (!send_all(fd, hs.data(), hs.size())) {
+            close_socket(fd);
+            return;
+        }
+    }
+#ifdef _WIN32
+    {
+        DWORD ws_rcv_ms = 200;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&ws_rcv_ms), sizeof(ws_rcv_ms));
+    }
+#else
+    {
+        timeval ws_tv{0, 200000};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ws_tv, sizeof(ws_tv));
+    }
+#endif
+
+    std::atomic<bool> closing{false};
+    size_t preread_off = 0;
+    auto recv_exact = [&](uint8_t * dst, size_t n) -> bool {
+        size_t got = 0;
+        if (preread_off < preread.size()) {
+            const size_t take = std::min(n, preread.size() - preread_off);
+            std::memcpy(dst, preread.data() + preread_off, take);
+            preread_off += take;
+            got += take;
+        }
+        while (got < n) {
+            const auto r = ::recv(fd, reinterpret_cast<char *>(dst + got), static_cast<int>(n - got), 0);
+            if (r < 0 && is_recv_retryable()) {
+                if (g_stop.load() || closing.load()) return false;
+                continue;
+            }
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    std::mutex ws_send_mu;
+    auto send_fn_locked = [&](const void * src, size_t n) -> bool {
+        std::lock_guard<std::mutex> lk(ws_send_mu);
+        return send_all(fd, src, n);
+    };
+    auto send_json = [&](const std::string & js) -> bool {
+        if (closing.load()) return false;
+        if (!llama_voice::ws::write_text(send_fn_locked, js)) {
+            closing.store(true);
+            return false;
+        }
+        return true;
+    };
+    auto send_error = [&](const std::string & msg, bool fatal) {
+        (void) send_json(std::string("{\"type\":\"error\",\"message\":\"") + json_escape(msg) +
+                         "\",\"fatal\":" + (fatal ? "true" : "false") + "}");
+    };
+
+    static std::atomic<uint64_t> g_diar_sess_seq{1};
+    const std::string session_id = "diar_" + std::to_string(g_diar_sess_seq.fetch_add(1));
+
+    if (!state.has_stt() || !state.stt_is_cohere) {
+        send_error("live diarize stream requires Cohere Transcribe 2.0 STT (pass --stt <cohere-transcribe-2.0*.gguf>)", true);
+        (void) llama_voice::ws::write_frame(send_fn_locked, llama_voice::ws::Opcode::Close, nullptr, 0);
+        close_socket(fd);
+        std::fprintf(stderr, "[WS] /v1/audio/diarize/stream rejected (%s): Cohere STT not configured\n", session_id.c_str());
+        return;
+    }
+    const bool diar_ok = state.has_diarizer();
+    std::mutex & diar_mu = state.use_gpu_for_diarizer() ? state.synth_mu : state.diarizer_mu;
+
+    // ---------- Session options (query string defaults, overridable by session.start) ----------
+    struct DiarStreamOpts {
+        std::string                         language    = "auto";
+        llama_voice::CohereAsrStreamLatency latency     = llama_voice::CohereAsrStreamLatency::Balanced;
+        bool                                denoise     = true;
+        bool                                auto_guest  = false;
+        int                                 sample_rate = 16000;
+    };
+    auto parse_flag = [](std::string v, bool & out) {
+        v = to_lower_ascii(v);
+        if (v == "1" || v == "true" || v == "yes" || v == "on") out = true;
+        else if (v == "0" || v == "false" || v == "no" || v == "off") out = false;
+    };
+    auto normalize_lang = [](std::string v) -> std::string {
+        v = to_lower_ascii(v);
+        if (v.empty() || v == "auto" || v == "unk" || v == "detect") return "auto";
+        return v;
+    };
+    DiarStreamOpts opts;
+    opts.latency    = state.cohere_stream_latency;
+    opts.auto_guest = state.speaker_auto_guest;
+    {
+        size_t pos = 0;
+        while (pos <= query.size()) {
+            size_t amp = query.find('&', pos);
+            if (amp == std::string::npos) amp = query.size();
+            const std::string kv = query.substr(pos, amp - pos);
+            const size_t eq = kv.find('=');
+            const std::string k = to_lower_ascii(kv.substr(0, eq));
+            const std::string v = (eq == std::string::npos) ? std::string() : kv.substr(eq + 1);
+            if (k == "lang" || k == "language") opts.language = normalize_lang(v);
+            else if (k == "latency") (void) llama_voice::parse_cohere_stream_latency(to_lower_ascii(v), opts.latency);
+            else if (k == "denoise") parse_flag(v, opts.denoise);
+            else if (k == "auto_guest") parse_flag(v, opts.auto_guest);
+            else if (k == "sample_rate") {
+                const int sr = std::atoi(v.c_str());
+                if (sr >= 8000 && sr <= 48000) opts.sample_rate = sr;
+            }
+            pos = amp + 1;
+        }
+    }
+
+    // ---------- Ordered work queue (reader thread -> worker thread) ----------
+    enum class ItemKind { Audio, Start, Rename, Stop };
+    struct Item {
+        ItemKind             kind = ItemKind::Audio;
+        std::vector<int16_t> pcm;
+        int                  sample_rate = 16000;
+        std::string          json;
+    };
+    std::mutex              q_mu;
+    std::condition_variable q_cv;
+    std::deque<Item>        q;
+    double                  q_audio_ms   = 0.0;
+    int                     q_ctrl_count = 0;
+    int                     q_stop_count = 0;
+    bool                    reader_done  = false; // guarded by q_mu
+    std::atomic<int>        batch_ms{320};
+    auto enqueue = [&](Item && it) {
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            if (it.kind == ItemKind::Audio) {
+                q_audio_ms += 1000.0 * static_cast<double>(it.pcm.size()) / static_cast<double>(it.sample_rate);
+            } else {
+                ++q_ctrl_count;
+                if (it.kind == ItemKind::Stop) ++q_stop_count;
+            }
+            q.push_back(std::move(it));
+        }
+        q_cv.notify_one();
+    };
+
+    // ---------- Worker thread: owns all per-session engine state ----------
+    std::thread worker([&]() {
+        constexpr double kSr = 16000.0;
+        DiarStreamOpts                                    cur = opts;
+        std::unique_ptr<llama_voice::LiveDiarizeSession>  live;
+        std::unique_ptr<llama_voice::NemotronDiarStream>  dstream;
+        llama_voice::CohereAsrStreamState                 cst;
+        llama_voice::DpdfNetModel::StatePtr               dpdf;
+        std::vector<float>                                ring;          // raw 16 kHz audio for WeSpeaker probes
+        double                                            ring_start_ms = 0.0;
+        uint64_t                                          fed_samples   = 0;
+        double                                            compute_ms    = 0.0;
+        int64_t                                           t_start_ms    = ServerState::now_ms();
+        bool                                              active        = false;
+        bool                                              probe_enabled = false;
+        bool                                              stt_err_sent  = false;
+        int                                               num_spk       = 8;
+        const float dpdf_blend = state.audio_filter_blend > 0.0f ? state.audio_filter_blend : 1.0f;
+        const std::function<std::string(std::span<const int32_t>)> decode_fn =
+            [&](std::span<const int32_t> toks) -> std::string {
+                return state.cohere_stt.decode_tokens(toks); // only ever invoked while synth_mu is held
+            };
+
+        auto audio_s = [&]() { return static_cast<double>(fed_samples) / kSr; };
+
+        auto segs_json = [](const std::vector<llama_voice::LiveDiarizeSegment> & a,
+                            const std::vector<llama_voice::LiveDiarizeSegment> & b) {
+            std::string s = "[";
+            bool first = true;
+            for (const auto * v : {&a, &b}) {
+                for (const auto & seg : *v) {
+                    if (!first) s += ",";
+                    first = false;
+                    s += llama_voice::LiveDiarizeSession::segment_to_json(seg);
+                }
+            }
+            s += "]";
+            return s;
+        };
+        auto roster_json = [](const std::vector<llama_voice::LiveDiarizeSpeaker> & r) {
+            std::string s = "[";
+            for (size_t i = 0; i < r.size(); ++i) {
+                if (i) s += ",";
+                s += llama_voice::LiveDiarizeSession::speaker_to_json(r[i]);
+            }
+            s += "]";
+            return s;
+        };
+        auto fmt_num = [](double v) {
+            char b[48];
+            std::snprintf(b, sizeof(b), "%.3f", v);
+            return std::string(b);
+        };
+
+        auto emit_delta = [&](const llama_voice::LiveDiarizeDelta & d) {
+            if (!d.timeline_frames.empty()) {
+                std::string js = "{\"type\":\"diarize.timeline\",\"time_ms\":" + fmt_num(d.timeline_frames.back().time_ms) +
+                                 ",\"active_speakers\":[";
+                for (size_t i = 0; i < d.active_speakers.size(); ++i) {
+                    if (i) js += ",";
+                    js += std::to_string(d.active_speakers[i]);
+                }
+                js += "],\"frames\":[";
+                for (size_t i = 0; i < d.timeline_frames.size(); ++i) {
+                    if (i) js += ",";
+                    js += llama_voice::LiveDiarizeSession::timeline_frame_to_json(d.timeline_frames[i]);
+                }
+                js += "]}";
+                (void) send_json(js);
+            }
+            if (!d.new_segments.empty() || !d.updated_segments.empty() || d.roster_changed) {
+                const auto roster = d.speaker_roster.empty() ? live->roster() : d.speaker_roster;
+                (void) send_json("{\"type\":\"diarize.delta\",\"segments\":" + segs_json(d.new_segments, d.updated_segments) +
+                                 ",\"speakers\":" + roster_json(roster) +
+                                 ",\"audio_s\":" + fmt_num(audio_s()) +
+                                 ",\"compute_ms\":" + fmt_num(compute_ms) + "}");
+            }
+        };
+
+        auto emit_speaker = [&](const llama_voice::LiveDiarizeSpeaker & sp) {
+            (void) send_json("{\"type\":\"diarize.speaker\",\"speaker_slot\":" + std::to_string(sp.slot) +
+                             ",\"label\":\"" + json_escape(sp.label) +
+                             "\",\"display_name\":\"" + json_escape(sp.display_name) +
+                             "\",\"is_guest\":" + (sp.is_guest ? "true" : "false") +
+                             ",\"score\":" + fmt_num(static_cast<double>(sp.score)) + "}");
+        };
+
+        auto languages_json = [&]() {
+            std::vector<std::string> langs;
+            {
+                std::lock_guard<std::mutex> lk(state.synth_mu);
+                if (state.cohere_stt.is_loaded()) {
+                    for (const auto & kv : state.cohere_stt.config().lang_to_id) langs.push_back(kv.first);
+                }
+            }
+            if (langs.empty()) langs = {"en", "fr", "es", "it", "de", "pt", "ar", "pl", "nl", "el", "zh", "ja", "ko", "vi"};
+            std::sort(langs.begin(), langs.end());
+            std::string s = "[\"auto\"";
+            for (const auto & l : langs) s += ",\"" + json_escape(l) + "\"";
+            s += "]";
+            return s;
+        };
+
+        auto send_ready = [&]() {
+            (void) send_json(
+                "{\"type\":\"session.ready\",\"session_id\":\"" + session_id +
+                "\",\"sample_rate\":16000,\"input_sample_rate\":" + std::to_string(cur.sample_rate) +
+                ",\"engines\":{\"stt\":\"cohere-transcribe-2.0\",\"stt_backend\":\"" +
+                (state.use_gpu_for_stt() ? "gpu" : "cpu") +
+                "\",\"diarizer\":\"" + (diar_ok ? "nemotron-3-diarization" : "none") +
+                "\",\"diarizer_backend\":\"" + (diar_ok ? json_escape(state.diarizer.backend_name()) : std::string("none")) +
+                "\",\"speaker_id\":" + (probe_enabled ? "true" : "false") +
+                ",\"dpdfnet\":" + (dpdf ? "true" : "false") +
+                "},\"languages\":" + languages_json() +
+                ",\"language\":\"" + json_escape(cur.language) +
+                "\",\"latency\":\"" + llama_voice::cohere_stream_latency_name(cur.latency) +
+                "\",\"denoise\":" + (dpdf ? "true" : "false") +
+                ",\"auto_guest\":" + (cur.auto_guest ? "true" : "false") +
+                ",\"max_speakers\":" + std::to_string(num_spk) + "}");
+        };
+
+        auto start_session = [&]() {
+            // Language: fall back to auto-detect when Cohere does not support the requested code.
+            if (cur.language != "auto") {
+                bool supported = true;
+                {
+                    std::lock_guard<std::mutex> lk(state.synth_mu);
+                    if (state.cohere_stt.is_loaded()) {
+                        const auto & l2i = state.cohere_stt.config().lang_to_id;
+                        supported = l2i.find(cur.language) != l2i.end();
+                    }
+                }
+                if (!supported) {
+                    send_error("language '" + cur.language + "' is not supported by Cohere Transcribe 2.0; using auto", false);
+                    cur.language = "auto";
+                }
+            }
+            num_spk = 8;
+            if (diar_ok) num_spk = std::clamp(state.diarizer.config().num_speakers, 1, llama_voice::kLiveDiarizeMaxSlots);
+
+            llama_voice::LiveDiarizeConfig cfg;
+            cfg.sample_rate       = 16000;
+            cfg.max_speakers      = num_spk;
+            cfg.wait_for_diarizer = diar_ok;
+            live = std::make_unique<llama_voice::LiveDiarizeSession>(cfg);
+
+            llama_voice::CohereAsrStreamOptions so;
+            so.language      = cur.language;
+            so.clean_mode    = state.stt_clean_mode;
+            so.set_latency(cur.latency);
+            so.step_s        = (cur.latency == llama_voice::CohereAsrStreamLatency::Low) ? 0.32f : 0.50f;
+            so.pad_s         = 0.32f;
+            so.wait_steps    = 2; // ungated continuous stream
+            so.phonetic_snap = true;
+            cst.reset(so);
+
+            if (diar_ok) {
+                const auto geo = (cur.latency == llama_voice::CohereAsrStreamLatency::Low)
+                    ? llama_voice::NemotronDiarGeometry::low_latency()
+                    : llama_voice::NemotronDiarGeometry::streaming();
+                std::lock_guard<std::mutex> lk(diar_mu);
+                dstream.reset();
+                dstream = std::make_unique<llama_voice::NemotronDiarStream>(state.diarizer, geo);
+            }
+
+            const bool dpdf_avail = state.dpdfnet.is_loaded() && state.dpdfnet.config().sample_rate == 16000;
+            if (cur.denoise && dpdf_avail) {
+                if (!dpdf) dpdf = state.dpdfnet.make_state();
+                state.dpdfnet.stream_reset(*dpdf, 16000);
+            } else {
+                dpdf.reset();
+            }
+
+            probe_enabled = state.has_speaker_id();
+            ring.clear();
+            ring_start_ms = 0.0;
+            fed_samples   = 0;
+            compute_ms    = 0.0;
+            t_start_ms    = ServerState::now_ms();
+            stt_err_sent  = false;
+            active        = true;
+            batch_ms.store(cur.latency == llama_voice::CohereAsrStreamLatency::Low ? 160
+                           : (cur.latency == llama_voice::CohereAsrStreamLatency::Accurate ? 480 : 320));
+            send_ready();
+        };
+
+        // Cohere AlignAtt push + attribution ingest under synth_mu (decode_fn runs under the same lock).
+        auto stt_push = [&](std::span<const float> pcm) -> llama_voice::LiveDiarizeDelta {
+            if (pcm.empty()) return {};
+            std::string err;
+            bool unavail = false;
+            llama_voice::LiveDiarizeDelta delta;
+            {
+                std::lock_guard<std::mutex> lk(state.synth_mu);
+                if (!state.ensure_stt_loaded_locked(&err) || !state.cohere_stt.is_loaded()) {
+                    unavail = true;
+                } else {
+                    const std::vector<int32_t> prev_toks   = cst.committed_toks;
+                    const std::vector<int>     prev_frames = cst.committed_frames;
+                    auto ups = state.cohere_stt.stream_push(cst, pcm, 16000);
+                    if (!ups.empty()) {
+                        state.last_activity_ms.store(ServerState::now_ms());
+                        delta = live->ingest_stt_updates(ups, cst, prev_toks, prev_frames, decode_fn);
+                    }
+                }
+            }
+            if (unavail && !stt_err_sent) {
+                stt_err_sent = true;
+                send_error("Cohere STT unavailable: " + (err.empty() ? std::string("not loaded") : err), false);
+            }
+            return delta;
+        };
+
+        auto stt_finish = [&]() -> llama_voice::LiveDiarizeDelta {
+            std::string err;
+            std::lock_guard<std::mutex> lk(state.synth_mu);
+            if (!state.ensure_stt_loaded_locked(&err) || !state.cohere_stt.is_loaded()) {
+                cst.reset();
+                return {};
+            }
+            const std::vector<int32_t> prev_toks   = cst.committed_toks;
+            const std::vector<int>     prev_frames = cst.committed_frames;
+            auto upd = state.cohere_stt.stream_finish(cst);
+            state.maybe_shrink_gpu_scratch_locked();
+            state.last_activity_ms.store(ServerState::now_ms());
+            return live->ingest_stt_update(upd, cst, prev_toks, prev_frames, decode_fn);
+        };
+
+        auto diar_sync = [&]() -> llama_voice::LiveDiarizeDelta {
+            if (!dstream) return {};
+            return live->sync_diarizer_probs(dstream->frame_probs(), num_spk, dstream->seconds_per_frame() * 1000.0);
+        };
+
+        // WeSpeaker probes on solo (non-overlapping) per-slot speech, throttled by the session.
+        auto run_probes = [&]() {
+            if (!probe_enabled || !live) return;
+            const double now_ms = audio_s() * 1000.0;
+            const auto cands = live->probe_candidates(now_ms);
+            for (const int slot : cands) {
+                auto clip = live->extract_clean_slot_audio(slot, ring, ring_start_ms);
+                if (clip.size() < 16000u) continue; // < 1.0 s solo speech: wait for more
+                live->mark_slot_probed(slot, now_ms);
+                std::string label, disp, spk_err;
+                bool        is_guest    = false;
+                bool        spk_unavail = false;
+                float       score       = -1.0f;
+                {
+                    std::lock_guard<std::mutex> lk(state.speaker_id_mutex());
+                    if (!state.ensure_speaker_id_loaded_locked(&spk_err)) {
+                        spk_unavail = true;
+                    } else {
+                        const bool have_gallery = state.speaker_id.gallery_size() > 0;
+                        if (have_gallery || cur.auto_guest) {
+                            auto er = state.speaker_id.embed(clip, 16000);
+                            if (!er.embedding.empty()) {
+                                if (have_gallery) {
+                                    auto m = state.speaker_id.identify(er.embedding, 0.38f, 0.06f);
+                                    if (!m.name.empty() && m.name != "unknown") {
+                                        label = m.name;
+                                        disp  = m.name;
+                                        score = m.score;
+                                        llama_voice::SpeakerPersonCard sc;
+                                        if (state.speaker_id.get_person_card(m.name, sc) && !sc.display_name.empty()) {
+                                            disp = sc.display_name;
+                                        }
+                                    }
+                                }
+                                if (label.empty() && cur.auto_guest && clip.size() >= 32000u) {
+                                    double acc = 0.0;
+                                    for (const float v : clip) acc += static_cast<double>(v) * static_cast<double>(v);
+                                    const double rms = std::sqrt(acc / static_cast<double>(clip.size()));
+                                    llama_voice::GuestObserveOptions gopts;
+                                    gopts.speech_s = static_cast<double>(clip.size()) / kSr;
+                                    gopts.rms_dbfs = static_cast<float>(20.0 * std::log10(std::max(rms, 1e-9)));
+                                    gopts.room     = "live_diarize";
+                                    auto gr = state.speaker_id.observe_unmatched_speech(er.embedding, gopts);
+                                    if (gr.matched_or_created && !gr.guest_id.empty()) {
+                                        label    = gr.guest_id;
+                                        disp     = gr.guest_id;
+                                        is_guest = true;
+                                        score    = gr.score;
+                                        if (!state.speaker_dir.empty()) (void) state.speaker_id.save_gallery_dir(state.speaker_dir);
+                                    }
+                                }
+                                state.last_activity_ms.store(ServerState::now_ms());
+                            }
+                        }
+                    }
+                }
+                if (spk_unavail) {
+                    probe_enabled = false;
+                    send_error("speaker-id unavailable: " + spk_err, false);
+                    return;
+                }
+                if (label.empty()) continue;
+                bool unchanged = false;
+                for (const auto & sp : live->roster()) {
+                    if (sp.slot == slot && sp.bound && sp.label == label) unchanged = true;
+                }
+                if (unchanged) continue;
+                auto d = live->bind_speaker_slot(slot, label, disp, is_guest, score);
+                for (const auto & sp : live->roster()) {
+                    if (sp.slot == slot) emit_speaker(sp);
+                }
+                emit_delta(d);
+            }
+        };
+
+        auto process_audio = [&](std::vector<int16_t> && pcm_in, int in_sr) {
+            const int64_t t0 = ServerState::now_ms();
+            std::vector<float>   raw(pcm_in.size());
+            for (size_t i = 0; i < pcm_in.size(); ++i) raw[i] = static_cast<float>(pcm_in[i]) / 32768.0f;
+            std::vector<int16_t> pcm16;
+            if (in_sr != 16000) {
+                raw = llama_voice::dsp::resample_sinc(raw, static_cast<uint32_t>(in_sr), 16000u);
+                pcm16.resize(raw.size());
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    pcm16[i] = static_cast<int16_t>(std::clamp(std::lround(raw[i] * 32767.0f), -32768L, 32767L));
+                }
+            } else {
+                pcm16 = std::move(pcm_in);
+            }
+            if (raw.empty()) return;
+
+            std::vector<float> clean;
+            if (dpdf) clean = state.dpdfnet.stream_push_and_pop_f32(pcm16, *dpdf, dpdf_blend);
+            ring.insert(ring.end(), raw.begin(), raw.end());
+            fed_samples += raw.size();
+
+            // Nemotron AOSC runs concurrently with the Cohere step (different locks under --aux-cpu).
+            std::thread dthr;
+            std::atomic<bool> diar_failed{false};
+            if (dstream) {
+                dthr = std::thread([&]() {
+                    try {
+                        std::lock_guard<std::mutex> lk(diar_mu);
+                        dstream->feed_audio(raw);
+                        state.last_activity_ms.store(ServerState::now_ms());
+                    } catch (...) {
+                        diar_failed.store(true);
+                    }
+                });
+            }
+            llama_voice::LiveDiarizeDelta sd;
+            try {
+                sd = stt_push(dpdf ? std::span<const float>(clean) : std::span<const float>(raw));
+            } catch (const std::exception & e) {
+                send_error(std::string("stt step failed: ") + e.what(), false);
+            }
+            if (dthr.joinable()) dthr.join();
+            if (diar_failed.load()) {
+                send_error("diarizer step failed; continuing transcript-only", false);
+                {
+                    std::lock_guard<std::mutex> lk(diar_mu);
+                    dstream.reset();
+                }
+                live->set_wait_for_diarizer(false);
+            }
+            // Emit deltas in call order (sd was produced first) so UI upserts never regress to stale text.
+            emit_delta(sd);
+            llama_voice::LiveDiarizeDelta dd = diar_sync();
+            compute_ms += static_cast<double>(ServerState::now_ms() - t0);
+            emit_delta(dd);
+
+            const int64_t tp = ServerState::now_ms();
+            run_probes();
+            compute_ms += static_cast<double>(ServerState::now_ms() - tp);
+
+            // Bound the probe ring to ~probe lookback (+ margin).
+            const size_t keep = static_cast<size_t>(kSr * 16.0);
+            if (ring.size() > keep + static_cast<size_t>(kSr * 4.0)) {
+                const size_t drop = ring.size() - keep;
+                ring.erase(ring.begin(), ring.begin() + static_cast<ptrdiff_t>(drop));
+                ring_start_ms += 1000.0 * static_cast<double>(drop) / kSr;
+            }
+        };
+
+        auto stop_session = [&]() {
+            if (!active || !live) {
+                send_error("no active session to stop", false);
+                return;
+            }
+            const int64_t t0 = ServerState::now_ms();
+            try {
+                if (dpdf) {
+                    auto tail = state.dpdfnet.stream_finish_pop_f32(*dpdf, dpdf_blend);
+                    emit_delta(stt_push(tail));
+                }
+                if (dstream) {
+                    {
+                        std::lock_guard<std::mutex> lk(diar_mu);
+                        dstream->finish();
+                    }
+                    emit_delta(diar_sync());
+                }
+                // ~1.0 s of trailing silence lets AlignAtt commit the last words with exact frame timestamps.
+                if (fed_samples > 0) {
+                    const std::vector<float> pad(16000, 0.0f);
+                    emit_delta(stt_push(pad));
+                    emit_delta(stt_finish());
+                }
+            } catch (const std::exception & e) {
+                send_error(std::string("finalize failed: ") + e.what(), false);
+            }
+            run_probes();
+            emit_delta(live->finalize());
+            compute_ms += static_cast<double>(ServerState::now_ms() - t0);
+
+            const auto segs   = live->all_segments();
+            const auto roster = live->roster();
+            const std::vector<llama_voice::LiveDiarizeSegment> none;
+            (void) send_json(
+                "{\"type\":\"diarize.done\",\"session_id\":\"" + session_id +
+                "\",\"segments\":" + segs_json(segs, none) +
+                ",\"speakers\":" + roster_json(roster) +
+                ",\"srt\":\"" + json_escape(llama_voice::LiveDiarizeSession::format_srt(segs)) +
+                "\",\"vtt\":\"" + json_escape(llama_voice::LiveDiarizeSession::format_vtt(segs)) +
+                "\",\"text\":\"" + json_escape(llama_voice::LiveDiarizeSession::format_text(segs)) +
+                "\",\"audio_s\":" + fmt_num(audio_s()) +
+                ",\"total_audio_s\":" + fmt_num(audio_s()) +
+                ",\"compute_ms\":" + fmt_num(compute_ms) +
+                ",\"total_ms\":" + fmt_num(static_cast<double>(ServerState::now_ms() - t_start_ms)) + "}");
+            std::fprintf(stderr, "[WS] /v1/audio/diarize/stream done (%s) audio=%.2fs segments=%zu speakers=%zu compute=%.0f ms\n",
+                         session_id.c_str(), audio_s(), segs.size(), roster.size(), compute_ms);
+            active = false;
+            if (dstream) {
+                std::lock_guard<std::mutex> lk(diar_mu);
+                dstream.reset();
+            }
+            dpdf.reset();
+        };
+
+        auto handle_rename = [&](const std::string & js) {
+            if (!live) {
+                send_error("speaker.rename: no session yet", false);
+                return;
+            }
+            double d = -1.0;
+            int slot = -1;
+            if (json_get_number(js, "speaker_slot", d) || json_get_number(js, "slot", d)) slot = static_cast<int>(d);
+            std::string name, guest_id;
+            (void) json_get_string(js, "name", name);
+            (void) json_get_string(js, "guest_id", guest_id);
+            if (!guest_id.empty() && !name.empty() && state.has_speaker_id()) {
+                bool        migrated = false;
+                std::string err;
+                if (!state.bind_guest_locked(guest_id, name, nullptr, /*merge_if_exists=*/true, migrated, &err)) {
+                    send_error("bind_guest(" + guest_id + " -> " + name + ") failed: " + (err.empty() ? "unknown guest" : err), false);
+                }
+            }
+            llama_voice::LiveDiarizeDelta dl;
+            if (slot >= 0 && slot < num_spk) {
+                // pin=true: user claims are never overwritten by later WeSpeaker probes.
+                dl = live->bind_speaker_slot(slot, name, name, false, name.empty() ? 0.0f : 1.0f, /*pin=*/true);
+            } else if (!guest_id.empty()) {
+                dl = live->rebind_label(guest_id, name, name, false, /*pin=*/true);
+            } else {
+                send_error("speaker.rename requires speaker_slot (0.." + std::to_string(num_spk - 1) + ") or guest_id", false);
+                return;
+            }
+            for (const auto & sp : live->roster()) {
+                if (sp.slot == slot || (slot < 0 && !name.empty() && sp.label == name)) emit_speaker(sp);
+            }
+            emit_delta(dl);
+        };
+
+        auto handle_start = [&](const std::string & js) {
+            std::string s;
+            bool b = false;
+            double d = 0.0;
+            DiarStreamOpts nxt = cur;
+            if (json_get_string(js, "language", s)) nxt.language = normalize_lang(s);
+            if (json_get_string(js, "latency", s)) (void) llama_voice::parse_cohere_stream_latency(to_lower_ascii(s), nxt.latency);
+            if (json_get_bool(js, "denoise", b)) nxt.denoise = b;
+            if (json_get_bool(js, "auto_guest", b)) nxt.auto_guest = b;
+            if (json_get_number(js, "sample_rate", d) && d >= 8000.0 && d <= 48000.0) nxt.sample_rate = static_cast<int>(d);
+            if (active && fed_samples > 0) {
+                // Late session.start after audio already auto-started the stream: keep the timeline intact.
+                cur.auto_guest = nxt.auto_guest;
+                send_ready();
+                return;
+            }
+            if (active && fed_samples == 0 &&
+                nxt.language == cur.language && nxt.latency == cur.latency &&
+                nxt.denoise == cur.denoise && nxt.auto_guest == cur.auto_guest &&
+                nxt.sample_rate == cur.sample_rate) {
+                // Initial session.start matches URL query params already initialized on connect.
+                send_ready();
+                return;
+            }
+            cur = nxt;
+            start_session();
+        };
+
+        try {
+            // Initialize immediately from URL query params so clients awaiting session.ready on connect
+            // (or sending raw binary audio without session.start) work out of the box.
+            start_session();
+            if (!diar_ok) {
+                send_error("diarizer not loaded (pass --diarizer <Nemotron-3-Diarization.gguf>); streaming transcript only, all words on Speaker 1", false);
+            }
+            constexpr double kMaxPopMs = 1200.0;
+            for (;;) {
+                std::vector<int16_t> audio;
+                int                  audio_sr = 16000;
+                bool                 have_ctrl = false;
+                Item                 ctrl;
+                {
+                    std::unique_lock<std::mutex> lk(q_mu);
+                    q_cv.wait_for(lk, std::chrono::milliseconds(100), [&]() {
+                        return closing.load() || reader_done || q_ctrl_count > 0 ||
+                               q_audio_ms >= static_cast<double>(batch_ms.load());
+                    });
+                    if (closing.load()) break;
+                    // Client went away: only keep working if a session.stop is still queued (drain up to it).
+                    if (reader_done && q_stop_count == 0) break;
+                    if (!reader_done && q_ctrl_count == 0 && q_audio_ms < static_cast<double>(batch_ms.load())) continue;
+                    if (!q.empty() && q.front().kind == ItemKind::Audio) audio_sr = q.front().sample_rate;
+                    double popped_ms = 0.0;
+                    while (!q.empty() && q.front().kind == ItemKind::Audio && q.front().sample_rate == audio_sr) {
+                        const double it_ms = 1000.0 * static_cast<double>(q.front().pcm.size()) / static_cast<double>(audio_sr);
+                        if (!audio.empty() && popped_ms + it_ms > kMaxPopMs) break;
+                        auto & it = q.front();
+                        q_audio_ms -= it_ms;
+                        popped_ms  += it_ms;
+                        audio.insert(audio.end(), it.pcm.begin(), it.pcm.end());
+                        q.pop_front();
+                    }
+                    if (q_audio_ms < 0.0) q_audio_ms = 0.0;
+                    if (audio.empty() && !q.empty() && q.front().kind != ItemKind::Audio) {
+                        ctrl = std::move(q.front());
+                        q.pop_front();
+                        --q_ctrl_count;
+                        if (ctrl.kind == ItemKind::Stop) --q_stop_count;
+                        have_ctrl = true;
+                    }
+                }
+                if (!audio.empty()) {
+                    if (!active) {
+                        cur.sample_rate = audio_sr;
+                        start_session();
+                    }
+                    process_audio(std::move(audio), audio_sr);
+                }
+                if (have_ctrl) {
+                    if (ctrl.kind == ItemKind::Start) handle_start(ctrl.json);
+                    else if (ctrl.kind == ItemKind::Rename) handle_rename(ctrl.json);
+                    else if (ctrl.kind == ItemKind::Stop) stop_session();
+                }
+                if (closing.load()) break;
+            }
+        } catch (const std::exception & e) {
+            send_error(std::string("live diarize session failed: ") + e.what(), true);
+            closing.store(true);
+        } catch (...) {
+            send_error("live diarize session failed", true);
+            closing.store(true);
+        }
+        if (dstream) {
+            std::lock_guard<std::mutex> lk(diar_mu);
+            dstream.reset();
+        }
+    });
+
+    std::fprintf(stderr, "[WS] /v1/audio/diarize/stream connected (%s diarizer=%s speaker_id=%d)\n",
+                 session_id.c_str(), diar_ok ? state.diarizer.backend_name().c_str() : "none",
+                 state.has_speaker_id() ? 1 : 0);
+
+    int  reader_sr      = opts.sample_rate;
+    bool backlog_warned = false;
+    llama_voice::ws::Opcode op = llama_voice::ws::Opcode::Text;
+    std::string payload;
+    auto enqueue_audio = [&](const uint8_t * p, size_t nbytes) {
+        if (nbytes < 2) return;
+        bool drop_backlog = false;
+        {
+            std::lock_guard<std::mutex> lk(q_mu);
+            drop_backlog = q_audio_ms > 120000.0;
+        }
+        if (drop_backlog) {
+            if (!backlog_warned) {
+                backlog_warned = true;
+                send_error("server is >120 s behind real time; dropping audio", false);
+            }
+            return;
+        }
+        Item it;
+        it.kind        = ItemKind::Audio;
+        it.sample_rate = reader_sr;
+        it.pcm.resize(nbytes / 2);
+        std::memcpy(it.pcm.data(), p, it.pcm.size() * 2);
+        enqueue(std::move(it));
+    };
+    bool peer_closed = false;
+    while (!g_stop.load() && !closing.load() && llama_voice::ws::read_message(recv_exact, send_fn_locked, op, payload)) {
+        if (op == llama_voice::ws::Opcode::Close) {
+            peer_closed = true;
+            break; // Close reply is sent after the worker drains any queued session.stop
+        }
+        if (op == llama_voice::ws::Opcode::Binary) {
+            enqueue_audio(reinterpret_cast<const uint8_t *>(payload.data()), payload.size());
+            continue;
+        }
+        if (op != llama_voice::ws::Opcode::Text) continue;
+        std::string ev_type;
+        if (!json_get_string(payload, "type", ev_type)) {
+            send_error("missing event type", false);
+            continue;
+        }
+        if (ev_type == "audio.append" || ev_type == "input_audio_buffer.append") {
+            std::string b64;
+            if (!json_get_string(payload, "audio", b64) || b64.empty()) {
+                send_error("audio.append requires base64 'audio'", false);
+                continue;
+            }
+            const auto bytes = llama_voice::ws::base64_decode(b64);
+            enqueue_audio(bytes.data(), bytes.size());
+        } else if (ev_type == "session.start" || ev_type == "session.update") {
+            double d = 0.0;
+            if (json_get_number(payload, "sample_rate", d) && d >= 8000.0 && d <= 48000.0) reader_sr = static_cast<int>(d);
+            Item it;
+            it.kind = ItemKind::Start;
+            it.json = payload;
+            enqueue(std::move(it));
+        } else if (ev_type == "speaker.rename") {
+            Item it;
+            it.kind = ItemKind::Rename;
+            it.json = payload;
+            enqueue(std::move(it));
+        } else if (ev_type == "session.stop") {
+            Item it;
+            it.kind = ItemKind::Stop;
+            enqueue(std::move(it));
+        } else if (ev_type == "ping") {
+            (void) send_json("{\"type\":\"pong\"}");
+        } else {
+            send_error("unknown event type: " + ev_type, false);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(q_mu);
+        reader_done = true;
+    }
+    if (g_stop.load()) closing.store(true);
+    q_cv.notify_all();
+    if (worker.joinable()) worker.join();
+    if (peer_closed || !closing.load()) {
+        (void) llama_voice::ws::write_frame(send_fn_locked, llama_voice::ws::Opcode::Close, nullptr, 0);
+    }
+    close_socket(fd);
+    std::fprintf(stderr, "[WS] /v1/audio/diarize/stream closed (%s)\n", session_id.c_str());
+}
+
 void handle_http_client(SocketHandle fd, ServerState & state) {
     // Read HTTP request header (bounded 30 s deadline so stalled HTTP clients cannot leak threads)
     std::string raw;
@@ -8467,6 +9281,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
         const std::string e = "{\"error\":{\"message\":\"Expected WebSocket Upgrade header on /v1/realtime\"}}";
+        send_http_response(fd, 426, "Upgrade Required", "application/json", e.data(), e.size());
+        close_socket(fd);
+        return;
+    }
+    // Live speaker-attributed streaming transcription WebSocket (GET /v1/audio/diarize/stream)
+    if (method == "GET" && path == "/v1/audio/diarize/stream") {
+        if (upgrade_hdr.find("websocket") != std::string::npos && !ws_key_hdr.empty()) {
+            handle_diarize_stream_websocket(fd, state, ws_key_hdr, query, body);
+            return;
+        }
+        const std::string e = "{\"error\":{\"message\":\"Expected WebSocket Upgrade header on /v1/audio/diarize/stream\"}}";
         send_http_response(fd, 426, "Upgrade Required", "application/json", e.data(), e.size());
         close_socket(fd);
         return;
@@ -8560,6 +9385,7 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"delegated_tasks_spoken\":" << state.delegated_tasks_spoken.load()
            << ",\"srota_turn_enabled\":" << (state.has_srota_turn() ? "true" : "false")
            << ",\"srota_turn_backend\":\"" << (state.has_srota_turn() ? state.srota_turn.backend_name() : "none") << "\""
+           << ",\"live_diarize_stream\":" << ((state.has_diarizer() && state.has_stt() && state.stt_is_cohere) ? "true" : "false")
            << ",\"diarizer_enabled\":" << (state.has_diarizer() ? "true" : "false")
            << ",\"diarizer_backend\":\"" << (state.has_diarizer() ? state.diarizer.backend_name() : "none") << "\""
            << ",\"diarizer_last_active_speakers\":" << state.last_diar_active_speakers.load()

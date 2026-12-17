@@ -95,6 +95,36 @@ button.danger{background:rgba(242,100,100,.14);color:var(--err);border:1px solid
 .chip.on{color:var(--acc2);border-color:var(--acc);background:rgba(255,122,0,.12)}
 audio{width:100%;margin-top:10px}
 .note{font-size:11.5px;color:var(--mut);margin-top:10px}
+.ld-strip{display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
+.ld-strip select{width:auto;padding:7px 9px;font-size:12.5px}
+.ld-chk{display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12.5px;color:var(--txt);cursor:pointer}
+.ld-chk input{accent-color:var(--acc)}
+.ld-sep{width:1px;height:22px;background:var(--bdr)}
+.ld-strip button.ld-stop{background:var(--err);color:#fff}
+.pill.ld-err{border-color:rgba(242,100,100,.45);color:var(--err)}
+.ld-stat{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px;align-items:center}
+.ld-feed{height:340px;overflow-y:auto;background:var(--bg);border:1px solid var(--bdr);border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:8px}
+.ld-empty{margin:auto;color:var(--mut);font-size:12.5px;text-align:center;max-width:430px}
+.ld-card{--c:#ffb020;background:var(--card);border:1px solid var(--bdr);border-left:4px solid var(--c);border-radius:10px;padding:9px 12px;animation:ldIn .22s ease-out;transition:opacity .15s}
+@keyframes ldIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.ld-top{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-bottom:4px}
+.ld-badge{display:inline-flex;align-items:center;gap:6px;font-weight:700;font-size:13px;color:var(--c)}
+.ld-badge i{width:8px;height:8px;border-radius:50%;background:var(--c);display:inline-block}
+.ld-guest,.ld-ov{font-family:var(--mono);font-size:10px;padding:1px 7px;border-radius:99px;border:1px solid}
+.ld-guest{color:var(--warn);border-color:rgba(245,185,66,.45);background:rgba(245,185,66,.1)}
+.ld-ov{color:var(--err);border-color:rgba(242,100,100,.45);background:rgba(242,100,100,.1)}
+.ld-ren{background:transparent;border:1px solid var(--bdr);color:var(--mut);border-radius:7px;font-size:11px;padding:2px 8px;cursor:pointer}
+.ld-ren:hover{color:var(--txt);border-color:var(--c)}
+.ld-time{margin-left:auto;font-family:var(--mono);font-size:11px;color:var(--mut)}
+.ld-txt{font-size:14.5px;line-height:1.5;color:var(--txt);white-space:pre-wrap;word-break:break-word}
+.ld-card.live .ld-txt{color:#c9cde0}
+.ld-card.live .ld-txt::after{content:"\2588";color:var(--c);margin-left:2px;animation:ldBl 1s steps(2) infinite}
+@keyframes ldBl{50%{opacity:0}}
+.ld-card [hidden]{display:none!important}
+.ld-feed.hl .ld-card{opacity:.32}
+.ld-feed.hl .ld-card.hl{opacity:1;box-shadow:0 0 0 1px var(--c)}
+.ld-tl{display:block;width:100%;border-radius:10px;border:1px solid var(--bdr);cursor:pointer}
+.ld-bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px}
 </style>
 </head>
 )LVUI";
@@ -117,6 +147,7 @@ audio{width:100%;margin-top:10px}
     <button class="tab" data-tab="live">Live Voice Chat</button>
     <button class="tab" data-tab="tts">TTS Studio</button>
     <button class="tab" data-tab="stt">Transcribe &amp; Diarize</button>
+    <button class="tab" data-tab="diar">Live Diarize</button>
     <button class="tab" data-tab="lab">Denoise &amp; Echo Lab</button>
   </nav>
 
@@ -631,6 +662,53 @@ audio{width:100%;margin-top:10px}
       <div id="wakeRecentOut" class="mono-out" style="min-height:120px;max-height:260px;overflow:auto">No wake or ASR turns recorded yet.</div>
     </div>
   </section>
+)LVUI";
+        s += R"LVUI(  <!-- TAB: LIVE DIARIZE (real-time speaker-attributed streaming transcription) -->
+  <section id="tab-diar" class="pane">
+    <div class="card">
+      <h2>Live Diarize <code>/v1/audio/diarize/stream</code></h2>
+      <p class="sub">On-prem real-time speaker-attributed transcription. Stream your microphone or any local audio file; each speaker turn is labelled live with enrolled names or guest IDs.</p>
+      <div class="ld-strip">
+        <button class="btn fit" id="ldMic">Start Mic Stream</button>
+        <button class="sec fit" id="ldFileBtn">Stream WAV File</button>
+        <input type="file" id="ldFile" accept="audio/*,.wav" hidden>
+        <select id="ldSpeed" title="File streaming speed"><option value="1">1x Real-Time</option><option value="4">Fast 4x</option></select>
+        <span class="ld-sep"></span>
+        <select id="ldLang" title="Language"><option value="auto">auto</option><option>en</option><option>fr</option><option>es</option><option>de</option><option>it</option><option>pt</option><option>ar</option><option>zh</option><option>ja</option><option>ko</option><option>nl</option><option>pl</option><option>vi</option><option>el</option></select>
+        <select id="ldLatSel" title="Latency preset"><option value="low">low latency</option><option value="balanced" selected>balanced</option><option value="accurate">accurate</option></select>
+        <label class="ld-chk"><input type="checkbox" id="ldDenoise" checked> DPDFNet Denoise</label>
+        <label class="ld-chk"><input type="checkbox" id="ldGuest" checked> Auto-Guest</label>
+      </div>
+      <div class="ld-stat">
+        <span class="pill" id="ldState">Stopped</span>
+        <span class="pill" id="ldClock">Audio <b>00:00</b></span>
+        <span class="pill" id="ldNspk"><b>0</b> speakers</span>
+        <span class="pill" id="ldLag">Latency <b>--</b></span>
+        <span class="note" id="ldNote" style="margin:0"></span>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h2>Speaker-Attributed Transcript</h2>
+      <div class="ld-feed" id="ldFeed"><div class="ld-empty" id="ldEmpty">No transcript yet. Press Start Mic Stream, or pick a WAV file to stream it live and watch each speaker turn appear.</div></div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h2 style="margin:0">Speaker Activity Timeline</h2>
+        <select id="ldWin" class="fit" style="width:auto" title="Visible time window"><option value="15">Last 15 s</option><option value="30" selected>Last 30 s</option><option value="60">Last 60 s</option><option value="full">Full session</option></select>
+      </div>
+      <canvas id="ldCanvas" class="ld-tl" height="120"></canvas>
+      <p class="note">Hover a lane to highlight that speaker in the transcript. Click a lane to pin the highlight.</p>
+      <div class="ld-bar">
+        <button class="sec fit" id="ldSrt">Download SRT</button>
+        <button class="sec fit" id="ldVtt">Download VTT</button>
+        <button class="sec fit" id="ldJson">Download JSON</button>
+        <button class="sec fit" id="ldCopy">Copy Transcript</button>
+        <span class="grow" style="flex:1"></span>
+        <button class="danger fit" id="ldClear">Clear</button>
+      </div>
+    </div>
+  </section>
+
 </main>
 )LVUI";
 
@@ -1721,8 +1799,453 @@ audio{width:100%;margin-top:10px}
   };
   if ($('btnCloseMem')) $('btnCloseMem').onclick = () => { $('memPanel').style.display = 'none'; activeMemSpeaker = ''; };
   refreshGuests();
-  setInterval(() => { refreshHealth(); if ($('tab-lab').classList.contains('active')) { refreshVoiceContext(); refreshWakeRecent(); } if ($('tab-people').classList.contains('active')) { refreshGuests(); } }, 4000);
-})();
+  setInterval(() => { refreshHealth(); if ($('tab-lab').classList.contains('active')) { refreshVoiceContext(); refreshWakeRecent(); } if ($('tab-people') && $('tab-people').classList.contains('active')) { refreshGuests(); } }, 4000);
+)LVUI";
+        s += R"LVUI(
+  // ===== Live Diarize: WS /v1/audio/diarize/stream (mic + file streaming, speaker cards) =====
+  const LD_COL = ['#ffb020', '#22d3ee', '#a3e635', '#a78bfa', '#ff7a6b', '#38bdf8', '#fb7185', '#2dd4bf'];
+  const LD_FRAME = 1600;
+  const LD = { ws: null, run: false, stopping: false, mode: '', state: 'Stopped', segs: new Map(), cards: new Map(), roster: {}, seen: new Set(), lanes: [], frames: [], tlEnd: 0, audioS: 0, sent: 0, lag: 0, buf: new Int16Array(0), rs: null, ctx: null, stream: null, proc: null, hl: -1, lock: false, cut: 0, done: false, stopT: 0, tick: 0, raf: 0 };
+  const ldCol = s => LD_COL[((s % 8) + 8) % 8];
+  const ldPad = n => String(n).padStart(2, '0');
+  const ldClockMs = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return ldPad(Math.floor(s / 60)) + ':' + ldPad(s % 60); };
+  const ldSleep = ms => new Promise(r => setTimeout(r, ms));
+  const ldSlot = o => { const v = o.speaker_slot !== undefined ? o.speaker_slot : o.slot; const n = Number(v); return Number.isFinite(n) ? (n | 0) : 0; };
+  const ldKey = s => (s.segment_id !== undefined ? s.segment_id : (s.id !== undefined ? s.id : ldSlot(s) + ':' + s.start_ms));
+  function ldName(slot, seg) {
+    const r = LD.roster[slot];
+    const n = (r && (r.display_name || r.label)) || (seg && (seg.display_name || seg.speaker_label));
+    return n || ('Speaker ' + (slot + 1));
+  }
+  function ldIsGuest(slot, seg) {
+    const r = LD.roster[slot];
+    if (r && r.is_guest !== undefined) return !!r.is_guest;
+    return !!(seg && seg.is_guest);
+  }
+  function ldRoster(o) {
+    if (!o) return false;
+    const slot = ldSlot(o);
+    const prev = LD.roster[slot] || {};
+    const key = p => (p.display_name || '') + '|' + (p.label || '') + '|' + !!p.is_guest;
+    const next = Object.assign({}, prev, o, { slot });
+    if (!next.display_name && prev.display_name) next.display_name = prev.display_name;
+    LD.roster[slot] = next;
+    LD.seen.add(slot);
+    return key(prev) !== key(next);
+  }
+  function ldNote(msg) { $('ldNote').textContent = msg || ''; }
+  function ldPills() {
+    const st = $('ldState');
+    st.textContent = LD.state;
+    st.className = 'pill' + ({ Live: ' ok', Connecting: ' acc', Finalizing: ' acc', Error: ' ld-err' }[LD.state] || '');
+    $('ldClock').innerHTML = 'Audio <b>' + ldClockMs(Math.max(LD.sent / 16, LD.audioS * 1000)) + '</b>';
+    $('ldNspk').innerHTML = '<b>' + LD.seen.size + '</b> speaker' + (LD.seen.size === 1 ? '' : 's');
+    $('ldLag').innerHTML = 'Latency <b>' + (LD.lag > 0 ? Math.round(LD.lag) + ' ms' : '--') + '</b>';
+  }
+  function ldUi() {
+    const m = $('ldMic'), f = $('ldFileBtn');
+    m.textContent = LD.run && LD.mode === 'mic' ? 'Stop' : 'Start Mic Stream';
+    f.textContent = LD.run && LD.mode === 'file' ? 'Stop' : 'Stream WAV File';
+    m.classList.toggle('ld-stop', LD.run && LD.mode === 'mic');
+    f.classList.toggle('ld-stop', LD.run && LD.mode === 'file');
+    m.disabled = LD.run && LD.mode === 'file';
+    f.disabled = LD.run && LD.mode === 'mic';
+  }
+  function ldSetState(s) { LD.state = s; ldPills(); }
+  function ldEmpty() { $('ldEmpty').style.display = LD.cards.size ? 'none' : ''; }
+  function ldPaint(el, seg) {
+    const slot = ldSlot(seg);
+    el.dataset.slot = slot;
+    el.style.setProperty('--c', ldCol(slot));
+    el.querySelector('.ld-nm').textContent = ldName(slot, seg);
+    el.querySelector('.ld-guest').hidden = !ldIsGuest(slot, seg);
+    el.querySelector('.ld-ov').hidden = !seg.is_overlap;
+    el.querySelector('.ld-time').textContent = ldClockMs(seg.start_ms || 0) + ' - ' + ldClockMs(seg.end_ms || 0);
+    const t = el.querySelector('.ld-txt');
+    if (t.textContent !== (seg.text || '')) t.textContent = seg.text || '';
+    el.classList.toggle('live', seg.is_final === false);
+    el.classList.toggle('hl', LD.hl === slot);
+  }
+  function ldMakeCard(seg, key) {
+    const el = document.createElement('div');
+    el.className = 'ld-card';
+    el._id = key;
+    el.innerHTML = '<div class="ld-top"><span class="ld-badge"><i></i><span class="ld-nm"></span></span><span class="ld-guest">Guest</span><span class="ld-ov">Overlap</span><button class="ld-ren" title="Rename or claim this speaker">Rename</button><span class="ld-time"></span></div><div class="ld-txt"></div>';
+    el.querySelector('.ld-ren').onclick = () => ldRename(ldSlot(LD.segs.get(key) || seg));
+    return el;
+  }
+  function ldUpsert(list) {
+    const feed = $('ldFeed');
+    const near = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+    for (const s of list || []) {
+      if (!s || (LD.cut && (s.end_ms || 0) <= LD.cut)) continue;
+      const k = ldKey(s);
+      LD.segs.set(k, s);
+      LD.seen.add(ldSlot(s));
+      let el = LD.cards.get(k);
+      if (!el) {
+        el = ldMakeCard(s, k);
+        LD.cards.set(k, el);
+        let before = null;
+        const kids = feed.children;
+        for (let i = kids.length - 1; i >= 0; i--) {
+          const c = kids[i];
+          if (!c._id && c._id !== 0) continue;
+          const o = LD.segs.get(c._id);
+          if (o && o.start_ms <= s.start_ms) break;
+          before = c;
+        }
+        feed.insertBefore(el, before);
+      }
+      ldPaint(el, s);
+    }
+    ldEmpty();
+    if (near) feed.scrollTop = feed.scrollHeight;
+  }
+  function ldRepaintAll() {
+    for (const [k, el] of LD.cards) { const s = LD.segs.get(k); if (s) ldPaint(el, s); }
+    ldPills(); ldDraw();
+  }
+  function ldSetHl(slot, lock) {
+    LD.hl = slot;
+    $('ldFeed').classList.toggle('hl', slot >= 0);
+    for (const el of LD.cards.values()) el.classList.toggle('hl', Number(el.dataset.slot) === slot);
+    if (lock !== undefined) LD.lock = lock;
+    ldDraw();
+  }
+  async function ldRename(slot) {
+    const r = LD.roster[slot] || {};
+    const cur = ldName(slot);
+    const gid = r.is_guest && /^guest_/i.test(r.label || '') ? r.label : '';
+    const init = (gid || /^Speaker \d+$/.test(cur)) ? '' : cur;
+    const name = prompt(gid ? `Claim ${gid} as (member name):` : `Name for ${cur}:`, init);
+    if (!name || !name.trim()) return;
+    const nm = name.trim();
+    ldRoster({ slot, display_name: nm, is_guest: false });
+    if (LD.ws && LD.ws.readyState === 1) {
+      const msg = { type: 'speaker.rename', speaker_slot: slot, name: nm };
+      if (gid) msg.guest_id = gid;
+      LD.ws.send(JSON.stringify(msg));
+    } else if (gid) {
+      try { await fetch('/v1/audio/speakers/bind', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ guest_id: gid, target: nm, merge: true }) }); } catch {}
+    }
+    ldRepaintAll();
+  }
+  function ldTimeline(m) {
+    for (const f of m.frames || []) {
+      const t = f.t !== undefined ? f.t : f.time_ms;
+      if (t === undefined || (LD.cut && t < LD.cut)) continue;
+      const p = Array.isArray(f.p) ? f.p : (Array.isArray(f.probs) ? f.probs : null);
+      let mask = f.mask === undefined || f.mask === null ? null : (f.mask | 0);
+      if (mask === null) { mask = 0; if (p) for (let b = 0; b < 8; b++) if ((p[b] || 0) > 0.45) mask |= 1 << b; }
+      const o = { t, mask, p };
+      const n = LD.frames.length;
+      if (!n || t > LD.frames[n - 1].t) LD.frames.push(o);
+      else for (let i = n - 1; i >= 0 && i >= n - 64; i--) if (LD.frames[i].t === t) { LD.frames[i] = o; break; }
+      for (let b = 0; b < 8; b++) if ((mask >> b) & 1) LD.seen.add(b);
+      if (t > LD.tlEnd) LD.tlEnd = t;
+    }
+    if (LD.frames.length > 40000) LD.frames.splice(0, 8000);
+    ldPills(); ldDraw();
+  }
+  function ldOnMsg(ev) {
+    if (typeof ev.data !== 'string') return;
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    switch (m.type) {
+      case 'session.ready':
+        if (LD.state === 'Connecting') ldSetState('Live');
+        break;
+      case 'diarize.timeline': ldTimeline(m); break;
+      case 'diarize.delta': {
+        let ch = false;
+        for (const o of m.speakers || []) if (ldRoster(o)) ch = true;
+        ldUpsert(m.segments);
+        if (m.audio_s !== undefined) { LD.audioS = m.audio_s; LD.lag = Math.max(0, LD.sent / 16 - m.audio_s * 1000); }
+        else if (m.compute_ms !== undefined) LD.lag = m.compute_ms;
+        if (ch) ldRepaintAll(); else { ldPills(); ldDraw(); }
+        break;
+      }
+      case 'diarize.speaker':
+        ldRoster({ slot: m.speaker_slot, label: m.label, display_name: m.display_name, is_guest: m.is_guest, score: m.score });
+        ldRepaintAll();
+        break;
+      case 'diarize.done':
+        for (const o of m.speakers || []) ldRoster(o);
+        ldUpsert(m.segments);
+        LD.segs.forEach(s => { s.is_final = true; });
+        if (m.audio_s !== undefined) LD.audioS = m.audio_s;
+        LD.done = true;
+        ldRepaintAll();
+        ldFinish('Stopped');
+        break;
+      case 'error':
+        ldNote(m.message || 'Server error');
+        if (m.fatal) ldFinish('Error', m.message || 'Server error');
+        break;
+    }
+  }
+)LVUI";
+        s += R"LVUI(  function ldDraw() { if (!LD.raf) LD.raf = requestAnimationFrame(ldPaintTl); }
+  function ldPaintTl() {
+    LD.raf = 0;
+    const cv = $('ldCanvas'), W = cv.clientWidth;
+    if (!W) return;
+    const lanes = [...LD.seen].sort((a, b) => a - b);
+    LD.lanes = lanes;
+    const LH = 30, TOP = 10, BOT = 22, GUT = 128, RP = 8;
+    const H = TOP + Math.max(2, lanes.length) * LH + BOT;
+    const dpr = window.devicePixelRatio || 1;
+    if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + 'px'; }
+    const g = cv.getContext('2d');
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.fillStyle = '#0b0c11'; g.fillRect(0, 0, W, H);
+    const win = $('ldWin').value;
+    const t1 = Math.max(LD.tlEnd, 1000);
+    const span = win === 'full' ? Math.max(t1, 5000) : Number(win) * 1000;
+    const t0 = t1 - span, pw = W - GUT - RP;
+    const X = t => GUT + (t - t0) / span * pw;
+    g.font = '11px ui-monospace,monospace'; g.textBaseline = 'middle';
+    lanes.forEach((s, i) => {
+      const y = TOP + i * LH;
+      g.fillStyle = LD.hl === s ? 'rgba(255,255,255,.09)' : (i % 2 ? 'rgba(255,255,255,.015)' : 'rgba(255,255,255,.035)');
+      g.fillRect(0, y, W, LH);
+      g.fillStyle = ldCol(s); g.beginPath(); g.arc(14, y + LH / 2, 4, 0, 6.2832); g.fill();
+      g.fillStyle = LD.hl === s || LD.hl < 0 ? '#eceef4' : '#8f95ab';
+      let nm = ldName(s); if (nm.length > 15) nm = nm.slice(0, 14) + '..';
+      g.fillText(nm, 26, y + LH / 2);
+    });
+    let tick = 60;
+    for (const c of [1, 2, 5, 10, 15, 30, 60, 120, 300, 600]) { if (span / 1000 / c <= pw / 70) { tick = c; break; } }
+    g.strokeStyle = 'rgba(255,255,255,.07)'; g.fillStyle = '#8f95ab'; g.textAlign = 'center'; g.lineWidth = 1;
+    for (let t = Math.ceil(Math.max(0, t0) / 1000 / tick) * tick; t * 1000 <= t1; t += tick) {
+      const x = Math.round(X(t * 1000)) + .5;
+      g.beginPath(); g.moveTo(x, TOP); g.lineTo(x, H - BOT); g.stroke();
+      g.fillText(ldClockMs(t * 1000), x, H - 9);
+    }
+    g.textAlign = 'left';
+    const fr = LD.frames;
+    let lo = 0, hi = fr.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (fr[mid].t < t0 - 2000) lo = mid + 1; else hi = mid; }
+    const step = fr.length > 1 ? Math.min(400, Math.max(20, fr[fr.length - 1].t - fr[fr.length - 2].t)) : 80;
+    const bars = (act, y, h, col) => {
+      let rs = null, re = 0;
+      const flush = () => { if (rs !== null) { const xa = Math.max(GUT, X(rs)), xb = Math.min(GUT + pw, X(re)); if (xb > xa) { g.fillStyle = col; g.fillRect(xa, y, Math.max(1.5, xb - xa), h); } rs = null; } };
+      for (let i = lo; i < fr.length; i++) {
+        const f = fr[i];
+        if (f.t > t1) break;
+        if (act(f)) {
+          if (rs !== null && f.t - re > step * 1.6) flush();
+          if (rs === null) rs = f.t;
+          re = f.t + (i + 1 < fr.length ? Math.min(fr[i + 1].t - f.t, step * 2) : step);
+        } else flush();
+      }
+      flush();
+    };
+    lanes.forEach((s, i) => bars(f => (f.mask >> s) & 1, TOP + i * LH + 5, LH - 10, ldCol(s)));
+    bars(f => (f.mask & (f.mask - 1)) !== 0, 2, 3, '#ff7a6b');
+    if (!lanes.length) { g.fillStyle = '#8f95ab'; g.textAlign = 'center'; g.fillText('Speaker lanes appear when speech is detected', W / 2, TOP + LH); g.textAlign = 'left'; }
+    const px = W - RP;
+    g.save(); g.shadowColor = '#ff9a3c'; g.shadowBlur = 8; g.fillStyle = '#ffffff'; g.fillRect(px - 1, 0, 2, H - BOT + 4); g.restore();
+  }
+  function ldLaneAt(ev) {
+    const cv = $('ldCanvas'), r = cv.getBoundingClientRect();
+    const i = Math.floor((ev.clientY - r.top - 10) / 30);
+    return i >= 0 && i < LD.lanes.length ? LD.lanes[i] : -1;
+  }
+  $('ldCanvas').onmousemove = ev => { if (!LD.lock) { const s = ldLaneAt(ev); if (s !== LD.hl) ldSetHl(s); } };
+  $('ldCanvas').onmouseleave = () => { if (!LD.lock && LD.hl >= 0) ldSetHl(-1); };
+  $('ldCanvas').onclick = ev => {
+    const s = ldLaneAt(ev);
+    if (s < 0 || (LD.lock && LD.hl === s)) { ldSetHl(-1, false); return; }
+    ldSetHl(s, true);
+    for (const el of LD.cards.values()) if (Number(el.dataset.slot) === s) { el.scrollIntoView({ block: 'nearest' }); break; }
+  };
+  $('ldWin').onchange = ldDraw;
+  window.addEventListener('resize', ldDraw);
+  document.querySelector('.tab[data-tab="diar"]').addEventListener('click', () => setTimeout(ldDraw, 0));
+
+  // ---- audio capture / streaming ----
+  const ldToI16 = f => { const o = new Int16Array(f.length); for (let i = 0; i < f.length; i++) { const v = Math.max(-1, Math.min(1, f[i])); o[i] = v < 0 ? v * 32768 : v * 32767; } return o; };
+  function ldResampler(inRate) {
+    const step = inRate / 16000, w = Math.max(1, Math.round(step));
+    let carry = new Float32Array(0), pos = 0;
+    return x => {
+      const a = new Float32Array(carry.length + x.length);
+      a.set(carry); a.set(x, carry.length);
+      const out = [];
+      while (pos + w + 1 < a.length) {
+        const i = Math.floor(pos);
+        let s = 0;
+        if (step >= 1.5) { for (let k = 0; k < w; k++) s += a[i + k]; s /= w; }
+        else { const fr = pos - i; s = a[i] * (1 - fr) + a[i + 1] * fr; }
+        out.push(s);
+        pos += step;
+      }
+      const d = Math.floor(pos);
+      carry = a.slice(d); pos -= d;
+      return Float32Array.from(out);
+    };
+  }
+  function ldSendPcm(i16) { if (LD.ws && LD.ws.readyState === 1 && i16.length) LD.ws.send(i16); }
+  function ldPushI16(x) {
+    const b = new Int16Array(LD.buf.length + x.length);
+    b.set(LD.buf); b.set(x, LD.buf.length);
+    let o = 0;
+    while (b.length - o >= LD_FRAME) { ldSendPcm(b.slice(o, o + LD_FRAME)); LD.sent += LD_FRAME; o += LD_FRAME; }
+    LD.buf = b.slice(o);
+  }
+  function ldCleanupAudio() {
+    try { if (LD.stream) LD.stream.getTracks().forEach(t => t.stop()); } catch {}
+    try { if (LD.proc) { LD.proc.onaudioprocess = null; LD.proc.disconnect(); } } catch {}
+    try { if (LD.ctx) LD.ctx.close(); } catch {}
+    LD.stream = null; LD.proc = null; LD.ctx = null; LD.rs = null;
+  }
+  function ldFinish(state, msg) {
+    clearTimeout(LD.stopT); clearInterval(LD.tick);
+    ldCleanupAudio();
+    LD.run = false; LD.stopping = false; LD.mode = '';
+    const ws = LD.ws; LD.ws = null;
+    if (ws) { try { ws.close(); } catch {} }
+    ldNote(msg || '');
+    ldSetState(state); ldUi(); ldDraw();
+  }
+  function ldReset() {
+    for (const el of LD.cards.values()) el.remove();
+    LD.segs.clear(); LD.cards.clear(); LD.roster = {}; LD.seen.clear(); LD.frames = []; LD.lanes = [];
+    LD.tlEnd = 0; LD.audioS = 0; LD.sent = 0; LD.lag = 0; LD.cut = 0; LD.done = false; LD.buf = new Int16Array(0);
+    ldSetHl(-1, false); ldEmpty(); ldPills(); ldDraw();
+  }
+  function ldBegin(mode) {
+    ldReset(); ldNote('');
+    LD.run = true; LD.stopping = false; LD.mode = mode;
+    ldSetState('Connecting'); ldUi();
+    clearInterval(LD.tick);
+    LD.tick = setInterval(() => { ldPills(); ldDraw(); }, 250);
+  }
+  function ldOpen() {
+    return new Promise((res, rej) => {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const cfg = { language: $('ldLang').value, latency: $('ldLatSel').value, denoise: $('ldDenoise').checked, auto_guest: $('ldGuest').checked };
+      const q = new URLSearchParams({ lang: cfg.language, latency: cfg.latency, denoise: cfg.denoise ? '1' : '0', auto_guest: cfg.auto_guest ? '1' : '0' });
+      const ws = new WebSocket(`${proto}//${location.host}/v1/audio/diarize/stream?${q}`);
+      ws.binaryType = 'arraybuffer';
+      LD.ws = ws;
+      ws.onopen = () => { ws.send(JSON.stringify(Object.assign({ type: 'session.start', sample_rate: 16000 }, cfg))); res(ws); };
+      ws.onmessage = ldOnMsg;
+      ws.onerror = () => rej(new Error('WebSocket connection failed (is --stt cohere and --diarizer loaded?)'));
+      ws.onclose = () => {
+        rej(new Error('WebSocket closed'));
+        if (LD.ws === ws) { LD.ws = null; if (LD.run) ldFinish(LD.done ? 'Stopped' : 'Error', LD.done ? '' : 'Connection closed by server'); }
+      };
+    });
+  }
+  function ldStop() {
+    if (!LD.run || LD.stopping) return;
+    LD.stopping = true;
+    ldCleanupAudio();
+    const ws = LD.ws;
+    if (ws && ws.readyState === 1) {
+      if (LD.buf.length) { ldSendPcm(LD.buf); LD.sent += LD.buf.length; LD.buf = new Int16Array(0); }
+      ws.send(JSON.stringify({ type: 'session.stop' }));
+      ldSetState('Finalizing');
+      LD.stopT = setTimeout(() => ldFinish('Stopped', 'Server did not confirm the final transcript in time.'), 30000);
+    } else ldFinish('Stopped');
+  }
+  async function ldStartMic() {
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { ldNote('Microphone capture needs HTTPS or localhost.'); return; }
+    ldBegin('mic');
+    try {
+      LD.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: false, autoGainControl: true } });
+      await ldOpen();
+    } catch (e) { ldFinish('Error', (e && e.message) || String(e)); return; }
+    if (!LD.run || LD.stopping) { ldCleanupAudio(); return; }
+    LD.ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (LD.ctx.state === 'suspended') await LD.ctx.resume();
+    const src = LD.ctx.createMediaStreamSource(LD.stream);
+    LD.proc = LD.ctx.createScriptProcessor(2048, 1, 1);
+    LD.rs = ldResampler(LD.ctx.sampleRate);
+    LD.proc.onaudioprocess = e => { if (LD.run && LD.mode === 'mic' && !LD.stopping && LD.rs) ldPushI16(ldToI16(LD.rs(e.inputBuffer.getChannelData(0)))); };
+    const mute = LD.ctx.createGain(); mute.gain.value = 0;
+    src.connect(LD.proc); LD.proc.connect(mute); mute.connect(LD.ctx.destination);
+  }
+  async function ldDecode(file) {
+    const ac = new (window.AudioContext || window.webkitAudioContext)();
+    let buf;
+    try { buf = await ac.decodeAudioData(await file.arrayBuffer()); } finally { ac.close(); }
+    const OC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    const off = new OC(1, Math.max(1, Math.ceil(buf.duration * 16000)), 16000);
+    const s = off.createBufferSource();
+    s.buffer = buf; s.connect(off.destination); s.start();
+    return ldToI16((await off.startRendering()).getChannelData(0));
+  }
+  async function ldStartFile(file) {
+    ldBegin('file');
+    let pcm;
+    try { pcm = await ldDecode(file); await ldOpen(); }
+    catch (e) { ldFinish('Error', (e && e.message) || 'Could not decode this audio file.'); return; }
+    if (!LD.run || LD.stopping) return;
+    ldNote(file.name + ' (' + (pcm.length / 16000).toFixed(1) + ' s)');
+    const speed = Number($('ldSpeed').value) || 1, t0 = performance.now();
+    for (let i = 0; i * LD_FRAME < pcm.length && LD.run && !LD.stopping; i++) {
+      if (!LD.ws || LD.ws.readyState !== 1) break;
+      const c = pcm.subarray(i * LD_FRAME, Math.min(pcm.length, (i + 1) * LD_FRAME));
+      ldSendPcm(c); LD.sent += c.length;
+      while (LD.ws && LD.ws.bufferedAmount > 524288) await ldSleep(10);
+      const wait = t0 + (i + 1) * 100 / speed - performance.now();
+      if (wait > 2) await ldSleep(wait);
+    }
+    if (LD.run && !LD.stopping) ldStop();
+  }
+  $('ldMic').onclick = () => { if (LD.run) ldStop(); else ldStartMic(); };
+  $('ldFileBtn').onclick = () => { if (LD.run) ldStop(); else $('ldFile').click(); };
+  $('ldFile').onchange = () => { const f = $('ldFile').files[0]; $('ldFile').value = ''; if (f) ldStartFile(f); };
+  window.addEventListener('beforeunload', () => { try { if (LD.ws) LD.ws.close(); } catch {} });
+
+  // ---- export ----
+  const ldList = () => [...LD.segs.values()].filter(s => (s.text || '').trim()).sort((a, b) => a.start_ms - b.start_ms);
+  function ldTs(ms, sep) {
+    ms = Math.max(0, Math.round(ms));
+    return ldPad(Math.floor(ms / 3600000)) + ':' + ldPad(Math.floor(ms / 60000) % 60) + ':' + ldPad(Math.floor(ms / 1000) % 60) + sep + String(ms % 1000).padStart(3, '0');
+  }
+  const ldSrt = () => ldList().map((s, i) => (i + 1) + '\n' + ldTs(s.start_ms, ',') + ' --> ' + ldTs(s.end_ms, ',') + '\n' + ldName(ldSlot(s), s) + ': ' + s.text.trim() + '\n').join('\n');
+  const ldVtt = () => 'WEBVTT\n\n' + ldList().map(s => ldTs(s.start_ms, '.') + ' --> ' + ldTs(s.end_ms, '.') + '\n<v ' + ldName(ldSlot(s), s) + '>' + s.text.trim() + '\n').join('\n');
+  const ldPlain = () => ldList().map(s => '[' + ldClockMs(s.start_ms) + '] ' + ldName(ldSlot(s), s) + ': ' + s.text.trim()).join('\n');
+  function ldJson() {
+    const speakers = Object.values(LD.roster).map(r => ({ slot: r.slot, label: r.label || '', display_name: ldName(r.slot), is_guest: ldIsGuest(r.slot), score: r.score === undefined ? null : r.score }));
+    const segments = ldList().map(s => Object.assign({}, s, { display_name: ldName(ldSlot(s), s), is_guest: ldIsGuest(ldSlot(s), s) }));
+    return JSON.stringify({ audio_s: Math.max(LD.audioS, LD.sent / 16000), speakers, segments }, null, 2);
+  }
+  function ldDownload(ext, text, type) {
+    if (!ldList().length) { ldNote('Nothing to export yet.'); return; }
+    const d = new Date();
+    const name = 'live-diarize-' + d.getFullYear() + ldPad(d.getMonth() + 1) + ldPad(d.getDate()) + '-' + ldPad(d.getHours()) + ldPad(d.getMinutes()) + ldPad(d.getSeconds()) + '.' + ext;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type }));
+    a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  }
+  $('ldSrt').onclick = () => ldDownload('srt', ldSrt(), 'application/x-subrip');
+  $('ldVtt').onclick = () => ldDownload('vtt', ldVtt(), 'text/vtt');
+  $('ldJson').onclick = () => ldDownload('json', ldJson(), 'application/json');
+  $('ldCopy').onclick = async () => {
+    const t = ldPlain();
+    if (!t) { ldNote('Nothing to copy yet.'); return; }
+    try { await navigator.clipboard.writeText(t); }
+    catch { const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch {} ta.remove(); }
+    ldNote('Transcript copied (' + ldList().length + ' turns).');
+  };
+  $('ldClear').onclick = () => {
+    if (!LD.run) { ldReset(); ldNote(''); return; }
+    const cut = Math.max(LD.audioS * 1000, LD.tlEnd);
+    const keep = LD.roster, sent = LD.sent, buf = LD.buf, aud = LD.audioS;
+    ldReset(); LD.roster = keep; LD.cut = cut; LD.sent = sent; LD.buf = buf; LD.audioS = aud; LD.tlEnd = cut;
+    for (const r of Object.values(keep)) LD.seen.add(r.slot);
+    ldPills();
+  };
+  ldUi(); ldPills(); ldEmpty(); ldDraw();
+)LVUI";
+        s += R"LVUI(})();
 </script>
 </body>
 </html>
