@@ -62,8 +62,9 @@ struct EdgeInGenOptions {
     float       temperature       = 0.0f; // 0 = greedy
     int         top_k             = 40;
     uint32_t    seed              = 42;
-    bool        synthesize_speech = false; // If true, streams Thinker [0,16,24] taps -> Talker -> 24 kHz PCM
-    int         talker_max_frames = 300;   // 300 @ 12.5 Hz = 24 s max
+    bool        synthesize_speech     = false; // If true, streams Thinker [0,16,24] taps -> Talker -> 24 kHz PCM
+    bool        normalize_spoken_text = true;  // Expand English digits/symbols ("21" -> "twenty-one") before Talker so bilingual ZH/EN Talker never reads digits in Mandarin
+    int         talker_max_frames     = 300;   // 300 @ 12.5 Hz = 24 s max
     int         stream_chunk_f    = 4;     // Stateful CodecStream emit granularity (1=80ms, 4=320ms)
     std::string system_prompt;             // Empty => default concise voice assistant prompt
 };

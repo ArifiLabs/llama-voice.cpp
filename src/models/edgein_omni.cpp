@@ -1,5 +1,6 @@
 #include "llama_voice/edgein_omni.hpp"
 #include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/text_normalizer.hpp"
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -317,6 +318,22 @@ inline float gelu_erf_f(float x) {
 
 inline float sigmoid_f(float x) {
     return 1.0f / (1.0f + std::exp(-x));
+}
+
+bool needs_english_spoken_normalization(const std::string & s) {
+    bool has_digit_or_sym = false;
+    bool has_cjk = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if ((c >= '0' && c <= '9') || c == '$' || c == '%' || c == '&' || c == '+') {
+            has_digit_or_sym = true;
+        }
+        // UTF-8 CJK Unified Ideographs (U+4E00..U+9FFF => E4..E9 lead byte)
+        if (c >= 0xE4 && c <= 0xE9 && i + 2 < s.size()) {
+            has_cjk = true;
+        }
+    }
+    return has_digit_or_sym && !has_cjk;
 }
 
 void linear_cpu(const float * x, const float * w, const float * b, float * y, int in_d, int out_d) {
@@ -950,6 +967,56 @@ struct EdgeInOmniModel::Impl {
             out.backchannel_prob = sigmoid_f(logits[6]);
             out.english_prob     = sigmoid_f(logits[7]);
         }
+    }
+
+    // Single-pass batched Thinker feature extraction for normalized spoken reply text
+    // (keeps displayed text exact like "21 degrees" while giving Talker "twenty-one degrees").
+    bool extract_spoken_features_locked(const std::vector<float> & prompt_embeds,
+                                        int                        prompt_len,
+                                        const std::string &        spoken_text,
+                                        std::vector<float> &       out_feats) const {
+        auto sp_ids = tokenizer.encode(spoken_text);
+        if (sp_ids.empty()) return false;
+        const int sp_len = static_cast<int>(sp_ids.size());
+        if (prompt_len + sp_len > max_seq_len) return false;
+
+        auto sp_emb = embed_tokens_host(sp_ids);
+        std::vector<float> full_emb;
+        full_emb.reserve(prompt_embeds.size() + sp_emb.size());
+        full_emb.insert(full_emb.end(), prompt_embeds.begin(), prompt_embeds.end());
+        full_emb.insert(full_emb.end(), sp_emb.begin(), sp_emb.end());
+
+        lm_state.reset();
+        std::vector<float> h0, h16, h24;
+        ThinkerTaps taps;
+        taps.all_positions = true;
+        taps.h0 = &h0; taps.h16 = &h16; taps.h24 = &h24;
+        if (!run_thinker_step_locked(lm_state, full_emb.data(), prompt_len + sp_len,
+                                     lm_layers, false, nullptr, &taps)) {
+            return false;
+        }
+        const size_t D = static_cast<size_t>(lm_hidden);
+        if (h0.size() < static_cast<size_t>(prompt_len + sp_len) * D ||
+            h16.size() < static_cast<size_t>(prompt_len + sp_len) * D ||
+            h24.size() < static_cast<size_t>(prompt_len + sp_len) * D) {
+            return false;
+        }
+        out_feats.clear();
+        out_feats.reserve(static_cast<size_t>(sp_len) * 3u * D);
+        std::vector<float> v0(D), v16(D), v24(D);
+        for (int t = 0; t < sp_len; ++t) {
+            const size_t off = static_cast<size_t>(prompt_len + t) * D;
+            std::memcpy(v0.data(),  h0.data()  + off, D * sizeof(float));
+            std::memcpy(v16.data(), h16.data() + off, D * sizeof(float));
+            std::memcpy(v24.data(), h24.data() + off, D * sizeof(float));
+            rms_normalize_inplace(v0.data(),  lm_hidden, 1e-6f);
+            rms_normalize_inplace(v16.data(), lm_hidden, 1e-6f);
+            rms_normalize_inplace(v24.data(), lm_hidden, 1e-6f);
+            out_feats.insert(out_feats.end(), v0.begin(),  v0.end());
+            out_feats.insert(out_feats.end(), v16.begin(), v16.end());
+            out_feats.insert(out_feats.end(), v24.begin(), v24.end());
+        }
+        return !out_feats.empty();
     }
 
     // Run Thinker (Qwen3.5-2B) on `embeds [T * 2048]` advancing `st`.
@@ -2242,13 +2309,14 @@ EdgeInGenResult EdgeInOmniModel::generate_text(const std::string &    user_text,
     if (ids.empty()) return res;
 
     std::vector<float> talker_feats;
+    std::vector<float> prompt_embeds;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        auto embeds = impl_->embed_tokens_host(ids);
+        prompt_embeds = impl_->embed_tokens_host(ids);
         impl_->lm_state.reset();
         std::vector<float> logits;
         const auto tp0 = std::chrono::steady_clock::now();
-        if (!impl_->run_thinker_step_locked(impl_->lm_state, embeds.data(), static_cast<int>(ids.size()),
+        if (!impl_->run_thinker_step_locked(impl_->lm_state, prompt_embeds.data(), static_cast<int>(ids.size()),
                                             impl_->lm_layers, true, &logits, nullptr)) {
             return res;
         }
@@ -2283,9 +2351,19 @@ EdgeInGenResult EdgeInOmniModel::generate_text(const std::string &    user_text,
             }
         }
         res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+        res.text = impl_->tokenizer.decode_utf8(res.token_ids, true);
+        if (collect_feats && opts.normalize_spoken_text && needs_english_spoken_normalization(res.text)) {
+            const std::string spoken = TextNormalizer::normalize(res.text, "en");
+            if (!spoken.empty() && spoken != res.text) {
+                std::vector<float> norm_feats;
+                if (impl_->extract_spoken_features_locked(prompt_embeds, static_cast<int>(ids.size()), spoken, norm_feats)) {
+                    talker_feats.swap(norm_feats);
+                }
+            }
+        }
     }
 
-    res.text = impl_->tokenizer.decode_utf8(res.token_ids, true);
     if (opts.synthesize_speech && !talker_feats.empty() && has_talker() && has_decoder()) {
         const int n_feat = static_cast<int>(talker_feats.size()) / impl_->tk_feat_w;
         res.audio = synthesize_from_features(talker_feats, n_feat, opts,
@@ -2324,16 +2402,17 @@ EdgeInGenResult EdgeInOmniModel::generate_from_audio(std::span<const float> pcm_
     ids.insert(ids.end(), suffix_ids.begin(), suffix_ids.end());
 
     std::vector<float> talker_feats;
+    std::vector<float> prompt_embeds;
     {
         std::lock_guard<std::mutex> lk(impl_->mu);
-        auto embeds = impl_->embed_tokens_host(ids);
-        std::memcpy(embeds.data() + pad_start * static_cast<size_t>(impl_->lm_hidden),
+        prompt_embeds = impl_->embed_tokens_host(ids);
+        std::memcpy(prompt_embeds.data() + pad_start * static_cast<size_t>(impl_->lm_hidden),
                     aud_vecs.data(), aud_vecs.size() * sizeof(float));
 
         impl_->lm_state.reset();
         std::vector<float> logits;
         const auto tp0 = std::chrono::steady_clock::now();
-        if (!impl_->run_thinker_step_locked(impl_->lm_state, embeds.data(), static_cast<int>(ids.size()),
+        if (!impl_->run_thinker_step_locked(impl_->lm_state, prompt_embeds.data(), static_cast<int>(ids.size()),
                                             impl_->lm_layers, true, &logits, nullptr)) {
             return res;
         }
@@ -2368,9 +2447,19 @@ EdgeInGenResult EdgeInOmniModel::generate_from_audio(std::span<const float> pcm_
             }
         }
         res.decode_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+
+        res.text = impl_->tokenizer.decode_utf8(res.token_ids, true);
+        if (collect_feats && opts.normalize_spoken_text && needs_english_spoken_normalization(res.text)) {
+            const std::string spoken = TextNormalizer::normalize(res.text, "en");
+            if (!spoken.empty() && spoken != res.text) {
+                std::vector<float> norm_feats;
+                if (impl_->extract_spoken_features_locked(prompt_embeds, static_cast<int>(ids.size()), spoken, norm_feats)) {
+                    talker_feats.swap(norm_feats);
+                }
+            }
+        }
     }
 
-    res.text = impl_->tokenizer.decode_utf8(res.token_ids, true);
     if (opts.synthesize_speech && !talker_feats.empty() && has_talker() && has_decoder()) {
         const int n_feat = static_cast<int>(talker_feats.size()) / impl_->tk_feat_w;
         res.audio = synthesize_from_features(talker_feats, n_feat, opts,
