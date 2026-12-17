@@ -9367,6 +9367,12 @@ bool stream_agent_unix_sock(
         return false;
     }
     auto close_u = [&](int s) { if (s >= 0) ::close(s); };
+#if defined(SO_NOSIGPIPE)
+    {
+        const int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
     timeval snd_tv{5, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
     addr.sun_family = AF_UNIX;
@@ -9382,9 +9388,14 @@ bool stream_agent_unix_sock(
         "{\"op\":\"prompt\",\"conversation\":\"" + json_escape(conversation_id) +
         "\",\"text\":\"" + json_escape(user_text) +
         "\",\"stream\":true,\"include_ha_mcp\":true,\"reply_temperature\":0.74}\n";
+#if defined(MSG_NOSIGNAL)
+    constexpr int send_flags = MSG_NOSIGNAL;
+#else
+    constexpr int send_flags = 0;
+#endif
     size_t sent = 0;
     while (sent < req.size()) {
-        const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+        const ssize_t n = ::send(fd, req.data() + sent, req.size() - sent, send_flags);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
             close_u(fd);

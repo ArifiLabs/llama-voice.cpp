@@ -300,7 +300,7 @@ if(LLAMA_VOICE_BUILD_TESTS)
     add_executable(test_live_diarize tests/test_live_diarize.cpp)
     target_include_directories(test_live_diarize PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_options(test_live_diarize PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -O3>
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_live_diarize COMMAND test_live_diarize)
