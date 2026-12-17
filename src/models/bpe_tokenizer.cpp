@@ -282,9 +282,14 @@ bool BpeTokenizer::load_from_gguf(gguf_context * gctx, std::string * err) {
 
     const size_t n_tokens = gguf_get_arr_n(gctx, tok_key);
     id_to_token_.resize(n_tokens);
+    is_special_id_.assign(n_tokens, 0);
     token_to_id_.clear();
     token_to_id_.reserve(n_tokens * 2);
     special_tokens_.clear();
+    utf8_to_byte_.clear();
+    for (int b = 0; b < 256; ++b) {
+        if (!byte_to_utf8_[b].empty()) utf8_to_byte_[byte_to_utf8_[b]] = static_cast<uint8_t>(b);
+    }
 
     const int64_t tt_key = gguf_find_key(gctx, "tokenizer.ggml.token_type");
     const int32_t * ttypes = (tt_key >= 0) ? static_cast<const int32_t *>(gguf_get_arr_data(gctx, tt_key)) : nullptr;
@@ -297,6 +302,7 @@ bool BpeTokenizer::load_from_gguf(gguf_context * gctx, std::string * err) {
             token_to_id_[tok] = static_cast<int32_t>(i);
             if (ttypes && ttypes[i] == 3) {
                 special_tokens_.push_back({tok, static_cast<int32_t>(i)});
+                is_special_id_[i] = 1;
             }
         }
     }
@@ -315,7 +321,8 @@ bool BpeTokenizer::load_from_gguf(gguf_context * gctx, std::string * err) {
 
     const int64_t eos_k = gguf_find_key(gctx, "tokenizer.ggml.eos_token_id");
     if (eos_k >= 0) eos_id_ = static_cast<int32_t>(gguf_get_val_u32(gctx, eos_k));
-    const int64_t pad_k = gguf_find_key(gctx, "tokenizer.ggml.pad_token_id");
+    int64_t pad_k = gguf_find_key(gctx, "tokenizer.ggml.pad_token_id");
+    if (pad_k < 0) pad_k = gguf_find_key(gctx, "tokenizer.ggml.padding_token_id");
     if (pad_k >= 0) pad_id_ = static_cast<int32_t>(gguf_get_val_u32(gctx, pad_k));
 
     return true;
@@ -531,6 +538,36 @@ std::string BpeTokenizer::decode_debug(const std::vector<int32_t> & ids) const {
             out += id_to_token_[static_cast<size_t>(id)];
         }
     }
+    return out;
+}
+
+std::string BpeTokenizer::decode_token_utf8(int32_t id, bool skip_special) const {
+    if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) return {};
+    const size_t idx = static_cast<size_t>(id);
+    if (skip_special && idx < is_special_id_.size() && is_special_id_[idx]) return {};
+    const std::string & tok = id_to_token_[idx];
+    if (idx < is_special_id_.size() && is_special_id_[idx]) return tok;
+    std::string out;
+    out.reserve(tok.size());
+    size_t pos = 0;
+    while (pos < tok.size()) {
+        auto [cp, len] = next_utf8(tok, pos);
+        (void) cp;
+        const std::string ch = tok.substr(pos, len);
+        auto it = utf8_to_byte_.find(ch);
+        if (it != utf8_to_byte_.end()) {
+            out.push_back(static_cast<char>(it->second));
+        } else {
+            out.append(ch);
+        }
+        pos += len;
+    }
+    return out;
+}
+
+std::string BpeTokenizer::decode_utf8(const std::vector<int32_t> & ids, bool skip_special) const {
+    std::string out;
+    for (int32_t id : ids) out += decode_token_utf8(id, skip_special);
     return out;
 }
 

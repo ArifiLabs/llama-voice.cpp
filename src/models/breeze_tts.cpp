@@ -1239,8 +1239,9 @@ struct BreezeTtsModel::Impl {
     DdChain dd_chain;
 
     // Shared or owned 12.5 Hz -> 24 kHz RVQ speech decoder + optional Mimi encoder + ref code cache
-    Qwen3TtsDecoder12Hz   owned_decoder;
-    Qwen3TtsDecoder12Hz * active_decoder = nullptr;
+    Qwen3TtsDecoder12Hz                                owned_decoder;
+    Qwen3TtsDecoder12Hz *                              active_decoder = nullptr;
+    std::unique_ptr<Qwen3TtsDecoder12Hz::StreamState>  dec_stream;
     Qwen3TtsEncoder12Hz   encoder;
     struct RefCacheEntry {
         uint64_t             file_size = 0;
@@ -1296,6 +1297,7 @@ struct BreezeTtsModel::Impl {
         if (wbuf) { ggml_backend_buffer_free(wbuf); wbuf = nullptr; }
         if (wctx) { ggml_free(wctx); wctx = nullptr; }
 
+        dec_stream.reset();
         owned_decoder.unload();
         active_decoder = nullptr;
         encoder.unload();
@@ -3843,6 +3845,14 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
     int eff_first_chunk  = (first_chunk_frames < 0) ? ((B >= 2) ? 22 : 16) : first_chunk_frames;
     int eff_chunk_frames = (chunk_frames > 0) ? chunk_frames : 16;
     int eff_left_halo    = left_halo_frames;
+    const bool use_stateful_dec = streaming_mode && impl_->active_decoder &&
+                                  impl_->active_decoder->stateful_streaming_enabled();
+    if (use_stateful_dec) {
+        if (!impl_->dec_stream || !impl_->dec_stream->is_valid()) {
+            impl_->dec_stream = impl_->active_decoder->create_stream();
+        }
+        if (impl_->dec_stream) impl_->dec_stream->reset();
+    }
     if (first_chunk_frames < 0) {
         if (const char * ev = std::getenv("GGML_ARIFI_BREEZE_FIRST_CHUNK")) {
             const int v = std::atoi(ev);
@@ -3912,8 +3922,13 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
             const int target    = (emitted_frames == 0) ? eff_first_chunk : eff_chunk_frames;
             if (pending >= target) {
                 double dms = 0.0;
-                auto pcm_chunk = impl_->active_decoder->decode_window(
-                    generated_codes.data(), cur_total, emitted_frames, pending, eff_left_halo, &dms);
+                std::vector<float> pcm_chunk = (use_stateful_dec && impl_->dec_stream && impl_->dec_stream->is_valid())
+                    ? impl_->active_decoder->decode_stream(
+                          *impl_->dec_stream,
+                          generated_codes.data() + static_cast<size_t>(emitted_frames) * static_cast<size_t>(c.num_codebooks),
+                          pending, &dms)
+                    : impl_->active_decoder->decode_window(
+                          generated_codes.data(), cur_total, emitted_frames, pending, eff_left_halo, &dms);
                 res.decode_ms += dms;
                 const bool is_first_emit = (emitted_frames == 0);
                 emitted_frames = cur_total;
@@ -3958,8 +3973,13 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
             std::vector<float> tail;
             if (rem > 0) {
                 double dms = 0.0;
-                tail = impl_->active_decoder->decode_window(
-                    generated_codes.data(), res.n_frames, emitted_frames, rem, eff_left_halo, &dms);
+                tail = (use_stateful_dec && impl_->dec_stream && impl_->dec_stream->is_valid())
+                    ? impl_->active_decoder->decode_stream(
+                          *impl_->dec_stream,
+                          generated_codes.data() + static_cast<size_t>(emitted_frames) * static_cast<size_t>(c.num_codebooks),
+                          rem, &dms)
+                    : impl_->active_decoder->decode_window(
+                          generated_codes.data(), res.n_frames, emitted_frames, rem, eff_left_halo, &dms);
                 res.decode_ms += dms;
                 if (!tail.empty()) {
                     if (res.ttfa_ms <= 0.0) {

@@ -132,6 +132,36 @@ public:
                                      int             left_halo_frames = 25,
                                      double *        decode_ms_out    = nullptr) const;
 
+    // Exact zero-recompute stateful causal streaming state: persists pre_transformer's full
+    // sliding-window KV cache (71 frames), all causal Conv1d left-context tails, and BigVGAN
+    // ConvTranspose1d overlap tails on the active backend so every 80 ms frame is decoded once
+    // with zero left-context recomputation and zero chunk boundary seams.
+    class StreamState {
+    public:
+        StreamState();
+        ~StreamState();
+        StreamState(const StreamState &) = delete;
+        StreamState & operator=(const StreamState &) = delete;
+        StreamState(StreamState &&) noexcept;
+        StreamState & operator=(StreamState &&) noexcept;
+
+        void reset();
+        int  frames_decoded() const noexcept;
+        bool is_valid() const noexcept;
+
+    private:
+        friend class Qwen3TtsDecoder12Hz;
+        struct StateImpl;
+        std::unique_ptr<StateImpl> state_;
+    };
+
+    bool                         stateful_streaming_enabled() const noexcept;
+    std::unique_ptr<StreamState> create_stream() const;
+    std::vector<float>           decode_stream(StreamState &   state,
+                                               const int32_t * codes_frame_major,
+                                               int             n_frames,
+                                               double *        decode_ms_out = nullptr) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

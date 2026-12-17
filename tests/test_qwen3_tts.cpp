@@ -263,7 +263,9 @@ int main(int argc, char ** argv) {
             check(saw_final, "streaming emitted final callback");
             check(n_chunks >= 2, "streaming emitted multiple chunks");
             check(streamed.size() == res.audio.size(), "streaming sample count matches offline exactly");
-            check(corr >= 0.995, "streaming causal BigVGAN waveform corr >= 0.995 vs offline");
+            const char * st_env = std::getenv("GGML_ARIFI_QWEN3_DEC_STATEFUL");
+            const double min_corr = (st_env && st_env[0] == '0') ? 0.995 : 0.999;
+            check(corr >= min_corr, "streaming causal BigVGAN waveform corr >= expected threshold vs offline");
             check(sres.ttfa_ms > 0.0 && sres.ttfa_ms < res.total_ms * 0.75, "streaming TTFA beats offline total");
 
             // Verify true bidirectional text-to-audio streaming (non_streaming_mode=false + Qwen3TtsTextFeed):
@@ -334,6 +336,82 @@ int main(int argc, char ** argv) {
                 check(tst.rms > 0.005f, "text-stream non-silent audio");
                 check(audio_before_text_done.load(), "text-stream emitted first PCM chunk before LLM text finished");
                 write_wav_pcm16_file(out_dir + "/01_ryan_text_stream.wav", tstreamed, tres.sample_rate);
+            }
+        }
+    }
+
+    // 3b. Direct Qwen3TtsDecoder12Hz stateful zero-recompute streaming parity & speedup check
+    // Tests T = 1 (80 ms full-duplex), T = 4 (320 ms), T = 8 (640 ms), T = 16 (1280 ms) against offline decode().
+    if (!do_audition) {
+        Qwen3TtsDecoder12Hz dec;
+        Qwen3TtsLoadOptions dopts;
+        dopts.use_vulkan  = !use_cpu;
+        dopts.gpu_device  = 0;
+        dopts.cpu_threads = 6;
+        std::string derr;
+        check(dec.load(dec_path, dopts, &derr), "direct Qwen3TtsDecoder12Hz load: " + derr);
+        if (dec.is_loaded()) {
+            constexpr int kFrames = 64; // 5.12 s @ 12.5 Hz
+            std::vector<int32_t> codes(static_cast<size_t>(kFrames) * 16u);
+            uint32_t st_rng = 0x12345678u;
+            for (auto & v : codes) {
+                st_rng = st_rng * 1664525u + 1013904223u;
+                v = static_cast<int32_t>((st_rng >> 16) % 2048u);
+            }
+            // Warmup once
+            (void) dec.decode(codes.data(), 8);
+            double off_ms = 0.0;
+            auto ref = dec.decode(codes.data(), kFrames, &off_ms);
+            std::printf("[DEC-PARITY] offline 64f (5.12s): %.1f ms (%.2fx RT) on %s\n",
+                        off_ms, (5120.0 / std::max(0.01, off_ms)), dec.backend_name().c_str());
+
+            auto stream = dec.create_stream();
+            check(stream && stream->is_valid(), "create_stream valid");
+            const int chunk_sizes[] = {1, 4, 8, 16};
+            for (int cs : chunk_sizes) {
+                // Legacy halo decode_window (left_halo=25)
+                std::vector<float> halo_pcm;
+                halo_pcm.reserve(ref.size());
+                double halo_ms = 0.0;
+                for (int p = 0; p < kFrames; p += cs) {
+                    const int n = std::min(cs, kFrames - p);
+                    double dms = 0.0;
+                    auto ch = dec.decode_window(codes.data(), kFrames, p, n, 25, &dms);
+                    halo_ms += dms;
+                    halo_pcm.insert(halo_pcm.end(), ch.begin(), ch.end());
+                }
+                // New stateful decode_stream (zero left-context recompute)
+                stream->reset();
+                std::vector<float> st_pcm;
+                st_pcm.reserve(ref.size());
+                double st_ms = 0.0;
+                for (int p = 0; p < kFrames; p += cs) {
+                    const int n = std::min(cs, kFrames - p);
+                    double dms = 0.0;
+                    auto ch = dec.decode_stream(*stream, codes.data() + static_cast<size_t>(p) * 16u, n, &dms);
+                    st_ms += dms;
+                    st_pcm.insert(st_pcm.end(), ch.begin(), ch.end());
+                }
+                auto calc_stats = [&](const std::vector<float> & got) -> std::pair<double, float> {
+                    double dot = 0.0, ea = 0.0, eb = 0.0;
+                    float max_abs = 0.0f;
+                    const size_t n = std::min(ref.size(), got.size());
+                    for (size_t i = 0; i < n; ++i) {
+                        dot += static_cast<double>(ref[i]) * static_cast<double>(got[i]);
+                        ea  += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+                        eb  += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+                        max_abs = std::max(max_abs, std::fabs(ref[i] - got[i]));
+                    }
+                    return { (ea > 0.0 && eb > 0.0) ? (dot / std::sqrt(ea * eb)) : 0.0, max_abs };
+                };
+                auto [h_corr, h_max] = calc_stats(halo_pcm);
+                auto [s_corr, s_max] = calc_stats(st_pcm);
+                std::printf("[DEC-PARITY] chunk=%2df (%4dms): halo=%.1fms (corr=%.6f max=%.4f) | stateful=%.1fms (corr=%.6f max=%.4f) | speedup=%.2fx\n",
+                            cs, cs * 80, halo_ms, h_corr, h_max, st_ms, s_corr, s_max, halo_ms / std::max(0.01, st_ms));
+                check(st_pcm.size() == ref.size(), "stateful chunk=" + std::to_string(cs) + " exact sample count");
+                check(stream->frames_decoded() == kFrames, "stateful chunk=" + std::to_string(cs) + " frames_decoded");
+                check(s_corr >= 0.99, "stateful chunk=" + std::to_string(cs) + " corr >= 0.99 vs offline (got " + std::to_string(s_corr) + ")");
+                check(s_corr > h_corr + 0.03, "stateful chunk=" + std::to_string(cs) + " strictly beats legacy halo parity");
             }
         }
     }

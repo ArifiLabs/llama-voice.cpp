@@ -21,6 +21,10 @@ public:
     // Decode token IDs back to raw token strings (for debugging).
     std::string decode_debug(const std::vector<int32_t> & ids) const;
 
+    // Decode GPT-2/Qwen byte-level BPE token IDs back to clean UTF-8 text.
+    std::string decode_utf8(const std::vector<int32_t> & ids, bool skip_special = true) const;
+    std::string decode_token_utf8(int32_t id, bool skip_special = true) const;
+
     size_t vocab_size() const noexcept { return id_to_token_.size(); }
     int32_t eos_id() const noexcept { return eos_id_; }
     int32_t pad_id() const noexcept { return pad_id_; }
@@ -53,7 +57,9 @@ private:
     std::unordered_map<std::string, int32_t>    token_to_id_;
     std::unordered_map<std::string, int32_t>    merge_ranks_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_; // sorted longest-first
-    std::string                                 byte_to_utf8_[256];
+    std::unordered_map<std::string, uint8_t>     utf8_to_byte_;
+    std::vector<uint8_t>                         is_special_id_;
+    std::string                                  byte_to_utf8_[256];
     int32_t                                     eos_id_ = 62004;
     int32_t                                     pad_id_ = 62002;
 };

@@ -393,15 +393,18 @@ struct Qwen3TtsDecoder12Hz::Impl {
     std::array<DecBlockW, 4>  blocks;
     SnakeW                    snake_out;
     ggml_tensor *             conv_out_w = nullptr, * conv_out_w_t = nullptr, * conv_out_b = nullptr;
-    bool                      use_dec_opt  = true; // GGML_ARIFI_QWEN3_DEC_OPT=0|1 (L-071 zero-loss BigVGAN opt)
-    bool                      use_dec_opt2 = true; // GGML_ARIFI_QWEN3_DEC_OPT2=0|1 (L-079 zero-concat im2col + algebraic conv_out)
-    bool                      use_dec_cone = true; // GGML_ARIFI_QWEN3_DEC_CONE=0|1 (L-083 exact causal-cone BigVGAN halo trim)
+    bool                      use_dec_opt      = true; // GGML_ARIFI_QWEN3_DEC_OPT=0|1 (L-071 zero-loss BigVGAN opt)
+    bool                      use_dec_opt2     = true; // GGML_ARIFI_QWEN3_DEC_OPT2=0|1 (L-079 zero-concat im2col + algebraic conv_out)
+    bool                      use_dec_cone     = true; // GGML_ARIFI_QWEN3_DEC_CONE=0|1 (L-083 exact causal-cone BigVGAN halo trim)
+    bool                      use_dec_stateful = true; // GGML_ARIFI_QWEN3_DEC_STATEFUL=0|1 (zero-recompute stateful causal streaming)
+    uint64_t                  generation       = 0;
 
     mutable std::mutex mu;
 
     ~Impl() { reset(); }
 
     void reset() {
+        ++generation;
         if (own_allocr) { ggml_gallocr_free(own_allocr); own_allocr = nullptr; }
         if (zbuf) { ggml_backend_buffer_free(zbuf); zbuf = nullptr; }
         if (zctx) { ggml_free(zctx); zctx = nullptr; zero_pad_pool = nullptr; }
@@ -479,6 +482,402 @@ struct Qwen3TtsDecoder12Hz::Impl {
             up = (use_dec_opt2 && is_gpu) ? v : ggml_cont(ctx, v);
         }
         return ggml_add(ctx, up, ggml_reshape_2d(ctx, b, 1, OC));
+    }
+
+    // Stateful causal Conv1d on x_lc [L, IC] -> [L, OC]: prepends tail_in [lpad, IC],
+    // saves exact last lpad rows into tail_out [lpad, IC], and runs zero-pad im2col.
+    ggml_tensor * causal_conv1d_lc_stateful(ggml_context * ctx, ggml_cgraph * gf,
+                                            ggml_tensor * x_lc,
+                                            ggml_tensor * w, ggml_tensor * b, int dilation,
+                                            ggml_tensor * tail_in, ggml_tensor * tail_out) const {
+        const int64_t L    = x_lc->ne[0];
+        const int64_t K    = w->ne[0];
+        const int64_t IC   = w->ne[1];
+        const int64_t OC   = w->ne[2];
+        const int64_t lpad = (K - 1) * dilation;
+
+        ggml_tensor * x_in = x_lc;
+        if (lpad > 0 && tail_in && tail_out) {
+            x_in = ggml_concat(ctx, tail_in, x_lc, 0); // [L + lpad, IC]
+            ggml_tensor * next_tail = ggml_view_2d(ctx, x_in, lpad, IC, x_in->nb[1],
+                                                   static_cast<size_t>(L) * sizeof(float));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, next_tail, tail_out));
+        }
+        const ggml_type im_type = (is_gpu && w->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        ggml_tensor * x_3d   = ggml_reshape_3d(ctx, x_in, x_in->ne[0], IC, 1);
+        ggml_tensor * im2col = ggml_im2col(ctx, w, x_3d, 1, 0, 0, 0, dilation, 0, false, im_type); // [K*IC, L, 1]
+        ggml_tensor * w_2d   = ggml_reshape_2d(ctx, w, K * IC, OC);
+        ggml_tensor * im_2d  = ggml_reshape_2d(ctx, im2col, K * IC, L);
+
+        const int64_t lc_max_oc = use_dec_opt ? 1536 : 256;
+        if (is_gpu && (w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) && OC <= lc_max_oc) {
+            ggml_tensor * y_lc = ggml_mul_mat(ctx, im_2d, w_2d); // [L, OC]
+            return ggml_add(ctx, y_lc, ggml_reshape_2d(ctx, b, 1, OC));
+        }
+        ggml_tensor * y_cl = ggml_mul_mat(ctx, w_2d, im_2d); // [OC, L]
+        y_cl = ggml_add(ctx, y_cl, ggml_reshape_2d(ctx, b, OC, 1));
+        return ggml_cont(ctx, ggml_transpose(ctx, y_cl)); // [L, OC]
+    }
+
+    // Stateful causal ConvTranspose1d: overlap-adds tail_in [stride, OC] onto the first
+    // `stride` samples of col2im output and persists the trailing `stride` samples into tail_out.
+    ggml_tensor * causal_trans_conv_lc_stateful(ggml_context * ctx, ggml_cgraph * gf,
+                                                ggml_tensor * x_lc,
+                                                ggml_tensor * w_gemm, ggml_tensor * b,
+                                                int stride,
+                                                ggml_tensor * tail_in, ggml_tensor * tail_out) const {
+        const int64_t L     = x_lc->ne[0];
+        const int64_t OC    = b->ne[0];
+        ggml_tensor * xt    = ggml_cont(ctx, ggml_transpose(ctx, x_lc)); // [IC, L]
+        ggml_tensor * col   = ggml_mul_mat(ctx, w_gemm, xt);             // [OC*K, L]
+        ggml_tensor * up    = ggml_col2im_1d(ctx, col, stride, static_cast<int>(OC), 0); // [L*stride + trim, OC]
+        const int64_t out_L = L * stride;
+        const int64_t trim  = up->ne[0] - out_L;
+        ggml_tensor * out   = up;
+        if (trim > 0 && tail_in && tail_out) {
+            ggml_tensor * head_v = ggml_view_2d(ctx, up, trim, OC, up->nb[1], 0);
+            ggml_tensor * head   = ggml_add(ctx, head_v, tail_in); // [trim, OC]
+            if (out_L > trim) {
+                ggml_tensor * body = ggml_view_2d(ctx, up, out_L - trim, OC, up->nb[1],
+                                                  static_cast<size_t>(trim) * sizeof(float));
+                out = ggml_concat(ctx, head, body, 0); // [out_L, OC]
+            } else {
+                out = head;
+            }
+            ggml_tensor * next_tail = ggml_view_2d(ctx, up, trim, OC, up->nb[1],
+                                                   static_cast<size_t>(out_L) * sizeof(float));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, next_tail, tail_out));
+        }
+        return ggml_add(ctx, out, ggml_reshape_2d(ctx, b, 1, OC));
+    }
+
+    struct StreamSlot {
+        ggml_tensor * pre_conv_tail = nullptr; // [2, codebook_dim] F32
+        std::vector<ggml_tensor *> tfm_k;      // n_layers x [head_dim, sliding_window-1, n_kv_heads] F16
+        std::vector<ggml_tensor *> tfm_v;      // n_layers x [head_dim, sliding_window-1, n_kv_heads] F16
+        std::array<ggml_tensor *, 2> ups_dw_tail{}; // [6, latent_dim] F32
+        ggml_tensor * conv_in_tail = nullptr;       // [6, latent_dim] F32
+        std::array<ggml_tensor *, 4> tc_tail{};     // [rate, OC] F32
+        std::array<std::array<ggml_tensor *, 3>, 4> res_tail{}; // [6*dil, OC] F32
+        ggml_tensor * conv_out_tail = nullptr;      // [6, out_IC] F32
+    };
+
+    struct StreamStateData {
+        const Impl *          owner      = nullptr;
+        uint64_t              owner_gen  = 0;
+        ggml_context *        sctx       = nullptr;
+        ggml_backend_buffer_t sbuf       = nullptr;
+        std::array<StreamSlot, 2> slots;
+        int                   cur_slot   = 0;
+        int                   pos        = 0;
+
+        ~StreamStateData() { free_buf(); }
+
+        void free_buf() {
+            if (sbuf) { ggml_backend_buffer_free(sbuf); sbuf = nullptr; }
+            if (sctx) { ggml_free(sctx); sctx = nullptr; }
+            slots = {};
+            cur_slot = 0;
+            pos = 0;
+        }
+
+        void reset() {
+            if (sbuf) ggml_backend_buffer_clear(sbuf, 0);
+            cur_slot = 0;
+            pos = 0;
+        }
+    };
+
+    bool init_stream_state_locked(StreamStateData & st) const {
+        st.free_buf();
+        if (!wbuf || !backend) return false;
+        const int P = std::max(1, sliding_window - 1);
+        constexpr int kRates[4] = {8, 5, 4, 3};
+        constexpr int kDils[3]  = {1, 3, 9};
+        const size_t n_per_slot = 1u + static_cast<size_t>(n_layers) * 2u + 2u + 1u + 4u + 12u + 1u;
+        st.sctx = ggml_init({ggml_tensor_overhead() * (n_per_slot * 2u + 16u), nullptr, true});
+        if (!st.sctx) return false;
+
+        const int64_t out_IC = conv_out_w ? conv_out_w->ne[1] : (decoder_dim / 16);
+        const int64_t pre_K  = pre_conv_w ? pre_conv_w->ne[0] : 3;
+        const int64_t cin_K  = conv_in_w ? conv_in_w->ne[0] : 7;
+        const int64_t cout_K = conv_out_w ? conv_out_w->ne[0] : 7;
+
+        for (int s = 0; s < 2; ++s) {
+            auto & sl = st.slots[static_cast<size_t>(s)];
+            sl.pre_conv_tail = ggml_new_tensor_2d(st.sctx, GGML_TYPE_F32, std::max<int64_t>(1, pre_K - 1), codebook_dim);
+            sl.tfm_k.resize(static_cast<size_t>(n_layers), nullptr);
+            sl.tfm_v.resize(static_cast<size_t>(n_layers), nullptr);
+            for (int l = 0; l < n_layers; ++l) {
+                sl.tfm_k[static_cast<size_t>(l)] = ggml_new_tensor_3d(st.sctx, GGML_TYPE_F16, head_dim, P, n_kv_heads);
+                sl.tfm_v[static_cast<size_t>(l)] = ggml_new_tensor_3d(st.sctx, GGML_TYPE_F16, head_dim, P, n_kv_heads);
+            }
+            for (int u = 0; u < 2; ++u) {
+                sl.ups_dw_tail[static_cast<size_t>(u)] = ggml_new_tensor_2d(st.sctx, GGML_TYPE_F32, 6, latent_dim);
+            }
+            sl.conv_in_tail = ggml_new_tensor_2d(st.sctx, GGML_TYPE_F32, std::max<int64_t>(1, cin_K - 1), latent_dim);
+            for (int b = 0; b < 4; ++b) {
+                const int64_t oc = blocks[static_cast<size_t>(b)].tc_b->ne[0];
+                sl.tc_tail[static_cast<size_t>(b)] = ggml_new_tensor_2d(st.sctx, GGML_TYPE_F32, kRates[b], oc);
+                for (int r = 0; r < 3; ++r) {
+                    const int64_t rk = blocks[static_cast<size_t>(b)].res[static_cast<size_t>(r)].c1_w->ne[0];
+                    const int64_t rp = (rk - 1) * kDils[r];
+                    sl.res_tail[static_cast<size_t>(b)][static_cast<size_t>(r)] =
+                        ggml_new_tensor_2d(st.sctx, GGML_TYPE_F32, rp, oc);
+                }
+            }
+            sl.conv_out_tail = ggml_new_tensor_2d(st.sctx, GGML_TYPE_F32, std::max<int64_t>(1, cout_K - 1), out_IC);
+        }
+
+        st.sbuf = ggml_backend_alloc_ctx_tensors(st.sctx, backend);
+        if (!st.sbuf) {
+            st.free_buf();
+            return false;
+        }
+        st.owner     = this;
+        st.owner_gen = generation;
+        st.reset();
+        return true;
+    }
+
+    std::vector<float> decode_stream_locked(StreamStateData & st, const int32_t * codes, int T) const {
+        if (!wbuf || !backend || !st.sbuf || st.owner != this || st.owner_gen != generation || T <= 0) return {};
+
+        const int P      = std::max(1, sliding_window - 1);
+        const int kv_len = P + T;
+        const auto & s_in  = st.slots[static_cast<size_t>(st.cur_slot)];
+        const auto & s_out = st.slots[static_cast<size_t>(1 - st.cur_slot)];
+
+        // 1. Host RVQ lookup & sum -> [T, codebook_dim]
+        std::vector<float> rvq_cl(static_cast<size_t>(T) * static_cast<size_t>(codebook_dim), 0.0f);
+        for (int t = 0; t < T; ++t) {
+            float * dst = rvq_cl.data() + static_cast<size_t>(t) * static_cast<size_t>(codebook_dim);
+            const int32_t * fr = codes + static_cast<size_t>(t) * static_cast<size_t>(num_quantizers);
+            for (int q = 0; q < num_quantizers; ++q) {
+                rvq_tables[static_cast<size_t>(q)].add_row_to(fr[q], dst);
+            }
+        }
+        std::vector<float> rvq_lc(static_cast<size_t>(T) * static_cast<size_t>(codebook_dim));
+        for (int c = 0; c < codebook_dim; ++c) {
+            for (int t = 0; t < T; ++t) {
+                rvq_lc[static_cast<size_t>(c) * static_cast<size_t>(T) + static_cast<size_t>(t)] =
+                    rvq_cl[static_cast<size_t>(t) * static_cast<size_t>(codebook_dim) + static_cast<size_t>(c)];
+            }
+        }
+
+        const size_t max_nodes = 4096u;
+        const size_t gmem_sz   = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead_custom(max_nodes, false);
+        ggml_context * gctx = ggml_init({gmem_sz, nullptr, true});
+        if (!gctx) return {};
+
+        ggml_cgraph * gf = ggml_new_graph_custom(gctx, max_nodes, false);
+
+        ggml_tensor * t_in   = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, T, codebook_dim); // [T, 512]
+        ggml_tensor * t_pos  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, T);
+        ggml_tensor * t_mask = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, kv_len, T);
+        ggml_set_input(t_in);
+        ggml_set_input(t_pos);
+        ggml_set_input(t_mask);
+
+        // 2. pre_conv: stateful CausalConv1d(512 -> 1024, k=3)
+        ggml_tensor * h_lc = causal_conv1d_lc_stateful(gctx, gf, t_in, pre_conv_w, pre_conv_b, 1,
+                                                       s_in.pre_conv_tail, s_out.pre_conv_tail);
+        ggml_tensor * h    = ggml_cont(gctx, ggml_transpose(gctx, h_lc)); // [1024, T]
+
+        // 3. pre_transformer: 8-layer sliding-window (72) causal Transformer with persisted (W-1)-frame KV cache
+        h = linear_opt_b(gctx, h, pt_in_w, pt_in_b); // [512, T]
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        for (int l = 0; l < n_layers; ++l) {
+            const auto & lw = pt_layers[static_cast<size_t>(l)];
+            ggml_tensor * xn = rms_norm_w(gctx, h, lw.ln1_w, rms_eps);
+            ggml_tensor * q  = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.q_w, xn), head_dim, n_heads, T);
+            ggml_tensor * k  = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.k_w, xn), head_dim, n_kv_heads, T);
+            ggml_tensor * v  = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, lw.v_w, xn), head_dim, n_kv_heads, T);
+
+            q = ggml_rope_ext(gctx, q, t_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX,
+                              8000, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(gctx, k, t_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX,
+                              8000, rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor * qp = ggml_permute(gctx, q, 0, 2, 1, 3); // [head_dim, T, n_heads]
+            ggml_tensor * k_new = ggml_cpy(gctx, ggml_permute(gctx, k, 0, 2, 1, 3),
+                                           ggml_new_tensor_3d(gctx, GGML_TYPE_F16, head_dim, T, n_kv_heads));
+            ggml_tensor * v_new = ggml_cpy(gctx, ggml_permute(gctx, v, 0, 2, 1, 3),
+                                           ggml_new_tensor_3d(gctx, GGML_TYPE_F16, head_dim, T, n_kv_heads));
+
+            ggml_tensor * kp = ggml_concat(gctx, s_in.tfm_k[static_cast<size_t>(l)], k_new, 1); // [head_dim, P+T, n_kv_heads]
+            ggml_tensor * vp = ggml_concat(gctx, s_in.tfm_v[static_cast<size_t>(l)], v_new, 1);
+
+            ggml_tensor * k_next = ggml_view_3d(gctx, kp, head_dim, P, n_kv_heads, kp->nb[1], kp->nb[2],
+                                                static_cast<size_t>(T) * kp->nb[1]);
+            ggml_tensor * v_next = ggml_view_3d(gctx, vp, head_dim, P, n_kv_heads, vp->nb[1], vp->nb[2],
+                                                static_cast<size_t>(T) * vp->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, k_next, s_out.tfm_k[static_cast<size_t>(l)]));
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, v_next, s_out.tfm_v[static_cast<size_t>(l)]));
+
+            ggml_tensor * ao = ggml_flash_attn_ext(gctx, qp, kp, vp, t_mask, attn_scale, 0.0f, 0.0f);
+            ao = ggml_reshape_2d(gctx, (use_dec_opt && ggml_is_contiguous(ao)) ? ao : ggml_cont(gctx, ao), n_heads * head_dim, T);
+            ggml_tensor * attn_o = ggml_mul(gctx, ggml_mul_mat(gctx, lw.o_w, ao), lw.attn_ls);
+            h = ggml_add(gctx, h, attn_o);
+
+            ggml_tensor * rn = rms_norm_w(gctx, h, lw.ln2_w, rms_eps);
+            ggml_tensor * gu = use_dec_opt
+                ? ggml_swiglu_split(gctx, ggml_mul_mat(gctx, lw.gate_w, rn), ggml_mul_mat(gctx, lw.up_w, rn))
+                : ggml_mul(gctx, ggml_silu(gctx, ggml_mul_mat(gctx, lw.gate_w, rn)), ggml_mul_mat(gctx, lw.up_w, rn));
+            ggml_tensor * ff = ggml_mul(gctx, ggml_mul_mat(gctx, lw.down_w, gu), lw.mlp_ls);
+            h = ggml_add(gctx, h, ff);
+        }
+        h = rms_norm_w(gctx, h, pt_norm_w, rms_eps);
+        h = linear_opt_b(gctx, h, pt_out_w, pt_out_b); // [1024, T]
+        h_lc = ggml_cont(gctx, ggml_transpose(gctx, h)); // [T, 1024]
+
+        // 4. 2x Upsample blocks (exact stride-2 non-overlapping TransConv + stateful k=7 depthwise ConvNeXt)
+        for (int u = 0; u < 2; ++u) {
+            const auto & ub = ups[static_cast<size_t>(u)];
+            h_lc = causal_trans_conv_lc(gctx, h_lc, ub.tc_w_gemm, ub.tc_b, 2, 0); // [L*2, 1024]
+            const int64_t Lu = h_lc->ne[0];
+
+            ggml_tensor * xpad = ggml_concat(gctx, s_in.ups_dw_tail[static_cast<size_t>(u)], h_lc, 0); // [Lu + 6, 1024]
+            ggml_tensor * next_dw = ggml_view_2d(gctx, xpad, 6, latent_dim, xpad->nb[1],
+                                                 static_cast<size_t>(Lu) * sizeof(float));
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, next_dw, s_out.ups_dw_tail[static_cast<size_t>(u)]));
+
+            ggml_tensor * dw_acc = nullptr;
+            for (int k = 0; k < 7; ++k) {
+                ggml_tensor * sl = ggml_view_2d(gctx, xpad, Lu, latent_dim, xpad->nb[1],
+                                                static_cast<size_t>(k) * sizeof(float));
+                ggml_tensor * wk = (use_dec_opt2 && ub.dw_w_t)
+                    ? ggml_view_2d(gctx, ub.dw_w_t, 1, latent_dim, sizeof(float),
+                                   static_cast<size_t>(k) * static_cast<size_t>(latent_dim) * sizeof(float))
+                    : ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
+                                                   static_cast<size_t>(k) * sizeof(float)));
+                ggml_tensor * term = ggml_mul(gctx, sl, wk);
+                dw_acc = dw_acc ? ggml_add(gctx, dw_acc, term) : term;
+            }
+            dw_acc = ggml_add(gctx, dw_acc, ggml_reshape_2d(gctx, ub.dw_b, 1, latent_dim));
+
+            ggml_tensor * cnx = ggml_cont(gctx, ggml_transpose(gctx, dw_acc)); // [1024, Lu]
+            cnx = ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, cnx, 1e-6f), ub.ln_w), ub.ln_b);
+            cnx = ggml_gelu_erf(gctx, linear_opt_b(gctx, cnx, ub.pw1_w, ub.pw1_b));
+            cnx = ggml_mul(gctx, linear_opt_b(gctx, cnx, ub.pw2_w, ub.pw2_b), ub.gamma);
+            h_lc = ggml_add(gctx, h_lc, ggml_cont(gctx, ggml_transpose(gctx, cnx)));
+        }
+
+        // 5. BigVGAN Stateful Causal SnakeBeta Decoder ([8, 5, 4, 3])
+        h_lc = causal_conv1d_lc_stateful(gctx, gf, h_lc, conv_in_w, conv_in_b, 1,
+                                         s_in.conv_in_tail, s_out.conv_in_tail); // [4*T, 1536]
+
+        constexpr int kRates[4] = {8, 5, 4, 3};
+        constexpr int kDils[3]  = {1, 3, 9};
+        for (int b = 0; b < 4; ++b) {
+            const auto & blk = blocks[static_cast<size_t>(b)];
+            const int rate = kRates[b];
+            h_lc = apply_snake_lc(gctx, h_lc, blk.snake0);
+            h_lc = causal_trans_conv_lc_stateful(gctx, gf, h_lc, blk.tc_w_gemm, blk.tc_b, rate,
+                                                 s_in.tc_tail[static_cast<size_t>(b)],
+                                                 s_out.tc_tail[static_cast<size_t>(b)]);
+
+            const int64_t cur_L = h_lc->ne[0];
+            const int64_t OC    = h_lc->ne[1];
+            for (int r = 0; r < 3; ++r) {
+                const auto & ru = blk.res[static_cast<size_t>(r)];
+                ggml_tensor * x = apply_snake_lc(gctx, h_lc, ru.act1);
+                x = causal_conv1d_lc_stateful(gctx, gf, x, ru.c1_w, ru.c1_b, kDils[r],
+                                              s_in.res_tail[static_cast<size_t>(b)][static_cast<size_t>(r)],
+                                              s_out.res_tail[static_cast<size_t>(b)][static_cast<size_t>(r)]);
+                x = apply_snake_lc(gctx, x, ru.act2);
+                const int64_t c2_max_oc = use_dec_opt2 ? 768 : 256;
+                if (is_gpu && ru.c2_w->type == GGML_TYPE_F16 && OC <= c2_max_oc) {
+                    ggml_tensor * xt_dst = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, OC, cur_L);
+                    ggml_tensor * xt = ggml_cpy(gctx, ggml_transpose(gctx, x), xt_dst);
+                    x = ggml_mul_mat(gctx, xt, ru.c2_w); // [cur_L, OC]
+                    x = ggml_add(gctx, x, ggml_reshape_2d(gctx, ru.c2_b, 1, OC));
+                } else {
+                    ggml_tensor * xt = ggml_cont(gctx, ggml_transpose(gctx, x)); // [OC, cur_L]
+                    ggml_tensor * y  = linear_opt_b(gctx, xt, ru.c2_w, ru.c2_b); // [OC, cur_L]
+                    x = ggml_cont(gctx, ggml_transpose(gctx, y));                // [cur_L, OC]
+                }
+                h_lc = ggml_add(gctx, h_lc, x);
+            }
+        }
+
+        h_lc = apply_snake_lc(gctx, h_lc, snake_out);
+        ggml_tensor * wav = nullptr;
+        const int64_t out_L  = h_lc->ne[0];
+        const int64_t out_IC = h_lc->ne[1];
+        const int64_t out_K  = conv_out_w->ne[0];
+        const int64_t out_lp = out_K - 1;
+        if (use_dec_opt2 && is_gpu && conv_out_w_t && conv_out_w->ne[2] == 1 && out_lp > 0) {
+            // Zero-IM2COL stateful algebraic conv_out: prepends conv_out_tail once, then 7 zero-copy views!
+            ggml_tensor * x_cat   = ggml_concat(gctx, s_in.conv_out_tail, h_lc, 0); // [out_L + 6, 96]
+            ggml_tensor * next_co = ggml_view_2d(gctx, x_cat, out_lp, out_IC, x_cat->nb[1],
+                                                 static_cast<size_t>(out_L) * sizeof(float));
+            ggml_build_forward_expand(gf, ggml_cpy(gctx, next_co, s_out.conv_out_tail));
+
+            ggml_tensor * xt_dst = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, out_IC, out_L + out_lp);
+            ggml_tensor * xt     = ggml_cpy(gctx, ggml_transpose(gctx, x_cat), xt_dst);
+            ggml_tensor * taps   = ggml_mul_mat(gctx, xt, conv_out_w_t); // [out_L + 6, 7] F32
+            ggml_tensor * acc    = ggml_view_2d(gctx, taps, out_L, 1, taps->nb[1], 0);
+            for (int64_t k = 1; k < out_K; ++k) {
+                ggml_tensor * sh = ggml_view_2d(gctx, taps, out_L, 1, taps->nb[1],
+                                                static_cast<size_t>(k) * sizeof(float) +
+                                                static_cast<size_t>(k) * taps->nb[1]);
+                acc = ggml_add(gctx, acc, sh);
+            }
+            wav = ggml_add(gctx, acc, ggml_reshape_2d(gctx, conv_out_b, 1, 1));
+        } else {
+            wav = causal_conv1d_lc_stateful(gctx, gf, h_lc, conv_out_w, conv_out_b, 1,
+                                            s_in.conv_out_tail, s_out.conv_out_tail);
+        }
+        wav = ggml_clamp(gctx, wav, -1.0f, 1.0f);
+        ggml_set_output(wav);
+        ggml_build_forward_expand(gf, wav);
+
+        ggml_gallocr_t allocr = shared_allocr;
+        if (!allocr) {
+            if (!own_allocr) {
+                own_allocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+            }
+            allocr = own_allocr;
+        }
+        if (!allocr || !ggml_gallocr_alloc_graph(allocr, gf)) {
+            ggml_free(gctx);
+            return {};
+        }
+
+        ggml_backend_tensor_set(t_in, rvq_lc.data(), 0, rvq_lc.size() * sizeof(float));
+        std::vector<int32_t> pos_vec(static_cast<size_t>(T));
+        for (int i = 0; i < T; ++i) pos_vec[static_cast<size_t>(i)] = st.pos + i;
+        ggml_backend_tensor_set(t_pos, pos_vec.data(), 0, pos_vec.size() * sizeof(int32_t));
+
+        std::vector<ggml_fp16_t> mask(static_cast<size_t>(T) * static_cast<size_t>(kv_len));
+        const ggml_fp16_t f16_zero   = ggml_fp32_to_fp16(0.0f);
+        const ggml_fp16_t f16_neginf = ggml_fp32_to_fp16(-INFINITY);
+        for (int i = 0; i < T; ++i) {
+            const int q_pos = st.pos + i;
+            for (int j = 0; j < kv_len; ++j) {
+                const int k_pos = st.pos - P + j;
+                const int dist  = q_pos - k_pos;
+                const bool ok   = (k_pos >= 0) && (dist >= 0) && (dist < sliding_window);
+                mask[static_cast<size_t>(i) * static_cast<size_t>(kv_len) + static_cast<size_t>(j)] =
+                    ok ? f16_zero : f16_neginf;
+            }
+        }
+        ggml_backend_tensor_set(t_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            ggml_free(gctx);
+            return {};
+        }
+
+        st.cur_slot = 1 - st.cur_slot;
+        st.pos     += T;
+
+        const size_t n_samp = static_cast<size_t>(T) * static_cast<size_t>(upsample_total);
+        std::vector<float> out(n_samp);
+        ggml_backend_tensor_get(wav, out.data(), 0, n_samp * sizeof(float));
+        ggml_free(gctx);
+        return out;
     }
 
     std::vector<float> decode_chunk_locked(const int32_t * codes, int T,
@@ -726,9 +1125,22 @@ struct Qwen3TtsDecoder12Hz::Impl {
     }
 };
 
+struct Qwen3TtsDecoder12Hz::StreamState::StateImpl {
+    Qwen3TtsDecoder12Hz::Impl::StreamStateData data;
+};
+
+Qwen3TtsDecoder12Hz::StreamState::StreamState() : state_(std::make_unique<StateImpl>()) {}
+Qwen3TtsDecoder12Hz::StreamState::~StreamState() = default;
+Qwen3TtsDecoder12Hz::StreamState::StreamState(StreamState &&) noexcept = default;
+Qwen3TtsDecoder12Hz::StreamState & Qwen3TtsDecoder12Hz::StreamState::operator=(StreamState &&) noexcept = default;
+void Qwen3TtsDecoder12Hz::StreamState::reset() { if (state_) state_->data.reset(); }
+int  Qwen3TtsDecoder12Hz::StreamState::frames_decoded() const noexcept { return state_ ? state_->data.pos : 0; }
+bool Qwen3TtsDecoder12Hz::StreamState::is_valid() const noexcept { return state_ && state_->data.sbuf != nullptr; }
+
 Qwen3TtsDecoder12Hz::Qwen3TtsDecoder12Hz() : impl_(std::make_unique<Impl>()) {}
 Qwen3TtsDecoder12Hz::~Qwen3TtsDecoder12Hz() = default;
 bool Qwen3TtsDecoder12Hz::is_loaded() const noexcept { return impl_ && impl_->wbuf != nullptr; }
+bool Qwen3TtsDecoder12Hz::stateful_streaming_enabled() const noexcept { return impl_ && impl_->use_dec_stateful; }
 const std::string & Qwen3TtsDecoder12Hz::backend_name() const noexcept { return impl_->bname; }
 void * Qwen3TtsDecoder12Hz::raw_backend() const noexcept { return impl_ ? impl_->backend : nullptr; }
 size_t Qwen3TtsDecoder12Hz::weight_bytes() const noexcept { return impl_ ? impl_->wbytes : 0; }
@@ -752,6 +1164,10 @@ bool Qwen3TtsDecoder12Hz::load(const std::string & gguf_path, Qwen3TtsLoadOption
     impl_->use_dec_cone = true;
     if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_DEC_CONE")) {
         if (ev[0] == '0') impl_->use_dec_cone = false;
+    }
+    impl_->use_dec_stateful = true;
+    if (const char * ev = std::getenv("GGML_ARIFI_QWEN3_DEC_STATEFUL")) {
+        if (ev[0] == '0') impl_->use_dec_stateful = false;
     }
     if (opts.shared_allocr) impl_->shared_allocr = static_cast<ggml_gallocr_t>(opts.shared_allocr);
     if (!impl_->backend) {
@@ -979,7 +1395,23 @@ std::vector<float> Qwen3TtsDecoder12Hz::decode(const int32_t * codes_frame_major
     std::vector<float> wav;
     if (n_frames <= kChunk) {
         wav = impl_->decode_chunk_locked(codes_frame_major, n_frames);
-    } else {
+    } else if (impl_->use_dec_stateful) {
+        Impl::StreamStateData st;
+        if (impl_->init_stream_state_locked(st)) {
+            wav.reserve(static_cast<size_t>(n_frames) * static_cast<size_t>(impl_->upsample_total));
+            int pos = 0;
+            while (pos < n_frames) {
+                const int len = std::min(kChunk, n_frames - pos);
+                auto piece = impl_->decode_stream_locked(
+                    st,
+                    codes_frame_major + static_cast<size_t>(pos) * static_cast<size_t>(impl_->num_quantizers),
+                    len);
+                wav.insert(wav.end(), piece.begin(), piece.end());
+                pos += len;
+            }
+        }
+    }
+    if (wav.empty() && n_frames > kChunk) {
         wav.reserve(static_cast<size_t>(n_frames) * static_cast<size_t>(impl_->upsample_total));
         int pos = 0;
         while (pos < n_frames) {
@@ -1000,6 +1432,27 @@ std::vector<float> Qwen3TtsDecoder12Hz::decode(const int32_t * codes_frame_major
     const auto t1 = std::chrono::steady_clock::now();
     if (decode_ms_out) *decode_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return wav;
+}
+
+std::unique_ptr<Qwen3TtsDecoder12Hz::StreamState> Qwen3TtsDecoder12Hz::create_stream() const {
+    if (!is_loaded()) return nullptr;
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    auto st = std::make_unique<StreamState>();
+    if (!impl_->init_stream_state_locked(st->state_->data)) return nullptr;
+    return st;
+}
+
+std::vector<float> Qwen3TtsDecoder12Hz::decode_stream(StreamState &   state,
+                                                      const int32_t * codes_frame_major,
+                                                      int             n_frames,
+                                                      double *        decode_ms_out) const {
+    if (!is_loaded() || !state.state_ || !codes_frame_major || n_frames <= 0) return {};
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto out = impl_->decode_stream_locked(state.state_->data, codes_frame_major, n_frames);
+    const auto t1 = std::chrono::steady_clock::now();
+    if (decode_ms_out) *decode_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return out;
 }
 
 std::vector<float> Qwen3TtsDecoder12Hz::decode_window(const int32_t * codes_frame_major,
@@ -1037,7 +1490,8 @@ std::vector<float> Qwen3TtsDecoder12Hz::decode_window(const int32_t * codes_fram
 struct Qwen3TtsModel::Impl {
     Qwen3TtsConfig      cfg;
     BpeTokenizer        tokenizer;
-    Qwen3TtsDecoder12Hz decoder;
+    Qwen3TtsDecoder12Hz                               decoder;
+    std::unique_ptr<Qwen3TtsDecoder12Hz::StreamState> dec_stream;
 
     std::string         talker_gguf_path;
     size_t              text_emb_file_off = 0;
@@ -1149,6 +1603,7 @@ struct Qwen3TtsModel::Impl {
         if (cp_emb_buf) { ggml_backend_buffer_free(cp_emb_buf); cp_emb_buf = nullptr; }
         if (cp_emb_ctx) { ggml_free(cp_emb_ctx); cp_emb_ctx = nullptr; }
         cp_emb_gpu.clear();
+        dec_stream.reset();
         decoder.unload();
         if (own_allocr) { ggml_gallocr_free(own_allocr); own_allocr = nullptr; }
         if (kv_buf) { ggml_backend_buffer_free(kv_buf); kv_buf = nullptr; }
@@ -2290,6 +2745,14 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_stream(const std::string &          tex
     generated_codes.reserve(static_cast<size_t>(max_steps) * static_cast<size_t>(c.num_code_groups));
     int  emitted_frames = 0;
     bool aborted        = false;
+    const bool use_stateful_dec = static_cast<bool>(on_chunk) && first_chunk_frames > 0 &&
+                                  impl_->decoder.stateful_streaming_enabled();
+    if (use_stateful_dec) {
+        if (!impl_->dec_stream || !impl_->dec_stream->is_valid()) {
+            impl_->dec_stream = impl_->decoder.create_stream();
+        }
+        if (impl_->dec_stream) impl_->dec_stream->reset();
+    }
 
     int cur_pos = n_prefill;
     std::vector<float> cp_in_2(static_cast<size_t>(c.cp_hidden) * 2u);
@@ -2372,8 +2835,13 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_stream(const std::string &          tex
             const int target    = (emitted_frames == 0) ? first_chunk_frames : std::max(1, chunk_frames);
             if (pending >= target) {
                 double dms = 0.0;
-                auto pcm_chunk = impl_->decoder.decode_window(
-                    generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
+                std::vector<float> pcm_chunk = (use_stateful_dec && impl_->dec_stream && impl_->dec_stream->is_valid())
+                    ? impl_->decoder.decode_stream(
+                          *impl_->dec_stream,
+                          generated_codes.data() + static_cast<size_t>(emitted_frames) * static_cast<size_t>(c.num_code_groups),
+                          pending, &dms)
+                    : impl_->decoder.decode_window(
+                          generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
                 res.decode_ms += dms;
                 emitted_frames = cur_total;
                 if (!pcm_chunk.empty()) {
@@ -2411,8 +2879,13 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_stream(const std::string &          tex
             std::vector<float> tail;
             if (rem > 0) {
                 double dms = 0.0;
-                tail = impl_->decoder.decode_window(
-                    generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
+                tail = (use_stateful_dec && impl_->dec_stream && impl_->dec_stream->is_valid())
+                    ? impl_->decoder.decode_stream(
+                          *impl_->dec_stream,
+                          generated_codes.data() + static_cast<size_t>(emitted_frames) * static_cast<size_t>(c.num_code_groups),
+                          rem, &dms)
+                    : impl_->decoder.decode_window(
+                          generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
                 res.decode_ms += dms;
                 if (!tail.empty()) {
                     if (res.ttfa_ms <= 0.0) {
@@ -2610,6 +3083,14 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_text_stream(Qwen3TtsTextFeed &         
     generated_codes.reserve(static_cast<size_t>(max_steps) * static_cast<size_t>(c.num_code_groups));
     int  emitted_frames = 0;
     bool aborted        = false;
+    const bool use_stateful_dec = static_cast<bool>(on_chunk) && first_chunk_frames > 0 &&
+                                  impl_->decoder.stateful_streaming_enabled();
+    if (use_stateful_dec) {
+        if (!impl_->dec_stream || !impl_->dec_stream->is_valid()) {
+            impl_->dec_stream = impl_->decoder.create_stream();
+        }
+        if (impl_->dec_stream) impl_->dec_stream->reset();
+    }
     bool tts_eos_fed    = false;
 
     int cur_pos = n_prefill;
@@ -2693,8 +3174,13 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_text_stream(Qwen3TtsTextFeed &         
             const int target    = (emitted_frames == 0) ? first_chunk_frames : std::max(1, chunk_frames);
             if (pending >= target) {
                 double dms = 0.0;
-                auto pcm_chunk = impl_->decoder.decode_window(
-                    generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
+                std::vector<float> pcm_chunk = (use_stateful_dec && impl_->dec_stream && impl_->dec_stream->is_valid())
+                    ? impl_->decoder.decode_stream(
+                          *impl_->dec_stream,
+                          generated_codes.data() + static_cast<size_t>(emitted_frames) * static_cast<size_t>(c.num_code_groups),
+                          pending, &dms)
+                    : impl_->decoder.decode_window(
+                          generated_codes.data(), cur_total, emitted_frames, pending, left_halo_frames, &dms);
                 res.decode_ms += dms;
                 emitted_frames = cur_total;
                 if (!pcm_chunk.empty()) {
@@ -2743,8 +3229,13 @@ Qwen3TtsResult Qwen3TtsModel::synthesize_text_stream(Qwen3TtsTextFeed &         
             std::vector<float> tail;
             if (rem > 0) {
                 double dms = 0.0;
-                tail = impl_->decoder.decode_window(
-                    generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
+                tail = (use_stateful_dec && impl_->dec_stream && impl_->dec_stream->is_valid())
+                    ? impl_->decoder.decode_stream(
+                          *impl_->dec_stream,
+                          generated_codes.data() + static_cast<size_t>(emitted_frames) * static_cast<size_t>(c.num_code_groups),
+                          rem, &dms)
+                    : impl_->decoder.decode_window(
+                          generated_codes.data(), res.n_frames, emitted_frames, rem, left_halo_frames, &dms);
                 res.decode_ms += dms;
                 if (!tail.empty()) {
                     if (res.ttfa_ms <= 0.0) {
