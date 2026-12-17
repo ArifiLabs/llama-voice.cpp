@@ -9828,8 +9828,9 @@ void handle_edgein_duplex_websocket(
             return;
         }
 
-        // At rest: detect user speech onset, mid-sentence pause hold, and end-of-turn answer trigger
-        const bool active_vox = (st.top_state == 1 || st.top_state == 4 || (rms > 0.015f && st.probs[0] < 0.65f));
+        // At rest: trust neural StateHead (never treat room fan / noise_echo probs[5] as speech!)
+        const bool active_vox = (st.top_state == 1 || st.top_state == 4 ||
+                                 ((st.probs[1] + st.probs[4]) >= 0.40f && st.probs[5] < 0.40f));
         if (active_vox) {
             if (!speech_active) {
                 speech_active = true;
