@@ -50,6 +50,7 @@
 #include "llama_voice/think_while_talking.hpp"
 #include "llama_voice/web_ui.hpp"
 #include "llama_voice/live_diarize.hpp"
+#include "llama_voice/edgein_omni.hpp"
 
 #include <atomic>
 #include <cctype>
@@ -887,6 +888,11 @@ struct ServerState {
     llama_voice::VoxLockModel                       voxlock;
     std::string                                     voxlock_path;
     std::string                                     wake_voxlock_mode    = "off"; // "off" | "auto" | "always"
+    llama_voice::EdgeInOmniModel                    edgein;
+    std::string                                     edgein_dir;
+    std::string                                     tts_proxy_url; // Optional remote /v1/audio/speech base URL for hybrid custom voices
+    std::mutex                                      edgein_mu;
+    bool has_edgein() const noexcept                { return edgein.is_loaded(); }
     std::map<std::string, llama_voice::VoxLockEnrollment> voxlock_enrollments;
     std::vector<float>                              wake_voxlock_ref_f32;
     std::string                                     wake_voxlock_speaker;
@@ -1174,6 +1180,7 @@ struct ServerState {
 
     ~ServerState() {
         // Release ALL GPU model borrowers BEFORE freeing the shared GPU allocator & backend
+        edgein.unload();
         ap_bwe.unload();
         overtone.unload();
         restorer.unload();
@@ -9195,6 +9202,706 @@ void handle_diarize_stream_websocket(
     std::fprintf(stderr, "[WS] /v1/audio/diarize/stream closed (%s)\n", session_id.c_str());
 }
 
+// Lightweight HTTP POST to an OpenAI-compatible /v1/audio/speech server (e.g. live voice-unified :10208)
+// returning decoded mono float PCM + sample rate so an isolated EdgeIn duplex server can voice custom
+// cloned personas (Jarvis, Joker, Atlas, Dimitri, etc.) with 0 MiB duplicate VRAM!
+bool proxy_tts_speech_wav(
+    const std::string &  base_url,
+    const std::string &  voice,
+    const std::string &  text,
+    std::vector<float> & out_pcm,
+    uint32_t &           out_sr,
+    std::string *        err_out = nullptr) {
+    out_pcm.clear();
+    out_sr = 24000;
+    if (base_url.empty() || text.empty()) return false;
+    std::string host, port, base_path;
+    if (!llama_voice::detail::parse_raw_http_url(base_url, host, port, base_path)) {
+        if (err_out) *err_out = "invalid tts-proxy-url";
+        return false;
+    }
+    while (!base_path.empty() && base_path.back() == '/') base_path.pop_back();
+    const std::string req_path = base_path + "/v1/audio/speech";
+
+    const std::string v_low = to_lower_ascii(voice);
+    const std::string model_hint = (v_low == "atlas" || v_low == "joker") ? "breeze-tts-2" : "tts-1";
+    std::ostringstream jb;
+    jb << "{\"model\":\"" << model_hint
+       << "\",\"voice\":\"" << json_escape(voice)
+       << "\",\"response_format\":\"wav\",\"input\":\"" << json_escape(text) << "\"}";
+    const std::string body = jb.str();
+
+    addrinfo hints{};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo * res = nullptr;
+    if (::getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) {
+        if (err_out) *err_out = "dns failed for tts-proxy";
+        return false;
+    }
+#if defined(_WIN32)
+    SOCKET sock = INVALID_SOCKET;
+    auto close_p = [](SOCKET s) { if (s != INVALID_SOCKET) ::closesocket(s); };
+#else
+    int sock = -1;
+    auto close_p = [](int s) { if (s >= 0) ::close(s); };
+#endif
+    for (addrinfo * rp = res; rp != nullptr; rp = rp->ai_next) {
+        sock = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+#if defined(_WIN32)
+        if (sock == INVALID_SOCKET) continue;
+        DWORD tv = 30000;
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+        ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&tv), sizeof(tv));
+#else
+        if (sock < 0) continue;
+        timeval tv{30, 0};
+        ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
+        if (::connect(sock, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) break;
+        close_p(sock);
+#if defined(_WIN32)
+        sock = INVALID_SOCKET;
+#else
+        sock = -1;
+#endif
+    }
+    ::freeaddrinfo(res);
+#if defined(_WIN32)
+    if (sock == INVALID_SOCKET) { if (err_out) *err_out = "connect failed"; return false; }
+#else
+    if (sock < 0) { if (err_out) *err_out = "connect failed"; return false; }
+#endif
+
+    std::ostringstream req;
+    req << "POST " << req_path << " HTTP/1.1\r\n"
+        << "Host: " << host << ":" << port << "\r\n"
+        << "Content-Type: application/json\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n\r\n"
+        << body;
+    const std::string req_s = req.str();
+    size_t sent = 0;
+    while (sent < req_s.size()) {
+        const auto n = ::send(sock, req_s.data() + sent, static_cast<int>(req_s.size() - sent), 0);
+        if (n <= 0) { close_p(sock); if (err_out) *err_out = "send failed"; return false; }
+        sent += static_cast<size_t>(n);
+    }
+
+    std::vector<uint8_t> raw;
+    raw.reserve(256u * 1024u);
+    uint8_t buf[8192];
+    while (raw.size() < 32u * 1024u * 1024u) {
+        const auto n = ::recv(sock, reinterpret_cast<char *>(buf), sizeof(buf), 0);
+        if (n <= 0) break;
+        raw.insert(raw.end(), buf, buf + n);
+    }
+    close_p(sock);
+
+    const uint8_t sep[4] = {'\r', '\n', '\r', '\n'};
+    auto it = std::search(raw.begin(), raw.end(), sep, sep + 4);
+    if (it == raw.end()) { if (err_out) *err_out = "bad http response"; return false; }
+    const std::string hdr(raw.begin(), it);
+    const size_t sp = hdr.find(' ');
+    const int status = (sp != std::string::npos) ? std::atoi(hdr.c_str() + sp + 1) : 0;
+    if (status < 200 || status >= 300) {
+        if (err_out) *err_out = "tts-proxy HTTP " + std::to_string(status);
+        return false;
+    }
+    const size_t body_off = static_cast<size_t>((it - raw.begin()) + 4);
+    std::span<const uint8_t> wav_span(raw.data() + body_off, raw.size() - body_off);
+    if (!llama_voice::io::decode_wav_bytes(wav_span, out_pcm, out_sr)) {
+        if (err_out) *err_out = "wav decode failed";
+        return false;
+    }
+    return !out_pcm.empty();
+}
+
+// Native Full-Duplex EdgeIn-Omni-2B + Hybrid Cloned-Voice WebSocket (GET /v1/realtime/edgein).
+// Runs live 160 ms neural StateHead + DecisionHead acoustic duplex ticks (~62 ms on Radeon 780M)
+// for true human turn-taking, mid-sentence pause holding, backchannel immunity, and barge-in yield,
+// supporting both native EdgeIn speech (~67 ms TTFA) and Hybrid custom voices + external 35B LLM.
+void handle_edgein_duplex_websocket(
+    SocketHandle        fd,
+    ServerState &       state,
+    const std::string & ws_key,
+    const std::string & /*query*/,
+    const std::string & preread) {
+    const std::string accept = llama_voice::ws::accept_key(ws_key);
+    {
+        const std::string hs = "HTTP/1.1 101 Switching Protocols\r\n"
+                               "Upgrade: websocket\r\n"
+                               "Connection: Upgrade\r\n"
+                               "Sec-WebSocket-Accept: " + accept + "\r\n\r\n";
+        if (!send_all(fd, hs.data(), hs.size())) {
+            close_socket(fd);
+            return;
+        }
+    }
+#ifdef _WIN32
+    {
+        DWORD ws_rcv_ms = 120;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&ws_rcv_ms), sizeof(ws_rcv_ms));
+    }
+#else
+    {
+        timeval ws_tv{0, 120000};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ws_tv, sizeof(ws_tv));
+    }
+#endif
+
+    std::atomic<bool> closing{false};
+    size_t preread_off = 0;
+    auto recv_exact = [&](uint8_t * dst, size_t n) -> bool {
+        size_t got = 0;
+        if (preread_off < preread.size()) {
+            const size_t take = std::min(n, preread.size() - preread_off);
+            std::memcpy(dst, preread.data() + preread_off, take);
+            preread_off += take;
+            got += take;
+        }
+        while (got < n) {
+            const auto r = ::recv(fd, reinterpret_cast<char *>(dst + got), static_cast<int>(n - got), 0);
+            if (r < 0 && is_recv_retryable()) {
+                if (g_stop.load() || closing.load()) return false;
+                continue;
+            }
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    std::mutex ws_send_mu;
+    auto send_fn_locked = [&](const void * src, size_t n) -> bool {
+        std::lock_guard<std::mutex> lk(ws_send_mu);
+        return send_all(fd, src, n);
+    };
+    auto send_json = [&](const std::string & js) -> bool {
+        if (closing.load()) return false;
+        if (!llama_voice::ws::write_text(send_fn_locked, js)) {
+            closing.store(true);
+            return false;
+        }
+        return true;
+    };
+    auto send_pcm_bin = [&](uint32_t sr, uint32_t gid, std::span<const float> pcm) -> bool {
+        if (closing.load() || pcm.empty()) return false;
+        std::vector<uint8_t> pkt(8u + pcm.size() * 2u);
+        std::memcpy(pkt.data() + 0, &sr,  4);
+        std::memcpy(pkt.data() + 4, &gid, 4);
+        int16_t * dst = reinterpret_cast<int16_t *>(pkt.data() + 8);
+        for (size_t i = 0; i < pcm.size(); ++i) {
+            const float v = std::clamp(pcm[i], -1.0f, 1.0f);
+            dst[i] = static_cast<int16_t>(std::lrintf(v * 32767.0f));
+        }
+        if (!llama_voice::ws::write_frame(send_fn_locked, llama_voice::ws::Opcode::Binary, pkt.data(), pkt.size())) {
+            closing.store(true);
+            return false;
+        }
+        return true;
+    };
+
+    static std::atomic<uint64_t> g_ed_seq{1};
+    const std::string session_id = "duplex_" + std::to_string(g_ed_seq.fetch_add(1));
+
+    if (!state.has_edgein()) {
+        (void) send_json("{\"type\":\"error\",\"message\":\"EdgeIn-Omni-2B not loaded (pass --edgein-dir <dir>)\",\"fatal\":true}");
+        (void) llama_voice::ws::write_frame(send_fn_locked, llama_voice::ws::Opcode::Close, nullptr, 0);
+        close_socket(fd);
+        return;
+    }
+
+    const bool llm_avail = !state.llm_cfg.base_url.empty();
+    const bool tts_avail = !state.tts_proxy_url.empty();
+    {
+        std::ostringstream rs;
+        rs << "{\"type\":\"session.ready\",\"session_id\":\"" << session_id
+           << "\",\"edgein\":true,\"backend\":\"" << json_escape(state.edgein.backend_name())
+           << "\",\"llm\":" << (llm_avail ? "true" : "false")
+           << ",\"tts_proxy\":" << (tts_avail ? "true" : "false")
+           << ",\"voices\":[\"edgein\"";
+        if (tts_avail) {
+            rs << ",\"jarvis_studio\",\"joker\",\"atlas\",\"dimitri\",\"smith\",\"noir\",\"hal9000\"";
+        }
+        rs << "]}";
+        (void) send_json(rs.str());
+    }
+    std::fprintf(stderr, "[WS] /v1/realtime/edgein connected (%s backend=%s llm=%d tts_proxy=%d)\n",
+                 session_id.c_str(), state.edgein.backend_name().c_str(), llm_avail ? 1 : 0, tts_avail ? 1 : 0);
+
+    // Session state (owned by WS reader thread; worker snapshots config & history safely)
+    std::mutex cfg_mu;
+    std::string cfg_voice = "edgein";
+    std::string cfg_brain = "edgein";
+    std::string cfg_sys_prompt = "You are a natural, concise voice assistant in a live two-way spoken conversation. Reply in 1 to 2 crisp spoken sentences without markdown or bullet lists.";
+    std::vector<llama_voice::ChatMessage> chat_history;
+
+    std::atomic<bool>     assistant_playing{false};
+    std::atomic<bool>     cancel_gen{false};
+    std::atomic<bool>     gen_active{false};
+    std::atomic<uint32_t> cur_gen_id{0};
+    std::thread           gen_worker;
+
+    auto stop_active_turn = [&](const char * reason) {
+        cancel_gen.store(true);
+        const uint32_t next_id = cur_gen_id.fetch_add(1) + 1;
+        assistant_playing.store(false);
+        (void) send_json("{\"type\":\"audio.stop\",\"gen_id\":" + std::to_string(next_id) +
+                         ",\"reason\":\"" + reason + "\"}");
+    };
+
+    auto launch_turn = [&](std::vector<float> utt_pcm, std::string text_override) {
+        cancel_gen.store(true);
+        if (gen_worker.joinable()) gen_worker.join();
+        cancel_gen.store(false);
+        const uint32_t gid = cur_gen_id.fetch_add(1) + 1;
+        gen_active.store(true);
+
+        std::string voice, brain, sys_p;
+        std::vector<llama_voice::ChatMessage> hist_snap;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            voice     = cfg_voice;
+            brain     = cfg_brain;
+            sys_p     = cfg_sys_prompt;
+            hist_snap = chat_history;
+        }
+        if (voice != "edgein" && !tts_avail) voice = "edgein";
+        if (brain == "llm" && !llm_avail)    brain = "edgein";
+
+        gen_worker = std::thread([&, gid, voice, brain, sys_p, hist_snap,
+                                  utt = std::move(utt_pcm),
+                                  txt_in = std::move(text_override)]() mutable {
+            const auto t_turn0 = std::chrono::steady_clock::now();
+            auto build_hist_prompt = [&]() {
+                std::string p = sys_p;
+                if (!hist_snap.empty()) {
+                    p += "\nRecent conversation:";
+                    const size_t start = (hist_snap.size() > 6u) ? (hist_snap.size() - 6u) : 0u;
+                    for (size_t i = start; i < hist_snap.size(); ++i) {
+                        p += "\n" + hist_snap[i].role + ": " + hist_snap[i].content;
+                    }
+                }
+                return p;
+            };
+
+            std::string user_text = txt_in;
+            std::string reply_text;
+            double ttfa_ms = 0.0;
+            bool emitted_audio = false;
+
+            auto emit_chunk = [&](std::span<const float> ch, uint32_t sr) -> bool {
+                if (cancel_gen.load() || closing.load() || g_stop.load()) return false;
+                if (ch.empty()) return true;
+                if (!emitted_audio) {
+                    emitted_audio = true;
+                    assistant_playing.store(true);
+                    ttfa_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_turn0).count();
+                }
+                // Slice into ~200 ms packets so barge-in cuts cleanly mid-clause
+                const size_t step = std::max<size_t>(1, sr / 5u);
+                for (size_t off = 0; off < ch.size(); off += step) {
+                    if (cancel_gen.load() || closing.load() || g_stop.load()) return false;
+                    const size_t n = std::min(step, ch.size() - off);
+                    if (!send_pcm_bin(sr, gid, ch.subspan(off, n))) return false;
+                }
+                return true;
+            };
+
+            // Path 1: Native EdgeIn-Omni-2B end-to-end (lowest latency, ~70 ms TTFA!)
+            if (voice == "edgein" && brain == "edgein") {
+                llama_voice::EdgeInGenOptions gopts;
+                gopts.max_new_tokens        = 96;
+                gopts.temperature           = 0.3f;
+                gopts.synthesize_speech     = true;
+                gopts.normalize_spoken_text = true;
+                gopts.stream_chunk_f        = 4;
+                gopts.system_prompt         = build_hist_prompt();
+
+                if (!user_text.empty()) {
+                    (void) send_json("{\"type\":\"turn.user\",\"gen_id\":" + std::to_string(gid) +
+                                     ",\"text\":\"" + json_escape(user_text) + "\"}");
+                } else {
+                    char ubuf[128];
+                    std::snprintf(ubuf, sizeof(ubuf), "(voice turn, %.1fs)", static_cast<double>(utt.size()) / 16000.0);
+                    user_text = ubuf;
+                    (void) send_json("{\"type\":\"turn.user\",\"gen_id\":" + std::to_string(gid) +
+                                     ",\"text\":\"" + json_escape(user_text) + "\"}");
+                }
+
+                llama_voice::EdgeInGenResult r;
+                {
+                    std::lock_guard<std::mutex> lk(state.edgein_mu);
+                    if (!cancel_gen.load()) {
+                        auto cb = [&](std::span<const float> ch, bool) -> bool {
+                            return emit_chunk(ch, 24000u);
+                        };
+                        r = !txt_in.empty()
+                            ? state.edgein.generate_text(txt_in, gopts, cb)
+                            : state.edgein.generate_from_audio(utt, "", gopts, cb);
+                    }
+                }
+                reply_text = r.text;
+                if (r.ttfa_ms > 0.0) ttfa_ms = r.ttfa_ms;
+            } else {
+                // Path 2: Hybrid Full-Duplex (EdgeIn verbatim ASR -> EdgeIn-2B or Qwen4-35B -> EdgeIn or Custom Voice!)
+                if (user_text.empty() && !utt.empty()) {
+                    llama_voice::EdgeInGenOptions aopts;
+                    aopts.max_new_tokens    = 96;
+                    aopts.temperature       = 0.0f;
+                    aopts.synthesize_speech = false;
+                    llama_voice::EdgeInGenResult asr;
+                    {
+                        std::lock_guard<std::mutex> lk(state.edgein_mu);
+                        if (!cancel_gen.load()) {
+                            asr = state.edgein.generate_from_audio(utt, "Transcribe the speech verbatim.", aopts);
+                        }
+                    }
+                    user_text = llama_voice::VoiceDirectives::trim(asr.text);
+                    if (user_text.empty() || cancel_gen.load()) {
+                        gen_active.store(false);
+                        return;
+                    }
+                    (void) send_json("{\"type\":\"turn.user\",\"gen_id\":" + std::to_string(gid) +
+                                     ",\"text\":\"" + json_escape(user_text) + "\"}");
+                } else if (!user_text.empty()) {
+                    (void) send_json("{\"type\":\"turn.user\",\"gen_id\":" + std::to_string(gid) +
+                                     ",\"text\":\"" + json_escape(user_text) + "\"}");
+                }
+
+                auto speak_clause = [&](const std::string & cl) -> bool {
+                    if (cl.empty() || cancel_gen.load() || closing.load() || g_stop.load()) return false;
+                    if (voice == "edgein") {
+                        llama_voice::EdgeInGenOptions sopts;
+                        sopts.synthesize_speech     = true;
+                        sopts.normalize_spoken_text = true;
+                        sopts.stream_chunk_f        = 4;
+                        std::lock_guard<std::mutex> lk(state.edgein_mu);
+                        if (cancel_gen.load()) return false;
+                        (void) state.edgein.speak_text(cl, sopts, [&](std::span<const float> ch, bool) -> bool {
+                            return emit_chunk(ch, 24000u);
+                        });
+                        return !cancel_gen.load();
+                    }
+                    std::vector<float> pcm;
+                    uint32_t sr = 24000;
+                    std::string perr;
+                    if (!proxy_tts_speech_wav(state.tts_proxy_url, voice, cl, pcm, sr, &perr)) {
+                        (void) send_json("{\"type\":\"error\",\"message\":\"TTS proxy (" + json_escape(voice) +
+                                         "): " + json_escape(perr) + "\",\"fatal\":false}");
+                        return false;
+                    }
+                    return emit_chunk(pcm, sr);
+                };
+
+                if (brain == "llm" && llm_avail) {
+                    std::vector<llama_voice::ChatMessage> msgs;
+                    msgs.push_back({"system", sys_p});
+                    const size_t start = (hist_snap.size() > 10u) ? (hist_snap.size() - 10u) : 0u;
+                    for (size_t i = start; i < hist_snap.size(); ++i) msgs.push_back(hist_snap[i]);
+                    msgs.push_back({"user", user_text});
+
+                    llama_voice::LlmStreamConfig lcfg = state.llm_cfg;
+                    lcfg.reasoning_mode = "off";
+                    lcfg.max_tokens     = 140;
+
+                    std::string chunk_buf;
+                    bool first_cl = true;
+                    const llama_voice::StreamChunkerConfig sc_cfg;
+                    std::string llm_full, llm_err;
+                    const bool ok = llama_voice::stream_openai_chat(
+                        lcfg, msgs,
+                        [&](const std::string & delta) -> bool {
+                            if (cancel_gen.load() || closing.load() || g_stop.load()) return false;
+                            if (!delta.empty()) {
+                                (void) send_json("{\"type\":\"turn.assistant.delta\",\"gen_id\":" + std::to_string(gid) +
+                                                 ",\"delta\":\"" + json_escape(delta) + "\"}");
+                                chunk_buf += delta;
+                                for (;;) {
+                                    std::string cl = llama_voice::StreamChunker::pop_ready_clause(chunk_buf, first_cl, sc_cfg);
+                                    if (cl.empty()) break;
+                                    first_cl = false;
+                                    if (!speak_clause(cl)) return false;
+                                }
+                            }
+                            return !cancel_gen.load();
+                        },
+                        cancel_gen, &llm_full, &llm_err);
+                    reply_text = llama_voice::VoiceDirectives::trim(llm_full);
+                    if (ok && !cancel_gen.load()) {
+                        const std::string tail = llama_voice::VoiceDirectives::trim(chunk_buf);
+                        if (!tail.empty()) (void) speak_clause(tail);
+                    } else if (!ok && !cancel_gen.load() && !llm_err.empty()) {
+                        (void) send_json("{\"type\":\"error\",\"message\":\"LLM: " + json_escape(llm_err) + "\",\"fatal\":false}");
+                    }
+                } else {
+                    llama_voice::EdgeInGenOptions topts;
+                    topts.max_new_tokens    = 96;
+                    topts.temperature       = 0.3f;
+                    topts.synthesize_speech = false;
+                    topts.system_prompt     = build_hist_prompt();
+                    llama_voice::EdgeInGenResult tr;
+                    {
+                        std::lock_guard<std::mutex> lk(state.edgein_mu);
+                        if (!cancel_gen.load()) tr = state.edgein.generate_text(user_text, topts);
+                    }
+                    reply_text = llama_voice::VoiceDirectives::trim(tr.text);
+                    if (!reply_text.empty() && !cancel_gen.load()) {
+                        (void) send_json("{\"type\":\"turn.assistant.delta\",\"gen_id\":" + std::to_string(gid) +
+                                         ",\"delta\":\"" + json_escape(reply_text) + "\"}");
+                        std::string chunk_buf = reply_text;
+                        bool first_cl = true;
+                        const llama_voice::StreamChunkerConfig sc_cfg;
+                        while (!cancel_gen.load()) {
+                            std::string cl = llama_voice::StreamChunker::pop_ready_clause(chunk_buf, first_cl, sc_cfg);
+                            if (cl.empty()) break;
+                            first_cl = false;
+                            (void) speak_clause(cl);
+                        }
+                        const std::string tail = llama_voice::VoiceDirectives::trim(chunk_buf);
+                        if (!cancel_gen.load() && !tail.empty()) (void) speak_clause(tail);
+                    }
+                }
+            }
+
+            if (!reply_text.empty() && !cancel_gen.load()) {
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    chat_history.push_back({"user", user_text});
+                    chat_history.push_back({"assistant", reply_text});
+                    if (chat_history.size() > 16u) {
+                        chat_history.erase(chat_history.begin(), chat_history.begin() + 2);
+                    }
+                }
+                const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_turn0).count();
+                std::ostringstream ds;
+                ds << "{\"type\":\"turn.assistant.done\",\"gen_id\":" << gid
+                   << ",\"text\":\"" << json_escape(reply_text)
+                   << "\",\"voice\":\"" << json_escape(voice)
+                   << "\",\"brain\":\"" << json_escape(brain)
+                   << "\",\"ttfa_ms\":" << ttfa_ms
+                   << ",\"total_ms\":" << tot_ms << "}";
+                (void) send_json(ds.str());
+            }
+            gen_active.store(false);
+        });
+    };
+
+    // Rolling 3.84 s buffer (61,440 samples @ 16 kHz) + active utterance accumulator
+    constexpr size_t kWin384   = 24u * 2560u; // 61,440
+    constexpr size_t kTickSamp = 2560u;       // 160 ms
+    std::vector<float> ring_384(kWin384, 0.0f);
+    std::vector<float> pending_16k;
+    std::vector<float> utt_buf;
+    bool speech_active     = false;
+    int  silence_ticks     = 0;
+    int  since_stop_ticks  = 50;
+    int  since_bc_ticks    = 50;
+    int  interrupt_streak  = 0;
+    int  busy_loud_streak  = 0;
+
+    auto process_tick_160ms = [&](const float * frame2560) {
+        // Shift rolling 3.84 s ring
+        std::memmove(ring_384.data(), ring_384.data() + kTickSamp, (kWin384 - kTickSamp) * sizeof(float));
+        std::memcpy(ring_384.data() + (kWin384 - kTickSamp), frame2560, kTickSamp * sizeof(float));
+
+        double e = 0.0;
+        for (size_t i = 0; i < kTickSamp; ++i) e += static_cast<double>(frame2560[i]) * frame2560[i];
+        const float rms = static_cast<float>(std::sqrt(e / static_cast<double>(kTickSamp)));
+
+        const bool playing = assistant_playing.load();
+        if (!playing) since_stop_ticks = std::min(51, since_stop_ticks + 1);
+        else          since_stop_ticks = 0;
+        since_bc_ticks = std::min(50, since_bc_ticks + 1);
+
+        if (speech_active) {
+            if (utt_buf.size() < 16000u * 18u) {
+                utt_buf.insert(utt_buf.end(), frame2560, frame2560 + kTickSamp);
+            }
+        }
+
+        // Try-lock EdgeIn for live 62 ms neural StateHead + DecisionHead check (never stalls WS reads!)
+        std::unique_lock<std::mutex> elk(state.edgein_mu, std::try_to_lock);
+        if (!elk.owns_lock()) {
+            // Brief burst while EdgeIn is synthesizing; keep RMS barge-in guard active
+            if (playing && rms > 0.045f) {
+                if (++busy_loud_streak >= 3) {
+                    busy_loud_streak = 0;
+                    stop_active_turn("barge_in");
+                    speech_active = true;
+                    silence_ticks = 0;
+                    utt_buf.assign(ring_384.end() - static_cast<ptrdiff_t>(kTickSamp * 3u), ring_384.end());
+                    (void) send_json("{\"type\":\"duplex.decision\",\"action\":\"yield\",\"probs\":[1,0,0],\"head_ms\":0,\"reason\":\"sustained voice barge-in\"}");
+                }
+            } else {
+                busy_loud_streak = 0;
+            }
+            char sbuf[160];
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "{\"type\":\"duplex.state\",\"state\":\"%s\",\"busy\":true,\"rms\":%.4f,\"playing\":%s,\"speech_s\":%.2f}",
+                          playing ? "assistant_speaking" : "thinking", rms, playing ? "true" : "false",
+                          static_cast<double>(utt_buf.size()) / 16000.0);
+            (void) send_json(sbuf);
+            return;
+        }
+        busy_loud_streak = 0;
+
+        auto st = state.edgein.classify_duplex_state(ring_384, playing, since_stop_ticks, since_bc_ticks);
+        const double tick_ms = st.encode_ms + st.llm8_ms + st.head_ms;
+        {
+            char sbuf[384];
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "{\"type\":\"duplex.state\",\"state\":\"%s\",\"probs\":[%.3f,%.3f,%.3f,%.3f,%.3f,%.3f],"
+                          "\"bc\":%.3f,\"en\":%.3f,\"tick_ms\":%.1f,\"rms\":%.4f,\"playing\":%s,\"speech_s\":%.2f}",
+                          llama_voice::EdgeInStateReading::state_name(st.top_state),
+                          st.probs[0], st.probs[1], st.probs[2], st.probs[3], st.probs[4], st.probs[5],
+                          st.backchannel_prob, st.english_prob, tick_ms, rms,
+                          playing ? "true" : "false", static_cast<double>(utt_buf.size()) / 16000.0);
+            (void) send_json(sbuf);
+        }
+
+        if (playing) {
+            // Backchannel immunity ("uh-huh", "yeah", "right"): keep speaking!
+            if (st.top_state == 3 || st.backchannel_prob >= 0.55f) {
+                interrupt_streak = 0;
+                since_bc_ticks = 0;
+                (void) send_json("{\"type\":\"duplex.decision\",\"action\":\"continue\",\"probs\":[0,1,0],\"head_ms\":0,\"reason\":\"backchannel ignored\"}");
+                return;
+            }
+            // Active interruption candidate during playback -> verify with DecisionHead
+            if ((st.top_state == 4 || st.top_state == 1) && rms > 0.012f) {
+                ++interrupt_streak;
+                if (st.top_state == 4 || interrupt_streak >= 2) {
+                    const size_t take = std::min<size_t>(ring_384.size(), 16000u * 2u);
+                    std::span<const float> seg(ring_384.data() + (ring_384.size() - take), take);
+                    auto dec = state.edgein.evaluate_duplex_decision(seg, st, true, 0, 0);
+                    char dbuf[256];
+                    std::snprintf(dbuf, sizeof(dbuf),
+                                  "{\"type\":\"duplex.decision\",\"action\":\"%s\",\"probs\":[%.3f,%.3f,%.3f],\"head_ms\":%.2f,\"reason\":\"playback check\"}",
+                                  dec.action.c_str(), dec.probs[0], dec.probs[1], dec.probs[2], dec.head_ms);
+                    (void) send_json(dbuf);
+                    if (dec.action == "yield") {
+                        elk.unlock();
+                        interrupt_streak = 0;
+                        stop_active_turn("barge_in");
+                        speech_active = true;
+                        silence_ticks = 0;
+                        utt_buf.assign(ring_384.end() - static_cast<ptrdiff_t>(kTickSamp * 4u), ring_384.end());
+                    }
+                }
+            } else {
+                interrupt_streak = 0;
+            }
+            return;
+        }
+
+        // At rest: detect user speech onset, mid-sentence pause hold, and end-of-turn answer trigger
+        const bool active_vox = (st.top_state == 1 || st.top_state == 4 || (rms > 0.015f && st.probs[0] < 0.65f));
+        if (active_vox) {
+            if (!speech_active) {
+                speech_active = true;
+                silence_ticks = 0;
+                const size_t pre = std::min<size_t>(ring_384.size(), kTickSamp * 3u); // 480 ms pre-roll
+                utt_buf.assign(ring_384.end() - static_cast<ptrdiff_t>(pre), ring_384.end());
+            } else {
+                silence_ticks = 0;
+            }
+            return;
+        }
+        if (!speech_active) return;
+
+        ++silence_ticks;
+        if (utt_buf.size() >= 6400u && (st.top_state == 2 || silence_ticks >= 2)) {
+            auto dec = state.edgein.evaluate_duplex_decision(utt_buf, st, false, silence_ticks, since_stop_ticks);
+            char dbuf[256];
+            std::snprintf(dbuf, sizeof(dbuf),
+                          "{\"type\":\"duplex.decision\",\"action\":\"%s\",\"probs\":[%.3f,%.3f,%.3f],\"head_ms\":%.2f,\"reason\":\"turn check (sil=%d)\"}",
+                          dec.action.c_str(), dec.probs[0], dec.probs[1], dec.probs[2], dec.head_ms, silence_ticks);
+            (void) send_json(dbuf);
+
+            if (dec.action == "answer" || silence_ticks >= 7) {
+                std::vector<float> ready = std::move(utt_buf);
+                utt_buf.clear();
+                speech_active = false;
+                silence_ticks = 0;
+                elk.unlock();
+                launch_turn(std::move(ready), {});
+            } else if (dec.action == "ignore" && silence_ticks >= 4) {
+                utt_buf.clear();
+                speech_active = false;
+                silence_ticks = 0;
+            }
+        }
+    };
+
+    llama_voice::ws::Opcode op = llama_voice::ws::Opcode::Text;
+    std::string payload;
+    bool peer_closed = false;
+    while (!g_stop.load() && !closing.load() && llama_voice::ws::read_message(recv_exact, send_fn_locked, op, payload)) {
+        if (op == llama_voice::ws::Opcode::Close) { peer_closed = true; break; }
+        if (op == llama_voice::ws::Opcode::Binary) {
+            const size_t ns = payload.size() / 2u;
+            const auto * s16 = reinterpret_cast<const int16_t *>(payload.data());
+            pending_16k.reserve(pending_16k.size() + ns);
+            for (size_t i = 0; i < ns; ++i) {
+                pending_16k.push_back(static_cast<float>(s16[i]) / 32768.0f);
+            }
+            size_t off = 0;
+            while (pending_16k.size() - off >= kTickSamp && !g_stop.load() && !closing.load()) {
+                process_tick_160ms(pending_16k.data() + off);
+                off += kTickSamp;
+            }
+            if (off > 0) pending_16k.erase(pending_16k.begin(), pending_16k.begin() + static_cast<ptrdiff_t>(off));
+            continue;
+        }
+        if (op != llama_voice::ws::Opcode::Text) continue;
+
+        std::string ev_type;
+        if (!json_get_string(payload, "type", ev_type)) continue;
+
+        if (ev_type == "session.config") {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::string s;
+            if (json_get_string(payload, "voice", s) && !s.empty()) cfg_voice = s;
+            if (json_get_string(payload, "brain", s) && !s.empty()) cfg_brain = s;
+            if (json_get_string(payload, "system_prompt", s) && !s.empty()) cfg_sys_prompt = s;
+            (void) send_json("{\"type\":\"session.configured\",\"voice\":\"" + json_escape(cfg_voice) +
+                             "\",\"brain\":\"" + json_escape(cfg_brain) + "\"}");
+        } else if (ev_type == "playback.state") {
+            bool pl = false;
+            if (json_get_bool(payload, "playing", pl)) {
+                assistant_playing.store(pl);
+            }
+        } else if (ev_type == "turn.text") {
+            std::string t;
+            if (json_get_string(payload, "text", t) && !t.empty()) {
+                launch_turn({}, t);
+            }
+        } else if (ev_type == "turn.cancel") {
+            stop_active_turn("cancel");
+        } else if (ev_type == "turn.clear") {
+            stop_active_turn("clear");
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            chat_history.clear();
+            utt_buf.clear();
+            speech_active = false;
+            silence_ticks = 0;
+        } else if (ev_type == "ping") {
+            (void) send_json("{\"type\":\"pong\"}");
+        }
+    }
+
+    closing.store(true);
+    cancel_gen.store(true);
+    if (gen_worker.joinable()) gen_worker.join();
+    if (peer_closed || !closing.load()) {
+        (void) llama_voice::ws::write_frame(send_fn_locked, llama_voice::ws::Opcode::Close, nullptr, 0);
+    }
+    close_socket(fd);
+    std::fprintf(stderr, "[WS] /v1/realtime/edgein closed (%s)\n", session_id.c_str());
+}
+
 void handle_http_client(SocketHandle fd, ServerState & state) {
     // Read HTTP request header (bounded 30 s deadline so stalled HTTP clients cannot leak threads)
     std::string raw;
@@ -9292,6 +9999,17 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             return;
         }
         const std::string e = "{\"error\":{\"message\":\"Expected WebSocket Upgrade header on /v1/audio/diarize/stream\"}}";
+        send_http_response(fd, 426, "Upgrade Required", "application/json", e.data(), e.size());
+        close_socket(fd);
+        return;
+    }
+    // Native Full-Duplex EdgeIn-Omni-2B + Hybrid Cloned-Voice WebSocket (GET /v1/realtime/edgein)
+    if (method == "GET" && path == "/v1/realtime/edgein") {
+        if (upgrade_hdr.find("websocket") != std::string::npos && !ws_key_hdr.empty()) {
+            handle_edgein_duplex_websocket(fd, state, ws_key_hdr, query, body);
+            return;
+        }
+        const std::string e = "{\"error\":{\"message\":\"Expected WebSocket Upgrade header on /v1/realtime/edgein\"}}";
         send_http_response(fd, 426, "Upgrade Required", "application/json", e.data(), e.size());
         close_socket(fd);
         return;
@@ -9425,6 +10143,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             }()))
            << ",\"npu\":" << state.npu.health_json()
            << ",\"realtime_ws\":true,\"webrtc_signaling\":true,\"batch_transcriptions\":true,\"mcp_endpoint\":true"
+           << ",\"edgein_enabled\":" << (state.has_edgein() ? "true" : "false")
+           << ",\"tts_proxy_enabled\":" << (!state.tts_proxy_url.empty() ? "true" : "false")
            << ",\"sample_rate\":" << srate
            << ",\"default_voice\":\"" << json_escape(state.get_default_voice())
            << "\",\"rss_mb\":" << cur_rss_mb()
@@ -16573,6 +17293,8 @@ void print_usage(const char * prog) {
         "  --voxlock <gguf>           Engine #19 VoxLock target-speaker voice isolation GGUF (24 ms causal, 0 MiB VRAM)\n"
         "  --voxlock-target <n=wav>   Enroll named target speaker clip for /v1/audio/isolate (repeatable)\n"
         "  --wake-voxlock [mode]      Speaker-locked VoxLock on Wyoming ASR: off|auto|always (default: off; auto adds 0 ms on clean single-speaker turns)\n"
+        "  --edgein-dir <dir>         Native full-duplex EdgeIn-Omni-2B GGUF directory (enables GET /v1/realtime/edgein + Duplex Talk UI)\n"
+        "  --tts-proxy-url <url>      Optional remote /v1/audio/speech base URL for hybrid custom voices on /v1/realtime/edgein\n"
         "  --npu-sidecar              Probe & enable opt-in AMD XDNA 2 NPU sidecar accelerator (auto CPU fallback)\n"
         "  --llm-reasoning-mode <m>   Forward reasoning mode to upstream LLM: auto|parallel|on|off|server (default: auto; parallel enables 2-slot Think-While-Talking + Verdict Guard)\n"
         "  --no-llm-bridge-ack        Disable Sophon-style sub-600 ms spoken thinking bridge on complex queries\n"
@@ -16784,6 +17506,8 @@ int main(int argc, char ** argv) {
     std::string                    diarizer_preset      = "offline";
     std::string                    voxlock_path;
     std::string                    wake_voxlock_mode    = "off";
+    std::string                    edgein_dir;
+    std::string                    tts_proxy_url;
     std::vector<std::pair<std::string, std::string>> voxlock_targets;
     bool                           npu_sidecar_enable   = false;
     bool                           llm_bridge_ack       = true;
@@ -17123,6 +17847,8 @@ int main(int argc, char ** argv) {
             else if (a == "--diarizer-cpu") diarizer_force_cpu = true;
             else if (a == "--diarizer-preset" && i + 1 < argc) diarizer_preset = argv[++i];
             else if (a == "--voxlock" && i + 1 < argc) voxlock_path = argv[++i];
+            else if (a == "--edgein-dir" && i + 1 < argc) edgein_dir = argv[++i];
+            else if (a == "--tts-proxy-url" && i + 1 < argc) tts_proxy_url = argv[++i];
             else if (a == "--wake-voxlock") {
                 if (i + 1 < argc && argv[i + 1][0] != '-') {
                     wake_voxlock_mode = to_lower_ascii(argv[++i]);
@@ -17208,7 +17934,8 @@ int main(int argc, char ** argv) {
     const bool want_srota  = !srota_turn_path.empty();
     const bool want_diar   = !diarizer_path.empty();
     const bool want_vox    = !voxlock_path.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_over && !want_ap_bwe && !want_srota && !want_diar && !want_vox && audio_filter_model.empty()) {
+    const bool want_edgein = !edgein_dir.empty();
+    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_over && !want_ap_bwe && !want_srota && !want_diar && !want_vox && !want_edgein && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -17340,6 +18067,8 @@ int main(int argc, char ** argv) {
     state.diarizer_preset     = diarizer_preset;
     state.voxlock_path        = voxlock_path;
     state.wake_voxlock_mode   = wake_voxlock_mode;
+    state.edgein_dir          = edgein_dir;
+    state.tts_proxy_url       = tts_proxy_url;
     state.llm_bridge_ack        = llm_bridge_ack;
     state.speculative_prefill   = speculative_prefill;
     state.cohere_alignatt       = cohere_alignatt;
@@ -17827,6 +18556,32 @@ int main(int argc, char ** argv) {
     }
     if (!kale_default_voice_arg.empty() && want_kale && state.kale.has_voice(kale_default_voice_arg)) {
         state.kale_default_voice = kale_default_voice_arg;
+    }
+    if (want_edgein) {
+        auto pick_ed = [&](const std::string & base, const std::string & q_compact, const std::string & q_full) {
+            const std::string pc = edgein_dir + "/" + base + "-" + q_compact + ".gguf";
+            const std::string pf = edgein_dir + "/" + base + "-" + q_full + ".gguf";
+            return std::filesystem::exists(pc) ? pc : pf;
+        };
+        const std::string p_tk  = pick_ed("edgein-omni-2b-thinker", "q4_k", "q8_0");
+        const std::string p_aud = pick_ed("edgein-omni-2b-audio",   "q5_0", "q8_0");
+        const std::string p_dup = pick_ed("edgein-omni-2b-duplex",  "q5_0", "q8_0");
+        const std::string p_dec = edgein_dir + "/edgein-omni-2b-decoder-12hz-q8_0.gguf";
+        llama_voice::EdgeInLoadOptions eopts;
+        eopts.use_vulkan     = lopts.use_vulkan;
+        eopts.gpu_device     = lopts.gpu_device;
+        eopts.cpu_threads    = lopts.cpu_threads;
+        eopts.max_seq_len    = 1536;
+        eopts.shared_backend = lopts.use_vulkan ? state.shared_gpu_backend() : nullptr;
+        eopts.shared_allocr  = lopts.use_vulkan ? state.shared_gpu_allocr()  : nullptr;
+        if (!state.edgein.load(p_tk, p_aud, p_dup, p_dec, eopts, &err)) {
+            std::fprintf(stderr, "Failed to load EdgeIn-Omni-2B from %s: %s\n", edgein_dir.c_str(), err.c_str());
+            return EXIT_FAILURE;
+        }
+        std::fprintf(stderr, "[Server] Loaded EdgeIn-Omni-2B on %s (%.1f MiB weights, ws=/v1/realtime/edgein, tts_proxy=%s)\n",
+                     state.edgein.backend_name().c_str(),
+                     static_cast<double>(state.edgein.weight_bytes()) / (1024.0 * 1024.0),
+                     state.tts_proxy_url.empty() ? "none" : state.tts_proxy_url.c_str());
     }
     state.sync_voices_meta_locked();
     if (want_spkid) state.sync_speaker_cards_cache_unlocked();

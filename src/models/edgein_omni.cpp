@@ -2470,4 +2470,39 @@ EdgeInGenResult EdgeInOmniModel::generate_from_audio(std::span<const float> pcm_
     return res;
 }
 
+EdgeInGenResult EdgeInOmniModel::speak_text(const std::string &    assistant_text,
+                                            const EdgeInGenOptions & opts,
+                                            const std::function<bool(std::span<const float>, bool)> & on_audio_chunk) const {
+    EdgeInGenResult res;
+    res.text = assistant_text;
+    if (!is_loaded() || !has_talker() || !has_decoder() || assistant_text.empty()) return res;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    std::string spoken = assistant_text;
+    if (opts.normalize_spoken_text && needs_english_spoken_normalization(spoken)) {
+        const std::string norm = TextNormalizer::normalize(spoken, "en");
+        if (!norm.empty()) spoken = norm;
+    }
+
+    const std::string prefix_str = "<|im_start|>user\nSpeak naturally.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    auto prefix_ids = impl_->tokenizer.encode(prefix_str);
+    std::vector<float> feats;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        const auto tp0 = std::chrono::steady_clock::now();
+        auto p_emb = impl_->embed_tokens_host(prefix_ids);
+        if (!impl_->extract_spoken_features_locked(p_emb, static_cast<int>(prefix_ids.size()), spoken, feats)) {
+            return res;
+        }
+        res.prefill_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    }
+
+    const int n_feat = static_cast<int>(feats.size()) / impl_->tk_feat_w;
+    res.audio = synthesize_from_features(feats, n_feat, opts,
+                                         &res.talker_ms, &res.rp_ms, &res.codec_ms,
+                                         &res.ttfa_ms, &res.n_audio_frames, on_audio_chunk);
+    res.total_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+}
+
 } // namespace llama_voice

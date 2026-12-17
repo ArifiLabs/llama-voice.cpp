@@ -148,6 +148,7 @@ audio{width:100%;margin-top:10px}
     <button class="tab" data-tab="tts">TTS Studio</button>
     <button class="tab" data-tab="stt">Transcribe &amp; Diarize</button>
     <button class="tab" data-tab="diar">Live Diarize</button>
+    <button class="tab" data-tab="duplex">Duplex Talk</button>
     <button class="tab" data-tab="lab">Denoise &amp; Echo Lab</button>
   </nav>
 
@@ -709,6 +710,104 @@ audio{width:100%;margin-top:10px}
     </div>
   </section>
 
+  <!-- TAB 7: FULL-DUPLEX EDGEIN-OMNI + HYBRID CLONED VOICE TALK -->
+  <section id="tab-duplex" class="pane">
+    <style>
+      .dx-grid{display:grid;grid-template-columns:1.3fr .9fr;gap:16px}
+      @media(max-width:900px){.dx-grid{grid-template-columns:1fr}}
+      .dx-track{display:flex;align-items:center;gap:14px;background:rgba(255,255,255,.03);border:1px solid var(--border);border-radius:14px;padding:12px 14px;margin-bottom:10px}
+      .dx-orb{width:38px;height:38px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;color:#fff;box-shadow:0 0 18px rgba(0,0,0,.35)}
+      .dx-orb.you{background:radial-gradient(circle at 35% 30%,#6ee7b7,#059669)}
+      .dx-orb.ai{background:radial-gradient(circle at 35% 30%,#fdba74,#ea580c)}
+      .dx-cv{width:100%;height:56px;display:block;border-radius:8px;background:rgba(0,0,0,.22)}
+      .dx-bars{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:10px}
+      .dx-bar{background:rgba(255,255,255,.03);border:1px solid var(--border);border-radius:10px;padding:7px 9px;font-size:12px}
+      .dx-bar-track{height:6px;background:rgba(255,255,255,.08);border-radius:4px;overflow:hidden;margin-top:5px}
+      .dx-bar-fill{height:100%;width:0%;background:var(--accent);transition:width .12s}
+      .dx-chat{max-height:360px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;padding:4px 2px}
+      .dx-msg{padding:10px 12px;border-radius:12px;font-size:13.5px;line-height:1.45;border:1px solid var(--border)}
+      .dx-msg.u{background:rgba(16,185,129,.12);border-color:rgba(16,185,129,.35);align-self:flex-end;max-width:86%}
+      .dx-msg.a{background:rgba(249,115,22,.10);border-color:rgba(249,115,22,.32);align-self:flex-start;max-width:90%}
+      .dx-meta{font-size:11px;color:var(--muted);margin-bottom:3px}
+    </style>
+    <div class="dx-grid">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+          <div>
+            <h2 style="margin:0">Full-Duplex Talk (EdgeIn-Omni-2B + Cloned Voices)</h2>
+            <p class="sub" style="margin:4px 0 0">Live 160 ms neural turn-taking: talk naturally, interrupt mid-sentence, or say "yeah / uh-huh" without cutting the AI off.</p>
+          </div>
+          <span class="pill" id="dxStatus">Idle</span>
+        </div>
+
+        <div class="row" style="margin-bottom:12px">
+          <div>
+            <label for="dxVoice">Voice Output</label>
+            <select id="dxVoice">
+              <option value="edgein">EdgeIn Native (~70 ms, built-in voice)</option>
+              <option value="jarvis_studio">Jarvis (Hybrid custom voice)</option>
+              <option value="joker">Joker (Hybrid Breeze acting)</option>
+              <option value="atlas">Atlas (Hybrid broadcast baritone)</option>
+              <option value="dimitri">Dimitri (Hybrid French narrator)</option>
+              <option value="smith">Agent Smith (Hybrid custom voice)</option>
+              <option value="noir">Noir (Hybrid custom voice)</option>
+              <option value="hal9000">HAL 9000 (Hybrid custom voice)</option>
+            </select>
+          </div>
+          <div>
+            <label for="dxBrain">Thinking Brain</label>
+            <select id="dxBrain">
+              <option value="edgein">EdgeIn-2B (Instant local omni)</option>
+              <option value="llm">Qwen4-35B (:8080 smart brain)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="dx-track">
+          <div class="dx-orb you">YOU</div>
+          <canvas id="dxCvYou" class="dx-cv" width="520" height="56"></canvas>
+        </div>
+        <div class="dx-track">
+          <div class="dx-orb ai" id="dxAiOrb">AI</div>
+          <canvas id="dxCvAi" class="dx-cv" width="520" height="56"></canvas>
+        </div>
+
+        <div class="row" style="margin-top:12px;gap:8px">
+          <button class="fit" id="dxBtnCall" style="min-width:140px">Start Call</button>
+          <button class="sec fit" id="dxBtnStop" disabled>Stop Speaking</button>
+          <button class="sec fit" id="dxBtnClear">Clear Chat</button>
+          <span class="pill" id="dxTickPill">Tick: -- ms</span>
+          <span class="pill" id="dxDecPill">Decision: --</span>
+        </div>
+
+        <div class="dx-bars" id="dxBars">
+          <div class="dx-bar"><div>Silence <b id="dxP0">0%</b></div><div class="dx-bar-track"><div class="dx-bar-fill" id="dxF0"></div></div></div>
+          <div class="dx-bar"><div>Speaking <b id="dxP1">0%</b></div><div class="dx-bar-track"><div class="dx-bar-fill" id="dxF1" style="background:#10b981"></div></div></div>
+          <div class="dx-bar"><div>End of Turn <b id="dxP2">0%</b></div><div class="dx-bar-track"><div class="dx-bar-fill" id="dxF2" style="background:#38bdf8"></div></div></div>
+          <div class="dx-bar"><div>Backchannel <b id="dxP3">0%</b></div><div class="dx-bar-track"><div class="dx-bar-fill" id="dxF3" style="background:#a78bfa"></div></div></div>
+          <div class="dx-bar"><div>Interrupt <b id="dxP4">0%</b></div><div class="dx-bar-track"><div class="dx-bar-fill" id="dxF4" style="background:#f97316"></div></div></div>
+          <div class="dx-bar"><div>Noise / Echo <b id="dxP5">0%</b></div><div class="dx-bar-track"><div class="dx-bar-fill" id="dxF5" style="background:#64748b"></div></div></div>
+        </div>
+
+        <div class="row" style="margin-top:12px;gap:8px">
+          <input id="dxTextIn" type="text" placeholder="Or type a quick message and press Send to test any voice immediately...">
+          <button class="sec fit" id="dxBtnSend">Send Text</button>
+        </div>
+        <p class="note" id="dxNote" style="margin-top:8px">Ready. Use headphones or keep speaker volume moderate for cleanest live barge-in testing.</p>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+          <h2 style="margin:0">Live Conversation</h2>
+          <span class="pill" id="dxModePill">edgein / edgein</span>
+        </div>
+        <div class="dx-chat" id="dxChat">
+          <div class="note">Press Start Call and speak naturally, or type a message on the left.</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
 </main>
 )LVUI";
 
@@ -800,6 +899,10 @@ audio{width:100%;margin-top:10px}
     try {
       const h = await (await fetch('/health')).json();
       healthData = h;
+      if (h.edgein_enabled && !initTab && !window._dxAutoInit && !h.stt_enabled && !h.reverb_enabled) {
+        window._dxAutoInit = true;
+        activateTab('duplex');
+      }
       $('hDot').className = 'dot' + (h.gpu_sleeping ? ' sleep' : '');
       const engs = (h.loaded_engines || []).join(', ') || 'sleeping';
       $('healthPills').innerHTML = [
@@ -2244,6 +2347,235 @@ audio{width:100%;margin-top:10px}
     ldPills();
   };
   ldUi(); ldPills(); ldEmpty(); ldDraw();
+)LVUI";
+        s += R"LVUI(
+  // =========================================================================
+  // TAB 7: FULL-DUPLEX TALK (EdgeIn-Omni-2B + Hybrid Cloned Voices)
+  // =========================================================================
+  const DX = {
+    ws: null, callOn: false, ctx: null, stream: null, proc: null, rs: null,
+    playCtx: null, nextPlay: 0, activeSrcs: [], curGen: 0, playing: false,
+    youHist: new Array(44).fill(0), aiHist: new Array(44).fill(0),
+    msgEls: new Map(), sendBuf: new Int16Array(0), playTimer: null
+  };
+  function dxNote(m) { const el = $('dxNote'); if (el) el.textContent = m; }
+  function dxDrawWave(cvId, hist, colorA, colorB) {
+    const cv = $(cvId); if (!cv) return;
+    const g = cv.getContext('2d'), W = cv.width, H = cv.height;
+    g.clearRect(0, 0, W, H);
+    const cols = hist.length, rows = 7, cw = W / cols, rh = H / rows;
+    for (let c = 0; c < cols; c++) {
+      const lvl = Math.min(1, hist[c] * 5.2);
+      const half = Math.max(0, Math.round(lvl * 3.4));
+      for (let r = 0; r < rows; r++) {
+        const dist = Math.abs(r - 3);
+        const on = dist <= half && lvl > 0.03;
+        g.fillStyle = on ? (dist <= 1 ? colorA : colorB) : 'rgba(255,255,255,0.09)';
+        g.beginPath();
+        g.arc(c * cw + cw * 0.5, r * rh + rh * 0.5, on ? 2.7 : 1.5, 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+  }
+  function dxRedraw() {
+    dxDrawWave('dxCvYou', DX.youHist, '#34d399', '#a7f3d0');
+    dxDrawWave('dxCvAi', DX.aiHist, '#fb923c', '#fed7aa');
+  }
+  function dxPushHist(arr, val) { arr.shift(); arr.push(val); dxRedraw(); }
+  function dxSendCfg() {
+    const v = $('dxVoice').value, b = $('dxBrain').value;
+    $('dxModePill').textContent = v + ' / ' + b;
+    $('dxAiOrb').textContent = v === 'edgein' ? 'EI' : v.slice(0, 3).toUpperCase();
+    if (DX.ws && DX.ws.readyState === 1) {
+      DX.ws.send(JSON.stringify({ type: 'session.config', voice: v, brain: b }));
+    }
+  }
+  function dxStopAudio(sendCancel) {
+    for (const src of DX.activeSrcs) { try { src.stop(); src.disconnect(); } catch {} }
+    DX.activeSrcs = [];
+    if (DX.playCtx) DX.nextPlay = DX.playCtx.currentTime;
+    if (DX.playing) {
+      DX.playing = false;
+      $('dxBtnStop').disabled = true;
+      if (DX.ws && DX.ws.readyState === 1) DX.ws.send(JSON.stringify({ type: 'playback.state', playing: false }));
+    }
+    if (sendCancel && DX.ws && DX.ws.readyState === 1) {
+      DX.ws.send(JSON.stringify({ type: 'turn.cancel' }));
+    }
+  }
+  function dxPlayPcm(buf) {
+    const dv = new DataView(buf);
+    if (buf.byteLength < 10) return;
+    const sr = dv.getUint32(0, true), gid = dv.getUint32(4, true);
+    if (gid < DX.curGen) return;
+    DX.curGen = gid;
+    const i16 = new Int16Array(buf, 8);
+    if (!i16.length) return;
+    if (!DX.playCtx) DX.playCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (DX.playCtx.state === 'suspended') DX.playCtx.resume();
+    const ab = DX.playCtx.createBuffer(1, i16.length, sr);
+    const ch = ab.getChannelData(0);
+    let e = 0;
+    for (let i = 0; i < i16.length; i++) { const v = i16[i] / 32768; ch[i] = v; e += v * v; }
+    dxPushHist(DX.aiHist, Math.sqrt(e / i16.length));
+    const src = DX.playCtx.createBufferSource();
+    src.buffer = ab;
+    src.connect(DX.playCtx.destination);
+    const now = DX.playCtx.currentTime;
+    if (DX.nextPlay < now + 0.015) DX.nextPlay = now + 0.015;
+    src.start(DX.nextPlay);
+    DX.nextPlay += ab.duration;
+    DX.activeSrcs.push(src);
+    if (!DX.playing) {
+      DX.playing = true;
+      $('dxBtnStop').disabled = false;
+      if (DX.ws && DX.ws.readyState === 1) DX.ws.send(JSON.stringify({ type: 'playback.state', playing: true }));
+    }
+    src.onended = () => {
+      const idx = DX.activeSrcs.indexOf(src);
+      if (idx >= 0) DX.activeSrcs.splice(idx, 1);
+      if (!DX.activeSrcs.length && DX.playing) {
+        DX.playing = false;
+        $('dxBtnStop').disabled = true;
+        if (DX.ws && DX.ws.readyState === 1) DX.ws.send(JSON.stringify({ type: 'playback.state', playing: false }));
+      }
+    };
+  }
+  function dxAppendMsg(role, gid, text, meta) {
+    const box = $('dxChat');
+    if (box.firstElementChild && box.firstElementChild.classList.contains('note')) box.innerHTML = '';
+    const key = role + ':' + gid;
+    let el = DX.msgEls.get(key);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'dx-msg ' + (role === 'user' ? 'u' : 'a');
+      el.innerHTML = '<div class="dx-meta"></div><div class="dx-body"></div>';
+      box.appendChild(el);
+      DX.msgEls.set(key, el);
+    }
+    if (meta) el.querySelector('.dx-meta').textContent = meta;
+    el.querySelector('.dx-body').textContent = text;
+    box.scrollTop = box.scrollHeight;
+  }
+  function dxEnsureWs() {
+    if (DX.ws && DX.ws.readyState === 1) return Promise.resolve(DX.ws);
+    return new Promise((res, rej) => {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/v1/realtime/edgein`);
+      ws.binaryType = 'arraybuffer';
+      DX.ws = ws;
+      ws.onopen = () => { dxSendCfg(); res(ws); };
+      ws.onerror = () => rej(new Error('Could not connect to /v1/realtime/edgein (is --edgein-dir loaded?)'));
+      ws.onclose = () => {
+        DX.ws = null;
+        if (DX.callOn) dxStopCall('Disconnected.');
+        else $('dxStatus').textContent = 'Idle';
+      };
+      ws.onmessage = ev => {
+        if (typeof ev.data !== 'string') { dxPlayPcm(ev.data); return; }
+        let m; try { m = JSON.parse(ev.data); } catch { return; }
+        if (m.type === 'session.ready') {
+          $('dxStatus').textContent = 'Connected (' + m.backend + ')';
+          if (!m.tts_proxy) dxNote('Running standalone EdgeIn-Omni-2B (pass --tts-proxy-url to enable custom cloned voices).');
+          else dxNote('Connected! Native EdgeIn (~70 ms) + custom cloned voices + ' + (m.llm ? 'Qwen4-35B brain' : 'EdgeIn-2B brain') + ' ready.');
+        } else if (m.type === 'duplex.state') {
+          if (typeof m.rms === 'number') dxPushHist(DX.youHist, m.rms);
+          if (!DX.playing) dxPushHist(DX.aiHist, 0);
+          $('dxStatus').textContent = m.state + (m.playing ? ' (AI talking)' : '');
+          if (typeof m.tick_ms === 'number') $('dxTickPill').textContent = 'Tick: ' + m.tick_ms.toFixed(0) + ' ms';
+          if (Array.isArray(m.probs)) {
+            for (let i = 0; i < 6; i++) {
+              const pct = Math.round((m.probs[i] || 0) * 100);
+              $('dxP' + i).textContent = pct + '%';
+              $('dxF' + i).style.width = pct + '%';
+            }
+          }
+        } else if (m.type === 'duplex.decision') {
+          $('dxDecPill').textContent = m.action + (m.reason ? ' (' + m.reason + ')' : '');
+        } else if (m.type === 'audio.stop') {
+          DX.curGen = Math.max(DX.curGen, m.gen_id || 0);
+          dxStopAudio(false);
+          dxNote('Barge-in triggered (' + (m.reason || 'yield') + '). Listening to you...');
+        } else if (m.type === 'turn.user') {
+          dxAppendMsg('user', m.gen_id, m.text, 'You');
+        } else if (m.type === 'turn.assistant.delta') {
+          const el = DX.msgEls.get('ai:' + m.gen_id);
+          const prev = el ? el.querySelector('.dx-body').textContent : '';
+          dxAppendMsg('ai', m.gen_id, prev + (m.delta || ''), $('dxVoice').value + ' / ' + $('dxBrain').value);
+        } else if (m.type === 'turn.assistant.done') {
+          const meta = m.voice + ' / ' + m.brain + ' | TTFA ' + Math.round(m.ttfa_ms || 0) + ' ms | total ' + Math.round(m.total_ms || 0) + ' ms';
+          dxAppendMsg('ai', m.gen_id, m.text, meta);
+        } else if (m.type === 'error') {
+          dxNote('Error: ' + m.message);
+        }
+      };
+    });
+  }
+  async function dxStartCall() {
+    try {
+      await dxEnsureWs();
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const src = ctx.createMediaStreamSource(stream);
+      const proc = ctx.createScriptProcessor(2048, 1, 1);
+      const rs = ldResampler(ctx.sampleRate);
+      DX.stream = stream; DX.ctx = ctx; DX.proc = proc; DX.rs = rs; DX.callOn = true; DX.sendBuf = new Int16Array(0);
+      proc.onaudioprocess = ev => {
+        if (!DX.callOn || !DX.ws || DX.ws.readyState !== 1) return;
+        const f16 = rs(ev.inputBuffer.getChannelData(0));
+        const i16 = ldToI16(f16);
+        const merged = new Int16Array(DX.sendBuf.length + i16.length);
+        merged.set(DX.sendBuf); merged.set(i16, DX.sendBuf.length);
+        let o = 0;
+        while (merged.length - o >= 2560) {
+          DX.ws.send(merged.slice(o, o + 2560));
+          o += 2560;
+        }
+        DX.sendBuf = merged.slice(o);
+      };
+      src.connect(proc); proc.connect(ctx.destination);
+      $('dxBtnCall').textContent = 'Hang Up';
+      $('dxBtnCall').className = 'danger fit';
+      dxNote('Live full-duplex call active. Speak naturally or try interrupting mid-sentence!');
+    } catch (err) {
+      dxStopCall('Mic error: ' + err.message);
+    }
+  }
+  function dxStopCall(msg) {
+    DX.callOn = false;
+    dxStopAudio(true);
+    try { if (DX.stream) DX.stream.getTracks().forEach(t => t.stop()); } catch {}
+    try { if (DX.proc) { DX.proc.onaudioprocess = null; DX.proc.disconnect(); } } catch {}
+    try { if (DX.ctx) DX.ctx.close(); } catch {}
+    DX.stream = null; DX.proc = null; DX.ctx = null;
+    $('dxBtnCall').textContent = 'Start Call';
+    $('dxBtnCall').className = 'fit';
+    $('dxStatus').textContent = DX.ws ? 'Connected (mic off)' : 'Idle';
+    if (msg) dxNote(msg);
+  }
+  $('dxBtnCall').onclick = () => { if (DX.callOn) dxStopCall('Call ended.'); else dxStartCall(); };
+  $('dxBtnStop').onclick = () => dxStopAudio(true);
+  $('dxBtnClear').onclick = () => {
+    dxStopAudio(true);
+    $('dxChat').innerHTML = '<div class="note">Cleared. Start speaking or send a message.</div>';
+    DX.msgEls.clear();
+    if (DX.ws && DX.ws.readyState === 1) DX.ws.send(JSON.stringify({ type: 'turn.clear' }));
+  };
+  $('dxVoice').onchange = dxSendCfg;
+  $('dxBrain').onchange = dxSendCfg;
+  async function dxSendText() {
+    const t = $('dxTextIn').value.trim();
+    if (!t) return;
+    $('dxTextIn').value = '';
+    try {
+      const ws = await dxEnsureWs();
+      dxSendCfg();
+      ws.send(JSON.stringify({ type: 'turn.text', text: t }));
+    } catch (err) { dxNote(err.message); }
+  }
+  $('dxBtnSend').onclick = dxSendText;
+  $('dxTextIn').onkeydown = ev => { if (ev.key === 'Enter') dxSendText(); };
+  dxRedraw();
 )LVUI";
         s += R"LVUI(})();
 </script>
