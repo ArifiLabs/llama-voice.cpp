@@ -925,6 +925,26 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   .site-footer { padding: 20px 14px 26px; gap: 12px; }
   .sf-pill { padding: 7px 11px; font-size: 12.5px; }
 }
+
+/* Fix Explorer sidebar clipping & remove horizontal scrollbar */
+.sec-exp .m-rows { overflow-x: hidden !important; overflow-y: auto; }
+.sec-exp .col-hdr, .sec-exp .m-row { grid-template-columns: minmax(0,1fr) 68px 66px 76px !important; gap: 6px !important; }
+.sec-exp .mr-main { min-width: 0; overflow: hidden; }
+.sec-exp .mr-name { min-width: 0; }
+.sec-exp .mr-name strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sec-exp .mr-tag { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sec-exp .mr-col { overflow: hidden; text-overflow: ellipsis; }
+
+
+/* Clean SVG focus (no harsh white mouse-click ring), sortable column headers, floating Back-to-Top button */
+.sec-exp svg g.stage-node:focus { outline: none; }
+.sec-exp svg g.stage-node:focus-visible rect:first-of-type { stroke: #ff9d42 !important; stroke-width: 2.2 !important; }
+.sec-exp .col-hdr span { cursor: pointer; user-select: none; transition: color .14s ease; }
+.sec-exp .col-hdr span:hover, .sec-exp .col-hdr span.sorted { color: #ff9d42; }
+.back-top-btn { position: fixed; right: 22px; bottom: 22px; z-index: 60; display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; border-radius: 999px; border: 1px solid rgba(255,255,255,.16); background: rgba(14,16,24,.92); color: #e8edf7; font: 700 12px/1 "Arifi Sans", system-ui, sans-serif; box-shadow: 0 10px 28px rgba(0,0,0,.55); cursor: pointer; opacity: 0; pointer-events: none; transform: translateY(10px); transition: opacity .18s ease, transform .18s ease, border-color .15s ease; backdrop-filter: blur(8px); }
+.back-top-btn.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
+.back-top-btn:hover { border-color: #ff7a00; color: #fff; }
+
 </style>
 </head>
 <body data-surface="{{SURFACE_MODE}}">
@@ -1045,7 +1065,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   <circle cx="42" cy="74" r="36" fill="#111a2c" stroke="#38bdf8" stroke-width="2"/>
   <text x="42" y="71" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="800" fill="#fff">Audio In</text>
   <text x="42" y="86" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#38bdf8">Mic / File</text>
-  <text x="330" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#38bdf8" letter-spacing="1.2">LISTEN &amp; UNDERSTAND (MIC IN)</text><text x="652" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#cbd5e1" letter-spacing="1.2">YOUR BRAIN / APP</text><text x="892" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80" letter-spacing="1.2">SPEAK &amp; MASTER (AUDIO OUT)</text><line x1="78" y1="74" x2="93" y2="74" stroke="#38bdf8" stroke-width="2" marker-end="url(#aC)"/><g class="stage-node" data-stage="clean-mic" role="button" tabindex="0">  <rect x="98" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="151.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">1. Clean Mic</text>  <text x="151.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Denoise + 5 DSP</text>  <rect x="125.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="151.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">7 tools</text></g><line x1="204" y1="74" x2="212" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="wake-turn" role="button" tabindex="0">  <rect x="216" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="269.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">2. Wake / Turn</text>  <text x="269.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Wake · VAD · EOT</text>  <rect x="243.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="269.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="322" y1="74" x2="330" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="stt" role="button" tabindex="0">  <rect x="334" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="387.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">3. Listen</text>  <text x="387.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">STT / ASR</text>  <rect x="361.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="387.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="440" y1="74" x2="448" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="speaker-id" role="button" tabindex="0">  <rect x="452" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="505.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">4. Who Spoke</text>  <text x="505.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Speaker ID</text>  <rect x="479.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="505.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">2 tools</text></g><line x1="558" y1="74" x2="581" y2="74" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aC)"/><g class="stage-node" data-stage="llm-jump" role="button" tabindex="0">  <rect x="586" y="28" width="132" height="92" rx="13" fill="#0f131f" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5 3"/>  <text x="652" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">Your LLM / App</text>  <text x="652" y="72" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">llama.cpp · HA</text>  <text x="652" y="87" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">OpenAI · MCP</text>  <text x="652" y="106" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.2" fill="#38bdf8">Text in &lt;-&gt; out</text></g><line x1="718" y1="74" x2="746" y2="74" stroke="#4ade80" stroke-width="1.8" marker-end="url(#aG)"/><g class="stage-node stage-active" data-stage="tts" role="button" tabindex="0">  <rect x="752" y="28" width="126" height="92" rx="12" fill="#2b1707" stroke="#ff7a00" stroke-width="2.2"/>  <text x="815.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">5. Speak &amp; Clone</text>  <text x="815.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#ffb347">TTS + Codec</text>  <rect x="785.0" y="86" width="60" height="19" rx="9.5" fill="rgba(255,122,0,0.22)"/>  <text x="815.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#fde68a">7 models</text></g><line x1="878" y1="74" x2="889" y2="74" stroke="#4ade80" stroke-width="1.6" marker-end="url(#aG)"/><g class="stage-node" data-stage="studio-48k" role="button" tabindex="0">  <rect x="894" y="28" width="126" height="92" rx="12" fill="#111b19" stroke="#25443a" stroke-width="1.4"/>  <text x="957.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">6. 48 kHz Polish</text>  <text x="957.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80">Studio BWE</text>  <rect x="927.0" y="86" width="60" height="19" rx="9.5" fill="#192b25"/>  <text x="957.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#bbf7d0">3 models</text></g><line x1="1020" y1="74" x2="1126" y2="74" stroke="#4ade80" stroke-width="2" marker-end="url(#aG)"/><text x="1073" y="65" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#86efac">24/48 kHz</text><path d="M 42 114 L 42 164 L 93 164" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><line x1="652" y1="125" x2="652" y2="140" stroke="#a855f7" stroke-width="1.6" stroke-dasharray="3 2" marker-start="url(#aP)" marker-end="url(#aP)"/><path d="M 1025 164 L 1174 164 L 1174 116" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><g class="stage-node" data-stage="full-duplex" role="button" tabindex="0">  <rect x="98" y="142" width="922" height="44" rx="11" fill="#171127" stroke="#6d43ab" stroke-width="1.5"/>  <rect x="112" y="153" width="144" height="22" rx="6" fill="rgba(192,132,252,0.2)"/>  <text x="184" y="168" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#e9d5ff">TWO-WAY FULL-DUPLEX</text>  <text x="272" y="169" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13.2" font-weight="800" fill="#ffffff">Listen + Think + Speak Live (EdgeIn-Omni-2B · 1 model)</text>  <text x="1006" y="168" text-anchor="end" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10.5" fill="#d8b4fe">71 ms start · interrupt both ways &lt;-&gt;</text></g>
+  <text x="330" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#38bdf8" letter-spacing="1.2">LISTEN &amp; UNDERSTAND (MIC IN)</text><text x="652" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#cbd5e1" letter-spacing="1.2">YOUR BRAIN / APP</text><text x="892" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80" letter-spacing="1.2">SPEAK &amp; MASTER (AUDIO OUT)</text><line x1="78" y1="74" x2="93" y2="74" stroke="#38bdf8" stroke-width="2" marker-end="url(#aC)"/><g class="stage-node" data-stage="clean-mic" role="button" tabindex="0">  <rect x="98" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="151.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">1. Clean Mic</text>  <text x="151.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Denoise + 5 DSP</text>  <rect x="125.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="151.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">7 tools</text></g><line x1="204" y1="74" x2="212" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="wake-turn" role="button" tabindex="0">  <rect x="216" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="269.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">2. Wake / Turn</text>  <text x="269.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Wake · VAD · EOT</text>  <rect x="243.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="269.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="322" y1="74" x2="330" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="stt" role="button" tabindex="0">  <rect x="334" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="387.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">3. Listen</text>  <text x="387.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">STT / ASR</text>  <rect x="361.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="387.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="440" y1="74" x2="448" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="speaker-id" role="button" tabindex="0">  <rect x="452" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="505.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">4. Who Spoke</text>  <text x="505.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Speaker ID</text>  <rect x="479.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="505.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">2 tools</text></g><line x1="558" y1="74" x2="581" y2="74" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aC)"/><g class="stage-node" data-stage="llm-jump" role="button" tabindex="0">  <rect x="586" y="28" width="132" height="92" rx="13" fill="#0f131f" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5 3"/>  <text x="652" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">Your LLM / App</text>  <text x="652" y="72" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">llama.cpp · HA</text>  <text x="652" y="87" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">OpenAI · MCP</text>  <text x="652" y="106" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.2" fill="#38bdf8">Text in &lt;-&gt; out</text></g><line x1="718" y1="74" x2="746" y2="74" stroke="#4ade80" stroke-width="1.8" marker-end="url(#aG)"/><g class="stage-node stage-active" data-stage="tts" role="button" tabindex="0">  <rect x="752" y="28" width="126" height="92" rx="12" fill="#111b19" stroke="#25443a" stroke-width="1.4"/>  <text x="815.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">5. Speak &amp; Clone</text>  <text x="815.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80">TTS + Codec</text>  <rect x="785.0" y="86" width="60" height="19" rx="9.5" fill="#192b25"/>  <text x="815.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#bbf7d0">6 models</text></g><line x1="878" y1="74" x2="889" y2="74" stroke="#4ade80" stroke-width="1.6" marker-end="url(#aG)"/><g class="stage-node" data-stage="studio-48k" role="button" tabindex="0">  <rect x="894" y="28" width="126" height="92" rx="12" fill="#111b19" stroke="#25443a" stroke-width="1.4"/>  <text x="957.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">6. 48 kHz Polish</text>  <text x="957.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80">Studio BWE</text>  <rect x="927.0" y="86" width="60" height="19" rx="9.5" fill="#192b25"/>  <text x="957.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#bbf7d0">3 models</text></g><line x1="1020" y1="74" x2="1126" y2="74" stroke="#4ade80" stroke-width="2" marker-end="url(#aG)"/><text x="1073" y="65" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#86efac">24/48 kHz</text><path d="M 42 114 L 42 164 L 93 164" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><line x1="652" y1="125" x2="652" y2="140" stroke="#a855f7" stroke-width="1.6" stroke-dasharray="3 2" marker-start="url(#aP)" marker-end="url(#aP)"/><path d="M 1025 164 L 1174 164 L 1174 116" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><g class="stage-node" data-stage="full-duplex" role="button" tabindex="0">  <rect x="98" y="142" width="922" height="44" rx="11" fill="#171127" stroke="#6d43ab" stroke-width="1.5"/>  <rect x="112" y="153" width="144" height="22" rx="6" fill="rgba(192,132,252,0.2)"/>  <text x="184" y="168" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#e9d5ff">TWO-WAY FULL-DUPLEX</text>  <text x="272" y="169" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13.2" font-weight="800" fill="#ffffff">Listen + Think + Speak Live (EdgeIn-Omni-2B · 1 model)</text>  <text x="1006" y="168" text-anchor="end" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10.5" fill="#d8b4fe">71 ms start · interrupt both ways &lt;-&gt;</text></g>
   <circle cx="1174" cy="74" r="36" fill="#0d1e17" stroke="#4ade80" stroke-width="2"/>
   <text x="1174" y="71" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="800" fill="#fff">Output</text>
   <text x="1174" y="86" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#4ade80">Spk / WAV</text>
@@ -1602,7 +1622,49 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
   const pipeRoot = document.getElementById("sec-pipeline");
   let activeStageId = "tts";
   let activeModelIdx = 0;
-  let expMode = "overview"; // "overview" | "engineering"
+  let expMode = "overview";
+  let sortCol = null; // "name" | "lang" | "size" | "speed"
+  let sortDir = -1;   // -1 desc, 1 asc
+
+  const LLM_APP_STAGE = {
+    num: 0, id: "llm-jump", human: "Your LLM / App", tech: "OpenAI · Wyoming · MCP · llama.cpp",
+    summary: "One single local binary plugs into your existing LLM, smart home, coding agent, or browser without bridges.",
+    models: [
+      { id: "conn-llamacpp", name: "llama.cpp (Shared GPU)", license: "MIT", best_for: "Co-resident local LLM sharing one iGPU with 0 MiB voice idle VRAM", size: "0 B overhead", speed: "0 ms wake", languages: "Any LLM", hf_repo: "ArifiLabs", cmd: "llama-voice-server --profile smart-home --idle-sleep-s 300 --llm-wake-url http://127.0.0.1:8081/health", what_we_did: "Automatic GPU idle-sleep unloads voice weights to 0 MiB VRAM so a 35B MoE LLM keeps full headroom, and wakes sleeping LLMs on wake word.", before_after: "6.1 GiB free headroom on a 32 GB box running OS + 35B LLM + voice.", ruled_out: "Kept voice always-on front-end 100% CPU so Vulkan never deadlocks against llama.cpp." },
+      { id: "conn-ha", name: "Home Assistant Wyoming", license: "MIT", best_for: "Drop-in local smart-home wake word, STT, and cloned TTS over TCP", size: "0 B overhead", speed: "3 TCP ports", languages: "600+ langs", hf_repo: "ArifiLabs", cmd: "llama-voice-server --profile smart-home --wyoming-stt-port 10301 --wyoming-tts-port 10207 --wyoming-wake-port 10400", what_we_did: "Native C++20 Wyoming protocol server replacing 4 separate Python Docker containers in one process.", before_after: "11/11 Home Assistant E2E tests green with -770 ms faster turn close via SAVA.", ruled_out: "Replaced fixed silence timers with neural-first SAVA + UTF-8 multilingual gate." },
+      { id: "conn-openai", name: "OpenAI API Drop-In", license: "MIT", best_for: "Point any OpenAI TTS, Whisper, or Realtime client at your local URL", size: "0 B overhead", speed: "HTTP / WS", languages: "600+ langs", hf_repo: "ArifiLabs", cmd: "curl http://127.0.0.1:8080/v1/audio/speech -d '{\"model\":\"omnivoice\",\"input\":\"Hello local voice.\"}' -o out.wav", what_we_did: "Built native /v1/audio/speech, /v1/audio/transcriptions, and /v1/realtime WebSocket endpoints directly into llama-voice-server.", before_after: "Zero API keys, zero cloud latency, drop-in compatible with Open-WebUI and SDKs.", ruled_out: "No Python FastAPI wrapper needed in the hot path." },
+      { id: "conn-mcp", name: "AI Coding Agents (MCP)", license: "MIT", best_for: "Native POST /mcp voice tools for Claude, Cursor, Antigravity, and agents", size: "0 B overhead", speed: "JSON-RPC", languages: "Any agent", hf_repo: "ArifiLabs", cmd: "curl -X POST http://127.0.0.1:8080/mcp -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'", what_we_did: "Embedded MCP tool server directly inside the C++20 binary for synthesis, transcription, cloning, and denoising.", before_after: "Direct 1-hop tool calls with zero sidecar processes.", ruled_out: "Dropped fragile stdio Python MCP shims." },
+      { id: "conn-webrtc", name: "Live Browser WebRTC", license: "MIT", best_for: "48 kHz interruptible two-way browser calls & 8-speaker live diarization", size: "0 B overhead", speed: "71 ms start", languages: "Multilingual", hf_repo: "ArifiLabs", cmd: "llama-voice-server --edgein-omni models/edgein-omni-2b.gguf --port 8080", what_we_did: "Embedded Web Console at http://localhost:8080 serving Live Diarize, Duplex Talk, TTS Studio, and Denoise Lab.", before_after: "Zero external frontend build or Node.js server required.", ruled_out: "All assets compiled straight into web_ui.hpp." },
+      { id: "conn-cli", name: "Desktop Push-to-Talk CLI", license: "MIT", best_for: "Offline terminal dictation, batch transcription, and 48 kHz WAV mastering", size: "3.5 MB bin", speed: "Native C++20", languages: "600+ langs", hf_repo: "ArifiLabs", cmd: "llama-voice-cli --stt models/cohere-nano-q5_0.gguf --input clip.wav", what_we_did: "Standalone llama-voice-cli for Linux, Windows, and macOS with automatic SHA-256 model downloader.", before_after: "Runs anywhere with zero Python or ffmpeg installed.", ruled_out: "Stripped legacy runtime dependencies completely." }
+    ]
+  };
+
+  function langRank(s) {
+    const t = String(s || "");
+    if (/any|agnostic|audio|llm|agent/i.test(t)) return 999;
+    const m = t.match(/(\d+)/);
+    if (m) return parseInt(m[1], 10);
+    if (/en.*zh/i.test(t)) return 2;
+    return 1;
+  }
+  function sizeMb(s) {
+    const t = String(s || "");
+    const m = t.match(/([\d.]+)\s*(GiB|MiB|KiB|MB|GB|B)/i);
+    if (!m) return 0;
+    const v = parseFloat(m[1]), u = m[2].toLowerCase();
+    if (u === "gib" || u === "gb") return v * 1024;
+    if (u === "kib") return v / 1024;
+    if (u === "b") return 0;
+    return v;
+  }
+  function speedNum(s) {
+    const t = String(s || "");
+    const mx = t.match(/([\d.]+)\s*(?:to\s*([\d.]+)\s*)?x/i);
+    if (mx) return parseFloat(mx[2] || mx[1]);
+    const mm = t.match(/([\d.]+)\s*ms/i);
+    if (mm) return 1000 / Math.max(1, parseFloat(mm[1]));
+    return 0;
+  }
 
   const USE_CASES = {
     "all 30 tools":     { stages: ["clean-mic","wake-turn","stt","speaker-id","tts","studio-48k","full-duplex"], open: "tts", model: 0 },
@@ -1631,12 +1693,14 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
   }
   function shortSize(s) {
     const m = String(s || "").match(/[\d.]+\s*(?:to\s*[\d.]+\s*)?(?:GiB|MiB|KiB|bytes)/i);
-    return m ? m[0].replace(/bytes/i, "0 B") : String(s || "").slice(0, 14);
+    if (!m) return String(s || "").slice(0, 12);
+    return m[0].replace(/bytes/i, "0 B").replace(/\s+to\s+/i, "-");
   }
   function shortSpeed(s) {
     const str = String(s || "");
     const m = str.match(/[\d.]+\s*(?:to\s*[\d.]+\s*)?x\s*RT/i) || str.match(/[\d.]+\s*ms/i);
-    return m ? m[0].replace(/RT/i, "live") : str.slice(0, 14);
+    if (!m) return str.slice(0, 12);
+    return m[0].replace(/\s+to\s+/i, "-").replace(/\s*RT/i, " RT").replace(/x RT/i, "x");
   }
   function copyText(txt, el) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -1650,6 +1714,7 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
   }
 
   function getStage(id) {
+    if (id === "llm-jump") return LLM_APP_STAGE;
     return STAGES.find(s => s.id === id) || STAGES[4] || STAGES[0];
   }
 
@@ -1657,7 +1722,23 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
     if (!pipeRoot || !STAGES.length) return;
     const st = getStage(activeStageId);
     if (!st) return;
-    const models = st.models || [];
+    const baseModels = (st.models || []).slice();
+    const models = sortCol ? baseModels.sort((a, b) => {
+      let va, vb;
+      if (sortCol === "name") { va = a.name.toLowerCase(); vb = b.name.toLowerCase(); return va < vb ? -sortDir : (va > vb ? sortDir : 0); }
+      if (sortCol === "lang") { va = langRank(a.languages); vb = langRank(b.languages); }
+      else if (sortCol === "size") { va = sizeMb(a.size); vb = sizeMb(b.size); }
+      else { va = speedNum(a.speed); vb = speedNum(b.speed); }
+      return (va - vb) * sortDir;
+    }) : baseModels;
+    const hdrSpans = pipeRoot.querySelectorAll(".col-hdr span");
+    const hdrMeta = [["name","Model"],["lang","Langs"],["size","Size"],["speed","Speed"]];
+    hdrSpans.forEach((sp, i) => {
+      const [key, lbl] = hdrMeta[i] || [];
+      if (!key) return;
+      sp.classList.toggle("sorted", sortCol === key);
+      sp.innerHTML = lbl + (sortCol === key ? (sortDir > 0 ? " &#9652;" : " &#9662;") : "");
+    });
     if (activeModelIdx >= models.length) activeModelIdx = 0;
     const mod = models[activeModelIdx] || models[0];
 
@@ -1669,14 +1750,14 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
     // Update left pane header & rows
     const lpHdr = pipeRoot.querySelector(".lp-hdr strong");
     if (lpHdr) {
-      const prefix = st.num ? ("Stage " + st.num + ": ") : "Alt Path: ";
+      const prefix = st.num ? ("Stage " + st.num + ": ") : (st.id === "llm-jump" ? "Integrations: " : "Alt Path: ");
       lpHdr.textContent = prefix + st.human + " (" + models.length + (models.length === 1 ? " Engine)" : " Engines)");
     }
     const rowsWrap = pipeRoot.querySelector(".m-rows");
     if (rowsWrap) {
       rowsWrap.innerHTML = models.map((m, idx) => {
         const dotCls = isNonComm(m.license) ? "d-nc" : "d-ok";
-        const tag = String(m.best_for || "").split(",")[0].slice(0, 34);
+        const tag = String(m.best_for || "").split(",")[0];
         return '<button type="button" class="m-row' + (idx === activeModelIdx ? ' on' : '') + '" data-midx="' + idx + '">' +
           '<div class="mr-main">' +
             '<div class="mr-name"><span class="dot ' + dotCls + '"></span><strong>' + esc(m.name) + '</strong></div>' +
@@ -1804,11 +1885,6 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
     pipeRoot.querySelectorAll("svg g.stage-node").forEach(g => {
       const activate = () => {
         const sid = g.getAttribute("data-stage");
-        if (sid === "llm-jump") {
-          const intSec = document.getElementById("sec-int");
-          if (intSec) intSec.scrollIntoView({ behavior: "smooth" });
-          return;
-        }
         pipeRoot.querySelectorAll("svg g.stage-node").forEach(x => x.classList.remove("dimmed"));
         activeStageId = sid;
         activeModelIdx = 0;
@@ -1818,9 +1894,35 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); } });
     });
 
+    // Wire sortable column headers (Model / Langs / Size / Speed)
+    const sortKeys = ["name", "lang", "size", "speed"];
+    pipeRoot.querySelectorAll(".col-hdr span").forEach((sp, idx) => {
+      sp.title = "Click to sort";
+      sp.addEventListener("click", () => {
+        const k = sortKeys[idx];
+        if (!k) return;
+        if (sortCol === k) sortDir = -sortDir;
+        else { sortCol = k; sortDir = (k === "name" || k === "size") ? 1 : -1; }
+        activeModelIdx = 0;
+        renderExplorer();
+      });
+    });
+
     // Initial render so clicking rows works immediately on first load
     renderExplorer();
   }
+
+  // Floating Back-to-Top pill so users always have a 1-click return after jumping/scrolling down
+  const topBtn = document.createElement("button");
+  topBtn.type = "button";
+  topBtn.className = "back-top-btn";
+  topBtn.innerHTML = "&uarr; Top";
+  topBtn.setAttribute("aria-label", "Back to top");
+  topBtn.addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
+  document.body.appendChild(topBtn);
+  window.addEventListener("scroll", () => {
+    topBtn.classList.toggle("show", window.scrollY > 480);
+  }, { passive: true });
 
   // ================================================================
   // 2. 2D AUDIO LIBRARY (#sec-audio) - REAL FFT BARS, CENTERED SVG PLAY, CLICK-TO-SWITCH
