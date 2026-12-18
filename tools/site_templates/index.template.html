@@ -946,6 +946,13 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
 .back-top-btn.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
 .back-top-btn:hover { border-color: #ff7a00; color: #fff; }
 
+
+.sec-mem .llm-ctrl { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sec-mem .llm-sel { background: #141824; color: #f4f6fa; border: 1px solid #2e364c; border-radius: 7px; padding: 5px 8px; font: 700 11.5px/1.2 "Geist Mono", monospace; cursor: pointer; }
+.sec-mem .llm-sel:hover, .sec-mem .llm-sel:focus { border-color: #ff7a00; outline: none; }
+.sec-mem .llm-rng { width: 92px; accent-color: #ff7a00; cursor: pointer; }
+.sec-mem .llm-val { font: 700 11.5px/1 "Geist Mono", monospace; color: #cbd5e1; min-width: 52px; text-align: right; }
+
 </style>
 </head>
 <body data-surface="{{SURFACE_MODE}}">
@@ -1239,10 +1246,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
         <span class="ctrl-lbl">Machine RAM</span>
         <div class="cp-set"><span class="cp">8 GB</span><span class="cp">16 GB</span><span class="cp active">32 GB</span><span class="cp">64 GB+</span></div>
       </div>
-      <div class="ctrl-grp">
-        <span class="ctrl-lbl">Also Running</span>
-        <div class="cp-set"><span class="cp">No LLM</span><span class="cp">8B LLM (~6 GiB)</span><span class="cp active">35B MoE (~20 GiB)</span></div>
-      </div>
+      <div class="ctrl-grp"><span class="ctrl-lbl">Also Running LLM</span><div class="llm-ctrl"><select class="llm-sel" aria-label="Local LLM size preset"><option value="0">No LLM (0 GiB)</option><option value="2.5">2B-4B (~2.5 GiB)</option><option value="6.5">8B-9B (~6.5 GiB)</option><option value="16.5">24B-27B (~16.5 GiB)</option><option value="20.5" selected>35B MoE (~20.5 GiB)</option><option value="42">70B+ (~42 GiB)</option><option value="custom">Custom GiB</option></select><input type="range" class="llm-rng" min="0" max="48" step="0.5" value="20.5" aria-label="Adjust LLM memory GiB"><span class="llm-val">20.5 GiB</span></div></div>
       <div class="ctrl-grp">
         <span class="ctrl-lbl">Runtime</span>
         <div class="cp-set"><span class="cp active">Native</span><span class="cp">Docker</span></div>
@@ -2404,38 +2408,57 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
         tradeoff: "8-speaker meeting transcription plus 48 kHz studio restoration. Drops GPU VRAM back to 0 MiB when idle."
       }
     ];
-    let ramGb = 32, llmGb = 20.5, llmLabel = "Local LLM (35B MoE)", isDocker = false, packIdx = 1, osMode = "linux";
+    const OS_SPEC = {
+      linux:   { label: "Linux & Apps",   base8: 3.0, base16: 4.5, dockerGb: 1.0, dockerLbl: "Docker" },
+      windows: { label: "Windows & Apps", base8: 5.5, base16: 8.0, dockerGb: 2.2, dockerLbl: "Docker (WSL2)" },
+      macos:   { label: "macOS & Apps",   base8: 4.5, base16: 6.0, dockerGb: 2.0, dockerLbl: "Docker (VM)" }
+    };
+    let ramGb = 32, llmGb = 20.5, llmLabel = "Local LLM (35B MoE)", isDocker = false, packIdx = 1, hostOs = "linux";
+
+    function syncLlmLabel() {
+      if (llmGb <= 0) llmLabel = "No LLM";
+      else if (llmGb <= 4.0) llmLabel = "Local LLM (2B-4B)";
+      else if (llmGb <= 9.0) llmLabel = "Local LLM (8B-9B)";
+      else if (llmGb <= 18.0) llmLabel = "Local LLM (24B-27B)";
+      else if (llmGb <= 24.0) llmLabel = "Local LLM (35B MoE)";
+      else llmLabel = "Local LLM (" + llmGb.toFixed(1) + " GiB)";
+    }
 
     function renderMem() {
       const p = PACKS[packIdx];
-      const osGb = ramGb <= 8 ? 3.2 : (ramGb <= 16 ? 4.0 : 4.5);
-      const dkGb = isDocker ? 1.4 : 0.0;
+      const osInfo = OS_SPEC[hostOs] || OS_SPEC.linux;
+      const osGb = ramGb <= 8 ? osInfo.base8 : osInfo.base16;
+      const dkGb = isDocker ? osInfo.dockerGb : 0.0;
       const used = osGb + dkGb + llmGb + p.mem;
       const free = ramGb - used;
 
       const bTitle = memRoot.querySelector(".b-title");
-      if (bTitle) bTitle.innerHTML = "Real Memory Stack <span>(" + ramGb + " GB machine · " + (isDocker ? "Docker + " : "") + "GPU voice weights unload to 0 MiB when idle)</span>";
+      if (bTitle) {
+        const osName = hostOs === "windows" ? "Windows" : (hostOs === "macos" ? "macOS" : "Linux");
+        bTitle.innerHTML = "Real Memory Stack <span>(" + ramGb + " GB " + osName + (isDocker ? " + Docker" : "") + " · GPU voice weights unload to 0 MiB idle)</span>";
+      }
       const bFree = memRoot.querySelector(".b-free");
       if (bFree) {
         bFree.classList.toggle("tight", free < 1.5);
         bFree.innerHTML = free >= 0
           ? (free.toFixed(1) + " GiB <span>free headroom</span>")
-          : ("-" + Math.abs(free).toFixed(1) + " GiB <span>over budget (drop LLM or use CPU-Only)</span>");
+          : ("-" + Math.abs(free).toFixed(1) + " GiB <span>over budget (smaller LLM or CPU-Only)</span>");
       }
       const track = memRoot.querySelector(".stack-track");
       if (track) {
-        const pct = (v) => Math.max(v > 0 ? 2.2 : 0, Math.min(100, (v / ramGb) * 100)).toFixed(1) + "%";
+        const denom = Math.max(ramGb, used);
+        const pct = (v) => Math.max(v > 0 ? 2.2 : 0, Math.min(100, (v / denom) * 100)).toFixed(1) + "%";
         track.innerHTML =
-          '<div class="seg seg-os" style="width:' + pct(osGb) + '" title="OS & Apps"></div>' +
-          (dkGb > 0 ? '<div class="seg seg-dk" style="width:' + pct(dkGb) + '" title="Docker Runtime"></div>' : '') +
+          '<div class="seg seg-os" style="width:' + pct(osGb) + '" title="' + esc(osInfo.label) + '"></div>' +
+          (dkGb > 0 ? '<div class="seg seg-dk" style="width:' + pct(dkGb) + '" title="' + esc(osInfo.dockerLbl) + '"></div>' : '') +
           (llmGb > 0 ? '<div class="seg seg-llm" style="width:' + pct(llmGb) + '" title="' + esc(llmLabel) + '"></div>' : '') +
           '<div class="seg seg-vc" style="width:' + pct(p.mem) + '" title="llama-voice.cpp"></div>';
       }
       const leg = memRoot.querySelector(".legend");
       if (leg) {
         leg.innerHTML =
-          '<span><i class="sw sw-os"></i>OS &amp; Apps <b>' + osGb.toFixed(1) + ' GiB</b></span>' +
-          (dkGb > 0 ? '<span><i class="sw sw-dk"></i>Docker <b>' + dkGb.toFixed(1) + ' GiB</b></span>' : '') +
+          '<span><i class="sw sw-os"></i>' + esc(osInfo.label) + ' <b>' + osGb.toFixed(1) + ' GiB</b></span>' +
+          (dkGb > 0 ? '<span><i class="sw sw-dk"></i>' + esc(osInfo.dockerLbl) + ' <b>' + dkGb.toFixed(1) + ' GiB</b></span>' : '') +
           (llmGb > 0 ? '<span><i class="sw sw-llm"></i>' + esc(llmLabel) + ' <b>' + llmGb.toFixed(1) + ' GiB</b></span>' : '') +
           '<span class="v-hi"><i class="sw sw-vc"></i>llama-voice.cpp <b>' + p.mem.toFixed(2) + ' GiB</b></span>' +
           '<span><i class="sw sw-fr"></i>Free <b>' + Math.max(0, free).toFixed(1) + ' GiB</b></span>';
@@ -2454,24 +2477,25 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       }
       if (dRows[1]) dRows[1].querySelector(".d-v").textContent = p.tradeoff;
 
-      // OS commands
-      const codeEl = memRoot.querySelector("pre.code");
-      const effOs = isDocker ? "docker" : osMode;
+      // Highlight OS tab (Linux/Windows/macOS, or Docker if Docker runtime is selected)
+      const cmdMode = isDocker ? "docker" : hostOs;
       memRoot.querySelectorAll(".os-p").forEach(pill => {
-        pill.classList.toggle("active", (pill.textContent || "").trim().toLowerCase() === effOs);
+        const k = (pill.textContent || "").trim().toLowerCase();
+        pill.classList.toggle("active", k === cmdMode);
       });
+      const codeEl = memRoot.querySelector("pre.code");
       if (codeEl) {
         let s1, s2, s3;
-        if (effOs === "windows") {
+        if (cmdMode === "windows") {
           s1 = ["# Download Windows Vulkan zip from GitHub Releases", "Expand-Archive llama-voice-v0.7.1-windows-x64-vulkan.zip -DestinationPath .\\llama-voice"];
           s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", ".\\llama-voice\\llama-voice-cli.exe --download " + p.dl];
           s3 = ["# Launch server (drops GPU to 0 MiB after 5 min idle)", ".\\llama-voice\\llama-voice-server.exe --profile " + p.profile + " --idle-sleep-s 300"];
-        } else if (effOs === "macos") {
+        } else if (cmdMode === "macos") {
           s1 = ["# Download macOS Apple Silicon (Metal) archive", "tar -xzf llama-voice-v0.7.1-macos-arm64-metal.tar.gz && cd llama-voice"];
           s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "./llama-voice-cli --download " + p.dl];
           s3 = ["# Launch server (Metal GPU, drops to 0 MiB asleep)", "./llama-voice-server --profile " + p.profile + " --idle-sleep-s 300"];
-        } else if (effOs === "docker") {
-          s1 = ["# Pull official GHCR v0.7.1 image (+1.4 GiB container RAM)", "docker pull ghcr.io/arifilabs/llama-voice.cpp:v0.7.1"];
+        } else if (cmdMode === "docker") {
+          s1 = ["# Pull official GHCR v0.7.1 image (+" + osInfo.dockerGb.toFixed(1) + " GiB " + osInfo.dockerLbl + ")", "docker pull ghcr.io/arifilabs/llama-voice.cpp:v0.7.1"];
           s2 = ["# Download " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "docker run --rm -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:v0.7.1 llama-voice-cli --download " + p.dl];
           s3 = ["# Run unified OpenAI + Wyoming + Web UI container", "docker run -p 8080:8080 -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:v0.7.1 --profile " + p.profile];
         } else {
@@ -2487,6 +2511,14 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
           '<span class="step">3</span><span class="com">' + esc(s3[0]) + '</span>\n' +
           '<span class="cmd">' + esc(s3[1]) + '</span>';
       }
+      const footNote = memRoot.querySelector(".right .foot > span");
+      if (footNote) {
+        footNote.textContent = hostOs === "windows"
+          ? "Windows 11 baseline assumes ~8 GiB OS & apps (5.5 GiB on 8 GB PCs). WSL2 Docker adds ~2.2 GiB."
+          : (hostOs === "macos"
+            ? "macOS Apple Silicon baseline assumes ~6 GiB OS & apps (unified Metal memory)."
+            : "Linux baseline assumes ~4.5 GiB desktop & apps. Native binary adds 0 container overhead.");
+      }
     }
 
     const ctrlGroups = memRoot.querySelectorAll(".ctrl-grp");
@@ -2501,28 +2533,35 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
         });
       });
     }
-    // Group 1: Also Running LLM
-    if (ctrlGroups[1]) {
-      ctrlGroups[1].querySelectorAll(".cp").forEach(btn => {
-        btn.addEventListener("click", () => {
-          ctrlGroups[1].querySelectorAll(".cp").forEach(b => b.classList.remove("active"));
-          btn.classList.add("active");
-          const t = (btn.textContent || "").toLowerCase();
-          if (t.includes("no llm")) { llmGb = 0; llmLabel = "No LLM"; }
-          else if (t.includes("8b")) { llmGb = 6.0; llmLabel = "Local LLM (8B)"; }
-          else { llmGb = 20.5; llmLabel = "Local LLM (35B MoE)"; }
-          renderMem();
-        });
+    // Group 1: LLM preset dropdown + live GiB range slider
+    const llmSel = memRoot.querySelector(".llm-sel");
+    const llmRng = memRoot.querySelector(".llm-rng");
+    const llmVal = memRoot.querySelector(".llm-val");
+    if (llmSel && llmRng && llmVal) {
+      llmSel.addEventListener("change", () => {
+        if (llmSel.value === "custom") return;
+        llmGb = parseFloat(llmSel.value) || 0;
+        llmRng.value = String(llmGb);
+        llmVal.textContent = llmGb.toFixed(1) + " GiB";
+        syncLlmLabel();
+        renderMem();
+      });
+      llmRng.addEventListener("input", () => {
+        llmGb = parseFloat(llmRng.value) || 0;
+        llmVal.textContent = llmGb.toFixed(1) + " GiB";
+        const matchOpt = Array.from(llmSel.options).find(o => o.value !== "custom" && Math.abs(parseFloat(o.value) - llmGb) < 0.01);
+        llmSel.value = matchOpt ? matchOpt.value : "custom";
+        syncLlmLabel();
+        renderMem();
       });
     }
-    // Group 2: Runtime
+    // Group 2: Runtime (Native vs Docker)
     if (ctrlGroups[2]) {
       ctrlGroups[2].querySelectorAll(".cp").forEach(btn => {
         btn.addEventListener("click", () => {
           ctrlGroups[2].querySelectorAll(".cp").forEach(b => b.classList.remove("active"));
           btn.classList.add("active");
           isDocker = (btn.textContent || "").toLowerCase().includes("docker");
-          if (!isDocker && osMode === "docker") osMode = "linux";
           renderMem();
         });
       });
@@ -2533,8 +2572,12 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
     memRoot.querySelectorAll(".os-p").forEach(pill => {
       pill.addEventListener("click", () => {
         const m = (pill.textContent || "").trim().toLowerCase();
-        osMode = m;
-        isDocker = (m === "docker");
+        if (m === "docker") {
+          isDocker = true;
+        } else {
+          hostOs = m;
+          isDocker = false;
+        }
         if (ctrlGroups[2]) {
           ctrlGroups[2].querySelectorAll(".cp").forEach(b => {
             b.classList.toggle("active", b.textContent.toLowerCase().includes(isDocker ? "docker" : "native"));
