@@ -232,6 +232,7 @@ def lint_text_file(path: Path, facts: dict, errors: list[str], warnings: list[st
 def main() -> int:
     ap = argparse.ArgumentParser(description="Lint product truth, visual taste, code-vs-facts sync, deploy hygiene, and quantization gates.")
     ap.add_argument("--website", type=Path, default=None, help="Optional path to live/staged landing index.html")
+    ap.add_argument("--homepage", type=Path, default=None, help="Optional path to company front page (arifilabs.com/index.html) to verify product version pill sync")
     ap.add_argument("--capabilities", type=Path, default=None, help="Optional path to staged capabilities.html")
     ap.add_argument("--readme", type=Path, default=None, help="Optional path to staged README.md (default: repo README.md)")
     ap.add_argument("--hf-space", type=Path, default=None, help="Optional path to staged HF Space index.html")
@@ -259,6 +260,11 @@ def main() -> int:
             lint_text_file(args.capabilities, facts, errors, warnings, is_public_site=True)
         if args.hf_space:
             lint_text_file(args.hf_space, facts, errors, warnings, is_public_site=True)
+        if args.homepage and args.homepage.exists():
+            hp = args.homepage.read_text(encoding="utf-8", errors="replace")
+            tv = facts.get("target_release", "")
+            if tv and tv not in hp:
+                errors.append(f"{args.homepage}: company front page missing current version '{tv}' for llama-voice.cpp")
 
     print(f"Product Truth Linter (target={facts.get('target_release', '?')}, engines={facts.get('summary', {}).get('engines_total', '?')}):")
     for w in warnings:
