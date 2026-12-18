@@ -382,6 +382,40 @@ int main() {
         CHECK(!StreamChunker::is_utterance_complete("Turn on, please."), "objectless 'Turn on, please.' must stay dangling");
     }
 
+    // 16. Language-agnostic neural EOT structural gate + UTF-8 multilingual tokenization:
+    //     Confident neural EOT (SAVA) must never be vetoed by English word lists and must handle
+    //     Arabic, CJK, accented European, and arbitrary English endings while still blocking empty
+    //     text, trailing continuation punctuation, and single-word wake-tail/TV fragments.
+    {
+        // Multilingual structural + semantic completeness (UTF-8 scripts)
+        CHECK(StreamChunker::is_structurally_complete_for_neural_eot("\xD8\xA3\xD8\xB7\xD9\x81\xD8\xA6 \xD8\xA3\xD8\xB6\xD9\x88\xD8\xA7\xD8\xA1 \xD8\xA7\xD9\x84\xD9\x85\xD8\xB7\xD8\xA8\xD8\xAE."),
+              "Arabic multi-word command must pass neural structural gate");
+        CHECK(StreamChunker::is_utterance_complete("\xD8\xA3\xD8\xB7\xD9\x81\xD8\xA6 \xD8\xA3\xD8\xB6\xD9\x88\xD8\xA7\xD8\xA1 \xD8\xA7\xD9\x84\xD9\x85\xD8\xB7\xD8\xA8\xD8\xAE."),
+              "Arabic multi-word command must pass UTF-8 is_utterance_complete");
+        CHECK(StreamChunker::is_structurally_complete_for_neural_eot("\xE5\x85\xB3\xE6\x8E\x89\xE5\x8E\xA8\xE6\x88\xBF\xE7\x81\xAF\xE3\x80\x82"),
+              "Unspaced Chinese command must pass neural structural gate");
+        CHECK(StreamChunker::is_utterance_complete("\xE5\x85\xB3\xE6\x8E\x89\xE5\x8E\xA8\xE6\x88\xBF\xE7\x81\xAF\xE3\x80\x82"),
+              "Unspaced Chinese command must pass UTF-8 is_utterance_complete");
+        CHECK(StreamChunker::is_structurally_complete_for_neural_eot("\xC3\x89teins la lumi\xC3\xA8re de la cuisine."),
+              "Accented French command must pass neural structural gate");
+        // Arbitrary English wording NOT covered by word lists still passes structural gate
+        CHECK(StreamChunker::is_structurally_complete_for_neural_eot("Put the thermostat into off."),
+              "unlisted English ending must pass neural structural gate");
+        CHECK(StreamChunker::is_structurally_complete_for_neural_eot("Set the bedroom mode as on."),
+              "unlisted preposition+particle ending must pass neural structural gate");
+        // Universal structural hard holds (language-agnostic)
+        CHECK(!StreamChunker::is_structurally_complete_for_neural_eot(""), "empty text must fail structural gate");
+        CHECK(!StreamChunker::is_structurally_complete_for_neural_eot("Jobs."), "lone single-word wake-tail must fail structural gate");
+        CHECK(!StreamChunker::is_structurally_complete_for_neural_eot("Absolutely."), "lone single-word TV blip must fail structural gate");
+        CHECK(StreamChunker::is_structurally_complete_for_neural_eot("Stop!"), "single-word command exclamation must pass structural gate");
+        CHECK(!StreamChunker::is_structurally_complete_for_neural_eot("Turn off the kitchen,"), "trailing ASCII comma must fail structural gate");
+        CHECK(!StreamChunker::is_structurally_complete_for_neural_eot("Set the ecobee..."), "trailing ellipsis must fail structural gate");
+        CHECK(!StreamChunker::is_structurally_complete_for_neural_eot("\xD8\xA3\xD8\xB7\xD9\x81\xD8\xA6 \xD8\xA7\xD9\x84\xD9\x85\xD8\xB7\xD8\xA8\xD8\xAE\xD8\x8C"),
+              "trailing Arabic comma must fail structural gate");
+        CHECK(!StreamChunker::is_structurally_complete_for_neural_eot("\xE5\x85\xB3\xE6\x8E\x89\xE5\x8E\xA8\xE6\x88\xBF\xEF\xBC\x8C"),
+              "trailing fullwidth CJK comma must fail structural gate");
+    }
+
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap, cohesive short-reply & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }

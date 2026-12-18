@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -22,9 +24,56 @@ struct StreamChunkerConfig {
 
 class StreamChunker {
 public:
+    // Decode one UTF-8 codepoint starting at s[i] and advance i (invalid bytes advance by 1).
+    static uint32_t next_utf8_cp(const std::string & s, size_t & i) {
+        const unsigned char b0 = static_cast<unsigned char>(s[i]);
+        if (b0 < 0x80) { ++i; return b0; }
+        if ((b0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0) == 0x80) {
+                i += 2;
+                return ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(b1 & 0x3F);
+            }
+        } else if ((b0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80) {
+                i += 3;
+                return ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (uint32_t)(b2 & 0x3F);
+            }
+        } else if ((b0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80) {
+                i += 4;
+                return ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) |
+                       ((uint32_t)(b2 & 0x3F) << 6)  | (uint32_t)(b3 & 0x3F);
+            }
+        }
+        ++i;
+        return b0;
+    }
+
+    static bool is_utf8_word_cp(uint32_t cp) {
+        if (cp < 0x80) return std::isalnum(static_cast<unsigned char>(cp)) || cp == '\'';
+        if (cp >= 0x00A0 && cp <= 0x00BF) return false; // NBSP, inverted punct, guillemets
+        if (cp == 0x060C || cp == 0x061B || cp == 0x061F || cp == 0x06D4) return false; // Arabic punct
+        if (cp >= 0x2000 && cp <= 0x206F) return false; // General punctuation (ellipsis, dashes, quotes)
+        if (cp >= 0x3000 && cp <= 0x303F) return false; // CJK symbols & punctuation
+        if ((cp >= 0xFF01 && cp <= 0xFF0F) || (cp >= 0xFF1A && cp <= 0xFF20) ||
+            (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF65)) return false; // Fullwidth punct
+        return true;
+    }
+
     static bool has_speech_chars(const std::string & s) {
-        for (unsigned char c : s) {
-            if (std::isalnum(c)) return true;
+        for (size_t i = 0; i < s.size(); ) {
+            const uint32_t cp = next_utf8_cp(s, i);
+            if (cp < 0x80) {
+                if (std::isalnum(static_cast<unsigned char>(cp))) return true;
+            } else if (is_utf8_word_cp(cp)) {
+                return true;
+            }
         }
         return false;
     }
@@ -517,45 +566,118 @@ public:
         return out;
     }
 
-    // Adaptive Smart-EOS semantic completeness heuristic (zero external model, < 0.01 ms):
-    // Returns true when `text` looks like a finished command/utterance so server_vad can fire
-    // early (~320 ms silence instead of 700 ms!), and false on mid-thought pauses ("set the...",
-    // "turn on the", "and", "um") so the assistant waits patiently without cutting the user off!
-    static bool is_utterance_complete(const std::string & raw_text) {
-        const std::string s = trim(raw_text);
-        if (s.empty() || !has_speech_chars(s)) return false;
+    static bool is_cjk_char_cp(uint32_t cp) {
+        return (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+               (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF);
+    }
 
-        // Trailing comma, ellipsis, dash, colon, or semicolon strongly signals continuation
+    static bool ends_with_continuation_punct(const std::string & s) {
+        if (s.empty()) return false;
         const char last_ch = s.back();
-        if (last_ch == ',' || last_ch == ';' || last_ch == ':' || last_ch == '-') return false;
-        if (s.size() >= 3 && s.compare(s.size() - 3, 3, "...") == 0) return false;
+        if (last_ch == ',' || last_ch == ';' || last_ch == ':' || last_ch == '-') return true;
+        if (s.size() >= 3 && s.compare(s.size() - 3, 3, "...") == 0) return true;
+        auto ends_with = [&](const char * suf) {
+            const size_t n = std::strlen(suf);
+            return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+        };
+        // UTF-8 continuation marks: ellipsis, Arabic comma/semicolon, CJK/fullwidth comma/colon/semicolon
+        return ends_with("\xE2\x80\xA6") || // ... (U+2026)
+               ends_with("\xD8\x8C")     || // Arabic comma (U+060C)
+               ends_with("\xD8\x9B")     || // Arabic semicolon (U+061B)
+               ends_with("\xE3\x80\x81") || // CJK ideographic comma (U+3001)
+               ends_with("\xEF\xBC\x8C") || // Fullwidth comma (U+FF0C)
+               ends_with("\xEF\xBC\x9A") || // Fullwidth colon (U+FF1A)
+               ends_with("\xEF\xBC\x9B");   // Fullwidth semicolon (U+FF1B)
+    }
 
-        // Extract lowercase alphanumeric words
-        std::vector<std::string> words;
+    static void extract_utf8_words(const std::string & s, std::vector<std::string> & words, size_t & cjk_chars) {
+        words.clear();
+        cjk_chars = 0;
         std::string cur;
-        for (unsigned char c : s) {
-            if (std::isalnum(c) || c == '\'') {
-                cur.push_back(static_cast<char>(std::tolower(c)));
+        for (size_t i = 0; i < s.size(); ) {
+            const size_t start = i;
+            const uint32_t cp = next_utf8_cp(s, i);
+            if (is_utf8_word_cp(cp)) {
+                if (is_cjk_char_cp(cp)) ++cjk_chars;
+                if (cp < 0x80) {
+                    cur.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(cp))));
+                } else {
+                    cur.append(s, start, i - start);
+                }
             } else if (!cur.empty()) {
                 words.push_back(std::move(cur));
                 cur.clear();
             }
         }
         if (!cur.empty()) words.push_back(std::move(cur));
+    }
+
+    static bool is_complete_single_command(const std::string & w) {
+        static const char * const kCompleteSingles[] = {
+            "stop", "cancel", "pause", "resume", "quiet", "silence",
+            "yes", "no", "yeah", "nope", "okay", "ok", "thanks", "thank",
+            "help", "hello", "hi", "hey", "bye", "goodbye", "repeat", "next", "previous"
+        };
+        for (const char * cw : kCompleteSingles) {
+            if (w == cw) return true;
+        }
+        return false;
+    }
+
+    // Language-agnostic structural gate for confident neural EOT models (e.g. Inworld SAVA).
+    // Uses ZERO English grammar word lists so confident neural prosody never gets vetoed by
+    // English-only heuristics and scales cleanly to multilingual users (Arabic, CJK, European, etc.).
+    // Rejects only universal structural incompleteness:
+    //   1) empty / non-speech text
+    //   2) explicit continuation punctuation (, ; : - ... / Arabic / CJK equivalents)
+    //   3) lone single-word fragments (guards wake-word tails / TV blips like "Jobs." or "Absolutely.")
+    //      unless it is an explicit exclamation/question ("Stop!", "Quoi?") or complete single command.
+    static bool is_structurally_complete_for_neural_eot(const std::string & raw_text) {
+        const std::string s = trim(raw_text);
+        if (s.empty() || !has_speech_chars(s)) return false;
+        if (ends_with_continuation_punct(s)) return false;
+
+        std::vector<std::string> words;
+        size_t cjk_chars = 0;
+        extract_utf8_words(s, words, cjk_chars);
+        if (words.empty()) return false;
+        if (words.size() >= 2 || cjk_chars >= 2) return true;
+
+        const char last_ch = s.back();
+        if (last_ch == '!' || last_ch == '?') return true;
+        auto ends_with = [&](const char * suf) {
+            const size_t n = std::strlen(suf);
+            return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+        };
+        if (ends_with("\xD8\x9F") || ends_with("\xEF\xBC\x81") || ends_with("\xEF\xBC\x9F")) return true;
+        return is_complete_single_command(words.back());
+    }
+
+    // Adaptive Smart-EOS semantic completeness heuristic (zero external model, < 0.01 ms):
+    // Returns true when `text` looks like a finished command/utterance so server_vad can fire
+    // early (~320 ms silence instead of 700 ms!), and false on mid-thought pauses ("set the...",
+    // "turn on the", "and", "um") so the assistant waits patiently without cutting the user off!
+    // Used as primary semantic check when no neural EOT is loaded, and strictly as a soft
+    // tiebreaker in SAVA's uncertain prosodic band (never hard-vetoing confident neural EOT).
+    static bool is_utterance_complete(const std::string & raw_text) {
+        const std::string s = trim(raw_text);
+        if (s.empty() || !has_speech_chars(s)) return false;
+
+        // Trailing comma, ellipsis, dash, colon, or semicolon strongly signals continuation
+        if (ends_with_continuation_punct(s)) return false;
+        const char last_ch = s.back();
+
+        // Extract UTF-8 words (lowercased ASCII, preserved non-ASCII scripts)
+        std::vector<std::string> words;
+        size_t cjk_chars = 0;
+        extract_utf8_words(s, words, cjk_chars);
         if (words.empty()) return false;
 
         const std::string & last_w = words.back();
-        // Single-word complete commands that should fire immediately
+        // Single-word complete commands (or multi-character unspaced CJK phrases)
         if (words.size() == 1) {
-            static const char * kCompleteSingles[] = {
-                "stop", "cancel", "pause", "resume", "quiet", "silence",
-                "yes", "no", "yeah", "nope", "okay", "ok", "thanks", "thank",
-                "help", "hello", "hi", "hey", "bye", "goodbye", "repeat", "next", "previous"
-            };
-            for (const char * w : kCompleteSingles) {
-                if (last_w == w) return true;
-            }
-            return false;
+            if (cjk_chars >= 2) return true;
+            return is_complete_single_command(last_w);
         }
 
         // Phrasal particle endings ("on", "off", "up", "down", "in", "out"):

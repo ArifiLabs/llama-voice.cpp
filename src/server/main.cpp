@@ -15647,10 +15647,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     bool                 asr_has_cmd_cur               = false;
     llama_voice::SavaState       wyo_sava_state;
     llama_voice::SavaFrameOut    wyo_sava_last;
-    bool                         wyo_sava_inited               = false;
-    bool                         wyo_sava_has_frame            = false;
-    bool                         wyo_sava_closed_turn          = false;
-    int                          wyo_sava_last_eval_sil_ms     = -1;
+    bool                         wyo_sava_inited                  = false;
+    bool                         wyo_sava_has_frame               = false;
+    bool                         wyo_sava_closed_turn             = false;
+    int                          wyo_sava_last_eval_sil_ms        = -1;
+    bool                         wyo_sava_soft_hold_structural_ok = false;
+    bool                         wyo_sava_soft_hold_has_peek      = false;
+    llama_voice::MoonshineResult wyo_sava_soft_hold_peek;
+    std::string                  wyo_sava_soft_hold_pnorm;
     llama_voice::SrotaTurnStream wyo_srota_stream;
     bool                 wyo_srota_fed_preroll         = false;
     int                  wyo_srota_last_eval_sil_ms    = -1;
@@ -15922,6 +15926,13 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         const char * e = std::getenv("GGML_ARIFI_WYOMING_SAVA_VAD");
         return !(e && std::strcmp(e, "0") == 0);
     }();
+    static const float wyo_sava_confident_thresh = []() {
+        if (const char * e = std::getenv("GGML_ARIFI_WYOMING_SAVA_CONFIDENT_THRESH")) {
+            const float v = std::strtof(e, nullptr);
+            if (v >= 0.40f && v <= 0.99f) return v;
+        }
+        return 0.65f;
+    }();
     auto step_wyo_sava = [&](std::span<const float> frame) {
         if (!state.has_sava() || (!wyo_sava_eos_enabled && !wyo_sava_vad_assist) || frame.empty()) return;
         if (!wyo_sava_inited) {
@@ -15937,11 +15948,37 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
     auto maybe_run_sava_eos = [&]() -> bool {
         if (!wyo_sava_eos_enabled || !state.has_sava() || !state.wyoming_server_vad_active()) return false;
         if (asr_eos.trailing_silence_ms() == 0) {
-            wyo_sava_last_eval_sil_ms = -1;
+            wyo_sava_last_eval_sil_ms        = -1;
+            wyo_sava_soft_hold_structural_ok = false;
+            wyo_sava_soft_hold_has_peek      = false;
+            wyo_sava_soft_hold_pnorm.clear();
             return true;
         }
-        if (!wyo_sava_has_frame || !asr_eos.ready_for_srota_eval(/*min_sil_ms=*/200, /*min_cmd_ms=*/360)) return true;
+        if (!wyo_sava_has_frame) return true;
         const int sil_ms = asr_eos.trailing_silence_ms();
+        // If an uncertain-band peek (0.55 <= p_eot < confident_thresh) held only on the soft English
+        // text heuristic while language-agnostic structural checks passed, let rising neural SAVA
+        // confidence close immediately in the same silence pause with zero extra STT peeks.
+        if (wyo_sava_soft_hold_structural_ok) {
+            if (wyo_sava_last_eval_sil_ms >= 0 && (sil_ms - wyo_sava_last_eval_sil_ms) < 80) return true;
+            wyo_sava_last_eval_sil_ms = sil_ms;
+            const float p_eot = wyo_sava_last.turn;
+            const auto dec = asr_eos.on_neural_eot_upgrade(p_eot, true, wyo_sava_confident_thresh);
+            if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
+                wyo_sava_closed_turn = true;
+                if (wyo_sava_soft_hold_has_peek) {
+                    smart_peek_res              = std::move(wyo_sava_soft_hold_peek);
+                    has_smart_peek_res          = true;
+                    wyo_sava_soft_hold_has_peek = false;
+                }
+                wyo_sava_soft_hold_structural_ok = false;
+                std::fprintf(stderr,
+                             "[Wyoming ASR] sava-eos closed (mode=neural-upgrade, p_eot=%.2f, h200=%.2f, sil=%dms, peek=%.1f ms): \"%s\"\n",
+                             p_eot, wyo_sava_last.turn_horizons[1], sil_ms, smart_peek_res.total_ms, wyo_sava_soft_hold_pnorm.c_str());
+            }
+            return true;
+        }
+        if (!asr_eos.ready_for_srota_eval(/*min_sil_ms=*/200, /*min_cmd_ms=*/360)) return true;
         if (wyo_sava_last_eval_sil_ms >= 0 && (sil_ms - wyo_sava_last_eval_sil_ms) < 80) return true;
         wyo_sava_last_eval_sil_ms = sil_ms;
 
@@ -15962,21 +15999,39 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             const bool early_preroll_filler = asr_had_wake_preroll &&
                 asr_eos.live_ms() < 1200 &&
                 llama_voice::WyomingEosTracker::is_wake_preroll_filler_text(cmd_norm);
-            const bool complete = !early_preroll_filler && !cmd_norm.empty() &&
-                llama_voice::StreamChunker::is_utterance_complete(cmd_norm);
-            const auto dec = asr_eos.on_srota_eot_result(p_eot, /*semantic_checked=*/true, complete, kFireThr, kSoloThr, kHoldThr);
+            // Language-agnostic structural gate (empty, wake filler, lone single-word tail,
+            // or explicit continuation punctuation). Confident neural SAVA EOT (>= 0.65) wins
+            // cleanly whenever structural_ok holds, without English word-list veto.
+            const bool structural_ok = !early_preroll_filler &&
+                llama_voice::StreamChunker::is_structurally_complete_for_neural_eot(cmd_norm);
+            const bool neural_confident = structural_ok && (p_eot >= wyo_sava_confident_thresh);
+            const bool complete = neural_confident ||
+                (structural_ok && llama_voice::StreamChunker::is_utterance_complete(cmd_norm));
+            const auto dec = asr_eos.on_srota_eot_result(
+                p_eot, /*semantic_checked=*/true, complete,
+                kFireThr, kSoloThr, kHoldThr,
+                structural_ok, wyo_sava_confident_thresh);
             if (dec == llama_voice::WyomingEosDecision::kSrotaSpeechEnded) {
                 wyo_sava_closed_turn = true;
                 smart_peek_res       = std::move(pres);
                 has_smart_peek_res   = true;
                 std::fprintf(stderr,
-                             "[Wyoming ASR] sava-eos closed (p_eot=%.2f, h200=%.2f, sil=%dms, peek=%.1f ms): \"%s\"\n",
+                             "[Wyoming ASR] sava-eos closed (mode=%s, p_eot=%.2f, h200=%.2f, sil=%dms, peek=%.1f ms): \"%s\"\n",
+                             neural_confident ? "neural" : "fusion",
                              p_eot, wyo_sava_last.turn_horizons[1], sil_ms, smart_peek_res.total_ms, pnorm.c_str());
             } else {
+                if (structural_ok) {
+                    wyo_sava_soft_hold_structural_ok = true;
+                    wyo_sava_soft_hold_peek          = std::move(pres);
+                    wyo_sava_soft_hold_has_peek      = true;
+                    wyo_sava_soft_hold_pnorm         = pnorm;
+                }
+                const char * hold_tag = early_preroll_filler
+                                            ? "preroll-filler-hold"
+                                            : (!structural_ok ? "structural-hold" : "uncertain-semantic-hold");
                 std::fprintf(stderr,
                              "[Wyoming ASR] sava-eos %s (p_eot=%.2f, \"%s\", sil=%dms) -> patience %d ms\n",
-                             early_preroll_filler ? "preroll-filler-hold" : "semantic-dangling",
-                             p_eot, pnorm.c_str(), sil_ms, asr_eos.active_eos_silence_ms());
+                             hold_tag, p_eot, pnorm.c_str(), sil_ms, asr_eos.active_eos_silence_ms());
             }
         } else {
             const auto dec = asr_eos.on_srota_eot_result(p_eot, /*semantic_checked=*/false, false, kFireThr, kSoloThr, kHoldThr);
@@ -18070,10 +18125,14 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 state.sava.reset_state(wyo_sava_state);
                 wyo_sava_inited = true;
             }
-            wyo_sava_last                 = {};
-            wyo_sava_has_frame            = false;
-            wyo_sava_closed_turn          = false;
-            wyo_sava_last_eval_sil_ms     = -1;
+            wyo_sava_last                    = {};
+            wyo_sava_has_frame               = false;
+            wyo_sava_closed_turn             = false;
+            wyo_sava_last_eval_sil_ms        = -1;
+            wyo_sava_soft_hold_structural_ok = false;
+            wyo_sava_soft_hold_has_peek      = false;
+            wyo_sava_soft_hold_peek          = {};
+            wyo_sava_soft_hold_pnorm.clear();
             wyo_srota_stream.reset();
             wyo_srota_fed_preroll         = false;
             wyo_srota_last_eval_sil_ms    = -1;

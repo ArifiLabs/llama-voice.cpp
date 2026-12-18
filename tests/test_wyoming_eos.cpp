@@ -536,6 +536,71 @@ int main() {
         std::printf("[PASS] 20. Srota-Turn wake-only pre-roll guard + semantic veto PASS\n");
     }
 
-    std::printf("ALL 20 test_wyoming_eos CHECKS PASSED!\n");
+    // 21. Confident neural SAVA EOT wins cleanly without English word-list veto, while structural
+    //     failures (single-word wake tail / continuation punctuation) still hard-veto, and uncertain-band
+    //     soft holds upgrade cleanly when neural p_eot rises in the same silence pause.
+    {
+        WyomingEosConfig scfg = cfg;
+        scfg.smart_eos_enabled     = true;
+        scfg.smart_eos_peek_ms     = 850;
+        scfg.eos_silence_ms        = 1150;
+        scfg.smart_eos_dangling_ms = 1800;
+
+        // (a) Confident SAVA (p_eot=0.67 >= 0.65) + structural_ok=true wins even if English heuristic says false!
+        {
+            WyomingEosTracker t(scfg);
+            for (int i = 0; i < 20; ++i) (void) t.feed_prob(0.92f);
+            for (int i = 0; i < 7; ++i)  (void) t.feed_prob(0.01f); // 224 ms silence
+            CHECK(t.ready_for_srota_eval(200, 360), "SAVA must be ready at 224 ms silence");
+            auto d = t.on_srota_eot_result(
+                /*p_eot=*/0.67f, /*semantic_checked=*/true, /*semantic_complete=*/false,
+                /*fire_thresh=*/0.55f, /*solo_fire_thresh=*/0.88f, /*hold_thresh=*/0.25f,
+                /*structural_ok=*/true, /*neural_override_thresh=*/0.65f);
+            CHECK(d == WyomingEosDecision::kSrotaSpeechEnded,
+                  "confident neural SAVA (p_eot=0.67 >= 0.65) + structural_ok must close without English word-list veto");
+        }
+
+        // (b) Structural failure (e.g. lone wake-tail "Jobs." / "Absolutely." or trailing ",") MUST hold even at p_eot=0.89!
+        {
+            WyomingEosTracker t(scfg);
+            for (int i = 0; i < 20; ++i) (void) t.feed_prob(0.92f);
+            for (int i = 0; i < 7; ++i)  (void) t.feed_prob(0.01f);
+            auto d = t.on_srota_eot_result(
+                /*p_eot=*/0.89f, /*semantic_checked=*/true, /*semantic_complete=*/false,
+                /*fire_thresh=*/0.55f, /*solo_fire_thresh=*/0.88f, /*hold_thresh=*/0.25f,
+                /*structural_ok=*/false, /*neural_override_thresh=*/0.65f);
+            CHECK(d == WyomingEosDecision::kContinue,
+                  "structural failure (single-word tail / trailing comma) must hold even at p_eot=0.89");
+            CHECK(t.active_eos_silence_ms() >= 1800, "structural hold must extend patience to >= 1800 ms");
+            auto du = t.on_neural_eot_upgrade(/*p_eot=*/0.95f, /*structural_ok=*/false, /*neural_override_thresh=*/0.65f);
+            CHECK(du == WyomingEosDecision::kContinue, "neural upgrade must stay blocked when structural_ok is false");
+        }
+
+        // (c) Uncertain band (0.55 <= p_eot < 0.65): soft English heuristic holds at 224 ms,
+        //     then rising neural p_eot (0.70 >= 0.65) upgrades cleanly in the same pause!
+        {
+            WyomingEosTracker t(scfg);
+            for (int i = 0; i < 20; ++i) (void) t.feed_prob(0.92f);
+            for (int i = 0; i < 7; ++i)  (void) t.feed_prob(0.01f);
+            auto d1 = t.on_srota_eot_result(
+                /*p_eot=*/0.58f, /*semantic_checked=*/true, /*semantic_complete=*/false,
+                /*fire_thresh=*/0.55f, /*solo_fire_thresh=*/0.88f, /*hold_thresh=*/0.25f,
+                /*structural_ok=*/true, /*neural_override_thresh=*/0.65f);
+            CHECK(d1 == WyomingEosDecision::kContinue, "uncertain-band p_eot=0.58 with soft hold must wait initially");
+            // 96 ms later, user stays silent and neural SAVA climbs to 0.70 -> upgrade closes without re-peek!
+            for (int i = 0; i < 3; ++i) (void) t.feed_prob(0.01f);
+            auto d2 = t.on_neural_eot_upgrade(/*p_eot=*/0.70f, /*structural_ok=*/true, /*neural_override_thresh=*/0.65f);
+            CHECK(d2 == WyomingEosDecision::kSrotaSpeechEnded,
+                  "rising neural p_eot (0.70 >= 0.65) must upgrade soft hold and close immediately");
+        }
+        // (d) Multilingual UTF-8 commands must never be misclassified as empty wake-preroll filler
+        CHECK(!WyomingEosTracker::is_wake_preroll_filler_text("\xD8\xA3\xD8\xB7\xD9\x81\xD8\xA6 \xD8\xA7\xD9\x84\xD9\x85\xD8\xB7\xD8\xA8\xD8\xAE."),
+              "Arabic utterance must not be classified as wake-preroll filler");
+        CHECK(!WyomingEosTracker::is_wake_preroll_filler_text("\xE5\x85\xB3\xE6\x8E\x89\xE5\x8E\xA8\xE6\x88\xBF\xE7\x81\xAF\xE3\x80\x82"),
+              "Chinese utterance must not be classified as wake-preroll filler");
+        std::printf("[PASS] 21. SAVA neural-first EOT override, structural guard & uncertain-band upgrade PASS\n");
+    }
+
+    std::printf("ALL 21 test_wyoming_eos CHECKS PASSED!\n");
     return 0;
 }

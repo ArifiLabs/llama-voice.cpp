@@ -261,39 +261,60 @@ public:
         return trailing_sil_chunks_ >= min_sil_chunks && cmd_chunks_ >= min_cmd_chunks;
     }
 
-    // Combine Srota-Turn P(EoT) with optional semantic completeness confirmation:
-    // - Prosody + semantics agree (p_eot >= fire_thresh && semantic_complete) -> close immediately!
-    // - Semantic veto (!semantic_complete, e.g. dangling "Turn on the...") -> extend patience.
-    // - Strong prosodic hold (p_eot < hold_thresh, mid-thought pause) -> extend fallback timer so
-    //   fixed timers never cut the user off mid-sentence (normal smart-eos still checks at peek_ms).
+    // Combine neural EOT P(EoT) with structural & optional semantic confirmation:
+    // - Confident neural EOT (structural_ok && p_eot >= neural_override_thresh) -> neural model
+    //   wins cleanly without letting English word-list heuristics hard-veto it.
+    // - Uncertain band (fire_thresh <= p_eot < neural_override_thresh): prosody + semantics agree
+    //   -> close immediately; otherwise extend fallback patience.
+    // - Structural failure (!structural_ok: empty, wake filler, lone single-word fragment, or
+    //   trailing continuation punctuation) -> always hold patiently regardless of p_eot.
+    // - Strong prosodic hold (p_eot < hold_thresh, mid-thought pause) -> extend fallback timer.
     // - Solo prosody fallback (when streaming STT peek is unavailable): close at p_eot >= solo_fire_thresh.
     WyomingEosDecision on_srota_eot_result(
         float p_eot,
         bool  semantic_checked,
         bool  semantic_complete,
-        float fire_thresh      = 0.16f,
-        float solo_fire_thresh = 0.48f,
-        float hold_thresh      = 0.10f) {
+        float fire_thresh            = 0.16f,
+        float solo_fire_thresh       = 0.48f,
+        float hold_thresh            = 0.10f,
+        bool  structural_ok          = true,
+        float neural_override_thresh = 1.10f) {
         if (finished_) return decision_;
         if (semantic_checked) {
             smart_peek_done_for_pause_ = true;
-            if (semantic_complete && p_eot >= fire_thresh) {
+            const bool neural_confident_win = structural_ok && (p_eot >= neural_override_thresh);
+            if ((structural_ok && semantic_complete && p_eot >= fire_thresh) || neural_confident_win) {
                 finished_ = true;
                 decision_ = WyomingEosDecision::kSrotaSpeechEnded;
                 return decision_;
             }
-            if (!semantic_complete) {
+            if (!structural_ok || !semantic_complete) {
                 active_eos_silence_chunks_ = smart_dangling_chunks_;
             }
             return WyomingEosDecision::kContinue;
         }
-        if (p_eot >= solo_fire_thresh) {
+        if (structural_ok && p_eot >= solo_fire_thresh) {
             finished_ = true;
             decision_ = WyomingEosDecision::kSrotaSpeechEnded;
             return decision_;
         }
         if (p_eot < hold_thresh) {
             active_eos_silence_chunks_ = std::max(active_eos_silence_chunks_, smart_dangling_chunks_);
+        }
+        return WyomingEosDecision::kContinue;
+    }
+
+    // Upgrade a soft uncertain-band hold in the same silence pause once neural P(EoT) climbs
+    // past neural_override_thresh (zero extra STT peek needed because structural_ok was verified).
+    WyomingEosDecision on_neural_eot_upgrade(
+        float p_eot,
+        bool  structural_ok,
+        float neural_override_thresh) {
+        if (finished_ || !in_command_ || !structural_ok) return WyomingEosDecision::kContinue;
+        if (p_eot >= neural_override_thresh) {
+            finished_ = true;
+            decision_ = WyomingEosDecision::kSrotaSpeechEnded;
+            return decision_;
         }
         return WyomingEosDecision::kContinue;
     }
@@ -318,8 +339,8 @@ public:
         cleaned.reserve(text.size());
         bool prev_sp = true;
         for (unsigned char c : text) {
-            if (std::isalnum(c)) {
-                cleaned.push_back(static_cast<char>(std::tolower(c)));
+            if (std::isalnum(c) || c >= 0x80) {
+                cleaned.push_back(c < 0x80 ? static_cast<char>(std::tolower(c)) : static_cast<char>(c));
                 prev_sp = false;
             } else if (!prev_sp && (std::isspace(c) || c == '-' || c == '\'')) {
                 cleaned.push_back(' ');
