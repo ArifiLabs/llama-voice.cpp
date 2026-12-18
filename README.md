@@ -21,6 +21,12 @@ Typical local voice stacks glue together 4 to 6 separate Python/PyTorch/ONNX ser
 - **NEW | Host Speaker Echo Cancel** (`-30.2 dB speaker echo · 0 MiB GPU`): Cancels desktop YouTube and music out of your mic.
 - **FASTER | Stateful Streaming Voice Decoder** (`3.6x faster GPU · 6.3x CPU`): Reuses audio cache between chunks instead of redoing work.
 - **FIXED | Per-Frame Adaptive Mic Cleaning** (`60.8% -> 25.5% misheard`): Cleans noisy frames while leaving quiet speech untouched.
+- **FASTER | AVX-512 VNNI / AVX2 / NEON SAVA SIMD Kernels** (`29.3x RT 1-core · 11.4x vs PyTorch`): Single-core 29.3x real-time streaming VAD + 4-horizon EOT on CPU.
+- **NEW | MIT AP-BWE 48 kHz Amplitude + Phase Restorer** (`26-34x RT Vulkan · 33.8 MiB`): Zero-hiss deterministic 8k/16k/24k -> 48 kHz bandwidth extension.
+- **NEW | Real-Time Speaker-Attributed Streaming Transcription** (`100% speaker match · 0.77x CPU`): Live 8-speaker WebSocket timeline aligning Cohere AlignAtt with Nemotron.
+- **NEW | Adaptive VoicePrint + Auto-Guest Discovery & Speaker Memory** (`0.00% EER · auto guest_NNN`): Learns multi-room acoustics safely and remembers enrolled speakers.
+- **FIXED | Neural-First SAVA Turn Gate + UTF-8 Multilingual Support** (`224 ms close · AR/FR/EN/ZH`): Confident neural EOT closes cleanly without English word-list vetoes.
+- **FIXED | WPE Dereverb Stability, Custom 616 KiB KWS & Nutrition Units** (`0 NaN · 616 KiB custom wake`): Zero 8 s WPE NaN blowups, --wake-extra heads, and natural g/ml/kcal.
 
 ## 6 Swappable Pipeline Stages
 

@@ -2,7 +2,7 @@
 
 This guide gives you exact **2-command setups** that reproduce our benchmarked voice quality without memorizing 20+ CLI flags and without needing an AI assistant to configure anything.
 
-Every model referenced below is **MIT or Apache-2.0 licensed**, pre-converted to GGUF, checksum-verified (FIPS-180-4 SHA-256), and hosted with zero redundant quants at [`huggingface.co/ArifiLabs/llama-voice-gguf`](https://huggingface.co/ArifiLabs/llama-voice-gguf).
+Every core model referenced below is **MIT or Apache-2.0 licensed** (optional non-commercial actor packs like Breeze-TTS-2 are clearly labeled), pre-converted to GGUF, checksum-verified (FIPS-180-4 SHA-256), and organized into 6 stage collections across 26 repos at [`huggingface.co/ArifiLabs/collections`](https://huggingface.co/ArifiLabs/collections).
 
 ---
 
@@ -190,6 +190,70 @@ llama-voice-server --profile smart-home --models-dir models \
 
 ---
 
+### Recipe I (`v0.7.1`): Hardware-Tiered 2-Command Packs (`tier1-cpu`, `tier2-allrounder`, `tier3-studio`)
+
+Pick the pack that matches your RAM budget alongside your OS and local LLM (`llama-voice-cli --list-models` lists every preset and license):
+
+```bash
+# Tier 1: CPU-Only Voice (485 MiB disk, ~0.40 GiB live RAM, 0 MiB GPU touched)
+llama-voice-cli --download tier1-cpu --models-dir models
+llama-voice-server --profile smart-home-cpu --models-dir models
+
+# Tier 2: Daily All-Rounder (834 MiB disk, ~0.93 GiB active, 0 MiB GPU when asleep)
+llama-voice-cli --download tier2-allrounder --models-dir models
+llama-voice-server --profile smart-home --models-dir models --idle-sleep-s 300
+
+# Tier 3: 48 kHz Studio + 8-Speaker Diarization (Apache-2.0 / NVIDIA-Open commercial-safe)
+llama-voice-cli --download tier3-studio --models-dir models
+llama-voice-server --profile smart-home --models-dir models --idle-sleep-s 300
+```
+
+---
+
+### Recipe J (`v0.7.1`): Host Speaker Loopback AEC + Inworld SAVA Neural EOT + Custom Wake Head (`0 MiB` GPU)
+
+Cancel desktop YouTube, music, or TTS speaker output directly out of your room mic, replace fixed silence timers with neural prosodic turn-taking (`-770 ms` faster close), and load tiny `616 KiB` custom wake heads (`0 MiB` VRAM):
+
+```bash
+llama-voice-server --profile smart-home --models-dir models \
+  --aec --aec-res --aec-loopback auto \
+  --audio-filter-adaptive \
+  --sava models/sava-q8_0.gguf \
+  --wake-extra models/hey_raha.gguf \
+  --idle-sleep-s 300
+```
+
+- Verify live echo cancellation and delay lock anytime at `GET /v1/aec/status` (`loopback_connected`, `detected_delay_ms`, `erle_recent_db`).
+- Train your own custom `616 KiB` wake classifier head in ~11 s with pure NumPy (`tools/train_wakeword.py`) and load it via `--wake-extra`.
+
+---
+
+### Recipe K (`v0.7.1`): Full-Duplex Live Two-Way Calls (`EdgeIn-Omni-2B`, `70.9 ms` TTFA)
+
+Run interruptible two-way voice calls in one unified `1.63 GiB` model (plus optional `--tts-proxy-url` to route replies through any cloned voice):
+
+```bash
+llama-voice-server --edgein-dir ./models/edgein-omni-2b --port 8080
+# Open http://127.0.0.1:8080/?tab=duplex in your browser (or connect via WS GET /v1/realtime/edgein)
+```
+
+---
+
+### Recipe L (`v0.7.1`): 48 kHz Studio Audio Restoration (`AP-BWE`, `Overtone`, `LavaSR v2`), Live Diarize & Native `POST /mcp`
+
+- **Zero-hiss deterministic 48 kHz restoration (MIT `AP-BWE`, `26-34x RT` Vulkan / `4-10x RT` CPU):**
+  ```bash
+  llama-voice-cli --ap-bwe models/ap-bwe-24k-48k-q8_0.gguf --ap-bwe-cutoff-hz -1 --ap-bwe-pause-gate --in clip.wav --out clip_48k.wav
+  ```
+- **Generative 48 kHz intercom/muffled rescue (Apache-2.0 `Overtone Base`, `+42.9 dB >8 kHz`):**
+  ```bash
+  llama-voice-cli --overtone models/overtone-base-q8_0.gguf --overtone-pause-gate --in muffled.wav --out restored_48k.wav
+  ```
+- **Live 8-speaker streaming transcription (`GET /v1/audio/diarize/stream`):** Open `http://127.0.0.1:8080/?tab=diar` for live speaker timelines, auto-guest discovery (`guest_NNN`), inline rename, and 1-click SRT/VTT export.
+- **Native AI Coding Agent MCP (`POST /mcp`):** Built into `llama-voice-server` automatically (`tools/list`, `synthesize_speech`, `transcribe_audio`, `denoise_audio`).
+
+---
+
 ## 3. Overriding Profile Defaults & Useful Flags
 
 Every `--profile` sets sensible defaults first, and **any explicit CLI flag overrides it**:
@@ -208,7 +272,7 @@ Every `--profile` sets sensible defaults first, and **any explicit CLI flag over
 
 ## 4. Reproducing Our Benchmarks & Converting Custom Models
 
-- **All native parity & DSP tests (`40/40`):** `ctest --test-dir build --output-on-failure`
-- **Zero-Python local quantization:** `llama-voice-cli --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>`
+- **All native parity & DSP tests (`47/47`):** `ctest --test-dir build --output-on-failure`
+- **Zero-Python local quantization:** `llama-voice-cli --quantize <in.gguf> <out.gguf> <q8_0|q6_k|q5_0|q5_k|q4_k|q4_0|f16>` (or role-aware `--quantize-recipe attn=q6_k,head=q8_0`)
 - **Offline model converters:** Every converter used to create the Hugging Face packs is in [`tools/`](../tools/) (e.g. `tools/convert_cohere_asr_to_gguf.py`, `tools/convert_dpdfnet_to_gguf.py`, `tools/convert_kokoro_to_gguf.py`).
 - **Full benchmark receipts:** [`docs/receipts/`](./receipts/) contains exact numbers, methodology, and before/after tables for every release candidate.

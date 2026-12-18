@@ -1,6 +1,6 @@
 {
   "template": "tools/site_templates/index.template.html",
-  "sha256": "dcb37758051adfe9e27eb218d9a9032f56298b42b20ea20ff31f94ffaf244a54",
+  "sha256": "7b19124bde89dffc280529715f447343e8a68c587182b79e88c544602238b11c",
   "locked_revs": [
     "v5_hero",
     "v12_explorer",
@@ -12,5 +12,5 @@
     "v22_journey"
   ],
   "note": "Do NOT rewrite or strip down index.template.html. Update facts in docs/facts/latest.json only; update TEMPLATE.lock only after explicit user visual approval.",
-  "index.template.html": "dcb37758051adfe9e27eb218d9a9032f56298b42b20ea20ff31f94ffaf244a54"
+  "index.template.html": "7b19124bde89dffc280529715f447343e8a68c587182b79e88c544602238b11c"
 }

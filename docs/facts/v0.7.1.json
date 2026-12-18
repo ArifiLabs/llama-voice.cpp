@@ -349,15 +349,9 @@
   "release_ledger": [
     {
       "version": "v0.7.1",
-      "tag": "NEXT RELEASE",
-      "summary": "Full-duplex calls, desktop echo cancellation, and neural turn-taking.",
-      "counts": {
-        "all": 19,
-        "new": 4,
-        "faster": 6,
-        "smaller": 3,
-        "fixed": 6
-      },
+      "date": "2026-12-18",
+      "tag": "LATEST RELEASE",
+      "note": "Full-duplex EdgeIn-2B, AVX-512 SAVA turn-taking, Loopback AEC, 3.6x-6.3x stateful decoder, and AP-BWE 48 kHz.",
       "highlights": [
         {
           "kind": "NEW",
@@ -374,7 +368,9 @@
             "flag": "--edgein-dir models/edgein-omni-2b",
             "tests": "test_edgein_omni",
             "commit": "41ac66b"
-          }
+          },
+          "gain": "6.4 -> 1.63 GiB · 71 ms reply start",
+          "sub": "Talk, pause, and interrupt live in one local model."
         },
         {
           "kind": "NEW",
@@ -391,7 +387,9 @@
             "flag": "--sava models/sava-q8_0.gguf",
             "tests": "test_sava + test_wyoming_eos",
             "commit": "4065298"
-          }
+          },
+          "gain": "-770 ms faster turn · 28 MiB CPU",
+          "sub": "Detects finished speech by tone, not silence timers."
         },
         {
           "kind": "NEW",
@@ -408,7 +406,9 @@
             "flag": "--aec-loopback auto --aec-res",
             "tests": "test_aec + test_server_helpers",
             "commit": "26b248a"
-          }
+          },
+          "gain": "-30.2 dB speaker echo · 0 MiB GPU",
+          "sub": "Cancels desktop YouTube and music out of your mic."
         },
         {
           "kind": "FASTER",
@@ -425,7 +425,9 @@
             "flag": "Enabled automatically on streaming TTS",
             "tests": "test_qwen3_tts",
             "commit": "c30c84b"
-          }
+          },
+          "gain": "3.6x faster GPU · 6.3x CPU",
+          "sub": "Reuses audio cache between chunks instead of redoing work."
         },
         {
           "kind": "FIXED",
@@ -442,7 +444,920 @@
             "flag": "--audio-filter-adaptive",
             "tests": "test_audio_snr + test_dpdfnet",
             "commit": "60741a1"
-          }
+          },
+          "gain": "60.8% -> 25.5% misheard",
+          "sub": "Cleans noisy frames while leaving quiet speech untouched."
+        },
+        {
+          "kind": "FASTER",
+          "title": "AVX-512 VNNI / AVX2 / NEON SAVA SIMD Kernels",
+          "sub": "Single-core 29.3x real-time streaming VAD + 4-horizon EOT on CPU.",
+          "gain": "29.3x RT 1-core · 11.4x vs PyTorch",
+          "plain_problem": "Running neural turn detection on GPU stole VRAM from local LLMs, while stock PyTorch CPU took 4 threads and lagged.",
+          "plain_solution": "Wrote lock-free O(1) streaming kernels with AVX-512 VNNI, AVX2, and NEON fast paths (0 MiB GPU).",
+          "before_box": "PyTorch 4-thread CPU",
+          "after_box": "1.35 ms/frame (1 core)",
+          "engineering": {
+            "architecture": "3x Mamba-2 + 3x sliding-window RoPE GQA SIMD kernels",
+            "footprint": "26.4 MiB Q8_0 (0 MiB GPU)",
+            "flag": "GGML_ARIFI_SAVA_SIMD=1",
+            "tests": "test_sava corr=0.99998",
+            "commit": "v0.7.1"
+          },
+          "surface_gain": "29.3x RT 1-core · 11.4x vs PyTorch",
+          "human_one_liner": "Single-core 29.3x real-time streaming VAD + 4-horizon EOT on CPU."
+        },
+        {
+          "kind": "NEW",
+          "title": "MIT AP-BWE 48 kHz Amplitude + Phase Restorer",
+          "sub": "Zero-hiss deterministic 8k/16k/24k -> 48 kHz bandwidth extension.",
+          "gain": "26-34x RT Vulkan · 33.8 MiB",
+          "plain_problem": "Diffusion upscalers add subtle high-frequency hiss on clean voices and run slower on CPU.",
+          "plain_solution": "Ported dual-stream ConvNeXt amplitude+phase network with fused gamma/pwconv2 and zero-copy CWHN ggml_conv_2d_dw_direct.",
+          "before_box": "Band-limited 8/16/24 kHz",
+          "after_box": "48 kHz zero-hiss highs",
+          "engineering": {
+            "architecture": "8L Dual-Stream ConvNeXt + CWHN dwconv + Hann OLA",
+            "footprint": "33.8 MiB Q8_0 (0 VRAM CPU)",
+            "flag": "--ap-bwe models/ap-bwe-24k-48k-q8_0.gguf",
+            "tests": "test_ap_bwe corr=0.9998",
+            "commit": "v0.7.1"
+          },
+          "surface_gain": "26-34x RT Vulkan · 33.8 MiB",
+          "human_one_liner": "Zero-hiss deterministic 8k/16k/24k -> 48 kHz bandwidth extension."
+        },
+        {
+          "kind": "NEW",
+          "title": "Real-Time Speaker-Attributed Streaming Transcription",
+          "sub": "Live 8-speaker WebSocket timeline aligning Cohere AlignAtt with Nemotron.",
+          "gain": "100% speaker match · 0.77x CPU",
+          "plain_problem": "Offline diarization made you wait until a meeting ended before seeing who said what.",
+          "plain_solution": "Added GET /v1/audio/diarize/stream + Live Diarize Web Console aligning 80 ms AlignAtt tokens onto 10 ms Nemotron speaker tracks.",
+          "before_box": "Post-meeting batch only",
+          "after_box": "Live 8-speaker timeline + SRT",
+          "engineering": {
+            "architecture": "LiveDiarizeSession + Nemotron AOSC + WeSpeaker probes",
+            "footprint": "0 MiB GPU with --aux-cpu",
+            "flag": "GET /v1/audio/diarize/stream",
+            "tests": "test_live_diarize 216/216",
+            "commit": "v0.7.1"
+          },
+          "surface_gain": "100% speaker match · 0.77x CPU",
+          "human_one_liner": "Live 8-speaker WebSocket timeline aligning Cohere AlignAtt with Nemotron."
+        },
+        {
+          "kind": "NEW",
+          "title": "Adaptive VoicePrint + Auto-Guest Discovery & Speaker Memory",
+          "sub": "Learns multi-room acoustics safely and remembers enrolled speakers.",
+          "gain": "0.00% EER · auto guest_NNN",
+          "plain_problem": "Static single-clip speaker embeddings drifted across rooms, and new guests stayed anonymous.",
+          "plain_solution": "Added drift-safe multi-room anchor adaptation (>= 67% anchor lock), automatic guest_NNN discovery, retroactive merge, and per-speaker memory.",
+          "before_box": "Static 1-room voiceprint",
+          "after_box": "Multi-room + guest claim",
+          "engineering": {
+            "architecture": "WeSpeaker ResNet34-LM + atomic guests.json & memory store",
+            "footprint": "12.7 MiB F16 (0 MiB GPU)",
+            "flag": "--speaker-memory-dir data/mem",
+            "tests": "test_speaker_voiceprint PASS",
+            "commit": "v0.7.1"
+          },
+          "surface_gain": "0.00% EER · auto guest_NNN",
+          "human_one_liner": "Learns multi-room acoustics safely and remembers enrolled speakers."
+        },
+        {
+          "kind": "FIXED",
+          "title": "Neural-First SAVA Turn Gate + UTF-8 Multilingual Support",
+          "sub": "Confident neural EOT closes cleanly without English word-list vetoes.",
+          "gain": "224 ms close · AR/FR/EN/ZH",
+          "plain_problem": "Hardcoded English trailing-word heuristics overrode SAVA on 'Set ecobee to off' and stripped non-ASCII scripts.",
+          "plain_solution": "Promoted confident neural SAVA (>= 0.65) ahead of language-agnostic UTF-8 structural checks.",
+          "before_box": "~2.0 s false hold",
+          "after_box": "224 ms clean close",
+          "engineering": {
+            "architecture": "WyomingEosTracker + UTF-8 StreamChunker",
+            "footprint": "0 B overhead",
+            "flag": "GGML_ARIFI_WYOMING_SAVA_CONFIDENT_THRESH=0.65",
+            "tests": "test_wyoming_eos 21/21",
+            "commit": "4065298"
+          },
+          "surface_gain": "224 ms close · AR/FR/EN/ZH",
+          "human_one_liner": "Confident neural EOT closes cleanly without English word-list vetoes."
+        },
+        {
+          "kind": "FIXED",
+          "title": "WPE Dereverb Stability, Custom 616 KiB KWS & Nutrition Units",
+          "sub": "Zero 8 s WPE NaN blowups, --wake-extra heads, and natural g/ml/kcal.",
+          "gain": "0 NaN · 616 KiB custom wake",
+          "plain_problem": "WPE RLS diverged after 8 s, custom wake words starved over loud YouTube, and '241.3g'/'500ml' read awkwardly.",
+          "plain_solution": "Added Hermitian-safe WPE stabilization, --wake-extra standalone KWS heads, Stage-2 owner Sidechat bypass, and g/ml/kcal normalization.",
+          "before_box": "18.7% WPE WER · yell over TV",
+          "after_box": "0.0% WPE WER · 0% FP wake",
+          "engineering": {
+            "architecture": "Hermitian RLS + openWakeWord custom head + TextNormalizer",
+            "footprint": "616 KiB CPU (0 VRAM)",
+            "flag": "--wake-extra models/hey_raha.gguf",
+            "tests": "47/47 Linux/Win/Mac PASS",
+            "commit": "c0deae1"
+          },
+          "surface_gain": "0 NaN · 616 KiB custom wake",
+          "human_one_liner": "Zero 8 s WPE NaN blowups, --wake-extra heads, and natural g/ml/kcal."
+        }
+      ]
+    },
+    {
+      "version": "v0.7.0",
+      "date": "2026-12-16",
+      "tag": "RELEASED",
+      "note": "Pinned to ArifiLabs/llama.cpp v1.2.8-b13176: Vulkan fusions (-33%), Pack16 5.2x VoxLock, -763 MiB Breeze slash, Overtone & MCP.",
+      "highlights": [
+        {
+          "kind": "FASTER",
+          "title": "llama.cpp v1.2.8 Shared Vulkan Fusions (Overtone & Qwen3)",
+          "sub": "Unlocked 4 fused Vulkan shaders + 103/103 Qwen3 K SET_ROWS fusions.",
+          "gain": "-30.8% to -33.6% · corr=1.0",
+          "plain_problem": "Separate GroupNorm, Conv2D+Add, Norm+Mul+Add, and RoPE SET_ROWS dispatches wasted GPU bandwidth between layers.",
+          "plain_solution": "Relinked to ArifiLabs/llama.cpp v1.2.8 and removed inline view barriers so all 4 Vulkan fusions hit 100%.",
+          "before_box": "5,266 ms Overtone (1.32x RT)",
+          "after_box": "3,643 ms (1.91x RT, -30.8%)",
+          "engineering": {
+            "architecture": "GROUP_NORM_MUL_ADD_SILU, CONV_2D_ADD, NORM_MUL_ADD, RMS_NORM_MUL_ROPE_VIEW_SET_ROWS",
+            "footprint": "0 B extra VRAM",
+            "flag": "Built into default Vulkan build",
+            "tests": "4-pass ABBA + 41/41 ctests",
+            "commit": "d17244659d"
+          },
+          "surface_gain": "-30.8% to -33.6% · corr=1.0",
+          "human_one_liner": "Unlocked 4 fused Vulkan shaders + 103/103 Qwen3 K SET_ROWS fusions."
+        },
+        {
+          "kind": "FASTER",
+          "title": "llama.cpp v1.2.7 Voice Hot-Shape Kernels (SMALLM + QUANT_TILE)",
+          "sub": "2.0x q4_K GEMV recovery and -21% matmul win from shared llama.cpp kernels.",
+          "gain": "1,194 -> 5,336 GFLOPS/s",
+          "plain_problem": "Small-batch audio decoder shapes (n=3..6, n=258..407) under-utilized RDNA3 wave64 workgroups.",
+          "plain_solution": "Ingested llama.cpp SMALLM_LARGE_WG, QUANT_TILE_OCC, and RMS_NORM_MUL_Q8 wave kernels with strict 4-pass ABBA verification.",
+          "before_box": "596 GFLOPS q4_K / 5.00x Omni",
+          "after_box": "1,194 GFLOPS (2.0x) / 5.28x Omni",
+          "engineering": {
+            "architecture": "ggml-vulkan SMALLM_LARGE_WG + QUANT_TILE_OCC + RMS_NORM_MUL_Q8",
+            "footprint": "0 B extra",
+            "flag": "Enabled automatically",
+            "tests": "Strict 4/4 ABBA, sha=EQ",
+            "commit": "2885ffb94b"
+          },
+          "surface_gain": "1,194 -> 5,336 GFLOPS/s",
+          "human_one_liner": "2.0x q4_K GEMV recovery and -21% matmul win from shared llama.cpp kernels."
+        },
+        {
+          "kind": "FASTER",
+          "title": "VoxLock Pack16 AVX-512 VNNI / AVX2 Engine + Zero-IM2COL BigVGAN",
+          "sub": "Rewrote VoxLock hot path to Pack16 SIMD and eliminated BigVGAN IM2COL copies.",
+          "gain": "4.9x to 5.2x faster (20.9x RT)",
+          "plain_problem": "Real-time target-speaker isolation needed to run comfortably on CPU without touching GPU memory.",
+          "plain_solution": "Added batched Pack16 VNNI512/AVX2 kernels for VoxLock and algebraic zero-IM2COL OPT2 for BigVGAN.",
+          "before_box": "~4x RT CPU VoxLock",
+          "after_box": "19.8-20.9x RT CPU (0 VRAM)",
+          "engineering": {
+            "architecture": "AVX-512 VNNI / AVX2 Pack16 + Zero-IM2COL BigVGAN OPT2",
+            "footprint": "27.0 MiB Q8_0 CPU",
+            "flag": "--voxlock models/voxlock-q8_0.gguf",
+            "tests": "test_voxlock PASS",
+            "commit": "L-079"
+          },
+          "surface_gain": "4.9x to 5.2x faster (20.9x RT)",
+          "human_one_liner": "Rewrote VoxLock hot path to Pack16 SIMD and eliminated BigVGAN IM2COL copies."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Sparse CTC Word-Alignment Projection in Cohere 2.0",
+          "sub": "Eliminated full 16,385-vocab matmul during word-level timestamp alignment.",
+          "gain": "-84.9% (6.63x) · -35.5 MiB",
+          "plain_problem": "Computing full 16,385-token CTC log-probabilities for every frame wasted GPU time and multi-MB readbacks.",
+          "plain_solution": "Projected only unique transcript labels + blank via ggml_get_rows, keeping bit-exact 0.000 s word timestamps.",
+          "before_box": "125.3 ms Vulkan / 162 ms CPU",
+          "after_box": "18.9 ms Vulkan / 50.6 ms CPU",
+          "engineering": {
+            "architecture": "Sparse CTC Viterbi projection via ggml_get_rows",
+            "footprint": "-35.5 to -45.1 MiB RSS",
+            "flag": "GGML_ARIFI_COHERE_SPARSE_ALIGN=1",
+            "tests": "72/72 words bit-exact",
+            "commit": "L-100"
+          },
+          "surface_gain": "-84.9% (6.63x) · -35.5 MiB",
+          "human_one_liner": "Eliminated full 16,385-vocab matmul during word-level timestamp alignment."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Qwen3-TTS 2.40x CodePredictor + 7.5x Parallel Quantizer",
+          "sub": "Accelerated Qwen3 CodePredictor, Causal BigVGAN streaming, and offline quant.",
+          "gain": "2.40x CP · 512 ms TTFA",
+          "plain_problem": "Autoregressive 16-codebook prediction and single-threaded GGUF quantization slowed both speech start and model prep.",
+          "plain_solution": "Optimized Qwen3 CodePredictor graph caching, causal streaming BigVGAN, and multi-threaded --quantize-recipe.",
+          "before_box": "Slow batch-only BigVGAN",
+          "after_box": "512 ms TTFA · 7.5x quantizer",
+          "engineering": {
+            "architecture": "Bucketed backbone cache + Causal BigVGAN + parallel quantizer",
+            "footprint": "Same weights",
+            "flag": "--quantize-recipe ...",
+            "tests": "4-pass ABBA PASS",
+            "commit": "L-065/L-071"
+          },
+          "surface_gain": "2.40x CP · 512 ms TTFA",
+          "human_one_liner": "Accelerated Qwen3 CodePredictor, Causal BigVGAN streaming, and offline quant."
+        },
+        {
+          "kind": "SMALLER",
+          "title": "Zero-Loss Breeze-TTS-2 Memory Slash (-763 MiB GPU, -34.6%)",
+          "sub": "Zero-copy mmap T5Gemma2 CPU offload, Ref Prefix KV Cache, and Q8_0 BigVGAN.",
+          "gain": "-763 MiB GPU · -57.8% prefill",
+          "plain_problem": "Breeze-TTS-2 consumed 2.2 GiB VRAM and re-encoded the same reference prompt on every turn.",
+          "plain_solution": "Offloaded 377 MiB T5Gemma2 to evicted mmap CPU, cached ref KV prefixes, quantized BigVGAN to Q8_0 (-18.1% faster), and built arifi-q4hq.",
+          "before_box": "2,204 MiB GPU · 174 ms prefill",
+          "after_box": "1,441 MiB GPU · 73 ms prefill",
+          "engineering": {
+            "architecture": "Zero-copy mmap + Ref Prefix KV Cache + Q8_0 BigVGAN + arifi-q4hq",
+            "footprint": "-762.7 MiB GPU / -376 MiB RSS",
+            "flag": "GGML_ARIFI_BREEZE_REF_KV_CACHE=1",
+            "tests": "corr=0.9988, WeSpeaker 0.824",
+            "commit": "L-094/L-095"
+          },
+          "surface_gain": "-763 MiB GPU · -57.8% prefill",
+          "human_one_liner": "Zero-copy mmap T5Gemma2 CPU offload, Ref Prefix KV Cache, and Q8_0 BigVGAN."
+        },
+        {
+          "kind": "SMALLER",
+          "title": "--lazy-reverb Shared-DAC Split (-773 MiB Idle GPU)",
+          "sub": "Keeps 43 MiB HiggsDAC hot for OmniVoice while Reverb sleeps at 0 MiB.",
+          "gain": "-773 MiB idle GPU VRAM",
+          "plain_problem": "Keeping Reverb-TTS resident just to share its 43 MiB HiggsDAC vocoder locked 311+ MiB of GPU memory.",
+          "plain_solution": "Split ReverbPipeline into load_dac_only() + lazy on-demand model wake with automatic eviction.",
+          "before_box": "1,467 MiB idle GPU",
+          "after_box": "694 MiB idle GPU",
+          "engineering": {
+            "architecture": "Shared 43 MiB HiggsDAC + lazy Reverb eviction",
+            "footprint": "-773.3 MiB idle GPU",
+            "flag": "--lazy-reverb",
+            "tests": "11/11 HA E2E PASS",
+            "commit": "L-096"
+          },
+          "surface_gain": "-773 MiB idle GPU VRAM",
+          "human_one_liner": "Keeps 43 MiB HiggsDAC hot for OmniVoice while Reverb sleeps at 0 MiB."
+        },
+        {
+          "kind": "NEW",
+          "title": "Engine #22 Overtone Base 48 kHz Generative Restorer",
+          "sub": "Rebuilds +42.9 dB of crisp 48 kHz studio air offline in C++20 Vulkan.",
+          "gain": "35.2 MiB Q8_0 · corr=1.000",
+          "plain_problem": "Muffled phone, intercom, and low-bitrate recordings lacked real high-frequency presence.",
+          "plain_solution": "Ported mrfakename/overtone with cubic M/S complex STFT/ISTFT, algebraic FiLM+GroupNorm fold, and pause gating.",
+          "before_box": "Muffled band-limited audio",
+          "after_box": "+42.9 dB >8 kHz studio air",
+          "engineering": {
+            "architecture": "Overtone Base flow-matching + algebraic FiLM fold",
+            "footprint": "35.2 MiB Q8_0",
+            "flag": "--overtone models/overtone-base-q8_0.gguf",
+            "tests": "test_overtone corr=1.000",
+            "commit": "L-101"
+          },
+          "surface_gain": "35.2 MiB Q8_0 · corr=1.000",
+          "human_one_liner": "Rebuilds +42.9 dB of crisp 48 kHz studio air offline in C++20 Vulkan."
+        },
+        {
+          "kind": "NEW",
+          "title": "Breeze-TTS-2, Qwen3-TTS, VoxLock & Nemotron 8-Speaker Diarizer",
+          "sub": "Four flagship C++20/Vulkan neural engines landed in one release.",
+          "gain": "4 major engines · 0 Python",
+          "plain_problem": "Expressive cinema acting, emotion-instruct TTS, target-speaker lock, and 8-speaker diarization all required separate Python stacks.",
+          "plain_solution": "Ported Engines #18-#21 natively to C++20/ggml with zero Python runtime dependencies.",
+          "before_box": "4 heavy Python repos",
+          "after_box": "One native C++20 binary",
+          "engineering": {
+            "architecture": "Nemotron-3-Diarization + VoxLock + Qwen3-TTS-12Hz + Breeze-TTS-2",
+            "footprint": "Modular per-tier packs",
+            "flag": "--download tier3-studio",
+            "tests": "41/41 ctests PASS",
+            "commit": "L-059..L-072"
+          },
+          "surface_gain": "4 major engines · 0 Python",
+          "human_one_liner": "Four flagship C++20/Vulkan neural engines landed in one release."
+        },
+        {
+          "kind": "NEW",
+          "title": "Native POST /mcp, 24/32-bit Studio WAV & 3-Slot Lexicon",
+          "sub": "Built-in MCP server for coding agents, audiobook chapters, and native-script IPA.",
+          "gain": "0 bridges · 32-bit float WAV",
+          "plain_problem": "AI agents needed wrapper scripts, audiobooks lacked chapter batching, and foreign names inside English broke TTS.",
+          "plain_solution": "Added native POST /mcp, --batch-chapters, 24/32-bit WAV export, 3-slot IPA/Latin/native-script lexicon, and 3-tier --download packs.",
+          "before_box": "External scripts & 16-bit only",
+          "after_box": "Native MCP + studio mastering",
+          "engineering": {
+            "architecture": "Embedded MCP + PronunciationLexicon + ModelHub SHA-256 gate",
+            "footprint": "0 B extra",
+            "flag": "POST /mcp / --batch-chapters",
+            "tests": "41/41 ctests PASS",
+            "commit": "L-090..L-104"
+          },
+          "surface_gain": "0 bridges · 32-bit float WAV",
+          "human_one_liner": "Built-in MCP server for coding agents, audiobook chapters, and native-script IPA."
+        }
+      ]
+    },
+    {
+      "version": "v0.6.0",
+      "date": "2026-12-11",
+      "tag": "RELEASED",
+      "note": "llama.cpp v1.2.5 Vulkan fusions, 177.4x RT batched Cohere STT, 600+ lang OmniVoice, LavaSR v2, and Srota-Turn.",
+      "highlights": [
+        {
+          "kind": "FASTER",
+          "title": "llama.cpp v1.2.5 Vulkan Graph Fusions (-14.7% OmniVoice, 6.9x LavaSR)",
+          "sub": "Bit-identical Vulkan fusion unlocks from sister llama.cpp kernels.",
+          "gain": "3.6x-6.9x LavaSR/Srota · -14.7% Omni",
+          "plain_problem": "Unfused normalization, activation, and conv ops left GPU compute sitting idle across voice engines.",
+          "plain_solution": "Relinked to ArifiLabs/llama.cpp v1.2.5 (03557e8be7 & 73a273bda1), unlocking bit-identical Vulkan fusions across OmniVoice, Reverb, LavaSR, and Srota-Turn.",
+          "before_box": "Baseline Vulkan graph",
+          "after_box": "-14.7% Omni · 12x Reverb · 6.9x",
+          "engineering": {
+            "architecture": "ggml-vulkan shared fused shaders (zero quality loss)",
+            "footprint": "0 B extra",
+            "flag": "Default Vulkan backend",
+            "tests": "Bit-exact ABBA verified",
+            "commit": "L-050/L-055"
+          },
+          "surface_gain": "3.6x-6.9x LavaSR/Srota · -14.7% Omni",
+          "human_one_liner": "Bit-identical Vulkan fusion unlocks from sister llama.cpp kernels."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Native Batched Cohere Transcribe 2.0 STT (177.4x RT)",
+          "sub": "Multi-file & automatic >35 s chunk batching on Vulkan and CPU.",
+          "gain": "177.4x RT GPU · 78.7x CPU",
+          "plain_problem": "Single-clip sequential transcription wasted GPU parallelism on long recordings and batch workloads.",
+          "plain_solution": "Built batched Conformer encoder + decoder with POST /v1/batches/transcriptions and automatic >35 s window batching.",
+          "before_box": "56x RT single-clip",
+          "after_box": "177.4x RT batched Vulkan0",
+          "engineering": {
+            "architecture": "Batched Cohere 2.0 Nano Q5_0 + chunk coalescing",
+            "footprint": "315 MiB Q5_0",
+            "flag": "--batch-size 4",
+            "tests": "0.0% clean WER",
+            "commit": "L-053"
+          },
+          "surface_gain": "177.4x RT GPU · 78.7x CPU",
+          "human_one_liner": "Multi-file & automatic >35 s chunk batching on Vulkan and CPU."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Zero-Loss OmniVoice 1.62x Speedup + Sub-500 ms Streaming",
+          "sub": "Clause-1 streaming, prefix freeze, and CFG speaker-likeness fix.",
+          "gain": "1.62x faster (4.48x RT) · 0.44 s",
+          "plain_problem": "Upstream OmniVoice waited for the entire paragraph (2.2 s) and drifted off speaker voice when cfg_cutoff=0.55.",
+          "plain_solution": "Added Clause-1 streaming + prefix freeze (440 ms TTFA) and kept CFG active (WeSpeaker cosine 0.626 -> 0.827).",
+          "before_box": "2.2 s wait · 0.626 likeness",
+          "after_box": "0.44 s start · 0.827 likeness",
+          "engineering": {
+            "architecture": "OmniVoice Q5_0 + shared 42.7 MiB HiggsDAC",
+            "footprint": "414 MiB Q5_0 (3x smaller)",
+            "flag": "--omnivoice models/omnivoice-q5_0.gguf",
+            "tests": "WeSpeaker 0.827",
+            "commit": "L-052"
+          },
+          "surface_gain": "1.62x faster (4.48x RT) · 0.44 s",
+          "human_one_liner": "Clause-1 streaming, prefix freeze, and CFG speaker-likeness fix."
+        },
+        {
+          "kind": "NEW",
+          "title": "Engine #17 k2-fsa/OmniVoice (600+ Languages + Voice Design)",
+          "sub": "Clone any voice from 5 s audio or cast a brand-new voice from plain text.",
+          "gain": "600+ langs · Apache-2.0",
+          "plain_problem": "Multilingual cloning and text-described voice casting required multi-GB PyTorch stacks.",
+          "plain_solution": "Ported OmniVoice natively to C++20/ggml with auto-routing for French, Bosnian, Croatian, Serbian, Arabic, and Romanian.",
+          "before_box": "1.3 GB + Python",
+          "after_box": "414 MiB pure C++20",
+          "engineering": {
+            "architecture": "Masked-diffusion OmniVoice + zero-ref Voice Design",
+            "footprint": "414 MiB (0 MiB idle)",
+            "flag": "--download omnivoice-pack",
+            "tests": "DNSMOS 3.40+",
+            "commit": "L-051/L-054"
+          },
+          "surface_gain": "600+ langs · Apache-2.0",
+          "human_one_liner": "Clone any voice from 5 s audio or cast a brand-new voice from plain text."
+        },
+        {
+          "kind": "NEW",
+          "title": "Engine #15 LavaSR v2 48 kHz + Engine #16 Srota-Turn",
+          "sub": "Ultra-fast 15 MiB 48 kHz restorer and causal stereo turn detector.",
+          "gain": "311x RT GPU · 14.95 MiB",
+          "plain_problem": "24 kHz TTS sounded noticeably flatter than 48 kHz studio speech, and fixed silence timers felt sluggish.",
+          "plain_solution": "Ported Apache-2.0 LavaSR v2 (311x RT Vulkan / 154x CPU) and Srota-Turn stereo EOT natively to C++20.",
+          "before_box": "24 kHz flat audio",
+          "after_box": "48 kHz air @ 311x RT",
+          "engineering": {
+            "architecture": "LavaSR v2 Q8_0 + Srota-Turn causal stereo EOT",
+            "footprint": "14.95 MiB Q8_0",
+            "flag": "--restore models/lavasr-v2-q8_0.gguf",
+            "tests": "DNSMOS 3.29",
+            "commit": "L-044/L-046"
+          },
+          "surface_gain": "311x RT GPU · 14.95 MiB",
+          "human_one_liner": "Ultra-fast 15 MiB 48 kHz restorer and causal stereo turn detector."
+        },
+        {
+          "kind": "NEW",
+          "title": "Push-to-Talk Dictation Binary, WebRTC & Speculative Prefill",
+          "sub": "Zero-UI desktop dictation CLI, WebRTC signaling, and heard-words barge-in.",
+          "gain": "Sub-second desktop voice",
+          "plain_problem": "Desktop dictation and live browser calls still needed external helper scripts.",
+          "plain_solution": "Shipped llama-voice-dictate, WebRTC signaling, streaming partial STT speculative LLM prefill, and heard-words-only barge-in truncation.",
+          "before_box": "No desktop CLI / WebRTC",
+          "after_box": "Native CLI + WebRTC",
+          "engineering": {
+            "architecture": "llama-voice-dictate + speculative prefill + Person Cards",
+            "footprint": "Zero extra deps",
+            "flag": "llama-voice-dictate --dialogue",
+            "tests": "Live Ryzen 7 7840HS / 780M verified",
+            "commit": "L-045..L-049"
+          },
+          "surface_gain": "Sub-second desktop voice",
+          "human_one_liner": "Zero-UI desktop dictation CLI, WebRTC signaling, and heard-words barge-in."
+        }
+      ]
+    },
+    {
+      "version": "v0.5.0",
+      "date": "2026-12-10",
+      "tag": "RELEASED",
+      "note": "First GGUF port of Cohere Transcribe 2.0, DPDFNet Natural v3, 4-stage Spoken-Prose normalizer, and TurnController.",
+      "highlights": [
+        {
+          "kind": "NEW",
+          "title": "Engine #14 Native Cohere Transcribe 2.0 & 2.0 Nano (First GGUF)",
+          "sub": "Blazing 14-language Apache-2.0 Conformer ASR running natively on Vulkan/CPU.",
+          "gain": "56x RT single · 315 MiB",
+          "plain_problem": "Large Whisper models were heavy and slow for instant smart-home turns.",
+          "plain_solution": "Built the first zero-Python GGUF converter and pure C++20/ggml engine for Cohere Transcribe 2.0 Nano & Full 2B.",
+          "before_box": "Heavy multi-GB Whisper only",
+          "after_box": "315 MiB Q5_0 · 0.0% clean WER",
+          "engineering": {
+            "architecture": "24L Conformer Encoder + Transformer Decoder GGUF",
+            "footprint": "315 MiB Q5_0",
+            "flag": "--stt models/cohere-nano-q5_0.gguf",
+            "tests": "0.0% clean WER",
+            "commit": "v0.5.0"
+          },
+          "surface_gain": "56x RT single · 315 MiB",
+          "human_one_liner": "Blazing 14-language Apache-2.0 Conformer ASR running natively on Vulkan/CPU."
+        },
+        {
+          "kind": "FIXED",
+          "title": "DPDFNet Natural Mode v3 (--denoise-natural, 0 MiB GPU)",
+          "sub": "Preserves natural voice warmth in 16 kHz and 48 kHz room denoising.",
+          "gain": "DNSMOS 1.19 -> 3.29",
+          "plain_problem": "Aggressive 100%-wet neural denoising sounded robotic on everyday room noise.",
+          "plain_solution": "Added Natural Mode v3 dry/wet spectral blending plus an automated offline perceptual QA suite.",
+          "before_box": "Harsh robotic denoiser",
+          "after_box": "Natural speech (0 VRAM)",
+          "engineering": {
+            "architecture": "DPDFNet-8 Natural v3 spectral preservation",
+            "footprint": "2.4-4.2 MiB Q8_0 CPU",
+            "flag": "--denoise-natural",
+            "tests": "DNSMOS verified",
+            "commit": "v0.5.0"
+          },
+          "surface_gain": "DNSMOS 1.19 -> 3.29",
+          "human_one_liner": "Preserves natural voice warmth in 16 kHz and 48 kHz room denoising."
+        },
+        {
+          "kind": "NEW",
+          "title": "4-Stage C++ Spoken-Prose Normalizer & Live IPA Lexicon",
+          "sub": "Speaks C++20, URLs, math, acronyms, and brand names naturally with 0 LLM tokens.",
+          "gain": "0 LLM tokens · 0 VRAM",
+          "plain_problem": "TTS engines stumbled over code tokens, acronyms, numbers, and custom brand spellings.",
+          "plain_solution": "Built a 4-stage pure C++20 TextNormalizer, live IPA PronunciationLexicon, and multi-mood persona cues.",
+          "before_box": "Awkward literal spelling",
+          "after_box": "Natural spoken prose",
+          "engineering": {
+            "architecture": "4-stage deterministic C++20 normalizer + IPA lexicon",
+            "footprint": "0 B weights",
+            "flag": "--pronunciations-file ...",
+            "tests": "test_text_normalizer PASS",
+            "commit": "v0.5.0"
+          },
+          "surface_gain": "0 LLM tokens · 0 VRAM",
+          "human_one_liner": "Speaks C++20, URLs, math, acronyms, and brand names naturally with 0 LLM tokens."
+        },
+        {
+          "kind": "NEW",
+          "title": "Full-Duplex TurnController & Honest fdinfo GPU Telemetry",
+          "sub": "0.3 s streaming diarization, zero-contention co-execution, and real VRAM reporting.",
+          "gain": "Real Linux fdinfo VRAM",
+          "plain_problem": "Most voice tools hide real unified-memory usage or fight local LLMs for the GPU.",
+          "plain_solution": "Added TurnController, 0.3 s diarization, and true Linux DRM fdinfo GPU memory telemetry in /health.",
+          "before_box": "Estimated/fake VRAM numbers",
+          "after_box": "Exact DRM fdinfo telemetry",
+          "engineering": {
+            "architecture": "TurnController + /proc/self/fdinfo VRAM reader",
+            "footprint": "0 B overhead",
+            "flag": "GET /health",
+            "tests": "Verified on Radeon 780M",
+            "commit": "v0.5.0"
+          },
+          "surface_gain": "Real Linux fdinfo VRAM",
+          "human_one_liner": "0.3 s streaming diarization, zero-contention co-execution, and real VRAM reporting."
+        }
+      ]
+    },
+    {
+      "version": "v0.4.3",
+      "date": "2026-12-08",
+      "tag": "RELEASED",
+      "note": "Major SIMD & kernel wave (rc1..rc16): AVX-512 BF16, DPDFNet Pack16, Kale 118.5x RT, QKV/FFN fusion, and 5 zero-VRAM DSPs.",
+      "highlights": [
+        {
+          "kind": "FASTER",
+          "title": "Hardware AVX-512 BF16 openWakeWord + O(1) Ring & Silence Cache",
+          "sub": "Always-on 24/7 wake detection at negligible CPU load.",
+          "gain": "50x+ RT · 0 MiB GPU",
+          "plain_problem": "24/7 wake scanning burned steady CPU even during quiet rooms.",
+          "plain_solution": "Added AVX-512 BF16 SIMD kernels, O(1) audio ring buffer, and exact silence frame caching.",
+          "before_box": "Heavy continuous CPU poll",
+          "after_box": "50x+ RT · near-0% idle CPU",
+          "engineering": {
+            "architecture": "AVX-512 BF16 + O(1) ring + exact silence cache",
+            "footprint": "4.71 MiB GGUF (0 VRAM)",
+            "flag": "--wake models/openwakeword.gguf",
+            "tests": "96/116 wake benchmark",
+            "commit": "v0.4.3-rc14/15"
+          },
+          "surface_gain": "50x+ RT · 0 MiB GPU",
+          "human_one_liner": "Always-on 24/7 wake detection at negligible CPU load."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Portable DPDFNet Pack16 SIMD (OPT3 / OPT4)",
+          "sub": "Hand-tuned Pack16 AVX-512 / AVX2 kernels for all 5 DPDFNet models.",
+          "gain": "83x RT (16k) · 19x RT (48k)",
+          "plain_problem": "Generic scalar/ggml loops made real-time 48 kHz CPU denoising too expensive.",
+          "plain_solution": "Built Pack16 weight packing and vectorized SIMD loops (OPT3/OPT4) running 100% on CPU.",
+          "before_box": "Slow scalar CPU denoise",
+          "after_box": "83x RT 16k / 19x RT 48k CPU",
+          "engineering": {
+            "architecture": "Portable Pack16 AVX-512 / AVX2 C++20 kernels",
+            "footprint": "2.4-4.2 MiB Q8_0 (0 VRAM)",
+            "flag": "--denoise models/dpdfnet8.gguf",
+            "tests": "test_dpdfnet PASS",
+            "commit": "v0.4.3-rc14/15"
+          },
+          "surface_gain": "83x RT (16k) · 19x RT (48k)",
+          "human_one_liner": "Hand-tuned Pack16 AVX-512 / AVX2 kernels for all 5 DPDFNet models."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Kale-TTS Nano 118.5x RT Pure-CPU Acceleration",
+          "sub": "Sub-100 ms ultra-light English speech on any CPU without touching GPU.",
+          "gain": "118.5x RT CPU · 22.6 MiB",
+          "plain_problem": "Low-power laptops and smart-home CPUs needed instant responses without a GPU.",
+          "plain_solution": "Optimized Kale-TTS Nano CPU fast path to 118.5x real-time (10 s speech in 0.08 s).",
+          "before_box": "Standard ONNX CPU runtime",
+          "after_box": "118.5x RT pure C++20",
+          "engineering": {
+            "architecture": "Pure C++20 CPU fast-path + CMUdict/KG2P",
+            "footprint": "22.6 MiB (0 MiB GPU)",
+            "flag": "--kale models/kale-nano.gguf",
+            "tests": "test_kale PASS",
+            "commit": "v0.4.3-rc7"
+          },
+          "surface_gain": "118.5x RT CPU · 22.6 MiB",
+          "human_one_liner": "Sub-100 ms ultra-light English speech on any CPU without touching GPU."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Load-Time QKV/FFN Fusion, Kokoro Bias Fold & HiggsDAC F16",
+          "sub": "Zero-VRAM algebraic fusions across Reverb, Moonshine, Whisper, Kokoro, and DAC.",
+          "gain": "Lower latency · 0 extra VRAM",
+          "plain_problem": "Separate Q/K/V projections, unfused Kokoro biases, and FP32 DAC layers added needless GPU kernel launches.",
+          "plain_solution": "Fused QKV & FFN weights at load time, folded Kokoro biases algebraically, and added F16 HiggsDAC (OC<=256).",
+          "before_box": "Unfused per-projection passes",
+          "after_box": "Fused QKV/FFN + F16 DAC",
+          "engineering": {
+            "architecture": "Load-time algebraic weight fusion + F16 OC<=256",
+            "footprint": "0 B extra VRAM",
+            "flag": "Enabled automatically",
+            "tests": "Bit-exact parity PASS",
+            "commit": "v0.4.3-rc5/6"
+          },
+          "surface_gain": "Lower latency · 0 extra VRAM",
+          "human_one_liner": "Zero-VRAM algebraic fusions across Reverb, Moonshine, Whisper, Kokoro, and DAC."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Prefix-Shared Tree-KV Beam Search & Hotword Shallow Fusion",
+          "sub": "Instant Moonshine Vulkan bucket warmup + dynamic hotword boosting.",
+          "gain": "Higher recall · zero cold spike",
+          "plain_problem": "Greedy decoding missed home-assistant room/device names and first-turn Vulkan shaders stalled.",
+          "plain_solution": "Added prefix-shared Tree-KV beam search, refund-on-abort hotword shallow fusion, and full Vulkan bucket warmup.",
+          "before_box": "Missed custom device names",
+          "after_box": "Hotword-boosted Tree-KV",
+          "engineering": {
+            "architecture": "Tree-KV beam search + dynamic hotword shallow fusion",
+            "footprint": "0 B extra",
+            "flag": "--hotwords-file ...",
+            "tests": "test_moonshine PASS",
+            "commit": "v0.4.3-rc12/16"
+          },
+          "surface_gain": "Higher recall · zero cold spike",
+          "human_one_liner": "Instant Moonshine Vulkan bucket warmup + dynamic hotword boosting."
+        },
+        {
+          "kind": "SMALLER",
+          "title": "-57% Host RAM (--lazy-kokoro + trim_heap) & Native --quantize",
+          "sub": "Cut resident host RAM in half and added zero-Python GGUF quantization.",
+          "gain": "-57% Host RAM · zero Python",
+          "plain_problem": "Always-loaded unused TTS engines inflated host RSS, and quantizing GGUFs required Python tooling.",
+          "plain_solution": "Added --lazy-kokoro + malloc trim_heap() and built native C++20 llama-voice-cli --quantize.",
+          "before_box": "High idle host RSS",
+          "after_box": "-57% host RAM + C++ quantizer",
+          "engineering": {
+            "architecture": "Lazy engine eviction + native C++20 GGUF quantizer",
+            "footprint": "-57% host RAM",
+            "flag": "--quantize in.gguf out.gguf q8_0",
+            "tests": "test_gguf_quantize PASS",
+            "commit": "v0.4.3-rc14"
+          },
+          "surface_gain": "-57% Host RAM · zero Python",
+          "human_one_liner": "Cut resident host RAM in half and added zero-Python GGUF quantization."
+        },
+        {
+          "kind": "NEW",
+          "title": "5 Zero-VRAM Acoustic DSPs (AEC, RES, Beamformer, WPE, MMSE, AGC)",
+          "sub": "Full pure-C++20 acoustic front-end with zero model weights and >100x RT.",
+          "gain": "161x-654x RT · 0 B weights",
+          "plain_problem": "Open-air smart-home mics needed echo cancellation, mic-array steering, dereverb, and level control without Python DSPs.",
+          "plain_solution": "Implemented PBFDAF auto-delay AEC + per-bin spectral RES, GSC multi-mic beamformer, online WPE dereverb, MMSE-LSA, and speech-gated AGC.",
+          "before_box": "No software echo/array DSP",
+          "after_box": "5 zero-VRAM C++20 DSPs",
+          "engineering": {
+            "architecture": "PBFDAF + GCC-PHAT + GSC + WPE + MMSE-LSA + AGC",
+            "footprint": "0 bytes weights, 0 VRAM",
+            "flag": "--aec --aec-res",
+            "tests": "test_aec + test_agc PASS",
+            "commit": "v0.4.3-rc8..13"
+          },
+          "surface_gain": "161x-654x RT · 0 B weights",
+          "human_one_liner": "Full pure-C++20 acoustic front-end with zero model weights and >100x RT."
+        },
+        {
+          "kind": "NEW",
+          "title": "Engine #13 Ceva-IP DPDFNet, Stage-2 Wake Gate & Embedded Web UI",
+          "sub": "Included v0.4.0..v0.4.2 milestones: DPDFNet, Silero VAD v5, Web Console & CUDA.",
+          "gain": "13 engines · Web UI + CUDA",
+          "plain_problem": "Voice pipelines lacked a built-in UI, neural denoising, and unified CUDA/Vulkan/Metal GPU sharing.",
+          "plain_solution": "Ported DPDFNet (v0.4.2), Stage-2 wake verification (v0.4.1), Silero VAD v5, 37.5 KB embedded Web Console, and unified CUDA+Vulkan+Metal (v0.4.0).",
+          "before_box": "CLI-only & separate backends",
+          "after_box": "Web UI + CUDA/Vulkan/Metal",
+          "engineering": {
+            "architecture": "DPDFNet + Silero VAD v5 + single-file web_ui.hpp",
+            "footprint": "1.18 MiB VAD / 4 MiB DPDFNet",
+            "flag": "GET / (http://localhost:8080)",
+            "tests": "21/21 ctests PASS",
+            "commit": "v0.4.0..v0.4.2"
+          },
+          "surface_gain": "13 engines · Web UI + CUDA",
+          "human_one_liner": "Included v0.4.0..v0.4.2 milestones: DPDFNet, Silero VAD v5, Web Console & CUDA."
+        }
+      ]
+    },
+    {
+      "version": "v0.3.0",
+      "date": "2026-12-06",
+      "tag": "RELEASED",
+      "note": "Kokoro-82M 54-voice TTS, WeSpeaker speaker ID, Whisper Q8_0/Q5_0, FLAC/MP3/Opus I/O, and macOS Metal CI.",
+      "highlights": [
+        {
+          "kind": "NEW",
+          "title": "Engine #11 Kokoro-82M Multilingual TTS (54 Voices)",
+          "sub": "Pure C++20 ALBERT + 6x SIMD BiLSTMs + iSTFTNet with 373 ms clause streaming.",
+          "gain": "13.5x RT · 162 MiB · 9 langs",
+          "plain_problem": "Needed a fast, commercial Apache-2.0 multi-voice TTS engine without ONNX Runtime or Python.",
+          "plain_solution": "Ported Kokoro-82M with 6x SIMD+parallel BiLSTMs, SineGen, pure-C++20 Romance G2P, and 373 ms clause streaming.",
+          "before_box": "Python + ONNX Runtime",
+          "after_box": "13.5x RT pure C++20",
+          "engineering": {
+            "architecture": "12L ALBERT + 6x SIMD BiLSTM + iSTFTNet GGUF",
+            "footprint": "162 MiB Q8_0",
+            "flag": "--kokoro models/kokoro-q8_0.gguf",
+            "tests": "test_kokoro PASS",
+            "commit": "L-018/L-021"
+          },
+          "surface_gain": "13.5x RT · 162 MiB · 9 langs",
+          "human_one_liner": "Pure C++20 ALBERT + 6x SIMD BiLSTMs + iSTFTNet with 373 ms clause streaming."
+        },
+        {
+          "kind": "NEW",
+          "title": "Engine #10 WeSpeaker ResNet34-LM Speaker ID & Diarization",
+          "sub": "Face-ID style multi-exemplar voice biometrics on CPU with 0% EER.",
+          "gain": "12.7 MiB F16 · 0.00% EER",
+          "plain_problem": "Assistants could not tell family members apart from guests or TV voices.",
+          "plain_solution": "Ported Apache-2.0 WeSpeaker ResNet34-LM with guided multi-sample enrollment and speaker-aware routing.",
+          "before_box": "Speaker-blind voice assistant",
+          "after_box": "12.7 MiB voice biometrics",
+          "engineering": {
+            "architecture": "WeSpeaker ResNet34-LM F16 GGUF",
+            "footprint": "12.66 MiB (0 VRAM CPU)",
+            "flag": "--speaker-id models/wespeaker.gguf",
+            "tests": "0.00% EER / 1.000 AUC",
+            "commit": "L-017/L-022"
+          },
+          "surface_gain": "12.7 MiB F16 · 0.00% EER",
+          "human_one_liner": "Face-ID style multi-exemplar voice biometrics on CPU with 0% EER."
+        },
+        {
+          "kind": "SMALLER",
+          "title": "Whisper Q8_0/Q5_0 Quants + Zero-Dep WAV/FLAC/MP3/Opus I/O",
+          "sub": "Cut Whisper size -43%, added VAD >30 s long-form, SRT/VTT, and native codecs.",
+          "gain": "-43% size · zero ffmpeg",
+          "plain_problem": "FP16 Whisper was heavy and decoding MP3/FLAC/Opus previously required shelling out to ffmpeg.",
+          "plain_solution": "Added vectorized Q8_0/Q5_0 Whisper quants, >30 s VAD chunking, SRT/VTT export, and native zero-dep audio I/O.",
+          "before_box": "ffmpeg subprocess + FP16",
+          "after_box": "Native FLAC/MP3/Opus + Q5_0",
+          "engineering": {
+            "architecture": "minimp3 + dr_flac + RFC 9639 FLAC + Whisper Q5_0/Q8_0",
+            "footprint": "36.9-42.9 MiB tiny/base",
+            "flag": "--response-format srt",
+            "tests": "Codec roundtrip PASS",
+            "commit": "L-014/L-015"
+          },
+          "surface_gain": "-43% size · zero ffmpeg",
+          "human_one_liner": "Cut Whisper size -43%, added VAD >30 s long-form, SRT/VTT, and native codecs."
+        },
+        {
+          "kind": "NEW",
+          "title": "macOS Apple Silicon Metal + Sub-350 ms Progressive Reverb",
+          "sub": "Full 3-OS GPU matrix (Linux Vulkan + Windows Vulkan + macOS Metal).",
+          "gain": "3 OS GPUs · <350 ms TTFA",
+          "plain_problem": "Apple Silicon users lacked native Metal acceleration and long Reverb sentences waited too long.",
+          "plain_solution": "Added GGML_METAL=ON with embedded Metal shaders across all engines and progressive first-clause Reverb splitting.",
+          "before_box": "Linux-only Vulkan",
+          "after_box": "Linux + Windows + macOS Metal",
+          "engineering": {
+            "architecture": "GGML_METAL embedded shaders + progressive clause split",
+            "footprint": "Native ARM64 binary",
+            "flag": "-DLLAMA_VOICE_METAL=ON",
+            "tests": "3-OS CI matrix PASS",
+            "commit": "L-016/L-019"
+          },
+          "surface_gain": "3 OS GPUs · <350 ms TTFA",
+          "human_one_liner": "Full 3-OS GPU matrix (Linux Vulkan + Windows Vulkan + macOS Metal)."
+        }
+      ]
+    },
+    {
+      "version": "v0.2.0",
+      "date": "2026-12-06",
+      "tag": "RELEASED",
+      "note": "HiggsDAC LC-GEMM & GPU sampler wins, Whisper/openWakeWord/Sidechat/Cloner engines, Realtime WS, and Idle-Sleep.",
+      "highlights": [
+        {
+          "kind": "FASTER",
+          "title": "HiggsDAC Zero-Transpose LC-GEMM + Reverb GPU Sampler",
+          "sub": "Eliminated 20+ large CONT transposes and host sampler readbacks.",
+          "gain": "-14.4 ms DAC · -15.8 ms Reverb",
+          "plain_problem": "High-L Conv1d residual blocks triggered costly GPU CONT transposes, and CPU sampling stalled the pipeline.",
+          "plain_solution": "Built GGML_ARIFI_DAC_LC_GEMM, exact GPU log_softmax+argmax sampler, and dual-bucket FlashAttention warmup.",
+          "before_box": "175.5 ms DAC + CPU sampler",
+          "after_box": "161.1 ms DAC + GPU argmax",
+          "engineering": {
+            "architecture": "GGML_ARIFI_DAC_LC_GEMM + compacted-head GPU sampler",
+            "footprint": "0 B extra VRAM",
+            "flag": "GGML_ARIFI_DAC_LC_GEMM=1",
+            "tests": "ABBA proven",
+            "commit": "L-008/L-012"
+          },
+          "surface_gain": "-14.4 ms DAC · -15.8 ms Reverb",
+          "human_one_liner": "Eliminated 20+ large CONT transposes and host sampler readbacks."
+        },
+        {
+          "kind": "FASTER",
+          "title": "Incremental Streaming Moonshine STT + GPU argmax",
+          "sub": "Per-layer sliding-window KV caches cut end-of-speech to text to 63.7 ms.",
+          "gain": "63.7 ms EOS->text (12 ms dec)",
+          "plain_problem": "Re-encoding entire utterances from scratch at EOS wasted hundreds of milliseconds.",
+          "plain_solution": "Added incremental sliding-window KV caches and GPU-side ggml_argmax on Moonshine STT.",
+          "before_box": "Full re-encode at EOS",
+          "after_box": "63.7 ms EOS -> transcript",
+          "engineering": {
+            "architecture": "Sliding-window KV cache + GPU ggml_argmax",
+            "footprint": "283 MiB GGUF",
+            "flag": "--stt models/moonshine.gguf",
+            "tests": "ABBA proven",
+            "commit": "L-007"
+          },
+          "surface_gain": "63.7 ms EOS->text (12 ms dec)",
+          "human_one_liner": "Per-layer sliding-window KV caches cut end-of-speech to text to 63.7 ms."
+        },
+        {
+          "kind": "NEW",
+          "title": "Whisper, openWakeWord, Sidechat, Voice Isolator & Voice Cloner",
+          "sub": "Five foundational engines ported natively with zero Python runtime.",
+          "gain": "50x RT wake · 0 Python clone",
+          "plain_problem": "End-to-end local voice required gluing together 5 incompatible Python/TFLite/ONNX projects.",
+          "plain_solution": "Ported OpenAI Whisper (99 langs), openWakeWord (3.4x faster than TFLite), Sidechat chatter-gate, Voice Isolator, and Higgs Voice Cloner.",
+          "before_box": "5 Python/ONNX/TFLite stacks",
+          "after_box": "1 native C++20 binary",
+          "engineering": {
+            "architecture": "Whisper + openWakeWord + ModernBERT Sidechat + Mamba Isolator + Higgs Enc",
+            "footprint": "4.7-37 MiB CPU aux models",
+            "flag": "--clone-wav ref.wav",
+            "tests": "Exact parity verified",
+            "commit": "L-003..L-013"
+          },
+          "surface_gain": "50x RT wake · 0 Python clone",
+          "human_one_liner": "Five foundational engines ported natively with zero Python runtime."
+        },
+        {
+          "kind": "NEW",
+          "title": "RFC 6455 OpenAI Realtime WebSocket & Pipelined Clause Streaming",
+          "sub": "18.5 ms Kale TTFA WebSocket streaming + multi-port single-daemon Wyoming.",
+          "gain": "18.5 ms WS TTFA · 1 PID",
+          "plain_problem": "Clients needed real-time bidirectional streaming and Home Assistant needed role-scoped Wyoming ports.",
+          "plain_solution": "Built zero-dep RFC 6455 /v1/realtime WebSocket, producer-consumer concurrent clause streaming, and repeatable --wyoming-bind.",
+          "before_box": "Blocking HTTP / 4 daemons",
+          "after_box": "18.5 ms WS + 1-PID Wyoming",
+          "engineering": {
+            "architecture": "RFC 6455 WS + producer-consumer queue + --wyoming-bind",
+            "footprint": "0 B extra",
+            "flag": "/v1/realtime & --wyoming-bind",
+            "tests": "Live E2E PASS",
+            "commit": "L-006/L-009/L-012"
+          },
+          "surface_gain": "18.5 ms WS TTFA · 1 PID",
+          "human_one_liner": "18.5 ms Kale TTFA WebSocket streaming + multi-port single-daemon Wyoming."
+        },
+        {
+          "kind": "SMALLER",
+          "title": "GPU-Only Idle-Sleep (--idle-sleep-s) & Windows MSVC CI",
+          "sub": "Evicts GPU models to 0 MiB VRAM asleep while CPU wake stays 24/7.",
+          "gain": "0 MiB GPU idle · Win+Linux CI",
+          "plain_problem": "Keeping voice models pinned on GPU blocked local LLMs and games when nobody was talking.",
+          "plain_solution": "Added automatic GPU eviction on idle (--idle-sleep-s) plus full Windows x64 MSVC 2022 + Vulkan CI.",
+          "before_box": "Permanent VRAM lock",
+          "after_box": "0 MiB GPU when asleep",
+          "engineering": {
+            "architecture": "Lazy GPU residency + Winsock2/MSVC portability",
+            "footprint": "0 MiB GPU idle",
+            "flag": "--idle-sleep-s 300",
+            "tests": "16/16 ctests PASS",
+            "commit": "L-004..L-011"
+          },
+          "surface_gain": "0 MiB GPU idle · Win+Linux CI",
+          "human_one_liner": "Evicts GPU models to 0 MiB VRAM asleep while CPU wake stays 24/7."
+        }
+      ]
+    },
+    {
+      "version": "v0.1.0",
+      "date": "2026-12-05",
+      "tag": "INITIAL",
+      "note": "First pure C++20 + ggml-vulkan unified audio inference engine foundation.",
+      "highlights": [
+        {
+          "kind": "NEW",
+          "title": "Pure C++20 + ggml-vulkan Foundation (Reverb, Higgs, Kale, Moonshine, LFM3)",
+          "sub": "First single-binary unified TTS, STT, codec, and omni audio engine.",
+          "gain": "5 initial engines · 0 Python",
+          "plain_problem": "Local voice AI depended on brittle Python virtual environments, PyTorch, CUDA, and ffmpeg.",
+          "plain_solution": "Built native C++20 + ggml-vulkan inference for Reverb-TTS, Higgs Audio V2 Codec, Kale-TTS Nano, Moonshine STT, and LFM3-Omni.",
+          "before_box": "PyTorch + Python venv sprawl",
+          "after_box": "Single lean C++20 binary",
+          "engineering": {
+            "architecture": "C++20 + ggml-vulkan + mmap GGUF loader",
+            "footprint": "3.5 MB binary",
+            "flag": "llama-voice-cli --help",
+            "tests": "Initial parity PASS",
+            "commit": "v0.1.0"
+          },
+          "surface_gain": "5 initial engines · 0 Python",
+          "human_one_liner": "First single-binary unified TTS, STT, codec, and omni audio engine."
+        },
+        {
+          "kind": "SMALLER",
+          "title": "Zero-Python mmap Weights & Shared Scratch Architecture",
+          "sub": "Memory-mapped GGUFs and shared compute scratch buffers from day one.",
+          "gain": "Lean RAM · zero runtime deps",
+          "plain_problem": "Loading separate models in independent runtimes duplicated buffers and exploded RAM usage.",
+          "plain_solution": "Designed unified mmap weight loading and shared scratch graph allocators across all models.",
+          "before_box": "Duplicated runtime heaps",
+          "after_box": "Shared mmap + scratch pool",
+          "engineering": {
+            "architecture": "ggml_gallocr shared scratch + mmap GGUFs",
+            "footprint": "Zero Python/ffmpeg",
+            "flag": "Default architecture",
+            "tests": "Verified on Radeon 780M",
+            "commit": "v0.1.0"
+          },
+          "surface_gain": "Lean RAM · zero runtime deps",
+          "human_one_liner": "Memory-mapped GGUFs and shared compute scratch buffers from day one."
         }
       ]
     }

@@ -1246,7 +1246,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
         <span class="ctrl-lbl">Machine RAM</span>
         <div class="cp-set"><span class="cp">8 GB</span><span class="cp">16 GB</span><span class="cp active">32 GB</span><span class="cp">64 GB+</span></div>
       </div>
-      <div class="ctrl-grp"><span class="ctrl-lbl">Also Running LLM</span><div class="llm-ctrl"><select class="llm-sel" aria-label="Local LLM size preset"><option value="0">No LLM (0 GiB)</option><option value="2.5">2B-4B (~2.5 GiB)</option><option value="6.5">8B-9B (~6.5 GiB)</option><option value="16.5">24B-27B (~16.5 GiB)</option><option value="20.5" selected>35B MoE (~20.5 GiB)</option><option value="42">70B+ (~42 GiB)</option><option value="custom">Custom GiB</option></select><input type="range" class="llm-rng" min="0" max="48" step="0.5" value="20.5" aria-label="Adjust LLM memory GiB"><span class="llm-val">20.5 GiB</span></div></div>
+      <div class="ctrl-grp"><span class="ctrl-lbl">Also Running LLM</span><div class="llm-ctrl"><select class="llm-sel" aria-label="Local LLM size preset"><option value="0">No LLM (0 GiB)</option><option value="2.5">2B-4B Q4+KV (~2.5 GiB)</option><option value="6.5">8B-9B Q4+KV (~6.5 GiB)</option><option value="16.5">24B-27B Q4+KV (~16.5 GiB)</option><option value="20.5" selected>35B MoE Q4+KV (~20.5 GiB)</option><option value="42">70B Q4+KV (~42 GiB)</option><option value="custom">Custom (slider)</option></select><input type="range" class="llm-rng" min="0" max="48" step="0.5" value="20.5" aria-label="Adjust LLM memory GiB"><span class="llm-val">20.5 GiB</span></div></div>
       <div class="ctrl-grp">
         <span class="ctrl-lbl">Runtime</span>
         <div class="cp-set"><span class="cp active">Native</span><span class="cp">Docker</span></div>
@@ -1318,10 +1318,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
       <div class="right">
         <div class="os-bar">
           <div class="os-pills">
-            <span class="os-p active">Linux</span>
-            <span class="os-p">Windows</span>
-            <span class="os-p">macOS</span>
-            <span class="os-p">Docker</span>
+            <span class="os-p active">Linux</span> <span class="os-p">Windows</span> <span class="os-p">macOS</span>
           </div>
           <span class="copy">Copy steps</span>
         </div>
@@ -2477,11 +2474,10 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       }
       if (dRows[1]) dRows[1].querySelector(".d-v").textContent = p.tradeoff;
 
-      // Highlight OS tab (Linux/Windows/macOS, or Docker if Docker runtime is selected)
       const cmdMode = isDocker ? "docker" : hostOs;
       memRoot.querySelectorAll(".os-p").forEach(pill => {
         const k = (pill.textContent || "").trim().toLowerCase();
-        pill.classList.toggle("active", k === cmdMode);
+        pill.classList.toggle("active", k === hostOs);
       });
       const codeEl = memRoot.querySelector("pre.code");
       if (codeEl) {
@@ -2513,11 +2509,11 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       }
       const footNote = memRoot.querySelector(".right .foot > span");
       if (footNote) {
-        footNote.textContent = hostOs === "windows"
-          ? "Windows 11 baseline assumes ~8 GiB OS & apps (5.5 GiB on 8 GB PCs). WSL2 Docker adds ~2.2 GiB."
+        footNote.textContent = (hostOs === "windows"
+          ? "Windows 11 ~8 GiB OS (+2.2 GiB WSL2 Docker)."
           : (hostOs === "macos"
-            ? "macOS Apple Silicon baseline assumes ~6 GiB OS & apps (unified Metal memory)."
-            : "Linux baseline assumes ~4.5 GiB desktop & apps. Native binary adds 0 container overhead.");
+            ? "macOS ~6 GiB unified OS (+2.0 GiB Docker VM)."
+            : "Linux ~4.5 GiB OS (+1.0 GiB Docker).")) + " LLM RAM varies by quant (Q2-Q8) & KV context cache; drag slider to your exact total.";
       }
     }
 
@@ -2572,17 +2568,7 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
     memRoot.querySelectorAll(".os-p").forEach(pill => {
       pill.addEventListener("click", () => {
         const m = (pill.textContent || "").trim().toLowerCase();
-        if (m === "docker") {
-          isDocker = true;
-        } else {
-          hostOs = m;
-          isDocker = false;
-        }
-        if (ctrlGroups[2]) {
-          ctrlGroups[2].querySelectorAll(".cp").forEach(b => {
-            b.classList.toggle("active", b.textContent.toLowerCase().includes(isDocker ? "docker" : "native"));
-          });
-        }
+        hostOs = m;
         renderMem();
       });
     });
@@ -2649,73 +2635,20 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
   // ================================================================
   const wnRoot = document.getElementById("sec-wn");
   if (wnRoot) {
-    const v071Highlights = (FACTS.release_ledger && FACTS.release_ledger[0] && FACTS.release_ledger[0].highlights) || [];
-    const RELEASES = {
-      "v0.7.1": {
-        tag: "LATEST RELEASE", note: "Full-duplex calls, desktop echo cancellation, and neural turn-taking.",
-        items: v071Highlights.map(h => ({
+    const RELEASES = {};
+    (FACTS.release_ledger || []).forEach(rel => {
+      RELEASES[rel.version] = {
+        tag: rel.tag || "RELEASED",
+        note: rel.note || "",
+        items: (rel.highlights || []).map(h => ({
           kind: (h.kind || "NEW").toUpperCase(),
-          title: h.title, sub: h.sub || "", gain: h.gain || "",
+          title: h.title || "", sub: h.human_one_liner || h.sub || "", gain: h.surface_gain || h.gain || "",
           plain_problem: h.plain_problem || "", plain_solution: h.plain_solution || "",
           before_box: h.before_box || "", after_box: h.after_box || "",
           engineering: h.engineering || {}
-        })).concat([
-          { kind: "FIXED", title: "Neural-First SAVA Turn Gate + UTF-8 Multilingual", sub: "Confident neural EOT no longer overruled by English word lists.", gain: "0 false holds · Arabic/FR/EN", plain_problem: "Hardcoded English trailing-word heuristics overrode confident SAVA turn completion on commands like 'Set ecobee to off' and broke non-ASCII scripts.", plain_solution: "Let confident neural SAVA (>= 0.65) lead with language-agnostic UTF-8 structural checks.", before_box: "~2.0 s extra hold", after_box: "224 ms clean close", engineering: { architecture: "WyomingEosTracker + UTF-8 StreamChunker", footprint: "0 B extra", flag: "GGML_ARIFI_WYOMING_SAVA_CONFIDENT_THRESH=0.65", tests: "test_stream_chunker 16/16", commit: "4065298" } },
-          { kind: "FIXED", title: "Nutrition Units + VoxLock Logprob Guard", sub: "Natural speech for g/ml/kcal and clean-room VoxLock protection.", gain: "0 false VoxLock overwrites", plain_problem: "Compact units like '241.3g' or '500ml' read awkwardly, and VoxLock could override clean single-speaker turns on rare embeddings.", plain_solution: "Expanded g/ml/kcal in TextNormalizer and added a logprob-collapse safety guard on VoxLock.", before_box: "Raw '241.3g'", after_box: "'241.3 grams'", engineering: { architecture: "TextNormalizer kUnits + Wyoming VoxLock guard", footprint: "0 B extra", flag: "Enabled by default", tests: "47/47 ctests", commit: "5e17ac2" } },
-          { kind: "FASTER", title: "Custom 616 KiB Wake Heads (hey_raha.gguf)", sub: "Train and load tiny 0-VRAM custom wake classifiers alongside Hey Jarvis.", gain: "616 KiB · 0 MiB GPU", plain_problem: "Custom wake words previously relied on silence-gated spotters that starved during continuous music.", plain_solution: "Added dedicated tiny KWS GGUF loading via --wake-extra working seamlessly behind host loopback AEC.", before_box: "Yell +4.1 dB over TV", after_box: "Normal voice @ 0% FP", engineering: { architecture: "Custom openWakeWord GGUF head + Loopback AEC", footprint: "616 KiB CPU", flag: "--wake-extra models/hey_raha.gguf", tests: "test_aec + live 780M", commit: "26b248a" } },
-          { kind: "SMALLER", title: "AP-BWE 48 kHz Restoration (70.5 MiB Q8_0)", sub: "Amplitude + phase bandwidth extension from 8/16/24 kHz to 48 kHz.", gain: "23.1x RT GPU · 70.5 MiB", plain_problem: "Low-sample-rate speech sounded dull and muffled even after denoising.", plain_solution: "Ported AP-BWE dual-stream amplitude/phase network to C++20/ggml.", before_box: "16 kHz phone audio", after_box: "48 kHz studio highs", engineering: { architecture: "ConvNeXt dual-stream Amplitude + Phase BWE", footprint: "70.5 MiB Q8_0", flag: "--ap-bwe models/ap-bwe-q8_0.gguf", tests: "test_ap_bwe PASS", commit: "v0.7.1" } }
-        ])
-      },
-      "v0.7.0": {
-        tag: "RELEASED", note: "48 kHz Overtone restoration, Breeze-TTS-2 acting, Qwen3-TTS, and VoxLock isolation.",
-        items: [
-          { kind: "NEW", title: "Overtone Base 48 kHz Audio Restoration", sub: "Rebuilds +42.9 dB of studio air above 8 kHz offline.", gain: "1.76x RT Vulkan · corr=1.0", plain_problem: "Muffled recordings lacked crisp high frequencies.", plain_solution: "Ported Overtone Base diffusion restoration natively to C++20 Vulkan.", before_box: "Muffled intercom", after_box: "+42.9 dB >8 kHz air", engineering: { architecture: "Engine #22 Overtone Base Q8_0", footprint: "84 MiB Q8_0", flag: "--overtone models/overtone-q8_0.gguf", tests: "41/41 ctests", commit: "v0.7.0" } },
-          { kind: "NEW", title: "Breeze-TTS-2 Expressive Voice Acting", sub: "Theatrical English/Mandarin delivery with [laugh] and [sigh].", gain: "1.14x RT · 1.70 GiB", plain_problem: "Standard TTS sounded flat for character acting and narration.", plain_solution: "Native C++20 port with arifi-q4hq quantization and Q8_0 BigVGAN.", before_box: "Flat monotone TTS", after_box: "DNSMOS 3.42 / 3.94", engineering: { architecture: "Breeze-TTS-2 arifi-q4hq + BigVGAN Q8_0", footprint: "1.70 GiB", flag: "--breeze-tts models/breeze-arifi-q4hq.gguf", tests: "Parity verified", commit: "v0.7.0" } },
-          { kind: "NEW", title: "VoxLock 24 ms Target-Speaker Isolation", sub: "Locks onto enrolled owner voice during overlapping TV or second voices.", gain: "18.3% -> 1.1% WER", plain_problem: "Background voices corrupted home assistant transcription.", plain_solution: "24 ms causal target-speaker extractor gated by WeSpeaker.", before_box: "18.3% competing WER", after_box: "1.1% locked WER", engineering: { architecture: "Causal 24 ms TSE Q8_0", footprint: "27.0 MiB CPU (0 VRAM)", flag: "--voxlock models/voxlock-q8_0.gguf", tests: "test_voxlock PASS", commit: "v0.7.0" } }
-        ]
-      },
-      "v0.6.0": {
-        tag: "RELEASED", note: "600+ language OmniVoice cloning, 8-speaker Nemotron diarization, and MCP server.",
-        items: [
-          { kind: "NEW", title: "k2-fsa OmniVoice (600+ Languages + Voice Design)", sub: "Zero-shot 5 s voice cloning or text-described voice casting.", gain: "4.5x RT · 414 MiB Q5_0", plain_problem: "Multi-language voice cloning required multi-GB Python stacks.", plain_solution: "Quantized 3x smaller to Q5_0 with Clause-1 streaming and CFG likeness fix.", before_box: "1.3 GB + Python", after_box: "414 MiB · 0.44 s start", engineering: { architecture: "OmniVoice Q5_0 + shared 42.7 MiB HiggsDAC", footprint: "414 MiB (0 MiB idle)", flag: "--omnivoice models/omnivoice-q5_0.gguf", tests: "WeSpeaker 0.827", commit: "v0.6.0" } },
-          { kind: "NEW", title: "NVIDIA Nemotron-3 8-Speaker Diarization", sub: "Streaming speaker timelines directly in the embedded Web UI.", gain: "360.7x RT Vulkan", plain_problem: "Meeting transcription could not separate overlapping speakers.", plain_solution: "Native C++20 streaming diarizer with browser timeline & SRT/VTT export.", before_box: "Unlabeled text wall", after_box: "8-speaker live timeline", engineering: { architecture: "Nemotron-3-Diarization GGUF", footprint: "145 MiB", flag: "--diarize models/nemotron-diar.gguf", tests: "test_diarize PASS", commit: "v0.6.0" } },
-          { kind: "NEW", title: "Built-In MCP Endpoint (POST /mcp)", sub: "Direct voice tools for Claude, Cursor, Antigravity, and Open-WebUI.", gain: "0 extra bridges", plain_problem: "Coding agents needed fragile Python wrappers to speak or transcribe.", plain_solution: "Native JSON-RPC MCP server built directly into llama-voice-server.", before_box: "External Python bridge", after_box: "Native POST /mcp", engineering: { architecture: "Embedded C++20 HTTP/MCP server", footprint: "0 B extra", flag: "Enabled by default", tests: "MCP E2E PASS", commit: "v0.6.0" } }
-        ]
-      },
-      "v0.5.0": {
-        tag: "RELEASED", note: "Cohere Transcribe 2.0 STT, LavaSR v2 48 kHz restoration, and DPDFNet AVX-512.",
-        items: [
-          { kind: "FASTER", title: "Cohere Transcribe 2.0 Nano STT", sub: "14-language blazing-fast speech recognition on Vulkan and CPU.", gain: "177.4x RT batched · 315 MiB", plain_problem: "Large Whisper models were too slow for instant home assistant turns.", plain_solution: "Native Vulkan + CPU port of Cohere 2.0 Nano Q5_0.", before_box: "Slow multi-GB STT", after_box: "56x single / 177x batch", engineering: { architecture: "Cohere 2.0 Nano Q5_0", footprint: "315 MiB", flag: "--cohere-stt models/cohere-nano-q5_0.gguf", tests: "0.0% clean WER", commit: "v0.5.0" } },
-          { kind: "NEW", title: "LavaSR v2 48 kHz Bandwidth Extender", sub: "Instant studio crispness for 16/24 kHz TTS and mic recordings.", gain: "311x RT GPU · 15 MiB", plain_problem: "24 kHz TTS sounded noticeably flatter than 48 kHz studio speech.", plain_solution: "Ported LavaSR v2 to 14.95 MiB Q8_0 GGUF.", before_box: "24 kHz flat audio", after_box: "48 kHz studio air", engineering: { architecture: "LavaSR v2 Q8_0", footprint: "14.95 MiB", flag: "--lavasr models/lavasr-v2-q8_0.gguf", tests: "DNSMOS 3.29", commit: "v0.5.0" } }
-        ]
-      },
-      "v0.4.3": {
-        tag: "RELEASED", note: "Home Assistant Wyoming unified server, idle GPU sleep, and WeSpeaker ID.",
-        items: [
-          { kind: "SMALLER", title: "Idle-Sleep GPU Unload (0 MiB Asleep)", sub: "Frees 100% of GPU memory back to llama.cpp when nobody is talking.", gain: "0 MiB GPU idle", plain_problem: "Always-on voice servers starved local LLMs of VRAM.", plain_solution: "Added --idle-sleep-s auto-unload with instant lazy wake.", before_box: "Permanent VRAM lock", after_box: "0 MiB GPU when idle", engineering: { architecture: "Lazy Vulkan model residency", footprint: "0 MiB idle", flag: "--idle-sleep-s 300", tests: "24/7 780M verified", commit: "v0.4.3" } },
-          { kind: "NEW", title: "Unified OpenAI + Wyoming Single Binary", sub: "Serves HTTP API, HA Wyoming Wake/STT/TTS, and Web UI in one PID.", gain: "1 process · 0 Python", plain_problem: "Home Assistant required 4 separate Docker containers.", plain_solution: "Consolidated wake, VAD, STT, TTS, and HTTP into one C++20 binary.", before_box: "4-6 Python daemons", after_box: "1 native binary", engineering: { architecture: "Multi-protocol C++20 server", footprint: "3.5 MB binary", flag: "--profile smart-home", tests: "Wyoming E2E PASS", commit: "v0.4.3" } }
-        ]
-      },
-      "v0.3.0": {
-        tag: "RELEASED", note: "Kokoro-82M 54-voice TTS, Silero VAD v5, and openWakeWord on CPU.",
-        items: [
-          { kind: "NEW", title: "Kokoro-82M Native GGUF (54 Voices)", sub: "Fast Apache-2.0 daily speech across 9 languages.", gain: "13.5x RT · 162 MiB", plain_problem: "Fast commercial-safe TTS lacked a native C++20 runtime.", plain_solution: "Ported Kokoro-82M with built-in pronunciation lexicon.", before_box: "ONNX + Python runtime", after_box: "162 MiB pure C++20", engineering: { architecture: "Kokoro-82M Q8_0", footprint: "162 MiB", flag: "--kokoro models/kokoro-q8_0.gguf", tests: "test_kokoro PASS", commit: "v0.3.0" } }
-        ]
-      },
-      "v0.2.0": {
-        tag: "RELEASED", note: "Moonshine Streaming STT and Kale-TTS-1-Nano ultra-light CPU voice.",
-        items: [
-          { kind: "FASTER", title: "Moonshine Streaming STT + Kale Nano", sub: "Sub-300 MiB streaming STT and 22.6 MiB 118x RT CPU TTS.", gain: "118x RT CPU TTS", plain_problem: "Edge CPUs without GPUs needed instant local voice.", plain_solution: "Ported Moonshine Medium and Kale-TTS-1-Nano to pure C++20.", before_box: "GPU required", after_box: "Runs on any CPU", engineering: { architecture: "Moonshine + Kale Nano", footprint: "22.6 MiB TTS", flag: "--profile cpu-fast", tests: "CPU parity PASS", commit: "v0.2.0" } }
-        ]
-      },
-      "v0.1.0": {
-        tag: "INITIAL", note: "First pure C++20 + ggml-vulkan foundation with Reverb-TTS & Higgs Audio V2 Codec.",
-        items: [
-          { kind: "NEW", title: "Reverb-TTS + Higgs Audio V2 Codec", sub: "First pure C++20 + Vulkan voice cloning prototype.", gain: "12x RT · 0 Python", plain_problem: "Local voice AI depended on fragile PyTorch environments.", plain_solution: "Built native ggml-vulkan inference for Reverb-TTS and HiggsDAC.", before_box: "PyTorch venv sprawl", after_box: "Single C++20 binary", engineering: { architecture: "Reverb-TTS Q8_0 + HiggsDAC", footprint: "311 + 43 MiB", flag: "--reverb-tts", tests: "Initial parity PASS", commit: "v0.1.0" } }
-        ]
-      }
-    };
-
+        }))
+      };
+    });
     const VER_ORDER = ["v0.1.0","v0.2.0","v0.3.0","v0.4.3","v0.5.0","v0.6.0","v0.7.0","v0.7.1"];
     let curVer = "v0.7.1";
     let curFilter = "all";
