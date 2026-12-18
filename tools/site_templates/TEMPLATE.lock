@@ -1,0 +1,15 @@
+{
+  "template": "tools/site_templates/index.template.html",
+  "sha256": "ae7ee82b0ab8aa0447c7a7963c71723d1b481a432c5be9472e9e28fde11c0da7",
+  "locked_revs": [
+    "v5_hero",
+    "v12_explorer",
+    "v7_audio_library",
+    "v21_realworld",
+    "v17_memory_stacker",
+    "v18_integrations_webui",
+    "v23_whats_new",
+    "v22_journey"
+  ],
+  "note": "Do NOT rewrite or strip down index.template.html. Update facts in docs/facts/latest.json only; update TEMPLATE.lock only after explicit user visual approval."
+}

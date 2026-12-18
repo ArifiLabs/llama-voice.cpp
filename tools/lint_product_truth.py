@@ -88,6 +88,19 @@ def check_facts(errors: list[str], warnings: list[str]) -> dict:
     if "\u2014" in raw or "\u2013" in raw:
         errors.append("docs/facts/latest.json contains em/en dash characters (use commas, colons, or parentheses)")
 
+    # Verify locked HTML/CSS template SHA-256 fingerprint (blocks silent AI design drift!)
+    tpl_lock = ROOT / "tools" / "site_templates" / "TEMPLATE.lock"
+    tpl_html = ROOT / "tools" / "site_templates" / "index.template.html"
+    if tpl_lock.exists() and tpl_html.exists():
+        import hashlib
+        lk = json.loads(tpl_lock.read_text(encoding="utf-8"))
+        actual = hashlib.sha256(tpl_html.read_bytes()).hexdigest()
+        if actual != lk.get("sha256", ""):
+            errors.append(
+                f"TEMPLATE.lock broken: tools/site_templates/index.template.html was modified "
+                f"(sha256={actual[:12]} != lock {lk.get('sha256', '')[:12]}) without updating lock after visual approval"
+            )
+
     return data
 
 
