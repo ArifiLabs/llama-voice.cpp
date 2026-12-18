@@ -2189,82 +2189,182 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
   }
 
   // ================================================================
-  // 3. REAL-ROOM INTERACTIVE SCENARIOS (#sec-rooms) - CLICKABLE STAGES + BEFORE/INTERIM/AFTER AUDIO
+  // 3. REAL-ROOM INTERACTIVE SCENARIOS (#sec-rooms) - VISUAL 5-BOX SVG FLOW ON ALL 6 TABS
   // ================================================================
   const rwRoot = document.getElementById("sec-rooms");
   if (rwRoot) {
     const canvas = rwRoot.querySelector(".canvas");
     const origSvg = canvas ? canvas.innerHTML : "";
+
+    function buildScenarioSvg(legendLeft, legendRight, boxes, selIdx) {
+      const xs = [8, 216, 424, 632, 840];
+      const w = 182, y = 34, h = 192;
+      let parts = [
+        '<svg viewBox="0 0 1040 242" width="100%" style="display:block">',
+        '<defs><marker id="arw2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#64708a"/></marker></defs>',
+        legendLeft,
+        '<text x="1032" y="15" text-anchor="end" font-family="Geist Mono, monospace" font-size="11" fill="#636b7f">' + esc(legendRight) + '</text>'
+      ];
+      boxes.forEach((b, i) => {
+        const x = xs[i];
+        const isSel = (i === selIdx);
+        const isOut = (i === 4);
+        const stroke = isSel ? "#ff7a00" : (isOut ? "#2b5b43" : "#293042");
+        const fill = isSel ? "#1b1410" : (isOut ? "#0f1914" : "#12151f");
+        const sw = isSel ? "2.2" : "1.4";
+        const kCol = isSel ? "#ff9d42" : (isOut ? "#4ade80" : "#78839c");
+        if (i > 0) {
+          parts.push('<line x1="' + (xs[i - 1] + w + 2) + '" y1="130" x2="' + (x - 4) + '" y2="130" stroke="#64708a" stroke-width="1.6" marker-end="url(#arw2)"/>');
+        }
+        parts.push(
+          '<g class="rw-svg-box" data-ridx="' + i + '" style="cursor:pointer">' +
+            '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="12" fill="' + fill + '" stroke="' + stroke + '" stroke-width="' + sw + '"/>' +
+            '<text x="' + (x + 14) + '" y="' + (y + 24) + '" font-family="Geist Mono, monospace" font-size="9.6" font-weight="700" fill="' + kCol + '" letter-spacing="0.7">' + esc(b.k) + '</text>' +
+            '<text x="' + (x + 14) + '" y="' + (y + 46) + '" font-family="Arifi Sans, sans-serif" font-size="14.5" font-weight="700" fill="#f4f6fa">' + esc(b.t) + '</text>' +
+            '<rect x="' + (x + 12) + '" y="' + (y + 60) + '" width="' + (w - 24) + '" height="72" rx="8" fill="#090b10" stroke="#1c202e"/>' +
+            '<g transform="translate(' + (x + 12) + ',' + (y + 60) + ')">' + b.viz + '</g>' +
+            '<text x="' + (x + 14) + '" y="' + (y + 154) + '" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="' + (isOut ? "#4ade80" : (isSel ? "#ffb36b" : "#cbd5e1")) + '">' + esc(b.m1) + '</text>' +
+            '<text x="' + (x + 14) + '" y="' + (y + 172) + '" font-family="Arifi Sans, sans-serif" font-size="11" fill="#7c859c">' + esc(b.m2) + '</text>' +
+          '</g>'
+        );
+      });
+      parts.push('</svg>');
+      return parts.join("");
+    }
+
+    const legDot = (x, col, lbl) =>
+      '<rect x="' + x + '" y="6" width="10" height="10" rx="2.5" fill="' + col + '"/>' +
+      '<text x="' + (x + 16) + '" y="15" font-family="Geist Mono, monospace" font-size="11" fill="#9aa5be">' + esc(lbl) + '</text>';
+
     const ROOM_SCENARIOS = [
       {
-        useSvg: true,
+        useOrigSvg: true,
         audio: [
-          { label: "1. Raw Noisy (+5 dB Fan)", url: AUDIO_BASE + "01_noisy_fan_48khz_5db.wav" },
+          { label: "1. Raw (+5 dB Fan)", url: AUDIO_BASE + "01_noisy_fan_48khz_5db.wav" },
           { label: "2. Interim: DPDFNet-8", url: AUDIO_BASE + "03_dpdfnet8_48khz_natural_v3.wav" },
-          { label: "3. Clean + LavaSR 48 kHz", url: AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav" }
+          { label: "3. + LavaSR 48 kHz", url: AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav" },
+          { label: "4. + AP-BWE 48 kHz", url: AUDIO_BASE + "04_dpdfnet8_plus_apbwe_48khz.wav" }
         ],
         stages: [
-          { k: "RAW MIC INPUT", t: "YouTube + Room Noise + You", p: "Your desk speaker is blasting YouTube right next to the microphone while you speak at normal volume.", eng: "Baseline raw mic: <b>60.8% WER</b> with old hard-wet denoiser, <b>18.3% WER</b> with competing speaker.", m: "Unprocessed 16 kHz" },
-          { k: "STAGE 1 · HOST LOOPBACK AEC", t: "Subtracts Desktop Speaker First", p: "Reads PipeWire / PulseAudio monitor output directly into PBFDAF + RES echo cancellation so speaker audio disappears before wake detection.", eng: "Flag: <code>--aec-loopback auto --aec-res</code><br>Measured: <b>-30.2 dB ERLE</b> on -3 dB Bluetooth echo, <b>0 MiB GPU</b>.", m: "-30.2 dB echo · 0 VRAM", hi: true },
-          { k: "STAGE 2 · ADAPTIVE DPDFNET-8", t: "10 ms Per-Frame Adaptive Mask", p: "Measures local SNR every 10 ms: applies 0 dB pass-through on quiet frames and 3.5 / 6 dB gentle capping on noisy frames so consonants stay intact.", eng: "AVX-512/AVX2 Pack16 C++20<br>Far-field WER: <b>60.8% -> 25.5% (-35.3%)</b>; clean close-mic: <b>0.0% WER</b>.", m: "2.4 to 4.2 MiB · 0 VRAM", hi: true },
-          { k: "STAGE 3 · VOXLOCK TARGET LOCK", t: "Locks Onto Enrolled Owner Voice", p: "When a second person or TV voice talks over you, 24 ms causal VoxLock extracts only the enrolled speaker with a logprob-collapse safety guard.", eng: "27.0 MiB Q8_0 CPU (3.6 to 4.1x RT)<br>Competing speech WER: <b>18.3% -> 1.1% (+10.8 dB SI-SDR)</b>.", m: "1.1% WER · +10.8 dB", out: true }
+          { k: "RAW MIC INPUT", t: "YouTube + Room Noise + You", p: "Your desk speaker blasts YouTube right next to the mic while you speak at normal volume.", eng: "Unprocessed competing speech: <b>18.3% WER</b>; old hard-wet denoiser on far-field rooms: <b>60.8% WER</b>." },
+          { k: "STAGE 1 · LOOPBACK AEC", t: "Subtracts Desktop Speaker First", p: "Captures live PipeWire / PulseAudio monitor output into PBFDAF + RES echo cancellation so speaker audio disappears before wake detection.", eng: "Flag: <code>--aec-loopback auto --aec-res</code><br>Measured: <b>-30.2 dB ERLE</b> on -3 dB Bluetooth echo, <b>0 MiB GPU</b>." },
+          { k: "STAGE 2 · VOXLOCK + ADAPTIVE DPDFNET", t: "Locks Onto Enrolled Owner Voice", p: "Per-frame 10 ms adaptive DPDFNet cleans room noise while 24 ms causal VoxLock extracts only the enrolled owner voice.", eng: "Competing speech WER: <b>18.3% -> 1.1% (+10.8 dB SI-SDR)</b>; far-field WER: <b>60.8% -> 25.5%</b>, <b>0 MiB GPU</b>." },
+          { k: "STAGE 3 · SIDECHAT GATE", t: "Drops Unaddressed Background Chatter", p: "Two-tower ModernBERT checks whether the utterance was actually addressed to the assistant before waking your LLM.", eng: "37.3 MiB Q8_0 CPU (10-16 ms, 0 VRAM); bypassed cleanly on Stage-2 confirmed owner wakes." },
+          { k: "TO YOUR LLM", t: "Verified Owner Clean Text", p: "Only clean, verified, addressed commands reach your LLM or Home Assistant with zero TV bleed.", eng: "0% TV false replies · <b>0.0% WER</b> on clean close-mic speech." }
         ]
       },
       {
-        audio: [
-          { label: "Hear Clean Studio Voice", url: AUDIO_BASE + "af_heart_spoken_prose.wav" }
-        ],
+        legend: legDot(10, "#4b556b", "Mid-thought pause") + legDot(165, "#f07d22", "SAVA EOT confidence") + legDot(345, "#4ade80", "Turn closed"),
+        rightLbl: "1.35 ms/frame on 1 CPU core · 0 MiB GPU",
+        audio: [{ label: "Hear Clean Studio Turn", url: AUDIO_BASE + "af_heart_spoken_prose.wav" }],
         stages: [
-          { k: "INPUT", t: "Natural Pauses & Barge-In", p: "User pauses mid-thought ('Wait... turn on the kitchen light') or interrupts a speaking assistant.", eng: "Traditional fixed 1.2 s silence timers either cut people off mid-thought or add 1+ second lag.", m: "Live 16 kHz stream" },
-          { k: "STAGE 1 · SAVA EOT", t: "Prosodic Turn Detection", p: "25.5M Mamba-2 listens to voice pitch and cadence every 80 ms on 1 CPU core (0 MiB GPU).", eng: "Flag: <code>--sava models/sava-q8_0.gguf</code><br>Footprint: <b>27.9 MiB RAM, 0 MiB GPU</b>; speed: <b>1.35 ms/frame</b>.", m: "1.35 ms/frame · 28 MiB", hi: true },
-          { k: "STAGE 2 · UTF-8 GATE", t: "Neural-First Multilingual Guard", p: "Confident neural SAVA (>= 0.65) closes immediately across English, Arabic, French, and more without English word-list vetoes.", eng: "Commit <code>4065298</code>: <b>100% EOT accuracy @ +240 ms</b>; tested with <code>test_wyoming_eos</code> 21/21 PASS.", m: "100% EOT @ +240 ms", hi: true },
-          { k: "RESULT", t: "Instant Barge-In & Reply", p: "Closes finished commands 770 ms faster while holding open genuine mid-sentence pauses.", eng: "Measured live on Ryzen 7 7840HS / 780M Home Assistant: <b>-770 ms faster turn close</b>.", m: "-770 ms turn latency", out: true }
+          { k: "LIVE MIC STREAM", t: "Speech + Pause", m1: "80 ms live frames", m2: "No 1.2 s timer",
+            viz: '<rect x="14" y="24" width="6" height="24" rx="2" fill="#f07d22"/><rect x="24" y="14" width="6" height="44" rx="2" fill="#f07d22"/><rect x="34" y="20" width="6" height="32" rx="2" fill="#f07d22"/><rect x="48" y="34" width="38" height="4" rx="2" fill="#3a4358"/><text x="67" y="26" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#8c94a8">pause</text><rect x="94" y="18" width="6" height="36" rx="2" fill="#f07d22"/><rect x="104" y="12" width="6" height="48" rx="2" fill="#f07d22"/><rect x="114" y="24" width="6" height="24" rx="2" fill="#f07d22"/>',
+            p: "You pause mid-sentence ('Wait... turn on the kitchen light') or interrupt an assistant mid-reply.", eng: "Fixed 1.2 s silence timers either cut off thinking pauses or add a full second of dead lag." },
+          { k: "1. SAVA PROSODY", t: "4-Horizon EOT", m1: "29.3x RT 1-core", m2: "26.4 MiB Q8_0",
+            viz: '<polyline points="12,56 40,52 68,46 96,24 128,14 146,12" fill="none" stroke="#f07d22" stroke-width="2.4"/><line x1="10" y1="26" x2="148" y2="26" stroke="#33415e" stroke-dasharray="3 3"/><text x="144" y="21" text-anchor="end" font-family="Geist Mono,monospace" font-size="8.5" fill="#ffb36b">p_eot 0.82</text>',
+            p: "25.5M Mamba-2 + RoPE GQA listens to tone, falling pitch, and cadence every 80 ms on 1 CPU core.", eng: "Flag: <code>--sava models/sava-q8_0.gguf</code><br>Speed: <b>1.35 ms/frame (11.4x vs PyTorch CPU)</b>, 0 MiB GPU." },
+          { k: "2. UTF-8 GATE", t: "Neural-First Check", m1: "EN · AR · FR · ZH", m2: "No English veto",
+            viz: '<rect x="14" y="14" width="38" height="20" rx="5" fill="#182334" stroke="#38bdf8"/><text x="33" y="27" text-anchor="middle" font-family="Geist Mono,monospace" font-size="9" fill="#e2e8f0">EN OK</text><rect x="59" y="14" width="38" height="20" rx="5" fill="#182334" stroke="#38bdf8"/><text x="78" y="27" text-anchor="middle" font-family="Geist Mono,monospace" font-size="9" fill="#e2e8f0">AR OK</text><rect x="104" y="14" width="38" height="20" rx="5" fill="#182334" stroke="#38bdf8"/><text x="123" y="27" text-anchor="middle" font-family="Geist Mono,monospace" font-size="9" fill="#e2e8f0">FR OK</text><text x="79" y="54" text-anchor="middle" font-family="Geist Mono,monospace" font-size="9" fill="#9bd18b">p_eot >= 0.65 leads</text>',
+            p: "Confident neural SAVA (>= 0.65) closes immediately across all UTF-8 scripts without English word-list vetoes.", eng: "Commit <code>4065298</code>: <b>100% EOT accuracy @ +240 ms</b>; <code>test_wyoming_eos</code> 21/21 PASS." },
+          { k: "3. BARGE-IN CUT", t: "Heard-Words Stop", m1: "Instant audio.stop", m2: "Revocable draft",
+            viz: '<rect x="12" y="22" width="54" height="26" rx="4" fill="#1d2436"/><text x="39" y="38" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#94a3b8">TTS OUT</text><line x1="74" y1="10" x2="74" y2="62" stroke="#f07d22" stroke-width="2" stroke-dasharray="3 2"/><rect x="84" y="22" width="60" height="26" rx="4" fill="#23160f" stroke="#f07d22"/><text x="114" y="38" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#ffb36b">YOU SPEAK</text>',
+            p: "Speaking over the assistant stops playback immediately and truncates conversation history to only the words you actually heard.", eng: "<code>TurnController::observe_sava_turn()</code> revocable eager-draft + heard-words barge-in." },
+          { k: "RESULT", t: "Instant Turn Close", m1: "-770 ms faster", m2: "224 ms close",
+            viz: '<rect x="18" y="16" width="122" height="16" rx="4" fill="#23293a"/><rect x="18" y="16" width="116" height="16" rx="4" fill="#4b556b"/><text x="24" y="27" font-family="Geist Mono,monospace" font-size="8.5" fill="#e2e8f0">Old timer: 994 ms</text><rect x="18" y="40" width="122" height="16" rx="4" fill="#13261c"/><rect x="18" y="40" width="36" height="16" rx="4" fill="#4ade80"/><text x="60" y="51" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">SAVA: 224 ms</text>',
+            p: "Finished commands close in 224 ms while genuine mid-sentence thinking pauses stay patiently open.", eng: "Measured live on Ryzen 7 7840HS: <b>-770 ms faster turn close</b>, 0 GPU VRAM." }
         ]
       },
       {
-        audio: [
-          { label: "Hear Studio Speaker Sample", url: AUDIO_BASE + "bm_george_studio.wav" }
-        ],
+        legend: legDot(10, "#38bdf8", "Speaker A") + legDot(120, "#f07d22", "Speaker B") + legDot(230, "#c084fc", "Overlap"),
+        rightLbl: "Up to 8 overlapping speakers · 360.7x RT Vulkan",
+        audio: [{ label: "Hear Studio Voice Sample", url: AUDIO_BASE + "bm_george_studio.wav" }],
         stages: [
-          { k: "INPUT", t: "8-Person Room / Call", p: "Multiple voices talking, interrupting, and overlapping on one shared microphone.", eng: "Shared room mic with simultaneous speakers and overlapping turns.", m: "16 kHz live stream" },
-          { k: "STAGE 1 · NEMOTRON", t: "Streaming Diarization", p: "Tracks up to 8 speakers simultaneously with overlap flags in pure C++20 on Vulkan.", eng: "NVIDIA Nemotron-3-Diarization GGUF: <b>360.7x RT Vulkan</b>.", m: "360.7x RT Vulkan", hi: true },
-          { k: "STAGE 2 · WESPEAKER", t: "Owner & Guest Identity", p: "Matches enrolled voices by cosine similarity so your LLM knows who asked what.", eng: "WeSpeaker ResNet34-LM: <b>13 MiB Q8_0, 0 MiB GPU</b>.", m: "13 MiB Q8_0 · 0 VRAM", hi: true },
-          { k: "RESULT", t: "Labeled Live Transcript", p: "Live browser timeline with guest naming and 1-click SRT / VTT subtitle export.", eng: "Built into embedded Web Console (<code>/?tab=diar</code>); 0 cloud uploads.", m: "0 cloud upload", out: true }
+          { k: "SHARED MIC", t: "8-Person Room", m1: "Overlapping speech", m2: "Single room mic",
+            viz: '<rect x="14" y="18" width="58" height="10" rx="3" fill="#38bdf8"/><rect x="50" y="32" width="66" height="10" rx="3" fill="#f07d22"/><rect x="86" y="46" width="56" height="10" rx="3" fill="#c084fc"/>',
+            p: "Multiple voices talk, interrupt, and overlap on one shared conference or living-room microphone.", eng: "Streaming 16 kHz PCM16LE or base64 audio over WebSocket <code>GET /v1/audio/diarize/stream</code>." },
+          { k: "1. NEMOTRON", t: "10 ms Diarizer", m1: "360.7x RT GPU", m2: "Flags overlaps",
+            viz: '<rect x="12" y="14" width="44" height="10" rx="3" fill="#38bdf8"/><rect x="52" y="14" width="22" height="24" rx="3" fill="rgba(192,132,252,.35)" stroke="#c084fc"/><rect x="52" y="28" width="68" height="10" rx="3" fill="#f07d22"/><rect x="108" y="44" width="38" height="10" rx="3" fill="#4ade80"/>',
+            p: "NVIDIA Nemotron-3-Diarization separates up to 8 speakers on a 10 ms frame grid and marks exact overlaps.", eng: "Engine #18 <code>NemotronDiarStream</code>: 145 MiB GGUF, CPU-parallel under <code>--aux-cpu</code>." },
+          { k: "2. WESPEAKER", t: "Identity + Guests", m1: "0.00% EER", m2: "Auto guest_NNN",
+            viz: '<rect x="14" y="14" width="130" height="18" rx="5" fill="#162230" stroke="#38bdf8"/><text x="22" y="26" font-family="Geist Mono,monospace" font-size="8.5" fill="#e2e8f0">Ahmed · cos 0.74</text><rect x="14" y="40" width="130" height="18" rx="5" fill="#231910" stroke="#f07d22"/><text x="22" y="52" font-family="Geist Mono,monospace" font-size="8.5" fill="#ffb36b">guest_001 -> rename</text>',
+            p: "Matches enrolled voices automatically and creates claimable guest_NNN profiles for new speakers.", eng: "WeSpeaker ResNet34-LM: <b>12.7 MiB F16, 0 MiB GPU</b>; retroactive <code>bind_guest()</code> merge." },
+          { k: "3. ALIGNATT STT", t: "80 ms Token Align", m1: "Cohere 2.0 Nano", m2: "Live WS deltas",
+            viz: '<rect x="12" y="16" width="40" height="16" rx="4" fill="#1a2434"/><text x="32" y="27" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8" fill="#38bdf8">word 1</text><rect x="58" y="16" width="40" height="16" rx="4" fill="#1a2434"/><text x="78" y="27" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8" fill="#38bdf8">word 2</text><rect x="104" y="38" width="42" height="16" rx="4" fill="#261910"/><text x="125" y="49" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8" fill="#f07d22">reply</text>',
+            p: "Aligns streaming Cohere AlignAtt committed tokens directly onto the 10 ms speaker tracks in real time.", eng: "<code>LiveDiarizeSession</code> verified <b>216/216 checks</b>, <b>100%</b> live attribution at 0.77x RT CPU." },
+          { k: "OUTPUT", t: "Live Timeline + SRT", m1: "1-click export", m2: "0 cloud upload",
+            viz: '<text x="14" y="22" font-family="Geist Mono,monospace" font-size="8.5" fill="#38bdf8">00:01 Ahmed:</text><text x="14" y="34" font-family="Geist Mono,monospace" font-size="8.5" fill="#cbd5e1">"Ship v0.7.1."</text><text x="14" y="52" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">[SRT] [VTT] [JSON]</text>',
+            p: "Live color-coded speaker timeline in the built-in browser console with 1-click SRT, VTT, and JSON export.", eng: "Open <code>http://localhost:8080/?tab=diar</code> right after launch." }
         ]
       },
       {
-        audio: [
-          { label: "Hear Spoken Math & Units", url: AUDIO_BASE + "06_kokoro_spoken_math_code.wav" }
-        ],
+        legend: legDot(10, "#94a3b8", "Raw LLM text") + legDot(145, "#f07d22", "Normalized / IPA") + legDot(295, "#4ade80", "Natural audio"),
+        rightLbl: "0 LLM tokens · shared across all 6 TTS engines",
+        audio: [{ label: "Hear Spoken Math & Units", url: AUDIO_BASE + "06_kokoro_spoken_math_code.wav" }],
         stages: [
-          { k: "INPUT", t: "Technical & Foreign Text", p: "LLM replies with 'C++20', '241.3g', '500ml', '1454kcal', 'GGUF', or foreign names.", eng: "Raw LLM strings break naive TTS tokenizers and English-only ASR.", m: "Raw LLM output" },
-          { k: "STAGE 1 · NORMALIZER", t: "Shared TextNormalizer", p: "Expands compact nutrition units (g, ml, kcal, kg, oz), code symbols, math, and custom pronunciation rules.", eng: "Shared across all 6 TTS engines in <code>src/models/text_normalizer.cpp</code>.", m: "All 6 TTS engines", hi: true },
-          { k: "STAGE 2 · LAZY WHISPER", t: "Multilingual STT Escalation", p: "On STT, clean-room OOV / Arabic / multilingual phrases can escalate to Whisper-large-v3-turbo without slowing daily English.", eng: "Flag: <code>--lazy-whisper-stt</code> (99 languages on demand, 0 MiB idle).", m: "99 langs on demand", hi: true },
-          { k: "RESULT", t: "Natural Spoken Output", p: "Reads 'two hundred forty-one point three grams' cleanly with zero robotic spelling.", eng: "Verified via <code>test_text_normalizer</code> + Kokoro/OmniVoice parity.", m: "Natural prosody", out: true }
+          { k: "RAW LLM TEXT", t: "Code & Units", m1: "241.3g · C++20", m2: "Unformatted string",
+            viz: '<text x="14" y="24" font-family="Geist Mono,monospace" font-size="9.5" fill="#94a3b8">"241.3g, 500ml,</text><text x="14" y="40" font-family="Geist Mono,monospace" font-size="9.5" fill="#94a3b8">1454kcal &amp; C++20</text><text x="14" y="56" font-family="Geist Mono,monospace" font-size="9.5" fill="#94a3b8">on GGUF."</text>',
+            p: "LLMs emit raw units ('241.3g', '500ml', '1454kcal'), code tokens ('C++20'), acronyms, and foreign names.", eng: "Naive TTS engines choke or spell out symbols letter by letter." },
+          { k: "1. NORMALIZER", t: "4-Stage C++20", m1: "0 B weights", m2: "Units + math",
+            viz: '<text x="14" y="24" font-family="Geist Mono,monospace" font-size="9" fill="#ffb36b">241.3g -> grams</text><text x="14" y="40" font-family="Geist Mono,monospace" font-size="9" fill="#ffb36b">500ml -> milliliters</text><text x="14" y="56" font-family="Geist Mono,monospace" font-size="9" fill="#ffb36b">C++20 -> C plus plus</text>',
+            p: "Deterministic C++20 TextNormalizer expands compact nutrition units, equations, URLs, and code automatically.", eng: "<code>src/models/text_normalizer.cpp</code> (shared across Kokoro, OmniVoice, Breeze, Qwen3, Reverb, Kale)." },
+          { k: "2. 3-SLOT LEXICON", t: "IPA / Latin / Script", m1: "Hot-reloaded", m2: "Engine-aware",
+            viz: '<rect x="12" y="12" width="134" height="15" rx="4" fill="#182032"/><text x="18" y="23" font-family="Geist Mono,monospace" font-size="8.2" fill="#38bdf8">IPA: /a.ri.fi/</text><rect x="12" y="30" width="134" height="15" rx="4" fill="#182032"/><text x="18" y="41" font-family="Geist Mono,monospace" font-size="8.2" fill="#ffb36b">Latin: Ah-ree-fee</text><rect x="12" y="48" width="134" height="15" rx="4" fill="#182032"/><text x="18" y="59" font-family="Geist Mono,monospace" font-size="8.2" fill="#9bd18b">Native script slot</text>',
+            p: "Routes IPA phonemes to Kokoro/Kale, native script to OmniVoice, and Latin respellings to Reverb/Breeze.", eng: "Live API: <code>GET/POST /v1/pronunciations</code> + <code>--pronunciations-file</code>." },
+          { k: "3. LAZY WHISPER", t: "99-Lang STT Rescue", m1: "0 MiB idle", m2: "OOV & foreign",
+            viz: '<rect x="14" y="16" width="130" height="18" rx="5" fill="#161d2e"/><text x="79" y="28" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#94a3b8">Cohere 14 langs</text><text x="79" y="46" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#f07d22">v low-conf OOV</text><text x="79" y="61" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">Whisper 99 langs</text>',
+            p: "For STT, clean-room foreign or out-of-vocabulary phrases can escalate to Whisper-large-v3-turbo without slowing daily English.", eng: "Flag: <code>--lazy-whisper-stt</code> (loads on demand, sleeps back to 0 MiB VRAM)." },
+          { k: "OUTPUT", t: "Natural Delivery", m1: "All 6 TTS engines", m2: "Zero regex hacks",
+            viz: '<rect x="18" y="22" width="8" height="28" rx="2" fill="#4ade80"/><rect x="30" y="14" width="8" height="44" rx="2" fill="#4ade80"/><rect x="42" y="20" width="8" height="32" rx="2" fill="#4ade80"/><rect x="54" y="10" width="8" height="52" rx="2" fill="#4ade80"/><rect x="66" y="18" width="8" height="36" rx="2" fill="#4ade80"/><rect x="78" y="24" width="8" height="24" rx="2" fill="#4ade80"/><text x="102" y="40" font-family="Geist Mono,monospace" font-size="9" fill="#4ade80">CLEAR</text>',
+            p: "Brand names, math, code, and compact nutrition units sound natural out of the box on every voice.", eng: "Verified via <code>test_text_normalizer</code> and live Kokoro / OmniVoice samples." }
         ]
       },
       {
+        legend: legDot(10, "#64748b", "Low band (0-8 kHz)") + legDot(170, "#f07d22", "Restored 8-24 kHz highs") + legDot(350, "#4ade80", "48 kHz master"),
+        rightLbl: "Zero Python · 311x RT LavaSR / 26-34x RT AP-BWE",
         audio: [
-          { label: "1. Before: Muffled Intercom", url: AUDIO_BASE + "05a_overtone_before_muffled_48k.wav" },
+          { label: "1. Before: Muffled 8 kHz", url: AUDIO_BASE + "05a_overtone_before_muffled_48k.wav" },
           { label: "2. After: Overtone 48 kHz", url: AUDIO_BASE + "05b_overtone_after_restored_48k.wav" },
-          { label: "3. Acting + LavaSR 48 kHz", url: AUDIO_BASE + "02_joker_venv_roast_48k.wav" }
+          { label: "3. After: AP-BWE 48 kHz", url: AUDIO_BASE + "05c_apbwe_after_restored_48k.wav" }
         ],
         stages: [
-          { k: "INPUT", t: "Plain Text + Voice Clip", p: "Script with inline [laugh], [sigh], or a 5-second reference WAV of any speaker.", eng: "Zero Python, zero PyTorch, zero ffmpeg in the runtime path.", m: "0 Python" },
-          { k: "STAGE 1 · TTS ENGINE", t: "Breeze / Qwen3 / OmniVoice", p: "Pick theatrical acting (Breeze-TTS-2), emotion prompts (Qwen3), or 600+ langs (OmniVoice).", eng: "Clause-1 streaming starts first audio in <b>0.44 s</b>; WeSpeaker likeness <b>0.827</b>.", m: "Starts in 0.44 s", hi: true },
-          { k: "STAGE 2 · 48 kHz BWE", t: "LavaSR v2 / Overtone / AP-BWE", p: "Rebuilds crisp 48 kHz studio highs offline (+42.9 dB above 8 kHz on muffled audio).", eng: "LavaSR v2: <b>311x RT, 15 MiB</b>; Overtone: <b>+42.9 dB >8 kHz, corr=1.000000</b>.", m: "311x RT · 15 MiB", hi: true },
-          { k: "RESULT", t: "Studio 48 kHz WAV", p: "Broadcast-ready audio directly from one C++20 CLI or browser TTS Studio.", eng: "DNSMOS OVRL <b>3.40+</b> across English and multilingual voices.", m: "DNSMOS 3.40+", out: true }
+          { k: "INPUT", t: "Text + 5s Ref", m1: "[laugh] · [sigh]", m2: "0 Python runtime",
+            viz: '<text x="14" y="24" font-family="Geist Mono,monospace" font-size="8.8" fill="#ffb36b">[chuckle] "Five</text><text x="14" y="39" font-family="Geist Mono,monospace" font-size="8.8" fill="#cbd5e1">Python venvs</text><text x="14" y="54" font-family="Geist Mono,monospace" font-size="8.8" fill="#cbd5e1">just to speak?!"</text>',
+            p: "Feed plain text with acting cues, a voice description, or a 5-second reference clip of any speaker.", eng: "Works identically from CLI, HTTP <code>/v1/audio/speech</code>, MCP, or browser TTS Studio." },
+          { k: "1. TTS ENGINE", t: "Breeze / Omni", m1: "0.44 s first word", m2: "24 kHz base audio",
+            viz: '<rect x="14" y="22" width="12" height="38" rx="2" fill="#64748b"/><rect x="30" y="16" width="12" height="44" rx="2" fill="#64748b"/><rect x="46" y="26" width="12" height="34" rx="2" fill="#64748b"/><rect x="62" y="34" width="12" height="26" rx="2" fill="#64748b"/><rect x="86" y="54" width="56" height="6" rx="2" fill="#1e2433"/><text x="114" y="47" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8" fill="#64748b">flat >12k</text>',
+            p: "Generates expressive acting (Breeze-TTS-2), emotion prompts (Qwen3), or 600+ languages (OmniVoice) at 24 kHz.", eng: "Clause-1 streaming TTFA <b>0.44 s</b>; WeSpeaker speaker likeness <b>0.827</b>." },
+          { k: "2. 48 kHz BWE", t: "AP-BWE / Overtone", m1: "+42.9 dB >8 kHz", m2: "Zero-hiss highs",
+            viz: '<rect x="14" y="22" width="12" height="38" rx="2" fill="#64748b"/><rect x="30" y="16" width="12" height="44" rx="2" fill="#64748b"/><rect x="46" y="26" width="12" height="34" rx="2" fill="#64748b"/><rect x="66" y="22" width="12" height="38" rx="2" fill="#f07d22"/><rect x="82" y="28" width="12" height="32" rx="2" fill="#f07d22"/><rect x="98" y="34" width="12" height="26" rx="2" fill="#f07d22"/><rect x="114" y="40" width="12" height="20" rx="2" fill="#f07d22"/><rect x="130" y="46" width="12" height="14" rx="2" fill="#f07d22"/>',
+            p: "Rebuilds natural 8 to 24 kHz studio air via MIT AP-BWE (deterministic zero-hiss), LavaSR v2 (311x RT), or Overtone.", eng: "<code>--ap-bwe</code> (26-34x RT, 33.8 MiB) · <code>--overtone</code> (corr=1.000000) · <code>--restore</code> (15 MiB)." },
+          { k: "3. STUDIO FX", t: "Broadcast Master", m1: "24/32-bit WAV", m2: "Smooth EQ + limit",
+            viz: '<path d="M12,48 Q42,46 68,26 T144,24" fill="none" stroke="#38bdf8" stroke-width="2.2"/><line x1="12" y1="16" x2="144" y2="16" stroke="#f07d22" stroke-dasharray="3 2"/><text x="142" y="13" text-anchor="end" font-family="Geist Mono,monospace" font-size="8" fill="#ffb36b">soft ceiling</text>',
+            p: "Optional C++20 StudioFxChain adds gentle broadcast EQ, 2:1 dynamics, and soft-knee limiting.", eng: "<code>StudioFxConfig::broadcast_narrator()</code> + <code>--wav-format pcm24|f32</code>." },
+          { k: "48 kHz MASTER", t: "Studio Broadcast", m1: "DNSMOS 3.40+", m2: "100% offline WAV",
+            viz: '<rect x="16" y="14" width="126" height="44" rx="6" fill="#102119" stroke="#4ade80"/><text x="79" y="33" text-anchor="middle" font-family="Geist Mono,monospace" font-size="11" font-weight="700" fill="#4ade80">48 kHz · 24-bit</text><text x="79" y="48" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#9bd18b">OVRL 3.40+ · 0 cloud</text>',
+            p: "Exports crisp 48 kHz broadcast-ready WAV or streams live to Home Assistant / OpenAI clients.", eng: "Zero ffmpeg, zero Python, verified by automated Acoustic QA." }
         ]
       },
       {
-        audio: [
-          { label: "Hear 0-VRAM Cleaned Speech", url: AUDIO_BASE + "03_dpdfnet8_48khz_natural_v3.wav" }
-        ],
+        legend: legDot(10, "#4b556b", "OS + 35B LLM") + legDot(145, "#f07d22", "llama-voice.cpp") + legDot(295, "#4ade80", "Free headroom"),
+        rightLbl: "Measured via Linux DRM fdinfo on 32 GB Radeon 780M",
+        audio: [{ label: "Hear 0-VRAM Cleaned Speech", url: AUDIO_BASE + "03_dpdfnet8_48khz_natural_v3.wav" }],
         stages: [
-          { k: "INPUT", t: "One 32 GB Consumer Box", p: "Running OS (4.5 GiB) + Home Assistant + a 35B MoE LLM (20.5 GiB) alongside voice.", eng: "Ryzen 7 7840HS / Radeon 780M shared unified memory.", m: "32 GB unified RAM" },
-          { k: "STAGE 1 · 0-VRAM FRONT", t: "CPU Always-On Listeners", p: "Loopback AEC, DPDFNet-8, Wake, VAD, SAVA, and WeSpeaker stay 100% on CPU.", eng: "Always-on background RSS: <b>~445 MiB CPU, 0 MiB GPU</b>.", m: "0 MiB GPU always-on", hi: true },
-          { k: "STAGE 2 · IDLE SLEEP", t: "Auto GPU Unload", p: "STT & TTS borrow ~0.5 GiB GPU briefly while active, then drop to 0 MiB VRAM asleep.", eng: "Flag: <code>--idle-sleep-s 300</code>; wakes sleeping LLMs automatically on wake word.", m: "--idle-sleep-s 300", hi: true },
-          { k: "RESULT", t: "6.1 GiB Free Headroom", p: "Zero OOM clashes with llama.cpp while running 24/7 in a real house.", eng: "Active peak: <b>0.93 GiB total</b> vs 4 to 8 GiB multi-container Python stack.", m: "0.93 GiB peak", out: true }
+          { k: "32 GB MACHINE", t: "Shared Memory", m1: "OS + 35B LLM", m2: "25.0 GiB resident",
+            viz: '<rect x="12" y="26" width="134" height="20" rx="5" fill="#1c2230"/><rect x="12" y="26" width="20" height="20" rx="5" fill="#4b556b"/><rect x="34" y="26" width="84" height="20" rx="3" fill="#64748b"/><text x="79" y="60" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#94a3b8">25.0 / 32 GiB used</text>',
+            p: "One 32 GB mini-PC runs Linux, Home Assistant, and a 35B MoE local LLM alongside your voice server.", eng: "Unified memory has no separate dedicated VRAM bank, so sloppy voice stacks cause OOM crashes." },
+          { k: "1. CPU FRONT-END", t: "Always-On 0 VRAM", m1: "0 MiB GPU", m2: "Wake+AEC+SAVA",
+            viz: '<text x="14" y="24" font-family="Geist Mono,monospace" font-size="8.5" fill="#94a3b8">CPU RSS</text><rect x="64" y="15" width="78" height="12" rx="3" fill="#1e2433"/><rect x="64" y="15" width="22" height="12" rx="3" fill="#38bdf8"/><text x="14" y="48" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">GPU VRAM</text><rect x="64" y="39" width="78" height="12" rx="3" fill="#13261c"/><text x="103" y="48" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">0 MiB</text>',
+            p: "Loopback AEC, DPDFNet-8, Wake, VAD, SAVA, and WeSpeaker all stay 100% on CPU so the GPU never locks.", eng: "Always-on background footprint: <b>~445 MiB CPU RAM, 0 MiB GPU</b>." },
+          { k: "2. ACTIVE BURST", t: "Brief GPU Borrow", m1: "+0.5 GiB peak", m2: "0.93 GiB total",
+            viz: '<rect x="12" y="26" width="134" height="20" rx="5" fill="#1c2230"/><rect x="12" y="26" width="104" height="20" rx="5" fill="#4b556b"/><rect x="118" y="26" width="10" height="20" rx="3" fill="#f07d22"/><text x="79" y="60" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#ffb36b">Active turn: 0.93 GiB</text>',
+            p: "STT and TTS borrow ~0.5 GiB GPU only for the 1-2 seconds while transcribing or speaking your reply.", eng: "Wakes sleeping llama.cpp automatically on wake word via <code>--wake-prewarm-url</code>." },
+          { k: "3. IDLE SLEEP", t: "Auto GPU Evict", m1: "0 MiB asleep", m2: "--idle-sleep-s 300",
+            viz: '<polyline points="14,20 54,20 66,54 144,54" fill="none" stroke="#4ade80" stroke-width="2.4"/><text x="18" y="15" font-family="Geist Mono,monospace" font-size="8" fill="#f07d22">0.5 GiB</text><text x="142" y="47" text-anchor="end" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">0 MiB idle</text>',
+            p: "After 5 quiet minutes, GPU weights automatically evict back to 0 MiB so your LLM keeps full memory.", eng: "Flag: <code>--idle-sleep-s 300</code>; wakes lazily on the next command." },
+          { k: "HEADROOM", t: "6.1 GiB Free", m1: "0 OOM clashes", m2: "24/7 house proven",
+            viz: '<rect x="16" y="14" width="126" height="44" rx="6" fill="#102119" stroke="#4ade80"/><text x="79" y="33" text-anchor="middle" font-family="Geist Mono,monospace" font-size="11.5" font-weight="700" fill="#4ade80">6.1 GiB FREE</text><text x="79" y="48" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8.5" fill="#9bd18b">vs 4-8 GiB Python</text>',
+            p: "Runs 24/7 in a real house alongside Home Assistant and a 35B MoE LLM with 6.1 GiB spare headroom.", eng: "Verified with 0 AMDGPU resets and 11/11 live Home Assistant E2E tests." }
         ]
       }
     ];
@@ -2278,48 +2378,47 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       rwRoot.querySelectorAll(".tab").forEach((t, i) => t.classList.toggle("active", i === curRoomTab));
 
       if (canvas) {
-        const cardsHtml = '<div class="room-steps">' + sc.stages.map((s, idx) =>
-          '<div class="rstep' + (s.hi ? ' hi' : '') + (s.out ? ' out' : '') + (idx === curRoomStage ? ' sel' : '') + '" data-ridx="' + idx + '">' +
-            '<div class="rstep-k">' + esc(s.k) + '</div>' +
-            '<div class="rstep-t">' + esc(s.t) + '</div>' +
-            '<p class="rstep-p">' + esc(s.p) + '</p>' +
-            '<div class="rstep-m">' + esc(s.m) + '</div>' +
-          '</div>'
-        ).join("") + '</div>';
+        const svgHtml = sc.useOrigSvg
+          ? origSvg
+          : buildScenarioSvg(sc.legend, sc.rightLbl, sc.stages, curRoomStage);
 
         const st = sc.stages[curRoomStage];
         const inspHtml =
           '<div class="room-inspector">' +
-            '<div><div class="ri-k">' + esc(st.k) + ' &middot; CLICK ANY STAGE ABOVE TO INSPECT</div>' +
+            '<div><div class="ri-k">' + esc(st.k) + ' &middot; CLICK ANY STAGE BOX ABOVE TO INSPECT</div>' +
               '<div class="ri-t">' + esc(st.t) + '</div>' +
               '<p class="ri-p">' + esc(st.p) + '</p></div>' +
             '<div class="ri-eng">' + st.eng + '</div>' +
           '</div>';
 
-        canvas.innerHTML = (sc.useSvg ? (origSvg + '<div style="margin-top:10px">' + cardsHtml + '</div>') : cardsHtml) + inspHtml;
+        canvas.innerHTML = svgHtml + inspHtml;
 
-        canvas.querySelectorAll(".rstep").forEach(card => {
-          card.addEventListener("click", () => {
-            curRoomStage = parseInt(card.getAttribute("data-ridx"), 10) || 0;
-            renderRoom();
-          });
-        });
-
-        // Also make the top SVG boxes clickable in Tab 0!
-        if (sc.useSvg) {
+        if (sc.useOrigSvg) {
+          // Make all 5 top-level visual boxes in Tab 0 SVG clickable (and keep active box highlighted orange!)
           const rects = Array.from(canvas.querySelectorAll("svg > rect")).filter(r => parseFloat(r.getAttribute("height") || 0) >= 150);
           rects.forEach((r, idx) => {
             r.classList.add("rw-svg-hit");
-            if (idx === curRoomStage) r.classList.add("sel");
+            const isSel = (idx === curRoomStage);
+            r.classList.toggle("sel", isSel);
+            if (!isSel && r.getAttribute("stroke") === "#f07d22") {
+              r.setAttribute("stroke", "#293042");
+              r.setAttribute("stroke-width", "1.4");
+            }
             r.addEventListener("click", () => {
               curRoomStage = Math.min(sc.stages.length - 1, idx);
+              renderRoom();
+            });
+          });
+        } else {
+          canvas.querySelectorAll(".rw-svg-box").forEach(g => {
+            g.addEventListener("click", () => {
+              curRoomStage = parseInt(g.getAttribute("data-ridx"), 10) || 0;
               renderRoom();
             });
           });
         }
       }
 
-      // Replace single weak audio-btn with explicit Before / Interim / After playable stage buttons!
       const foot = rwRoot.querySelector(".foot");
       if (foot) {
         let abBar = foot.querySelector(".rw-ab-bar");
