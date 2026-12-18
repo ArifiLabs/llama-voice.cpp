@@ -778,6 +778,153 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
 .sec-wn-jrn .jgain {text-align: right; font: 700 12.5px/1 "Geist Mono", monospace; color: var(--accent);}
 .sec-exp .wrap, .sec-rw .wrap, .sec-mem .wrap, .sec-int .wrap, .sec-wn .wrap, .sec-wn-jrn .wrap { padding-top: 44px; padding-bottom: 48px; }
 @media (max-width: 820px) { .sec-hero .hero-grid, .sec-exp .workspace, .sec-audio .lib-shell, .sec-mem .bottom-grid, .sec-wn .drawer { grid-template-columns: 1fr !important; } .sec-hero .subnav, .sec-hero .nav-links { display: none !important; } }
+
+/* Unified 1220px container alignment & interactive polish */
+.sec-audio #audio { max-width: 1220px; margin: 0 auto; padding: 0 24px; }
+.sec-rw .wrap, .sec-mem .wrap, .sec-int .wrap, .sec-wn .wrap, .sec-wn-jrn .wrap { max-width: 1220px; margin: 0 auto; }
+.sec-exp svg g.stage-node { cursor: pointer; transition: opacity .16s ease, filter .16s ease; }
+.sec-exp svg g.stage-node:hover rect:first-of-type { stroke: #ff9c44 !important; }
+.sec-exp svg g.stage-node.dimmed { opacity: .42; }
+.sec-exp svg g.stage-node.stage-active rect:first-of-type { fill: #20150e !important; stroke: #ff7a00 !important; stroke-width: 2.2 !important; }
+.sec-exp .uc-btn, .sec-exp .m-row, .sec-exp .seg-btn, .sec-exp .cmd,
+.sec-audio .cat-btn, .sec-audio .clip-card, .sec-audio .ab-chip, .sec-audio .play-orb,
+.sec-rw .tab, .sec-rw .audio-btn,
+.sec-mem .cp, .sec-mem .pr, .sec-mem .os-p, .sec-mem .copy, .sec-mem .gguf-jump,
+.sec-int .ui-tab,
+.sec-wn .vbtn, .sec-wn .ftab, .sec-wn .row, .sec-wn .mode-btn, .sec-wn .chip.link { cursor: pointer; }
+.sec-mem .gguf-jump { color: #f4f6fa; text-decoration: underline dotted rgba(255,165,90,.45); text-underline-offset: 3px; }
+.sec-mem .gguf-jump:hover { color: #ff9d42; }
+.sec-mem .b-free.tight { color: #ff7b7b; }
+.sec-mem .seg-dk { background: #60a5fa; }
+.sec-mem .sw-dk { background: #60a5fa; }
+.sec-rw .room-steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 8px 4px; }
+.sec-rw .rstep { background: #12151f; border: 1px solid #293042; border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 6px; }
+.sec-rw .rstep.hi { border-color: rgba(255,122,0,.55); background: #1a1410; }
+.sec-rw .rstep.out { border-color: rgba(74,222,128,.45); background: #101b15; }
+.sec-rw .rstep-k { font: 700 10px/1.2 "Geist Mono", monospace; letter-spacing: .08em; color: #7f899f; text-transform: uppercase; }
+.sec-rw .rstep.hi .rstep-k { color: #ff9d42; }
+.sec-rw .rstep.out .rstep-k { color: #4ade80; }
+.sec-rw .rstep-t { font-size: 14px; font-weight: 800; color: #f4f6fa; }
+.sec-rw .rstep-p { font-size: 12.5px; line-height: 1.45; color: #aeb6c8; margin: 0; }
+.sec-rw .rstep-m { margin-top: auto; padding-top: 6px; font: 700 11.5px/1.3 "Geist Mono", monospace; color: #d5dce8; }
+@media (max-width: 820px) { .sec-rw .room-steps { grid-template-columns: 1fr; } }
+
+
+/* Centered SVG Play/Pause + live FFT bars + scrollable rails + clickable Room stage drawer */
+.sec-audio .play-orb { display: inline-flex !important; align-items: center !important; justify-content: center !important; padding: 0 !important; line-height: 1 !important; }
+.sec-audio .play-orb svg { width: 20px; height: 20px; display: block; fill: currentColor; }
+.sec-audio .waveform { display: flex; align-items: flex-end; gap: 3px; height: 42px; cursor: pointer; }
+.sec-audio .wf-bar { transition: height 60ms linear, background-color 120ms ease; }
+.sec-audio .cat-rail { max-height: 490px; overflow-y: auto; scrollbar-width: thin; }
+.sec-exp .m-rows { max-height: 430px; overflow-y: auto; scrollbar-width: thin; }
+.sec-rw .rstep { cursor: pointer; transition: border-color .16s ease, background-color .16s ease, transform .14s ease; }
+.sec-rw .rstep:hover { border-color: rgba(255,148,58,.75); }
+.sec-rw .rstep.sel { border-color: #ff7a00 !important; background: #21150d !important; box-shadow: 0 0 0 1px rgba(255,122,0,.35); }
+.sec-rw .room-inspector { margin-top: 12px; padding: 13px 16px; border-radius: 11px; background: #0e111a; border: 1px solid #262e40; display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; align-items: center; }
+.sec-rw .ri-k { font: 700 10px/1.2 "Geist Mono", monospace; letter-spacing: .08em; color: #ff9d42; text-transform: uppercase; margin-bottom: 4px; }
+.sec-rw .ri-t { font-size: 14px; font-weight: 800; color: #f4f6fa; margin-bottom: 4px; }
+.sec-rw .ri-p { font-size: 12.5px; line-height: 1.45; color: #b7c0d4; margin: 0; }
+.sec-rw .ri-eng { font: 500 11.5px/1.5 "Geist Mono", monospace; color: #9aa5be; background: #090b10; border: 1px solid #1e2433; border-radius: 8px; padding: 10px 12px; }
+.sec-rw .ri-eng b { color: #9bd18b; }
+.sec-rw .rw-ab-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.sec-rw .rw-stage-btn { display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border-radius: 999px; border: 1px solid #2d3548; background: #131722; color: #d5dce8; font: 700 12px/1 "Arifi Sans", system-ui, sans-serif; cursor: pointer; transition: all .15s ease; }
+.sec-rw .rw-stage-btn:hover { border-color: #ff9d42; color: #fff; }
+.sec-rw .rw-stage-btn.playing { border-color: #ff7a00; background: rgba(255,122,0,.16); color: #fff; box-shadow: 0 0 12px rgba(255,122,0,.22); }
+.sec-rw .rw-stage-btn svg { width: 11px; height: 11px; fill: currentColor; flex: 0 0 11px; }
+.sec-rw svg .rw-svg-hit { cursor: pointer; }
+.sec-rw svg .rw-svg-hit:hover { stroke: #ff9d42 !important; stroke-width: 2 !important; }
+.sec-rw svg .rw-svg-hit.sel { stroke: #ff7a00 !important; stroke-width: 2.4 !important; }
+@media (max-width: 820px) { .sec-rw .room-inspector { grid-template-columns: 1fr; } }
+
+
+.sec-int .int-cell { cursor: pointer; transition: border-color .15s ease, background-color .15s ease; }
+.sec-int .int-cell:hover { border-color: rgba(255,148,58,.65); }
+.sec-int .int-cell.active { border-color: #ff7a00; background: #1c140e; }
+.sec-int .int-snip { margin-top: 12px; margin-bottom: 22px; padding: 11px 14px; border-radius: 10px; background: #0d1018; border: 1px solid #262e40; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.sec-int .int-snip code { font: 500 12px/1.4 "Geist Mono", monospace; color: #dbe2f0; }
+.sec-int .int-snip button { background: #1a2030; border: 1px solid #2e374d; color: #dbe2f0; padding: 5px 10px; border-radius: 7px; font: 700 11px/1 "Arifi Sans", sans-serif; cursor: pointer; }
+.sec-int .int-snip button:hover { border-color: #ff7a00; color: #fff; }
+.sec-wn .compare select { background: #141824; color: #e8edf7; border: 1px solid #2c354a; border-radius: 7px; padding: 4px 8px; font: 700 11.5px/1.2 "Geist Mono", monospace; cursor: pointer; }
+.sec-wn .cmp-banner { margin: 10px 0 6px; padding: 10px 14px; border-radius: 10px; background: #101624; border: 1px solid #293654; font-size: 12.5px; color: #c7d1e6; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.sec-wn .cmp-banner strong { color: #9bd18b; }
+
+
+/* Official Arifi Labs Social Footer */
+.site-footer {
+  border-top: 1px solid var(--line, var(--border, #222228));
+  padding: 24px 20px 30px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  color: var(--muted, var(--dim, #a0a0aa));
+  font-size: 13px;
+  direction: ltr;
+  text-align: center;
+}
+.site-footer a,
+.site-footer a:hover { text-decoration: none; color: inherit; }
+.sf-note {
+  max-width: 980px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--muted, var(--dim, #a0a0aa));
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px 14px;
+}
+.sf-note a { color: var(--ink, var(--text, #f5f5f7)); }
+.sf-note a:hover { color: var(--orange, #FF7A00); }
+.sf-socials {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+}
+.sf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #f4f4f5;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+}
+.sf-pill svg { flex-shrink: 0; opacity: 1; }
+.sf-pill:hover {
+  color: var(--orange, #FF7A00);
+  border-color: rgba(255, 122, 0, 0.48);
+  background: rgba(255, 122, 0, 0.08);
+  transform: translateY(-1px);
+}
+.sf-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 6px 18px;
+  font-size: 13px;
+  color: var(--muted, var(--dim, #a0a0aa));
+}
+.sf-meta a {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: color 0.15s ease;
+}
+.sf-meta a:hover { color: var(--orange, #FF7A00); }
+@media (max-width: 520px) {
+  .site-footer { padding: 20px 14px 26px; gap: 12px; }
+  .sf-pill { padding: 7px 11px; font-size: 12.5px; }
+}
 </style>
 </head>
 <body data-surface="{{SURFACE_MODE}}">
@@ -827,8 +974,8 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   <div class="subnav-in">
     <div class="sub-links">
       <a href="#sec-audio">Audio Samples</a>
-      <a href="#flow">Build Your Stack</a>
-      <a href="#start">Hardware &amp; Quickstart</a>
+      <a href="#sec-pipeline">Build Your Stack</a>
+      <a href="#sec-mem">Hardware &amp; Quickstart</a>
       <a href="./ab/">Blind A/B Lab &nearr;</a>
     </div>
     <span class="trust-pill">ZERO PYTHON &middot; ZERO CLOUD &middot; 26 HF REPOS</span>
@@ -849,8 +996,8 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
         <div class="ctas">
           <a class="btn primary" href="https://github.com/ArifiLabs/llama-voice.cpp/releases" target="_blank" rel="noopener">Download v0.7.1 (Win &middot; Linux &middot; macOS)</a>
           <a class="btn" href="#sec-audio">Hear Samples &darr;</a>
-          <a class="btn" href="#start">Quickstart (2 Commands) &darr;</a>
-          <a class="btn" href="https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723" target="_blank" rel="noopener">26 Models on HF &nearr;</a>
+          <a class="btn" href="#sec-mem">Quickstart (2 Commands) &darr;</a>
+          <a class="btn" href="https://huggingface.co/ArifiLabs/collections" target="_blank" rel="noopener">26 Models on HF &nearr;</a>
         </div>
       </div>
 
@@ -898,7 +1045,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   <circle cx="42" cy="74" r="36" fill="#111a2c" stroke="#38bdf8" stroke-width="2"/>
   <text x="42" y="71" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="800" fill="#fff">Audio In</text>
   <text x="42" y="86" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#38bdf8">Mic / File</text>
-  <text x="330" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#38bdf8" letter-spacing="1.2">LISTEN &amp; UNDERSTAND (MIC IN)</text><text x="652" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#cbd5e1" letter-spacing="1.2">YOUR BRAIN / APP</text><text x="892" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80" letter-spacing="1.2">SPEAK &amp; MASTER (AUDIO OUT)</text><line x1="78" y1="74" x2="93" y2="74" stroke="#38bdf8" stroke-width="2" marker-end="url(#aC)"/><g>  <rect x="98" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="151.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">1. Clean Mic</text>  <text x="151.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Denoise + 5 DSP</text>  <rect x="125.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="151.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">7 tools</text></g><line x1="204" y1="74" x2="212" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g>  <rect x="216" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="269.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">2. Wake / Turn</text>  <text x="269.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Wake · VAD · EOT</text>  <rect x="243.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="269.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="322" y1="74" x2="330" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g>  <rect x="334" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="387.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">3. Listen</text>  <text x="387.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">STT / ASR</text>  <rect x="361.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="387.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="440" y1="74" x2="448" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g>  <rect x="452" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="505.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">4. Who Spoke</text>  <text x="505.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Speaker ID</text>  <rect x="479.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="505.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">2 tools</text></g><line x1="558" y1="74" x2="581" y2="74" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aC)"/><g>  <rect x="586" y="28" width="132" height="92" rx="13" fill="#0f131f" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5 3"/>  <text x="652" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">Your LLM / App</text>  <text x="652" y="72" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">llama.cpp · HA</text>  <text x="652" y="87" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">OpenAI · MCP</text>  <text x="652" y="106" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.2" fill="#38bdf8">Text in &lt;-&gt; out</text></g><line x1="718" y1="74" x2="746" y2="74" stroke="#4ade80" stroke-width="1.8" marker-end="url(#aG)"/><g>  <rect x="752" y="28" width="126" height="92" rx="12" fill="#2b1707" stroke="#ff7a00" stroke-width="2.2"/>  <text x="815.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">5. Speak &amp; Clone</text>  <text x="815.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#ffb347">TTS + Codec</text>  <rect x="785.0" y="86" width="60" height="19" rx="9.5" fill="rgba(255,122,0,0.22)"/>  <text x="815.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#fde68a">7 models</text></g><line x1="878" y1="74" x2="889" y2="74" stroke="#4ade80" stroke-width="1.6" marker-end="url(#aG)"/><g>  <rect x="894" y="28" width="126" height="92" rx="12" fill="#111b19" stroke="#25443a" stroke-width="1.4"/>  <text x="957.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">6. 48 kHz Polish</text>  <text x="957.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80">Studio BWE</text>  <rect x="927.0" y="86" width="60" height="19" rx="9.5" fill="#192b25"/>  <text x="957.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#bbf7d0">3 models</text></g><line x1="1020" y1="74" x2="1126" y2="74" stroke="#4ade80" stroke-width="2" marker-end="url(#aG)"/><text x="1073" y="65" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#86efac">24/48 kHz</text><path d="M 42 114 L 42 164 L 93 164" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><line x1="652" y1="125" x2="652" y2="140" stroke="#a855f7" stroke-width="1.6" stroke-dasharray="3 2" marker-start="url(#aP)" marker-end="url(#aP)"/><path d="M 1025 164 L 1174 164 L 1174 116" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><g>  <rect x="98" y="142" width="922" height="44" rx="11" fill="#171127" stroke="#6d43ab" stroke-width="1.5"/>  <rect x="112" y="153" width="144" height="22" rx="6" fill="rgba(192,132,252,0.2)"/>  <text x="184" y="168" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#e9d5ff">TWO-WAY FULL-DUPLEX</text>  <text x="272" y="169" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13.2" font-weight="800" fill="#ffffff">Listen + Think + Speak Live (EdgeIn-Omni-2B · 1 model)</text>  <text x="1006" y="168" text-anchor="end" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10.5" fill="#d8b4fe">71 ms start · interrupt both ways &lt;-&gt;</text></g>
+  <text x="330" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#38bdf8" letter-spacing="1.2">LISTEN &amp; UNDERSTAND (MIC IN)</text><text x="652" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#cbd5e1" letter-spacing="1.2">YOUR BRAIN / APP</text><text x="892" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80" letter-spacing="1.2">SPEAK &amp; MASTER (AUDIO OUT)</text><line x1="78" y1="74" x2="93" y2="74" stroke="#38bdf8" stroke-width="2" marker-end="url(#aC)"/><g class="stage-node" data-stage="clean-mic" role="button" tabindex="0">  <rect x="98" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="151.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">1. Clean Mic</text>  <text x="151.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Denoise + 5 DSP</text>  <rect x="125.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="151.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">7 tools</text></g><line x1="204" y1="74" x2="212" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="wake-turn" role="button" tabindex="0">  <rect x="216" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="269.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">2. Wake / Turn</text>  <text x="269.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Wake · VAD · EOT</text>  <rect x="243.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="269.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="322" y1="74" x2="330" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="stt" role="button" tabindex="0">  <rect x="334" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="387.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">3. Listen</text>  <text x="387.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">STT / ASR</text>  <rect x="361.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="387.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="440" y1="74" x2="448" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g class="stage-node" data-stage="speaker-id" role="button" tabindex="0">  <rect x="452" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="505.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">4. Who Spoke</text>  <text x="505.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Speaker ID</text>  <rect x="479.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="505.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">2 tools</text></g><line x1="558" y1="74" x2="581" y2="74" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aC)"/><g class="stage-node" data-stage="llm-jump" role="button" tabindex="0">  <rect x="586" y="28" width="132" height="92" rx="13" fill="#0f131f" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5 3"/>  <text x="652" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">Your LLM / App</text>  <text x="652" y="72" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">llama.cpp · HA</text>  <text x="652" y="87" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">OpenAI · MCP</text>  <text x="652" y="106" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.2" fill="#38bdf8">Text in &lt;-&gt; out</text></g><line x1="718" y1="74" x2="746" y2="74" stroke="#4ade80" stroke-width="1.8" marker-end="url(#aG)"/><g class="stage-node stage-active" data-stage="tts" role="button" tabindex="0">  <rect x="752" y="28" width="126" height="92" rx="12" fill="#2b1707" stroke="#ff7a00" stroke-width="2.2"/>  <text x="815.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">5. Speak &amp; Clone</text>  <text x="815.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#ffb347">TTS + Codec</text>  <rect x="785.0" y="86" width="60" height="19" rx="9.5" fill="rgba(255,122,0,0.22)"/>  <text x="815.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#fde68a">7 models</text></g><line x1="878" y1="74" x2="889" y2="74" stroke="#4ade80" stroke-width="1.6" marker-end="url(#aG)"/><g class="stage-node" data-stage="studio-48k" role="button" tabindex="0">  <rect x="894" y="28" width="126" height="92" rx="12" fill="#111b19" stroke="#25443a" stroke-width="1.4"/>  <text x="957.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">6. 48 kHz Polish</text>  <text x="957.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80">Studio BWE</text>  <rect x="927.0" y="86" width="60" height="19" rx="9.5" fill="#192b25"/>  <text x="957.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#bbf7d0">3 models</text></g><line x1="1020" y1="74" x2="1126" y2="74" stroke="#4ade80" stroke-width="2" marker-end="url(#aG)"/><text x="1073" y="65" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#86efac">24/48 kHz</text><path d="M 42 114 L 42 164 L 93 164" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><line x1="652" y1="125" x2="652" y2="140" stroke="#a855f7" stroke-width="1.6" stroke-dasharray="3 2" marker-start="url(#aP)" marker-end="url(#aP)"/><path d="M 1025 164 L 1174 164 L 1174 116" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><g class="stage-node" data-stage="full-duplex" role="button" tabindex="0">  <rect x="98" y="142" width="922" height="44" rx="11" fill="#171127" stroke="#6d43ab" stroke-width="1.5"/>  <rect x="112" y="153" width="144" height="22" rx="6" fill="rgba(192,132,252,0.2)"/>  <text x="184" y="168" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#e9d5ff">TWO-WAY FULL-DUPLEX</text>  <text x="272" y="169" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13.2" font-weight="800" fill="#ffffff">Listen + Think + Speak Live (EdgeIn-Omni-2B · 1 model)</text>  <text x="1006" y="168" text-anchor="end" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10.5" fill="#d8b4fe">71 ms start · interrupt both ways &lt;-&gt;</text></g>
   <circle cx="1174" cy="74" r="36" fill="#0d1e17" stroke="#4ade80" stroke-width="2"/>
   <text x="1174" y="71" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="800" fill="#fff">Output</text>
   <text x="1174" y="86" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#4ade80">Spk / WAV</text>
@@ -966,7 +1113,6 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
           <code class="cmd">$ llama-voice-cli --download omnivoice-pack</code>
           <div class="foot-links">
             <a class="hf-lnk" href="https://huggingface.co/ArifiLabs/OmniVoice-GGUF">HF GGUF &nearr;</a>
-            <a class="to-eng" href="#eng">Engineering Tab &rarr;</a>
           </div>
         </div>
         
@@ -975,95 +1121,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   </section>
 </main>
   </div>
-  <div class="view-pane" id="exp-pane-engineering">
-
-
-<main>
-  <section id="explore">
-    <div class="eyebrow">ARCHITECTURE &amp; MODEL EXPLORER</div>
-    <h2>How Audio Connects to Your LLM (and Every Model Inside)</h2>
-    <p class="sub">Pick a use case, choose a stage, and switch between the plain-English Overview and full Engineering notes.</p>
-
-    <div class="uc-bar"><span class="uc-lbl">USE CASE:</span><button type="button" class="uc-btn">All 30 Tools</button><button type="button" class="uc-btn on">Smart Home</button><button type="button" class="uc-btn">Meetings &amp; Notes</button><button type="button" class="uc-btn">Voiceover Studio</button><button type="button" class="uc-btn">Live Two-Way Call</button></div>
-    <div class="wf-box"><svg viewBox="0 0 1220 198" width="100%" xmlns="http://www.w3.org/2000/svg" style="display:block">
-  <defs>
-    <marker id="aG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/></marker>
-    <marker id="aC" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/></marker>
-    <marker id="aP" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/></marker>
-  </defs>
-  <circle cx="42" cy="74" r="36" fill="#111a2c" stroke="#38bdf8" stroke-width="2"/>
-  <text x="42" y="71" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="800" fill="#fff">Audio In</text>
-  <text x="42" y="86" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#38bdf8">Mic / File</text>
-  <text x="330" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#38bdf8" letter-spacing="1.2">LISTEN &amp; UNDERSTAND (MIC IN)</text><text x="652" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#cbd5e1" letter-spacing="1.2">YOUR BRAIN / APP</text><text x="892" y="16" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80" letter-spacing="1.2">SPEAK &amp; MASTER (AUDIO OUT)</text><line x1="78" y1="74" x2="93" y2="74" stroke="#38bdf8" stroke-width="2" marker-end="url(#aC)"/><g>  <rect x="98" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="151.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">1. Clean Mic</text>  <text x="151.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Denoise + 5 DSP</text>  <rect x="125.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="151.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">7 tools</text></g><line x1="204" y1="74" x2="212" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g>  <rect x="216" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="269.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">2. Wake / Turn</text>  <text x="269.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Wake · VAD · EOT</text>  <rect x="243.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="269.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="322" y1="74" x2="330" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g>  <rect x="334" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="387.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">3. Listen</text>  <text x="387.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">STT / ASR</text>  <rect x="361.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="387.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">5 tools</text></g><line x1="440" y1="74" x2="448" y2="74" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#aC)"/><g>  <rect x="452" y="28" width="106" height="92" rx="12" fill="#121826" stroke="#2c3a56" stroke-width="1.4"/>  <text x="505.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.4" font-weight="800" fill="#ffffff">4. Who Spoke</text>  <text x="505.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.4" font-weight="700" fill="#38bdf8">Speaker ID</text>  <rect x="479.0" y="86" width="52" height="19" rx="9.5" fill="#1b2336"/>  <text x="505.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">2 tools</text></g><line x1="558" y1="74" x2="581" y2="74" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#aC)"/><g>  <rect x="586" y="28" width="132" height="92" rx="13" fill="#0f131f" stroke="#64748b" stroke-width="1.6" stroke-dasharray="5 3"/>  <text x="652" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">Your LLM / App</text>  <text x="652" y="72" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">llama.cpp · HA</text>  <text x="652" y="87" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#cbd5e1">OpenAI · MCP</text>  <text x="652" y="106" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.2" fill="#38bdf8">Text in &lt;-&gt; out</text></g><line x1="718" y1="74" x2="746" y2="74" stroke="#4ade80" stroke-width="1.8" marker-end="url(#aG)"/><g>  <rect x="752" y="28" width="126" height="92" rx="12" fill="#2b1707" stroke="#ff7a00" stroke-width="2.2"/>  <text x="815.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">5. Speak &amp; Clone</text>  <text x="815.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#ffb347">TTS + Codec</text>  <rect x="785.0" y="86" width="60" height="19" rx="9.5" fill="rgba(255,122,0,0.22)"/>  <text x="815.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#fde68a">7 models</text></g><line x1="878" y1="74" x2="889" y2="74" stroke="#4ade80" stroke-width="1.6" marker-end="url(#aG)"/><g>  <rect x="894" y="28" width="126" height="92" rx="12" fill="#111b19" stroke="#25443a" stroke-width="1.4"/>  <text x="957.0" y="53" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13" font-weight="800" fill="#ffffff">6. 48 kHz Polish</text>  <text x="957.0" y="73" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#4ade80">Studio BWE</text>  <rect x="927.0" y="86" width="60" height="19" rx="9.5" fill="#192b25"/>  <text x="957.0" y="99" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#bbf7d0">3 models</text></g><line x1="1020" y1="74" x2="1126" y2="74" stroke="#4ade80" stroke-width="2" marker-end="url(#aG)"/><text x="1073" y="65" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#86efac">24/48 kHz</text><path d="M 42 114 L 42 164 L 93 164" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><line x1="652" y1="125" x2="652" y2="140" stroke="#a855f7" stroke-width="1.6" stroke-dasharray="3 2" marker-start="url(#aP)" marker-end="url(#aP)"/><path d="M 1025 164 L 1174 164 L 1174 116" fill="none" stroke="#a855f7" stroke-width="1.8" marker-start="url(#aP)" marker-end="url(#aP)"/><g>  <rect x="98" y="142" width="922" height="44" rx="11" fill="#171127" stroke="#6d43ab" stroke-width="1.5"/>  <rect x="112" y="153" width="144" height="22" rx="6" fill="rgba(192,132,252,0.2)"/>  <text x="184" y="168" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10" font-weight="700" fill="#e9d5ff">TWO-WAY FULL-DUPLEX</text>  <text x="272" y="169" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="13.2" font-weight="800" fill="#ffffff">Listen + Think + Speak Live (EdgeIn-Omni-2B · 1 model)</text>  <text x="1006" y="168" text-anchor="end" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="10.5" fill="#d8b4fe">71 ms start · interrupt both ways &lt;-&gt;</text></g>
-  <circle cx="1174" cy="74" r="36" fill="#0d1e17" stroke="#4ade80" stroke-width="2"/>
-  <text x="1174" y="71" text-anchor="middle" font-family="Arifi Sans, DejaVu Sans, sans-serif" font-size="12.5" font-weight="800" fill="#fff">Output</text>
-  <text x="1174" y="86" text-anchor="middle" font-family="Geist Mono, DejaVu Sans Mono, monospace" font-size="9.5" fill="#4ade80">Spk / WAV</text>
-</svg></div>
-
-    <div class="workspace">
-      <div class="left-pane">
-        <div class="lp-hdr">
-          <strong>Stage 5: Speak &amp; Clone (7 Models)</strong>
-          <div class="lp-leg"><span><i class="dot d-ok"></i> Comm</span><span><i class="dot d-nc"></i> Non-Comm</span></div>
-        </div>
-        <div class="col-hdr"><span>Model</span><span>Langs</span><span>Size</span><span>Speed</span></div>
-        <div class="m-rows"><button type="button" class="m-row on">  <div class="mr-main">    <div class="mr-name"><span class="dot d-ok"></span><strong>OmniVoice</strong></div>    <div class="mr-tag">Voice clone &amp; design</div>  </div>  <div class="mr-col lang">600+ langs</div>  <div class="mr-col size">414 MiB</div>  <div class="mr-col spd">4.5x live</div></button><button type="button" class="m-row">  <div class="mr-main">    <div class="mr-name"><span class="dot d-ok"></span><strong>Kokoro-82M</strong></div>    <div class="mr-tag">Fast everyday speech</div>  </div>  <div class="mr-col lang">9 langs</div>  <div class="mr-col size">162 MiB</div>  <div class="mr-col spd">13.5x live</div></button><button type="button" class="m-row">  <div class="mr-main">    <div class="mr-name"><span class="dot d-ok"></span><strong>Qwen3-TTS 1.7B</strong></div>    <div class="mr-tag">Emotion &amp; instruct</div>  </div>  <div class="mr-col lang">10 langs</div>  <div class="mr-col size">1.42 GiB</div>  <div class="mr-col spd">2.2x live</div></button><button type="button" class="m-row">  <div class="mr-main">    <div class="mr-name"><span class="dot d-nc"></span><strong>Breeze-TTS-2</strong></div>    <div class="mr-tag">Theatrical acting</div>  </div>  <div class="mr-col lang">EN · ZH</div>  <div class="mr-col size">1.70 GiB</div>  <div class="mr-col spd">1.1x live</div></button><button type="button" class="m-row">  <div class="mr-main">    <div class="mr-name"><span class="dot d-ok"></span><strong>Kale-TTS-Nano</strong></div>    <div class="mr-tag">Tiny CPU-only</div>  </div>  <div class="mr-col lang">English</div>  <div class="mr-col size">22.6 MiB</div>  <div class="mr-col spd">118x live</div></button><button type="button" class="m-row">  <div class="mr-main">    <div class="mr-name"><span class="dot d-nc"></span><strong>Reverb-TTS</strong></div>    <div class="mr-tag">Fast multi-lang clone</div>  </div>  <div class="mr-col lang">7 langs</div>  <div class="mr-col size">311 MiB</div>  <div class="mr-col spd">12x live</div></button><button type="button" class="m-row">  <div class="mr-main">    <div class="mr-name"><span class="dot d-nc"></span><strong>Higgs Codec</strong></div>    <div class="mr-tag">Shared audio decoder</div>  </div>  <div class="mr-col lang">Any (DAC)</div>  <div class="mr-col size">42.7 MiB</div>  <div class="mr-col spd">282x live</div></button></div>
-        <div class="lp-foot">Speed = faster than live playback (4.5x = 10 s rendered in 2.2 s).</div>
-      </div>
-
-      <div class="right-pane">
-        <div class="rp-top">
-          <div class="rp-title">
-            <h3>k2-fsa OmniVoice</h3>
-            <span class="lic-tag">Apache-2.0 &middot; Commercial OK</span>
-          </div>
-          <div class="seg-tabs">
-            <button type="button" class="seg-btn">Overview</button>
-            <button type="button" class="seg-btn on">Engineering</button>
-          </div>
-        </div>
-        
-        <p class="lead-line">Full C++20/Vulkan engineering breakdown for <code>k2-fsa/OmniVoice</code>.</p>
-
-        <div class="eng-card">
-          <div class="sec-kicker" style="margin-bottom:8px">WHAT WE BUILT &amp; CHANGED (4 UPGRADES)</div>
-          <ul class="eng-list">
-            <li><strong>Lossless 5-bit quantization (Q5_0):</strong> Compressed FP16 weights from 1,300 MiB to 413.5 MiB with zero audible voice drift.</li>
-            <li><strong>Clause-1 streaming + prefix freeze:</strong> Starts speaking in 440 ms instead of waiting 2.2 s for the whole paragraph.</li>
-            <li><strong>Speaker-likeness CFG fix:</strong> Fixed upstream <code>cfg_cutoff=0.55</code> drift; raised WeSpeaker cosine <code>0.626 -&gt; 0.827</code>.</li>
-            <li><strong>Shared vocoder + idle unload:</strong> Reuses one 42.7 MiB HiggsDAC across engines and drops to 0 MiB VRAM when asleep.</li>
-          </ul>
-        </div>
-
-        <div class="eng-two">
-          <div class="eng-card warn">
-            <div class="sec-kicker" style="color:#ffb347;margin-bottom:6px">TESTED &amp; RULED OUT</div>
-            <p class="eng-p">Tested 4-bit (<code>Q4_K</code>) and fewer than 12 steps. Both caused audible slurring on long sentences, so lossless <code>Q5_0</code> + 16 steps is locked.</p>
-          </div>
-          <div class="eng-card">
-            <div class="sec-kicker" style="margin-bottom:6px">VERIFIED HARDWARE RECEIPT</div>
-            <dl class="rcpt">
-              <div><dt>Test Machine</dt><dd>Ryzen 7 7840HS / 780M</dd></div>
-              <div><dt>Vulkan Speed</dt><dd>4.5x live (0.44 s start)</dd></div>
-              <div><dt>CPU Fallback</dt><dd>Supported (0 VRAM)</dd></div>
-            </dl>
-          </div>
-        </div>
-
-        <div class="panel-foot">
-          <code class="cmd">$ llama-voice-cli --download omnivoice-pack</code>
-          <div class="foot-links">
-            <a class="hf-lnk" href="https://huggingface.co/ArifiLabs/OmniVoice-GGUF">HF GGUF &nearr;</a>
-            <a class="to-eng" href="#ov">&larr; Overview Tab</a>
-          </div>
-        </div>
-        
-      </div>
-    </div>
-  </section>
-</main>
   </div>
-</div>
 
 <!-- 3. 2D AUDIO LIBRARY (LOCKED REV 7 VERBATIM WITH REAL PLAYABLE AUDIO) -->
 <div class="sec-band sec-audio" id="sec-audio">
@@ -1106,46 +1164,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
     </div>
   </section>
   </div>
-  <div class="view-pane" id="aud-pane-noise">
-<section id="audio">
-    <div class="sec-head">
-      <div>
-        <div class="sec-eyebrow">2D AUDIO LIBRARY &middot; CATEGORY ON LEFT, CLIPS ON RIGHT</div>
-        <h2>Hear What It Actually Sounds Like</h2>
-        <p class="sec-sub">Pick a category on the left to load its clip collection on the right. Scales cleanly from 20 to 100+ real C++20 samples.</p>
-      </div>
-    </div>
-
-    <div class="lib2d">
-      <div class="cat-rail">
-        <div class="cr-hdr">CATEGORIES</div>
-        <button type="button" class="cat-btn"><span>Character Acting &amp; Comedy</span><small>4 clips</small></button><button type="button" class="cat-btn on"><span>Noise Cleanup (Before/After)</span><small>4 clips</small></button><button type="button" class="cat-btn"><span>48 kHz Rescue (Before/After)</span><small>4 clips</small></button><button type="button" class="cat-btn"><span>Voice Design &amp; Cloning</span><small>5 clips</small></button><button type="button" class="cat-btn"><span>600+ Languages Offline</span><small>5 clips</small></button><button type="button" class="cat-btn"><span>Math, Code &amp; Names</span><small>3 clips</small></button>
-        <div class="cr-div"></div>
-        <a class="cr-link" href="./ab/">Blind Listening Test &nearr;</a>
-      </div>
-      <div class="lib-right">
-        <div class="stage-top">
-          <div class="st-art"><img src="{{SITE_ASSETS}}/scene_fan.jpg" alt="Roaring Kitchen Fan -&gt; Clean 48 kHz Speech"></div>
-          <div class="st-body">
-            <h3>Roaring Kitchen Fan -&gt; Clean 48 kHz Speech</h3>
-            <p class="st-hook">Recorded right next to a loud exhaust fan (+5 dB noise). Flip Before vs After below to hear CPU-only DPDFNet-8 + LavaSR restore clear studio speech.</p>
-            <div class="ab-row">  <span class="ab-chip">1. Raw Noisy (+5 dB Fan)</span>  <span class="ab-chip">2. DPDFNet-8 CPU</span>  <span class="ab-chip on">3. + LavaSR 48 kHz (Best)</span></div>
-            <div class="player-deck">
-              <button type="button" class="play-orb">&#9654;</button>
-              <div class="deck-mid">
-                <div class="deck-top"><strong>Playing: Noise Cleanup · Track 1 of 4</strong><span class="mono muted">0:11</span></div>
-                <div class="waveform"><span class="wf-bar lit" style="height:22%"></span><span class="wf-bar lit" style="height:48%"></span><span class="wf-bar lit" style="height:36%"></span><span class="wf-bar lit" style="height:72%"></span><span class="wf-bar lit" style="height:92%"></span><span class="wf-bar lit" style="height:64%"></span><span class="wf-bar lit" style="height:42%"></span><span class="wf-bar lit" style="height:85%"></span><span class="wf-bar lit" style="height:98%"></span><span class="wf-bar lit" style="height:54%"></span><span class="wf-bar lit" style="height:38%"></span><span class="wf-bar" style="height:76%"></span><span class="wf-bar" style="height:88%"></span><span class="wf-bar" style="height:62%"></span><span class="wf-bar" style="height:44%"></span><span class="wf-bar" style="height:94%"></span><span class="wf-bar" style="height:70%"></span><span class="wf-bar" style="height:52%"></span><span class="wf-bar" style="height:82%"></span><span class="wf-bar" style="height:66%"></span><span class="wf-bar" style="height:34%"></span><span class="wf-bar" style="height:74%"></span><span class="wf-bar" style="height:90%"></span><span class="wf-bar" style="height:58%"></span><span class="wf-bar" style="height:40%"></span><span class="wf-bar" style="height:68%"></span><span class="wf-bar" style="height:84%"></span><span class="wf-bar" style="height:46%"></span></div>
-                <div class="deck-quote">DNSMOS jumped from 1.19 (raw fan) to 3.29 (cleaned 48 kHz) at 0 MiB GPU VRAM.</div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="clip-grid"><button type="button" class="clip-card on">  <div class="cc-img"><img src="{{SITE_ASSETS}}/scene_fan.jpg" alt="Roaring Kitchen Fan (+5 dB)"><span class="cc-dur">0:11</span></div>  <div class="cc-txt"><strong>Roaring Kitchen Fan (+5 dB)</strong><span>DPDFNet-8 + LavaSR · Before/After</span></div></button><button type="button" class="clip-card">  <div class="cc-img"><img src="{{SITE_ASSETS}}/scene_intercom.jpg" alt="Running Shower + Echo"><span class="cc-dur">0:09</span></div>  <div class="cc-txt"><strong>Running Shower + Echo</strong><span>Adaptive 10 ms DPDFNet · CPU</span></div></button><button type="button" class="clip-card">  <div class="cc-img"><img src="{{SITE_ASSETS}}/scene_whisper.jpg" alt="Competing TV + Second Voice"><span class="cc-dur">0:12</span></div>  <div class="cc-txt"><strong>Competing TV + Second Voice</strong><span>VoxLock 24 ms Target Lock</span></div></button><button type="button" class="clip-card">  <div class="cc-img"><img src="{{SITE_ASSETS}}/scene_code.jpg" alt="Speaker Echo Feedback Loop"><span class="cc-dur">0:08</span></div>  <div class="cc-txt"><strong>Speaker Echo Feedback Loop</strong><span>PBFDAF AEC-RES · 40 dB Drop</span></div></button></div>
-      </div>
-    </div>
-  </section>
-  </div>
-  <audio id="lockedAudioPlayer" preload="none" style="display:none"></audio>
+  <audio id="lockedAudioPlayer" preload="metadata" crossorigin="anonymous" style="display:none"></audio>
 </div>
 
 <!-- 4. REAL-ROOM WAVEFORM FLOWS (LOCKED REV 21 VERBATIM) -->
@@ -1300,127 +1319,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   </div>
 </div>
   </div>
-  <div class="view-pane" id="mem-pane-docker16">
-<div class="wrap">
-  <div class="head">
-    <h2>Will It Fit on Your Machine?</h2>
-    <p class="sub">Your OS, Docker, and local LLM all share the same memory. Pick what else you run to see real headroom and exact GGUF disk sizes.</p>
   </div>
-
-  <div class="panel">
-    <!-- Top Machine & Co-Resident Stack Selector -->
-    <div class="ctrl-bar">
-      <div class="ctrl-grp">
-        <span class="ctrl-lbl">Machine RAM</span>
-        <div class="cp-set"><span class="cp">8 GB</span><span class="cp active">16 GB</span><span class="cp">32 GB</span><span class="cp">64 GB+</span></div>
-      </div>
-      <div class="ctrl-grp">
-        <span class="ctrl-lbl">Also Running</span>
-        <div class="cp-set"><span class="cp">No LLM</span><span class="cp active">8B LLM (~6 GiB)</span><span class="cp">35B MoE (~20 GiB)</span></div>
-      </div>
-      <div class="ctrl-grp">
-        <span class="ctrl-lbl">Runtime</span>
-        <div class="cp-set"><span class="cp">Native</span><span class="cp active">Docker</span></div>
-      </div>
-    </div>
-
-    <!-- Real Stacked System Memory Bar -->
-    <div class="budget-box">
-      <div class="budget-top">
-        <div class="b-title">Real Memory Stack <span>(16 GB machine · GPU voice weights unload to 0 MiB when idle)</span></div>
-        <div class="b-free">3.6 GiB <span>free headroom</span></div>
-      </div>
-      <div class="stack-track">
-        <div class="seg seg-os" style="width:25.0%" title="OS & Apps"></div>
-        <div class="seg seg-doc" style="width:9.4%" title="Docker / VM"></div>
-        <div class="seg seg-llm" style="width:37.5%" title="Local LLM (8B Q4)"></div>
-        <div class="seg seg-vc" style="width:5.8%" title="llama-voice.cpp"></div>
-      </div>
-      <div class="legend">
-        <span><i class="sw sw-os"></i>OS &amp; Apps <b>4.0 GiB</b></span>
-        <span><i class="sw sw-doc"></i>Docker / VM <b>1.5 GiB</b></span>
-        <span><i class="sw sw-llm"></i>Local LLM (8B Q4) <b>6.0 GiB</b></span>
-        <span class="v-hi"><i class="sw sw-vc"></i>llama-voice.cpp <b>0.93 GiB</b></span>
-        <span><i class="sw sw-fr"></i>Free <b>3.6 GiB</b></span>
-      </div>
-    </div>
-
-    <!-- Left: Pack Picker + Exact Disk & Trade-Off | Right: Install Commands -->
-    <div class="grid">
-      <div class="left">
-        <div>
-          <div class="sec-lbl"><span>Voice Pack</span><span style="text-align:right">Disk</span><span style="text-align:right">Live Mem</span></div>
-          <div class="pack-rows">
-            <div class="pr">
-              <div><div class="pr-name">CPU-Only Voice</div><div class="pr-sub">0 MiB GPU touched · English fast TTS + STT</div></div>
-              <div class="pr-num">485 MiB</div>
-              <div class="pr-num">0.40 GiB</div>
-            </div>
-            <div class="pr active">
-              <div><div class="pr-name">Smart Home + Daily</div><div class="pr-sub">600+ lang clone · noisy-room wake + STT</div></div>
-              <div class="pr-num">834 MiB</div>
-              <div class="pr-num">0.93 GiB</div>
-            </div>
-            <div class="pr">
-              <div><div class="pr-name">Live Two-Way Call</div><div class="pr-sub">71 ms interruptible full-duplex (EdgeIn-2B)</div></div>
-              <div class="pr-num">1.65 GiB</div>
-              <div class="pr-num">2.10 GiB</div>
-            </div>
-            <div class="pr">
-              <div><div class="pr-name">48 kHz Studio + Notes</div><div class="pr-sub">8-speaker live diarize + 48 kHz BWE restore</div></div>
-              <div class="pr-num">986 MiB</div>
-              <div class="pr-num">1.55 GiB</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="detail-box">
-          <div class="d-row">
-            <span class="d-k">GGUFs (8)</span>
-            <span class="d-v"><strong>DPDFNet-8</strong> <code>4 MiB</code> · <strong>SAVA</strong> <code>26 MiB</code> · <strong>Wake</strong> <code>5 MiB</code> · <strong>WeSpeaker</strong> <code>13 MiB</code> · <strong>Cohere Nano</strong> <code>315 MiB</code> · <strong>OmniVoice</strong> <code>414 MiB</code> · <strong>HiggsDAC</strong> <code>43 MiB</code> · <strong>LavaSR</strong> <code>15 MiB</code></span>
-          </div>
-          <div class="d-row">
-            <span class="d-k">Trade-off</span>
-            <span class="d-v">Borrows ~0.5 GiB GPU briefly while transcribing/speaking (0 MiB asleep). Skips 3B acting voices and full-duplex calls.</span>
-          </div>
-        </div>
-      </div>
-
-      <div class="right">
-        <div class="os-bar">
-          <div class="os-pills">
-            <span class="os-p">Linux</span>
-            <span class="os-p">Windows</span>
-            <span class="os-p">macOS</span>
-            <span class="os-p active">Docker</span>
-          </div>
-          <span class="copy">Copy steps</span>
-        </div>
-
-        <pre class="code"><span class="step">1</span><span class="com"># Pull container image (~350 MiB)</span>
-<span class="cmd">docker pull ghcr.io/arifilabs/llama-voice.cpp:latest</span>
-
-<span class="step">2</span><span class="com"># Download 834 MiB GGUF pack into ./models once</span>
-<span class="cmd">docker run --rm -v ./models:/models \
-  ghcr.io/arifilabs/llama-voice.cpp:latest \
-  llama-voice-cli --download tier2-allrounder</span>
-
-<span class="step">3</span><span class="com"># Start with GPU passthrough + Home Assistant ports</span>
-<span class="cmd">docker run -d --device /dev/dri -v ./models:/models \
-  -p 8080:8080 -p 10207-10400:10207-10400 \
-  ghcr.io/arifilabs/llama-voice.cpp:latest \
-  --profile smart-home --idle-sleep-s 300</span></pre>
-
-        <div class="foot">
-          <span>Linux Docker adds ~0.4 GiB; Windows/macOS Docker Desktop VM adds ~1.5 to 2.5 GiB.</span>
-          <a href="https://github.com/ArifiLabs/llama-voice.cpp/blob/main/docs/RECIPES.md">All recipes &rarr;</a>
-        </div>
-      </div>
-    </div>
-  </div>
-</div>
-  </div>
-</div>
 
 <!-- 6. INTEGRATIONS & REAL BUILT-IN WEB CONSOLE (LOCKED REV 18 VERBATIM) -->
 <div class="sec-band sec-int" id="sec-int">
@@ -1483,68 +1382,8 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   </div>
 </div>
   </div>
-  <div class="view-pane" id="int-pane-duplex">
-<div class="wrap">
-  <h2>Plugs Into What You Already Run</h2>
-  <p class="sub">One local server speaks every major voice protocol out of the box, plus a built-in browser console.</p>
-
-  <div class="int-grid">
-    <div class="int-cell">
-      <div class="int-name"><span>OpenAI API Drop-In</span><span class="int-tag">HTTP / WS</span></div>
-      <div class="int-desc">Point any OpenAI TTS, Whisper, or Realtime client at your local URL.</div>
-    </div>
-    <div class="int-cell">
-      <div class="int-name"><span>Home Assistant</span><span class="int-tag">Wyoming TCP</span></div>
-      <div class="int-desc">Native wake word, speech-to-text, and cloned TTS over local ports.</div>
-    </div>
-    <div class="int-cell">
-      <div class="int-name"><span>AI Coding Agents</span><span class="int-tag">POST /mcp</span></div>
-      <div class="int-desc">Built-in MCP tools for Claude, Cursor, Antigravity, and Open-WebUI.</div>
-    </div>
-    <div class="int-cell">
-      <div class="int-name"><span>Local LLMs</span><span class="int-tag">llama.cpp</span></div>
-      <div class="int-desc">Shares GPU cleanly with llama.cpp and wakes sleeping LLMs on wake word.</div>
-    </div>
-    <div class="int-cell">
-      <div class="int-name"><span>Live Browser Calls</span><span class="int-tag">WebRTC / WS</span></div>
-      <div class="int-desc">48 kHz WebRTC voice calls and streaming multi-speaker transcription.</div>
-    </div>
-    <div class="int-cell">
-      <div class="int-name"><span>Desktop Push-to-Talk</span><span class="int-tag">CLI / Hotkey</span></div>
-      <div class="int-desc">Zero-UI dictation binary for Linux, Windows, and macOS terminals.</div>
-    </div>
   </div>
 
-  <div class="ui-head">
-    <div>
-      <h3 class="ui-title">Built-In Web Console</h3>
-      <p class="ui-sub">Included in the single binary. Open <code>http://localhost:8080</code> right after launch.</p>
-    </div>
-    <div class="ui-tabs">
-      <span class="ui-tab">Live Diarize</span>
-      <span class="ui-tab active">Duplex Talk</span>
-      <span class="ui-tab">TTS Studio</span>
-      <span class="ui-tab">Denoise Lab</span>
-    </div>
-  </div>
-
-  <div class="browser">
-    <div class="b-bar">
-      <div class="dots"><i></i><i></i><i></i></div>
-      <div class="url">http://127.0.0.1:8080/?tab=duplex</div>
-      <div class="b-right">Embedded C++ Web UI</div>
-    </div>
-    <img class="shot" src="{{SITE_ASSETS}}/real_ui_duplex.png" alt="Real llama-voice.cpp Web Console screenshot">
-    <div class="b-cap">
-      <span>Duplex Talk (?tab=duplex): interruptible two-way voice calls with 160 ms neural turn detection and echo guard.</span>
-      <span class="hint">Real screenshot from web_ui.hpp</span>
-    </div>
-  </div>
-</div>
-  </div>
-</div>
-
-<!-- 7. WHAT CHANGED, VERSION TO VERSION (LOCKED REV 23 COLLAPSED + CLICK DRAWER + REV 22 START->NOW) -->
 <div class="sec-band sec-wn" id="sec-wn">
   <div class="view-pane active" id="wn-pane-ver">
 <div class="wrap">
@@ -1573,18 +1412,13 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
         <div class="vbtn active">v0.7.1</div>
         <div class="vbtn arrow">&gt;</div>
       </div>
-      <div class="compare">
-        <span>COMPARE</span>
-        <div class="sel">v0.7.0 &#9662;</div>
-        <span>&rarr;</span>
-        <div class="sel">v0.7.1 &#9662;</div>
-      </div>
+      <div class="compare"><span>COMPARE</span><select class="cmp-from" aria-label="Compare from version"></select><span>&rarr;</span><select class="cmp-to" aria-label="Compare to version"></select></div>
     </div>
 
     <div class="vhdr">
       <div class="vtitle-wrap">
         <span class="vnum">v0.7.1</span>
-        <span class="vtag">NEXT RELEASE</span>
+        <span class="vtag">LATEST RELEASE</span>
         <span class="vnote">Full-duplex calls, desktop echo cancellation, and neural turn-taking.</span>
       </div>
       <div class="filters">
@@ -1677,8 +1511,8 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
     </div>
 
     <div class="foot">
-      <div>Showing top <strong>5 of 19</strong> in v0.7.1 &middot; <a href="#">Show all 19 &darr;</a></div>
-      <div><a href="#">All releases on GitHub &nearr;</a></div>
+      <div>Showing top <strong>5 of 19</strong> in v0.7.1 &middot; <a href="#sec-wn" class="wn-show-all">Show all &darr;</a></div>
+      <div><a href="https://github.com/ArifiLabs/llama-voice.cpp/releases" target="_blank" rel="noopener">All releases on GitHub &nearr;</a></div>
     </div>
   </div>
 </div>
@@ -1740,7 +1574,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
     </div>
     <div class="foot">
       <div>Measured across 8 milestones on Linux x64 (Ryzen 7 7840HS / Radeon 780M iGPU)</div>
-      <div><a href="#">Full Engineering Ledger &nearr;</a></div>
+      <div><a href="https://github.com/ArifiLabs/llama-voice.cpp/blob/main/docs/ENGINEERING-LEDGER.md" target="_blank" rel="noopener">Full Engineering Ledger &nearr;</a></div>
     </div>
   </div>
 </div>
@@ -1748,148 +1582,1157 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
 </div>
 
 <footer class="site-footer">
-  <div class="site-footer-in">
-    <div>Arifi Labs &middot; llama-voice.cpp {{VERSION}} &middot; Auto-synced from docs/facts/latest.json</div>
-    <div style="display:flex;gap:18px;flex-wrap:wrap">
-      <a href="https://github.com/ArifiLabs/llama-voice.cpp" target="_blank" rel="noopener">GitHub</a>
-      <a href="https://huggingface.co/ArifiLabs" target="_blank" rel="noopener">Hugging Face (26 Repos)</a>
-      <a href="https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase" target="_blank" rel="noopener">HF Showcase Space</a>
-      <a href="{{CAPABILITIES_HREF}}">Full Capability Index</a>
-    </div>
-  </div>
+<div class="sf-note"><span>Arifi Labs &middot; llama-voice.cpp {{VERSION}}</span><a href="https://github.com/ArifiLabs/llama-voice.cpp/releases" target="_blank" rel="noopener">GitHub Releases</a><a href="https://huggingface.co/ArifiLabs/collections" target="_blank" rel="noopener">HF GGUF Collections</a><a href="https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase" target="_blank" rel="noopener">HF Showcase Space</a><a href="{{CAPABILITIES_HREF}}">Full Capability Index</a></div><nav class="sf-socials" aria-label="Arifi Labs social channels"><a class="sf-pill" href="https://github.com/ArifiLabs" target="_blank" rel="me noopener" aria-label="GitHub" title="GitHub"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg><span>GitHub</span></a><a class="sf-pill" href="https://huggingface.co/ArifiLabs" target="_blank" rel="me noopener" aria-label="Hugging Face" title="Hugging Face"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="11" r="8"/><path d="M8.5 9.5a1 1 0 0 1 1.5 0"/><path d="M14 9.5a1 1 0 0 1 1.5 0"/><path d="M9 13.5a3.5 3.5 0 0 0 6 0"/><path d="M4.5 14.5c-1.5.5-2.5 2-2 3.5s2.2 2 3.8 1.5c1.1-.4 1.8-1.2 2.2-2.2"/><path d="M19.5 14.5c1.5.5 2.5 2 2 3.5s-2.2 2-3.8 1.5c-1.1-.4-1.8-1.2-2.2-2.2"/></svg><span>Hugging Face</span></a><a class="sf-pill" href="https://x.com/ArifiLabs" target="_blank" rel="me noopener" aria-label="X" title="X"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z"/></svg><span>X</span></a><a class="sf-pill" href="https://www.youtube.com/@arifilabs" target="_blank" rel="me noopener" aria-label="YouTube" title="YouTube"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12z"/></svg><span>YouTube</span></a><a class="sf-pill" href="https://www.tiktok.com/@arifilabs" target="_blank" rel="me noopener" aria-label="TikTok" title="TikTok"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-2.88 2.5 2.89 2.89 0 0 1-2.89-2.89 2.89 2.89 0 0 1 2.89-2.89c.28 0 .54.04.79.1v-3.5a6.37 6.37 0 0 0-.79-.05A6.34 6.34 0 0 0 3.15 15.2a6.34 6.34 0 0 0 6.34 6.34 6.34 6.34 0 0 0 6.34-6.34V8.81a8.18 8.18 0 0 0 4.76 1.52V6.88a4.84 4.84 0 0 1-1-.19z"/></svg><span>TikTok</span></a><a class="sf-pill" href="https://www.instagram.com/arifilabs" target="_blank" rel="me noopener" aria-label="Instagram" title="Instagram"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M7.8 2h8.4C19.4 2 22 4.6 22 7.8v8.4a5.8 5.8 0 0 1-5.8 5.8H7.8C4.6 22 2 19.4 2 16.2V7.8A5.8 5.8 0 0 1 7.8 2m-.2 2A3.6 3.6 0 0 0 4 7.6v8.8C4 18.39 5.61 20 7.6 20h8.8a3.6 3.6 0 0 0 3.6-3.6V7.6C20 5.61 18.39 4 16.4 4H7.6m9.65 1.5a1.25 1.25 0 0 1 1.25 1.25A1.25 1.25 0 0 1 17.25 8 1.25 1.25 0 0 1 16 6.75a1.25 1.25 0 0 1 1.25-1.25M12 7a5 5 0 0 1 5 5 5 5 0 0 1-5 5 5 5 0 0 1-5-5 5 5 0 0 1 5-5m0 2a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3z"/></svg><span>Instagram</span></a><a class="sf-pill" href="https://www.linkedin.com/company/arifi-labs" target="_blank" rel="me noopener" aria-label="LinkedIn" title="LinkedIn"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M19 3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14m-.5 15.5v-5.3a3.26 3.26 0 0 0-3.26-3.26c-.85 0-1.84.52-2.28 1.3v-1.11h-2.79v8.37h2.79v-4.93c0-.77.62-1.4 1.39-1.4a1.4 1.4 0 0 1 1.4 1.4v4.93h2.75M6.88 8.56a1.68 1.68 0 0 0 1.68-1.68c0-.93-.75-1.69-1.68-1.69a1.69 1.69 0 0 0-1.69 1.69c0 .93.76 1.68 1.69 1.68m1.39 9.94v-8.37H5.5v8.37h2.77z"/></svg><span>LinkedIn</span></a></nav>
+<div class="sf-meta"><a href="/privacy/">Privacy</a><a href="/terms/">Terms</a><a href="mailto:angelo.arifi@arifilabs.com"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg><span>angelo.arifi@arifilabs.com</span></a></div>
 </footer>
 
 <script>
 window.__ARIFI_FACTS__ = {{FACTS_JSON}};
 (function() {
-  // 1. Explorer Overview <-> Engineering toggle (exact locked Rev 12 panes)
-  document.querySelectorAll(".sec-exp .mode-btn, .sec-exp a, .sec-exp .seg-btn").forEach(el => {
-    const t = (el.textContent || "").trim().toLowerCase();
-    if (t === "overview" || t === "engineering" || t.includes("engineering tab")) {
-      el.style.cursor = "pointer";
-      el.addEventListener("click", (e) => {
-        e.preventDefault();
-        const eng = t.includes("engineering");
-        document.getElementById("exp-pane-overview").classList.toggle("active", !eng);
-        document.getElementById("exp-pane-engineering").classList.toggle("active", eng);
-      });
-    }
-  });
-
-  // 2. Real audio playback on locked Rev 7 Audio Library & Rev 21 Hear Room Clip (direct click activation!)
-  const player = document.getElementById("lockedAudioPlayer");
+  const FACTS = window.__ARIFI_FACTS__ || {};
+  const STAGES = FACTS.stages || [];
   const AUDIO_BASE = "{{AUDIO_PREFIX}}";
-  const TRACK_MAP = [
-    AUDIO_BASE + "02_joker_venv_roast_48k.wav",
-    AUDIO_BASE + "01_atlas_cloud_roast_48k.wav",
-    AUDIO_BASE + "03_dimitri_franglish_datacenter_48k.wav",
-    AUDIO_BASE + "04_qwen3_tts_three_tiers_48k.wav"
-  ];
-  let curAudioIdx = 0;
-  function playTrack(url) {
-    if (!player) return;
-    if (player.getAttribute("src") === url && !player.paused) { player.pause(); return; }
-    player.src = url;
-    player.play().catch(() => {});
+  const ASSETS_BASE = "{{SITE_ASSETS}}";
+  const esc = (s) => String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  // ================================================================
+  // 1. PIPELINE & MODEL EXPLORER (#sec-pipeline)
+  // ================================================================
+  const pipeRoot = document.getElementById("sec-pipeline");
+  let activeStageId = "tts";
+  let activeModelIdx = 0;
+  let expMode = "overview"; // "overview" | "engineering"
+
+  const USE_CASES = {
+    "all 30 tools":     { stages: ["clean-mic","wake-turn","stt","speaker-id","tts","studio-48k","full-duplex"], open: "tts", model: 0 },
+    "smart home":       { stages: ["clean-mic","wake-turn","stt","speaker-id","tts","studio-48k"], open: "wake-turn", model: 0 },
+    "meetings & notes": { stages: ["clean-mic","stt","speaker-id"], open: "speaker-id", model: 1 },
+    "voiceover studio": { stages: ["tts","studio-48k"], open: "tts", model: 3 },
+    "live two-way call":{ stages: ["full-duplex"], open: "full-duplex", model: 0 }
+  };
+
+  function isNonComm(lic) {
+    const l = String(lic || "").toLowerCase();
+    return l.includes("nc") || l.includes("breeze") || l.includes("boson") || l.includes("non-comm");
   }
-  document.querySelectorAll(".sec-audio .cat-btn, .sec-audio .lib-cat").forEach(btn => {
-    const t = (btn.textContent || "").toLowerCase();
-    if (t.includes("character") || t.includes("noise")) {
-      btn.style.cursor = "pointer";
-      btn.addEventListener("click", () => {
-        const isNoise = t.includes("noise");
-        document.getElementById("aud-pane-acting").classList.toggle("active", !isNoise);
-        document.getElementById("aud-pane-noise").classList.toggle("active", isNoise);
-      });
+  function shortLang(s) {
+    const t = String(s || "");
+    if (/600\+/.test(t)) return "600+ langs";
+    if (/99/.test(t)) return "99 langs";
+    if (/14/.test(t)) return "14 langs";
+    if (/10/.test(t)) return "10 langs";
+    if (/9/.test(t)) return "9 langs";
+    if (/7/.test(t)) return "7 langs";
+    if (/agnostic|audio/i.test(t)) return "Any audio";
+    if (/english.*chinese|en.*zh/i.test(t)) return "EN · ZH";
+    if (/english/i.test(t)) return "English";
+    return t.slice(0, 14);
+  }
+  function shortSize(s) {
+    const m = String(s || "").match(/[\d.]+\s*(?:to\s*[\d.]+\s*)?(?:GiB|MiB|KiB|bytes)/i);
+    return m ? m[0].replace(/bytes/i, "0 B") : String(s || "").slice(0, 14);
+  }
+  function shortSpeed(s) {
+    const str = String(s || "");
+    const m = str.match(/[\d.]+\s*(?:to\s*[\d.]+\s*)?x\s*RT/i) || str.match(/[\d.]+\s*ms/i);
+    return m ? m[0].replace(/RT/i, "live") : str.slice(0, 14);
+  }
+  function copyText(txt, el) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).catch(() => {});
     }
-  });
-  document.querySelectorAll(".sec-audio .play-btn, .sec-audio .pp-btn, .sec-audio .play-circle").forEach(btn => {
-    btn.style.cursor = "pointer";
-    btn.addEventListener("click", () => playTrack(TRACK_MAP[curAudioIdx] || TRACK_MAP[0]));
-  });
-  document.querySelectorAll(".sec-audio .clip-card, .sec-audio .cc").forEach((card, i) => {
-    card.style.cursor = "pointer";
-    card.addEventListener("click", () => { curAudioIdx = i % TRACK_MAP.length; playTrack(TRACK_MAP[curAudioIdx]); });
-  });
-  document.querySelectorAll(".sec-rw .audio-btn").forEach(btn => {
-    let clean = true;
-    btn.style.cursor = "pointer";
-    btn.addEventListener("click", () => {
-      const u = clean ? (AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav") : (AUDIO_BASE + "01_noisy_fan_48khz_5db.wav");
-      clean = !clean;
-      playTrack(u);
+    if (el) {
+      const prev = el.textContent;
+      el.textContent = "Copied!";
+      setTimeout(() => { el.textContent = prev; }, 1200);
+    }
+  }
+
+  function getStage(id) {
+    return STAGES.find(s => s.id === id) || STAGES[4] || STAGES[0];
+  }
+
+  function renderExplorer() {
+    if (!pipeRoot || !STAGES.length) return;
+    const st = getStage(activeStageId);
+    if (!st) return;
+    const models = st.models || [];
+    if (activeModelIdx >= models.length) activeModelIdx = 0;
+    const mod = models[activeModelIdx] || models[0];
+
+    // Highlight active SVG stage box
+    pipeRoot.querySelectorAll("svg g.stage-node").forEach(g => {
+      g.classList.toggle("stage-active", g.getAttribute("data-stage") === st.id);
     });
-  });
 
-  // 3. Memory Budget Stacker Native 32 GB <-> Docker 16 GB toggle + clickable GGUF jumps to Explorer
-  document.querySelectorAll(".sec-mem .cp").forEach(btn => {
-    const t = (btn.textContent || "").trim().toLowerCase();
-    if (t === "native" || t === "docker" || t === "16 gb" || t === "32 gb") {
-      btn.style.cursor = "pointer";
-      btn.addEventListener("click", () => {
-        const dock = (t === "docker" || t === "16 gb");
-        document.getElementById("mem-pane-native32").classList.toggle("active", !dock);
-        document.getElementById("mem-pane-docker16").classList.toggle("active", dock);
+    // Update left pane header & rows
+    const lpHdr = pipeRoot.querySelector(".lp-hdr strong");
+    if (lpHdr) {
+      const prefix = st.num ? ("Stage " + st.num + ": ") : "Alt Path: ";
+      lpHdr.textContent = prefix + st.human + " (" + models.length + (models.length === 1 ? " Engine)" : " Engines)");
+    }
+    const rowsWrap = pipeRoot.querySelector(".m-rows");
+    if (rowsWrap) {
+      rowsWrap.innerHTML = models.map((m, idx) => {
+        const dotCls = isNonComm(m.license) ? "d-nc" : "d-ok";
+        const tag = String(m.best_for || "").split(",")[0].slice(0, 34);
+        return '<button type="button" class="m-row' + (idx === activeModelIdx ? ' on' : '') + '" data-midx="' + idx + '">' +
+          '<div class="mr-main">' +
+            '<div class="mr-name"><span class="dot ' + dotCls + '"></span><strong>' + esc(m.name) + '</strong></div>' +
+            '<div class="mr-tag">' + esc(tag) + '</div>' +
+          '</div>' +
+          '<div class="mr-col lang">' + esc(shortLang(m.languages)) + '</div>' +
+          '<div class="mr-col size">' + esc(shortSize(m.size)) + '</div>' +
+          '<div class="mr-col spd">' + esc(shortSpeed(m.speed)) + '</div>' +
+        '</button>';
+      }).join("");
+      rowsWrap.querySelectorAll(".m-row").forEach(btn => {
+        btn.addEventListener("click", () => {
+          activeModelIdx = parseInt(btn.getAttribute("data-midx"), 10) || 0;
+          renderExplorer();
+        });
       });
     }
-  });
-  document.querySelectorAll(".sec-mem .gguf-line strong, .sec-mem .gguf-chip").forEach(el => {
-    el.style.cursor = "pointer";
-    el.title = "Inspect model in Explorer";
-    el.addEventListener("click", () => document.getElementById("sec-pipeline").scrollIntoView({behavior: "smooth"}));
-  });
 
-  // 4. Built-In Web Console Live Diarize <-> Duplex Talk tab switcher
-  document.querySelectorAll(".sec-int .ctab").forEach(tab => {
-    const t = (tab.textContent || "").trim().toLowerCase();
-    if (t.includes("diarize") || t.includes("duplex")) {
-      tab.style.cursor = "pointer";
+    // Update right pane (Overview OR Engineering)
+    const rp = pipeRoot.querySelector(".right-pane");
+    if (rp && mod) {
+      const commLabel = isNonComm(mod.license) ? (mod.license + " · Non-Commercial") : (mod.license + " · Commercial OK");
+      const hfUrl = mod.hf_repo ? ("https://huggingface.co/" + mod.hf_repo) : "https://huggingface.co/ArifiLabs/collections";
+      const cmdStr = mod.cmd || "llama-voice-cli --help";
+      let bodyHtml = "";
+      if (expMode === "overview") {
+        bodyHtml =
+          '<p class="lead-line">' + esc(mod.best_for || st.summary) + '</p>' +
+          '<div class="spec-grid">' +
+            '<div class="spec-cell"><label>STAGE</label><strong>' + esc(st.human) + '</strong><small>' + esc(st.tech) + '</small></div>' +
+            '<div class="spec-cell"><label>LANGUAGES</label><strong>' + esc(shortLang(mod.languages)) + '</strong><small>' + esc(String(mod.languages || "").slice(0, 32)) + '</small></div>' +
+            '<div class="spec-cell"><label>FOOTPRINT</label><strong>' + esc(shortSize(mod.size)) + '</strong><small>' + esc(String(mod.size || "").slice(0, 34)) + '</small></div>' +
+            '<div class="spec-cell"><label>MEASURED SPEED</label><strong>' + esc(shortSpeed(mod.speed)) + '</strong><small>Ryzen 7 7840HS / 780M</small></div>' +
+          '</div>' +
+          '<div>' +
+            '<div class="sec-kicker">OUR C++20 BUILD VS ORIGINAL STACK</div>' +
+            '<div class="ba-grid">' +
+              '<div class="ba-card"><div class="ba-k">What We Built</div><div class="ba-why" style="margin-top:6px;color:#d6dce8">' + esc(mod.what_we_did) + '</div></div>' +
+              '<div class="ba-card"><div class="ba-k">Measured Gain</div><div class="ba-why" style="margin-top:6px;color:#9bd18b">' + esc(mod.before_after) + '</div></div>' +
+              '<div class="ba-card"><div class="ba-k">Tested &amp; Ruled Out</div><div class="ba-why" style="margin-top:6px;color:#f3c485">' + esc(mod.ruled_out || "Verified with zero parity regressions on Ryzen 7 7840HS / 780M.") + '</div></div>' +
+            '</div>' +
+          '</div>';
+      } else {
+        bodyHtml =
+          '<p class="lead-line">Full C++20 / Vulkan engineering breakdown for <code>' + esc(mod.hf_repo || mod.id) + '</code>.</p>' +
+          '<div class="eng-card">' +
+            '<div class="sec-kicker" style="margin-bottom:8px">ENGINEERING IMPLEMENTATION &amp; PARITY</div>' +
+            '<ul class="eng-list">' +
+              '<li><strong>Architecture &amp; C++20 Port:</strong> ' + esc(mod.what_we_did) + '</li>' +
+              '<li><strong>Measured Benchmark / Quality:</strong> ' + esc(mod.before_after) + '</li>' +
+              '<li><strong>Footprint &amp; Precision:</strong> ' + esc(mod.size) + ' &middot; ' + esc(mod.speed) + '</li>' +
+            '</ul>' +
+          '</div>' +
+          '<div class="eng-two">' +
+            '<div class="eng-card warn"><div class="sec-kicker" style="color:#ffb347;margin-bottom:6px">TESTED &amp; RULED OUT</div><p class="eng-p">' + esc(mod.ruled_out || "No degraded configurations shipped; locked to verified precision.") + '</p></div>' +
+            '<div class="eng-card"><div class="sec-kicker" style="margin-bottom:6px">VERIFIED HARDWARE RECEIPT</div>' +
+              '<dl class="rcpt">' +
+                '<div><dt>Test Rig</dt><dd>Ryzen 7 7840HS / 780M</dd></div>' +
+                '<div><dt>Speed</dt><dd>' + esc(shortSpeed(mod.speed)) + '</dd></div>' +
+                '<div><dt>License</dt><dd>' + esc(mod.license) + '</dd></div>' +
+              '</dl>' +
+            '</div>' +
+          '</div>';
+      }
+      rp.innerHTML =
+        '<div class="rp-top">' +
+          '<div class="rp-title"><h3>' + esc(mod.name) + '</h3><span class="lic-tag">' + esc(commLabel) + '</span></div>' +
+          '<div class="seg-tabs">' +
+            '<button type="button" class="seg-btn' + (expMode === "overview" ? ' on' : '') + '" data-mode="overview">Overview</button>' +
+            '<button type="button" class="seg-btn' + (expMode === "engineering" ? ' on' : '') + '" data-mode="engineering">Engineering</button>' +
+          '</div>' +
+        '</div>' +
+        bodyHtml +
+        '<div class="panel-foot">' +
+          '<code class="cmd" title="Click to copy">$ ' + esc(cmdStr) + '</code>' +
+          '<div class="foot-links"><a class="hf-lnk" href="' + esc(hfUrl) + '" target="_blank" rel="noopener">HF GGUF &nearr;</a></div>' +
+        '</div>';
+
+      rp.querySelectorAll(".seg-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          expMode = btn.getAttribute("data-mode") || "overview";
+          renderExplorer();
+        });
+      });
+      const cmdEl = rp.querySelector(".cmd");
+      if (cmdEl) cmdEl.addEventListener("click", () => copyText(cmdStr, cmdEl));
+    }
+  }
+
+  function jumpToModel(stageId, modelKey) {
+    activeStageId = stageId;
+    const st = getStage(stageId);
+    let idx = 0;
+    if (st && modelKey) {
+      const k = modelKey.toLowerCase();
+      const found = (st.models || []).findIndex(m => (m.id || "").toLowerCase().includes(k) || (m.name || "").toLowerCase().includes(k));
+      if (found >= 0) idx = found;
+    }
+    activeModelIdx = idx;
+    pipeRoot.querySelectorAll("svg g.stage-node").forEach(g => g.classList.remove("dimmed"));
+    renderExplorer();
+    pipeRoot.scrollIntoView({ behavior: "smooth" });
+  }
+
+  if (pipeRoot) {
+    // Wire all 5 Use Case pills
+    pipeRoot.querySelectorAll(".uc-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        pipeRoot.querySelectorAll(".uc-btn").forEach(b => b.classList.remove("on"));
+        btn.classList.add("on");
+        const key = (btn.textContent || "").trim().toLowerCase();
+        const cfg = USE_CASES[key] || USE_CASES["all 30 tools"];
+        pipeRoot.querySelectorAll("svg g.stage-node").forEach(g => {
+          const sid = g.getAttribute("data-stage");
+          if (sid === "llm-jump") { g.classList.remove("dimmed"); return; }
+          g.classList.toggle("dimmed", !cfg.stages.includes(sid));
+        });
+        activeStageId = cfg.open;
+        activeModelIdx = cfg.model;
+        renderExplorer();
+      });
+    });
+
+    // Wire all 8 SVG stage boxes
+    pipeRoot.querySelectorAll("svg g.stage-node").forEach(g => {
+      const activate = () => {
+        const sid = g.getAttribute("data-stage");
+        if (sid === "llm-jump") {
+          const intSec = document.getElementById("sec-int");
+          if (intSec) intSec.scrollIntoView({ behavior: "smooth" });
+          return;
+        }
+        pipeRoot.querySelectorAll("svg g.stage-node").forEach(x => x.classList.remove("dimmed"));
+        activeStageId = sid;
+        activeModelIdx = 0;
+        renderExplorer();
+      };
+      g.addEventListener("click", activate);
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); } });
+    });
+
+    // Initial render so clicking rows works immediately on first load
+    renderExplorer();
+  }
+
+  // ================================================================
+  // 2. 2D AUDIO LIBRARY (#sec-audio) - REAL FFT BARS, CENTERED SVG PLAY, CLICK-TO-SWITCH
+  // ================================================================
+  const player = document.getElementById("lockedAudioPlayer");
+  const audRoot = document.getElementById("sec-audio");
+  const SVG_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="8.5,5 19.5,12 8.5,19"/></svg>';
+  const SVG_PAUSE = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>';
+  const SVG_PLAY_SM = '<svg viewBox="0 0 16 16" aria-hidden="true"><polygon points="4,2 14,8 4,14"/></svg>';
+  const SVG_PAUSE_SM = '<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2" width="3.5" height="12" rx=".8"/><rect x="9.5" y="2" width="3.5" height="12" rx=".8"/></svg>';
+
+  // Real Web Audio API FFT spectrum visualizer for .wf-bar elements
+  let audioCtx = null, analyser = null, freqBins = null, rafId = 0;
+  const REST_BARS = [32,48,62,40,74,54,38,76,88,62,44,94,70,52,82,66,34,74,90,58,40,68,84,46,60,72,50,36];
+
+  function ensureAnalyser() {
+    if (!player || analyser) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      const src = audioCtx.createMediaElementSource(player);
+      analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 128;
+      analyser.smoothingTimeConstant = 0.72;
+      src.connect(analyser);
+      analyser.connect(audioCtx.destination);
+      freqBins = new Uint8Array(analyser.frequencyBinCount);
+    } catch (e) {
+      analyser = null;
+    }
+  }
+
+  function animateBars() {
+    if (!audRoot || !player || player.paused) {
+      rafId = 0;
+      return;
+    }
+    const bars = audRoot.querySelectorAll(".wf-bar");
+    const prog = player.duration ? (player.currentTime / player.duration) : 0;
+    const litIdx = Math.round(prog * bars.length);
+    const dTopT = audRoot.querySelector(".deck-top span");
+    if (dTopT && player.duration) {
+      const fmt = (s) => Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0");
+      dTopT.textContent = fmt(player.currentTime) + " / " + fmt(player.duration);
+    }
+    if (analyser && freqBins) {
+      analyser.getByteFrequencyData(freqBins);
+      const usable = Math.min(freqBins.length, 44);
+      bars.forEach((b, i) => {
+        const bin = Math.min(usable - 1, Math.floor((i / Math.max(1, bars.length)) * usable));
+        const val = freqBins[bin] / 255;
+        const pct = Math.max(12, Math.min(100, Math.round(14 + val * 86)));
+        b.style.height = pct + "%";
+        b.classList.toggle("lit", i <= litIdx);
+      });
+    } else {
+      const t = performance.now() * 0.008;
+      bars.forEach((b, i) => {
+        const pct = Math.max(16, Math.min(96, Math.round(35 + 45 * Math.abs(Math.sin(t + i * 0.45)))));
+        b.style.height = pct + "%";
+        b.classList.toggle("lit", i <= litIdx);
+      });
+    }
+    rafId = requestAnimationFrame(animateBars);
+  }
+
+  function resetBars() {
+    if (!audRoot) return;
+    audRoot.querySelectorAll(".wf-bar").forEach((b, i) => {
+      b.style.height = (REST_BARS[i % REST_BARS.length]) + "%";
+      b.classList.remove("lit");
+    });
+  }
+
+  const AUDIO_CATS = [
+    {
+      name: "Character Acting & Comedy",
+      clips: [
+        { art: ASSETS_BASE + "/scene_roast.jpg", title: "Joker: Python Venv Roast (48 kHz)", short: "Joker: Python Venv Roast", sub: "Breeze-TTS-2 · 48 kHz", dur: "0:13", hook: "A chaotic theatrical voice laughing at 5 broken Python virtual environments, rendered locally in C++20.", quote: '"Five Python virtual environments just to say hello?!"', url: AUDIO_BASE + "02_joker_venv_roast_48k.wav" },
+        { art: ASSETS_BASE + "/scene_intercom.jpg", title: "Atlas: Cloud API Roast (48 kHz)", short: "Atlas: Cloud API Roast", sub: "Breeze-TTS-2 + LavaSR v2", dur: "0:14", hook: "Deep broadcast narrator skewering monthly cloud voice API bills, mastered through 48 kHz LavaSR v2.", quote: '"Paying per character just to talk to your own house."', url: AUDIO_BASE + "01_atlas_cloud_roast_48k.wav" },
+        { art: ASSETS_BASE + "/scene_world.jpg", title: "Dimitri: Franglish Datacenter", short: "Dimitri: Franglish Roast", sub: "OmniVoice 600+ Langs", dur: "0:12", hook: "Seamless code-switching between French and English in one cloned offline voice.", quote: '"C\'est un datacenter dans un petit mini-PC."', url: AUDIO_BASE + "03_dimitri_franglish_datacenter_48k.wav" },
+        { art: ASSETS_BASE + "/scene_whisper.jpg", title: "Ryan: Qwen3-TTS Three Tiers", short: "Qwen3-TTS 1.7B + Overtone", sub: "Qwen3-TTS 1.7B · 48 kHz", dur: "0:16", hook: "Instruction-driven emotion switching on Qwen3-TTS-12Hz 1.7B restored to 48 kHz studio highs.", quote: '"Same binary, three distinct studio moods."', url: AUDIO_BASE + "04_qwen3_tts_three_tiers_48k.wav" }
+      ]
+    },
+    {
+      name: "Noise Cleanup (Before/After)",
+      clips: [
+        { art: ASSETS_BASE + "/scene_fan.jpg", title: "1. Before: Roaring +5 dB Kitchen Fan", short: "1. Raw Noisy (+5 dB Fan)", sub: "Unprocessed Mic Input", dur: "0:08", hook: "Raw microphone capture recorded right next to a roaring kitchen exhaust fan before any cleanup.", quote: '"Raw noisy room input (DNSMOS 1.19)."', url: AUDIO_BASE + "01_noisy_fan_48khz_5db.wav" },
+        { art: ASSETS_BASE + "/scene_fan.jpg", title: "2. Interim: DPDFNet-8 Adaptive (0 VRAM)", short: "2. DPDFNet-8 Natural v3", sub: "CPU Per-Frame Adaptive", dur: "0:08", hook: "Per-frame adaptive STFT masking strips the fan roar on CPU while keeping consonants natural.", quote: '"Fan removed on CPU with 0 MiB GPU memory."', url: AUDIO_BASE + "03_dpdfnet8_48khz_natural_v3.wav" },
+        { art: ASSETS_BASE + "/scene_intercom.jpg", title: "3. Final: DPDFNet-8 + LavaSR v2 48 kHz", short: "3. + LavaSR v2 48 kHz", sub: "Denoised + Restored", dur: "0:08", hook: "Coupled DPDFNet-8 denoiser + LavaSR v2 48 kHz studio restoration (DNSMOS 1.19 -> 3.29).", quote: '"Crisp 48 kHz studio air restored completely offline."', url: AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav" },
+        { art: ASSETS_BASE + "/scene_code.jpg", title: "4. Quiet Room 0 dB Pass-Through Proof", short: "4. Quiet Room Untouched", sub: "Adaptive 0 dB Bypass", dur: "0:07", hook: "When the room is quiet, per-frame adaptive capping applies 0 dB attenuation so speech stays crystal clear.", quote: '"Zero muffled consonants in quiet rooms."', url: AUDIO_BASE + "dpdfnet_48khz_clean.wav" }
+      ]
+    },
+    {
+      name: "48 kHz Rescue (Before/After)",
+      clips: [
+        { art: ASSETS_BASE + "/scene_intercom.jpg", title: "1. Before: Muffled Low-Bitrate Intercom", short: "1. Before (Muffled)", sub: "Bandwidth-Starved Input", dur: "0:09", hook: "Dull, band-limited voice audio missing everything above 4 to 8 kHz.", quote: '"Muffled telephone / intercom source clip."', url: AUDIO_BASE + "05a_overtone_before_muffled_48k.wav" },
+        { art: ASSETS_BASE + "/scene_roast.jpg", title: "2. After: Overtone Base 48 kHz Restored", short: "2. After Overtone 48 kHz", sub: "Overtone Q8_0 · +42.9 dB", dur: "0:09", hook: "Engine #22 Overtone Base rebuilds +42.9 dB of crisp 48 kHz studio air offline in C++20.", quote: '"Rebuilt studio presence offline (corr=1.000000)."', url: AUDIO_BASE + "05b_overtone_after_restored_48k.wav" },
+        { art: ASSETS_BASE + "/scene_fan.jpg", title: "3. Fast Polish: LavaSR v2 48 kHz", short: "3. LavaSR v2 (311x RT)", sub: "14.95 MiB Q8_0", dur: "0:08", hook: "Ultra-fast 15 MiB 48 kHz bandwidth enhancer running at 311x real-time on Radeon 780M.", quote: '"Studio sparkle in milliseconds at 15 MiB."', url: AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav" }
+      ]
+    },
+    {
+      name: "Voice Design & Cloning",
+      clips: [
+        { art: ASSETS_BASE + "/scene_whisper.jpg", title: "Text-Described Close-Mic Whisper", short: "Whisper (Zero Ref Audio)", sub: "OmniVoice Voice Design", dur: "0:07", hook: "Prompted solely from text: 'male, low pitch, British accent, whisper' with zero reference clip.", quote: '"Close-mic breathy whisper generated purely from text."', url: AUDIO_BASE + "04a_omni_vd_whisper.wav" },
+        { art: ASSETS_BASE + "/scene_roast.jpg", title: "Text-Described Warm US Female", short: "Warm US Female", sub: "OmniVoice Voice Design", dur: "0:07", hook: "Natural conversational tone synthesized from a 1-line voice description.", quote: '"Zero reference WAV needed to cast a brand-new voice."', url: AUDIO_BASE + "04b_omni_vd_female_us.wav" },
+        { art: ASSETS_BASE + "/scene_intercom.jpg", title: "Text-Described Elderly + [sigh]", short: "Elderly + [sigh]", sub: "OmniVoice Expressive", dur: "0:08", hook: "Expressive character voice with natural paralinguistic sigh cues.", quote: '"Aged voice texture with inline [sigh] delivery."', url: AUDIO_BASE + "04c_omni_vd_elderly_sigh.wav" },
+        { art: ASSETS_BASE + "/scene_code.jpg", title: "Reverb-TTS Native C++20 Clone", short: "Reverb-TTS 12-Step Clone", sub: "311 MiB Q8_0 · 12x RT", dur: "0:06", hook: "Fast masked-diffusion voice cloning running natively on Vulkan with zero Python.", quote: '"12x real-time masked-diffusion clone in pure C++20."', url: AUDIO_BASE + "reverb_12step_short_native.wav" }
+      ]
+    },
+    {
+      name: "600+ Languages Offline",
+      clips: [
+        { art: ASSETS_BASE + "/scene_world.jpg", title: "French (FR) Native Offline", short: "FR French", sub: "OmniVoice Q5_0", dur: "0:06", hook: "Natural French pronunciation rendered offline from one 414 MiB GGUF.", quote: '"Native French prosody, zero cloud."', url: AUDIO_BASE + "05a_omni_fr.wav" },
+        { art: ASSETS_BASE + "/scene_world.jpg", title: "Bosnian (BS) Native Offline", short: "BS Bosnian", sub: "OmniVoice Q5_0", dur: "0:06", hook: "Rolled-R Bosnian speech synthesized offline (DNSMOS OVRL 3.40).", quote: '"Clean Bosnian articulation without internet."', url: AUDIO_BASE + "05b_omni_bs.wav" },
+        { art: ASSETS_BASE + "/scene_world.jpg", title: "Serbian (SR) Native Offline", short: "SR Serbian", sub: "OmniVoice Q5_0", dur: "0:06", hook: "Cyrillic Serbian text spoken natively in C++20.", quote: '"Direct Cyrillic input to clean speech."', url: AUDIO_BASE + "05c_omni_sr_cyr.wav" },
+        { art: ASSETS_BASE + "/scene_world.jpg", title: "Arabic (AR) Native Offline", short: "AR Arabic", sub: "OmniVoice Q5_0", dur: "0:06", hook: "Offline Arabic synthesis from the same 414 MiB model.", quote: '"Native Arabic script rendered locally."', url: AUDIO_BASE + "05d_omni_ar.wav" },
+        { art: ASSETS_BASE + "/scene_world.jpg", title: "Romanian (RO) Native Offline", short: "RO Romanian", sub: "OmniVoice Q5_0", dur: "0:06", hook: "Offline Romanian speech with natural cadence.", quote: '"One 414 MiB GGUF covering 600+ languages."', url: AUDIO_BASE + "05e_omni_ro.wav" }
+      ]
+    },
+    {
+      name: "Math, Code & Names",
+      clips: [
+        { art: ASSETS_BASE + "/scene_code.jpg", title: "Spoken Math, Code & Units (Kokoro)", short: "Spoken Math & Code", sub: "Kokoro-82M + TextNormalizer", dur: "0:12", hook: "Reads C++20, ArifiLabs, GGUF, LavaSR, equations, and nutrition units natively.", quote: '"No spelling out C-plus-plus or choking on 500ml."', url: AUDIO_BASE + "06_kokoro_spoken_math_code.wav" },
+        { art: ASSETS_BASE + "/scene_intercom.jpg", title: "UK Studio Narrator (bm_george)", short: "UK: bm_george Studio", sub: "Kokoro-82M · 13.5x RT", dur: "0:09", hook: "Crisp British studio voice from Kokoro's 54 built-in voices.", quote: '"10 seconds of speech generated in 0.74 s."', url: AUDIO_BASE + "bm_george_studio.wav" },
+        { art: ASSETS_BASE + "/scene_world.jpg", title: "Spanish Narrator (ef_dora)", short: "ES: ef_dora Spanish", sub: "Kokoro-82M · 162 MiB", dur: "0:08", hook: "Fast commercial Apache-2.0 Spanish synthesis.", quote: '"Lightweight 162 MiB multi-language voice."', url: AUDIO_BASE + "ef_dora_spanish.wav" }
+      ]
+    }
+  ];
+
+  let curCatIdx = 0;
+  let curClipIdx = 0;
+  let activeUrl = "";
+
+  function syncAllAudioUi() {
+    const isPlaying = player && !player.paused && !!activeUrl;
+    const deckClip = AUDIO_CATS[curCatIdx].clips[curClipIdx];
+    const deckPlaying = isPlaying && activeUrl === deckClip.url;
+    document.querySelectorAll(".sec-audio .play-orb").forEach(b => {
+      b.innerHTML = deckPlaying ? SVG_PAUSE : SVG_PLAY;
+      b.setAttribute("aria-label", deckPlaying ? "Pause sample" : "Play sample");
+    });
+    document.querySelectorAll(".sec-rw .rw-stage-btn").forEach(b => {
+      const u = b.getAttribute("data-url");
+      const on = isPlaying && activeUrl === u;
+      b.classList.toggle("playing", on);
+      const ic = b.querySelector(".rw-ic");
+      if (ic) ic.innerHTML = on ? SVG_PAUSE_SM : SVG_PLAY_SM;
+    });
+    if (deckPlaying && !rafId) rafId = requestAnimationFrame(animateBars);
+    if (!deckPlaying && rafId) { cancelAnimationFrame(rafId); rafId = 0; resetBars(); }
+  }
+
+  function playUrl(url) {
+    if (!player) return;
+    ensureAnalyser();
+    if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    if (activeUrl === url && !player.paused) {
+      player.pause();
+      syncAllAudioUi();
+      return;
+    }
+    activeUrl = url;
+    player.src = url;
+    player.play().then(syncAllAudioUi).catch(syncAllAudioUi);
+  }
+
+  function renderAudioLib(autoPlay) {
+    if (!audRoot) return;
+    const cat = AUDIO_CATS[curCatIdx] || AUDIO_CATS[0];
+    if (curClipIdx >= cat.clips.length) curClipIdx = 0;
+    const clip = cat.clips[curClipIdx];
+
+    // Stop any previous track cleanly when switching selection without autoplay
+    if (!autoPlay && player && !player.paused && activeUrl !== clip.url) {
+      player.pause();
+    }
+
+    audRoot.querySelectorAll(".cat-btn").forEach((b, i) => {
+      b.classList.toggle("on", i === curCatIdx);
+      const sm = b.querySelector("small");
+      if (sm && AUDIO_CATS[i]) sm.textContent = AUDIO_CATS[i].clips.length + " clips";
+    });
+
+    const artImg = audRoot.querySelector(".st-art img");
+    if (artImg) { artImg.src = clip.art; artImg.alt = clip.title; }
+    const h3 = audRoot.querySelector(".st-body h3");
+    if (h3) h3.textContent = clip.title;
+    const hook = audRoot.querySelector(".st-hook");
+    if (hook) hook.textContent = clip.hook;
+    const quote = audRoot.querySelector(".deck-quote");
+    if (quote) quote.textContent = clip.quote;
+    const dTopS = audRoot.querySelector(".deck-top strong");
+    const dTopT = audRoot.querySelector(".deck-top span");
+    if (dTopS) dTopS.textContent = cat.name + " · Track " + (curClipIdx + 1) + " of " + cat.clips.length;
+    if (dTopT) dTopT.textContent = clip.dur;
+
+    const abRow = audRoot.querySelector(".ab-row");
+    if (abRow) {
+      abRow.innerHTML = cat.clips.map((c, i) =>
+        '<button type="button" class="ab-chip' + (i === curClipIdx ? ' on' : '') + '" data-cidx="' + i + '">' + esc(c.short) + '</button>'
+      ).join("");
+      abRow.querySelectorAll(".ab-chip").forEach(ch => {
+        ch.addEventListener("click", () => {
+          curClipIdx = parseInt(ch.getAttribute("data-cidx"), 10) || 0;
+          renderAudioLib(false);
+        });
+      });
+    }
+    const grid = audRoot.querySelector(".clip-grid");
+    if (grid) {
+      grid.innerHTML = cat.clips.map((c, i) =>
+        '<button type="button" class="clip-card' + (i === curClipIdx ? ' on' : '') + '" data-cidx="' + i + '">' +
+          '<div class="cc-img"><img src="' + esc(c.art) + '" alt="' + esc(c.short) + '"><span class="cc-dur">' + esc(c.dur) + '</span></div>' +
+          '<div class="cc-txt"><strong>' + esc(c.short) + '</strong><span>' + esc(c.sub) + '</span></div>' +
+        '</button>'
+      ).join("");
+      grid.querySelectorAll(".clip-card").forEach(card => {
+        card.addEventListener("click", () => {
+          curClipIdx = parseInt(card.getAttribute("data-cidx"), 10) || 0;
+          // Switch the featured card (image, info, quote, chips) cleanly; hit Play when ready!
+          renderAudioLib(false);
+        });
+      });
+    }
+    resetBars();
+    if (autoPlay) playUrl(clip.url);
+    else syncAllAudioUi();
+  }
+
+  if (audRoot) {
+    audRoot.querySelectorAll(".cat-btn").forEach((btn, idx) => {
+      btn.addEventListener("click", () => {
+        curCatIdx = idx;
+        curClipIdx = 0;
+        renderAudioLib(false);
+      });
+    });
+    audRoot.querySelectorAll(".play-orb").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const clip = AUDIO_CATS[curCatIdx].clips[curClipIdx];
+        playUrl(clip.url);
+      });
+    });
+    const wfBars = audRoot.querySelector(".waveform");
+    if (wfBars) {
+      wfBars.addEventListener("click", (e) => {
+        const clip = AUDIO_CATS[curCatIdx].clips[curClipIdx];
+        const rect = wfBars.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        if (activeUrl !== clip.url) playUrl(clip.url);
+        if (player && player.duration) player.currentTime = ratio * player.duration;
+      });
+    }
+    if (player) {
+      player.addEventListener("play", syncAllAudioUi);
+      player.addEventListener("pause", syncAllAudioUi);
+      player.addEventListener("ended", () => { activeUrl = ""; syncAllAudioUi(); });
+    }
+    renderAudioLib(false);
+  }
+
+  // ================================================================
+  // 3. REAL-ROOM INTERACTIVE SCENARIOS (#sec-rooms) - CLICKABLE STAGES + BEFORE/INTERIM/AFTER AUDIO
+  // ================================================================
+  const rwRoot = document.getElementById("sec-rooms");
+  if (rwRoot) {
+    const canvas = rwRoot.querySelector(".canvas");
+    const origSvg = canvas ? canvas.innerHTML : "";
+    const ROOM_SCENARIOS = [
+      {
+        useSvg: true,
+        audio: [
+          { label: "1. Raw Noisy (+5 dB Fan)", url: AUDIO_BASE + "01_noisy_fan_48khz_5db.wav" },
+          { label: "2. Interim: DPDFNet-8", url: AUDIO_BASE + "03_dpdfnet8_48khz_natural_v3.wav" },
+          { label: "3. Clean + LavaSR 48 kHz", url: AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav" }
+        ],
+        stages: [
+          { k: "RAW MIC INPUT", t: "YouTube + Room Noise + You", p: "Your desk speaker is blasting YouTube right next to the microphone while you speak at normal volume.", eng: "Baseline raw mic: <b>60.8% WER</b> with old hard-wet denoiser, <b>18.3% WER</b> with competing speaker.", m: "Unprocessed 16 kHz" },
+          { k: "STAGE 1 · HOST LOOPBACK AEC", t: "Subtracts Desktop Speaker First", p: "Reads PipeWire / PulseAudio monitor output directly into PBFDAF + RES echo cancellation so speaker audio disappears before wake detection.", eng: "Flag: <code>--aec-loopback auto --aec-res</code><br>Measured: <b>-30.2 dB ERLE</b> on -3 dB Bluetooth echo, <b>0 MiB GPU</b>.", m: "-30.2 dB echo · 0 VRAM", hi: true },
+          { k: "STAGE 2 · ADAPTIVE DPDFNET-8", t: "10 ms Per-Frame Adaptive Mask", p: "Measures local SNR every 10 ms: applies 0 dB pass-through on quiet frames and 3.5 / 6 dB gentle capping on noisy frames so consonants stay intact.", eng: "AVX-512/AVX2 Pack16 C++20<br>Far-field WER: <b>60.8% -> 25.5% (-35.3%)</b>; clean close-mic: <b>0.0% WER</b>.", m: "2.4 to 4.2 MiB · 0 VRAM", hi: true },
+          { k: "STAGE 3 · VOXLOCK TARGET LOCK", t: "Locks Onto Enrolled Owner Voice", p: "When a second person or TV voice talks over you, 24 ms causal VoxLock extracts only the enrolled speaker with a logprob-collapse safety guard.", eng: "27.0 MiB Q8_0 CPU (3.6 to 4.1x RT)<br>Competing speech WER: <b>18.3% -> 1.1% (+10.8 dB SI-SDR)</b>.", m: "1.1% WER · +10.8 dB", out: true }
+        ]
+      },
+      {
+        audio: [
+          { label: "Hear Clean 48 kHz Turn", url: AUDIO_BASE + "dpdfnet_48khz_clean.wav" }
+        ],
+        stages: [
+          { k: "INPUT", t: "Natural Pauses & Barge-In", p: "User pauses mid-thought ('Wait... turn on the kitchen light') or interrupts a speaking assistant.", eng: "Traditional fixed 1.2 s silence timers either cut people off mid-thought or add 1+ second lag.", m: "Live 16 kHz stream" },
+          { k: "STAGE 1 · SAVA EOT", t: "Prosodic Turn Detection", p: "25.5M Mamba-2 listens to voice pitch and cadence every 80 ms on 1 CPU core (0 MiB GPU).", eng: "Flag: <code>--sava models/sava-q8_0.gguf</code><br>Footprint: <b>27.9 MiB RAM, 0 MiB GPU</b>; speed: <b>1.35 ms/frame</b>.", m: "1.35 ms/frame · 28 MiB", hi: true },
+          { k: "STAGE 2 · UTF-8 GATE", t: "Neural-First Multilingual Guard", p: "Confident neural SAVA (>= 0.65) closes immediately across English, Arabic, French, and more without English word-list vetoes.", eng: "Commit <code>4065298</code>: <b>100% EOT accuracy @ +240 ms</b>; tested with <code>test_wyoming_eos</code> 21/21 PASS.", m: "100% EOT @ +240 ms", hi: true },
+          { k: "RESULT", t: "Instant Barge-In & Reply", p: "Closes finished commands 770 ms faster while holding open genuine mid-sentence pauses.", eng: "Measured live on Ryzen 7 7840HS / 780M Home Assistant: <b>-770 ms faster turn close</b>.", m: "-770 ms turn latency", out: true }
+        ]
+      },
+      {
+        audio: [
+          { label: "Hear Studio Speaker Sample", url: AUDIO_BASE + "bm_george_studio.wav" }
+        ],
+        stages: [
+          { k: "INPUT", t: "8-Person Room / Call", p: "Multiple voices talking, interrupting, and overlapping on one shared microphone.", eng: "Shared room mic with simultaneous speakers and overlapping turns.", m: "16 kHz live stream" },
+          { k: "STAGE 1 · NEMOTRON", t: "Streaming Diarization", p: "Tracks up to 8 speakers simultaneously with overlap flags in pure C++20 on Vulkan.", eng: "NVIDIA Nemotron-3-Diarization GGUF: <b>360.7x RT Vulkan</b>.", m: "360.7x RT Vulkan", hi: true },
+          { k: "STAGE 2 · WESPEAKER", t: "Owner & Guest Identity", p: "Matches enrolled voices by cosine similarity so your LLM knows who asked what.", eng: "WeSpeaker ResNet34-LM: <b>13 MiB Q8_0, 0 MiB GPU</b>.", m: "13 MiB Q8_0 · 0 VRAM", hi: true },
+          { k: "RESULT", t: "Labeled Live Transcript", p: "Live browser timeline with guest naming and 1-click SRT / VTT subtitle export.", eng: "Built into embedded Web Console (<code>/?tab=diar</code>); 0 cloud uploads.", m: "0 cloud upload", out: true }
+        ]
+      },
+      {
+        audio: [
+          { label: "Hear Spoken Math & Units", url: AUDIO_BASE + "06_kokoro_spoken_math_code.wav" }
+        ],
+        stages: [
+          { k: "INPUT", t: "Technical & Foreign Text", p: "LLM replies with 'C++20', '241.3g', '500ml', '1454kcal', 'GGUF', or foreign names.", eng: "Raw LLM strings break naive TTS tokenizers and English-only ASR.", m: "Raw LLM output" },
+          { k: "STAGE 1 · NORMALIZER", t: "Shared TextNormalizer", p: "Expands compact nutrition units (g, ml, kcal, kg, oz), code symbols, math, and custom pronunciation rules.", eng: "Shared across all 6 TTS engines in <code>src/models/text_normalizer.cpp</code>.", m: "All 6 TTS engines", hi: true },
+          { k: "STAGE 2 · LAZY WHISPER", t: "Multilingual STT Escalation", p: "On STT, clean-room OOV / Arabic / multilingual phrases can escalate to Whisper-large-v3-turbo without slowing daily English.", eng: "Flag: <code>--lazy-whisper-stt</code> (99 languages on demand, 0 MiB idle).", m: "99 langs on demand", hi: true },
+          { k: "RESULT", t: "Natural Spoken Output", p: "Reads 'two hundred forty-one point three grams' cleanly with zero robotic spelling.", eng: "Verified via <code>test_text_normalizer</code> + Kokoro/OmniVoice parity.", m: "Natural prosody", out: true }
+        ]
+      },
+      {
+        audio: [
+          { label: "1. Before: Muffled Intercom", url: AUDIO_BASE + "05a_overtone_before_muffled_48k.wav" },
+          { label: "2. After: Overtone 48 kHz", url: AUDIO_BASE + "05b_overtone_after_restored_48k.wav" },
+          { label: "3. Acting + LavaSR 48 kHz", url: AUDIO_BASE + "02_joker_venv_roast_48k.wav" }
+        ],
+        stages: [
+          { k: "INPUT", t: "Plain Text + Voice Clip", p: "Script with inline [laugh], [sigh], or a 5-second reference WAV of any speaker.", eng: "Zero Python, zero PyTorch, zero ffmpeg in the runtime path.", m: "0 Python" },
+          { k: "STAGE 1 · TTS ENGINE", t: "Breeze / Qwen3 / OmniVoice", p: "Pick theatrical acting (Breeze-TTS-2), emotion prompts (Qwen3), or 600+ langs (OmniVoice).", eng: "Clause-1 streaming starts first audio in <b>0.44 s</b>; WeSpeaker likeness <b>0.827</b>.", m: "Starts in 0.44 s", hi: true },
+          { k: "STAGE 2 · 48 kHz BWE", t: "LavaSR v2 / Overtone / AP-BWE", p: "Rebuilds crisp 48 kHz studio highs offline (+42.9 dB above 8 kHz on muffled audio).", eng: "LavaSR v2: <b>311x RT, 15 MiB</b>; Overtone: <b>+42.9 dB >8 kHz, corr=1.000000</b>.", m: "311x RT · 15 MiB", hi: true },
+          { k: "RESULT", t: "Studio 48 kHz WAV", p: "Broadcast-ready audio directly from one C++20 CLI or browser TTS Studio.", eng: "DNSMOS OVRL <b>3.40+</b> across English and multilingual voices.", m: "DNSMOS 3.40+", out: true }
+        ]
+      },
+      {
+        audio: [
+          { label: "Hear 0-VRAM Cleaned Speech", url: AUDIO_BASE + "03_dpdfnet8_48khz_natural_v3.wav" }
+        ],
+        stages: [
+          { k: "INPUT", t: "One 32 GB Consumer Box", p: "Running OS (4.5 GiB) + Home Assistant + a 35B MoE LLM (20.5 GiB) alongside voice.", eng: "Ryzen 7 7840HS / Radeon 780M shared unified memory.", m: "32 GB unified RAM" },
+          { k: "STAGE 1 · 0-VRAM FRONT", t: "CPU Always-On Listeners", p: "Loopback AEC, DPDFNet-8, Wake, VAD, SAVA, and WeSpeaker stay 100% on CPU.", eng: "Always-on background RSS: <b>~445 MiB CPU, 0 MiB GPU</b>.", m: "0 MiB GPU always-on", hi: true },
+          { k: "STAGE 2 · IDLE SLEEP", t: "Auto GPU Unload", p: "STT & TTS borrow ~0.5 GiB GPU briefly while active, then drop to 0 MiB VRAM asleep.", eng: "Flag: <code>--idle-sleep-s 300</code>; wakes sleeping LLMs automatically on wake word.", m: "--idle-sleep-s 300", hi: true },
+          { k: "RESULT", t: "6.1 GiB Free Headroom", p: "Zero OOM clashes with llama.cpp while running 24/7 in a real house.", eng: "Active peak: <b>0.93 GiB total</b> vs 4 to 8 GiB multi-container Python stack.", m: "0.93 GiB peak", out: true }
+        ]
+      }
+    ];
+
+    let curRoomTab = 0;
+    let curRoomStage = 1;
+
+    function renderRoom() {
+      const sc = ROOM_SCENARIOS[curRoomTab] || ROOM_SCENARIOS[0];
+      if (curRoomStage >= sc.stages.length) curRoomStage = 0;
+      rwRoot.querySelectorAll(".tab").forEach((t, i) => t.classList.toggle("active", i === curRoomTab));
+
+      if (canvas) {
+        const cardsHtml = '<div class="room-steps">' + sc.stages.map((s, idx) =>
+          '<div class="rstep' + (s.hi ? ' hi' : '') + (s.out ? ' out' : '') + (idx === curRoomStage ? ' sel' : '') + '" data-ridx="' + idx + '">' +
+            '<div class="rstep-k">' + esc(s.k) + '</div>' +
+            '<div class="rstep-t">' + esc(s.t) + '</div>' +
+            '<p class="rstep-p">' + esc(s.p) + '</p>' +
+            '<div class="rstep-m">' + esc(s.m) + '</div>' +
+          '</div>'
+        ).join("") + '</div>';
+
+        const st = sc.stages[curRoomStage];
+        const inspHtml =
+          '<div class="room-inspector">' +
+            '<div><div class="ri-k">' + esc(st.k) + ' &middot; CLICK ANY STAGE ABOVE TO INSPECT</div>' +
+              '<div class="ri-t">' + esc(st.t) + '</div>' +
+              '<p class="ri-p">' + esc(st.p) + '</p></div>' +
+            '<div class="ri-eng">' + st.eng + '</div>' +
+          '</div>';
+
+        canvas.innerHTML = (sc.useSvg ? (origSvg + '<div style="margin-top:10px">' + cardsHtml + '</div>') : cardsHtml) + inspHtml;
+
+        canvas.querySelectorAll(".rstep").forEach(card => {
+          card.addEventListener("click", () => {
+            curRoomStage = parseInt(card.getAttribute("data-ridx"), 10) || 0;
+            renderRoom();
+          });
+        });
+
+        // Also make the top SVG boxes clickable in Tab 0!
+        if (sc.useSvg) {
+          const rects = Array.from(canvas.querySelectorAll("svg > rect")).filter(r => parseFloat(r.getAttribute("height") || 0) >= 150);
+          rects.forEach((r, idx) => {
+            r.classList.add("rw-svg-hit");
+            if (idx === curRoomStage) r.classList.add("sel");
+            r.addEventListener("click", () => {
+              curRoomStage = Math.min(sc.stages.length - 1, idx);
+              renderRoom();
+            });
+          });
+        }
+      }
+
+      // Replace single weak audio-btn with explicit Before / Interim / After playable stage buttons!
+      const foot = rwRoot.querySelector(".foot");
+      if (foot) {
+        let abBar = foot.querySelector(".rw-ab-bar");
+        if (!abBar) {
+          const oldBtn = foot.querySelector(".audio-btn");
+          abBar = document.createElement("div");
+          abBar.className = "rw-ab-bar";
+          if (oldBtn) oldBtn.replaceWith(abBar);
+          else foot.prepend(abBar);
+        }
+        abBar.innerHTML = sc.audio.map(a =>
+          '<button type="button" class="rw-stage-btn" data-url="' + esc(a.url) + '">' +
+            '<span class="rw-ic">' + SVG_PLAY_SM + '</span><span>' + esc(a.label) + '</span>' +
+          '</button>'
+        ).join("");
+        abBar.querySelectorAll(".rw-stage-btn").forEach(btn => {
+          btn.addEventListener("click", () => playUrl(btn.getAttribute("data-url")));
+        });
+        syncAllAudioUi();
+      }
+    }
+
+    rwRoot.querySelectorAll(".tab").forEach((tab, idx) => {
       tab.addEventListener("click", () => {
-        const dup = t.includes("duplex");
-        document.getElementById("int-pane-diar").classList.toggle("active", !dup);
-        document.getElementById("int-pane-duplex").classList.toggle("active", dup);
+        curRoomTab = idx;
+        curRoomStage = 1;
+        renderRoom();
       });
-    }
-  });
-
-  // 5. What Changed: Click any row to expand 2-column Plain English + Engineering drawer + By Version <-> Start -> Now
-  const highlights = (window.__ARIFI_FACTS__.release_ledger && window.__ARIFI_FACTS__.release_ledger[0].highlights) || [];
-  document.querySelectorAll("#wn-pane-ver .item").forEach((item, idx) => {
-    if (!item.querySelector(".drawer") && highlights[idx]) {
-      const h = highlights[idx];
-      const e = h.engineering || {};
-      const d = document.createElement("div");
-      d.className = "drawer";
-      d.innerHTML =
-        '<div class="human"><div class="col-kicker">IN PLAIN ENGLISH</div>' +
-        '<p><strong>What it fixes:</strong> ' + h.plain_problem + '</p>' +
-        '<p><strong>How it works:</strong> ' + h.plain_solution + '</p>' +
-        '<div class="ba-strip"><div class="ba-box"><div class="ba-lbl">BEFORE</div><div class="ba-val">' + h.before_box + '</div></div>' +
-        '<div class="ba-box"><div class="ba-lbl after">AFTER</div><div class="ba-val">' + h.after_box + '</div></div></div></div>' +
-        '<div><div class="col-kicker eng">ENGINEERING DETAILS</div><div class="eng-grid">' +
-        '<div class="ek">ARCHITECTURE</div><div class="ev">' + (e.architecture || "") + '</div>' +
-        '<div class="ek">FOOTPRINT</div><div class="ev">' + (e.footprint || "") + '</div>' +
-        '<div class="ek">ENABLE / FLAG</div><div class="ev"><code>' + (e.flag || "") + '</code></div></div>' +
-        '<div class="chips"><span class="chip">' + (e.tests || "") + '</span><span class="chip">' + (e.commit || "") + '</span></div></div>';
-      item.appendChild(d);
-    }
-    const row = item.querySelector(".row");
-    if (row) {
-      row.addEventListener("click", () => {
-        const open = item.classList.toggle("open");
-        const ch = row.querySelector(".chev");
-        if (ch) ch.innerHTML = open ? "&#9662;" : "&#9656;";
-      });
-    }
-  });
-  document.querySelectorAll(".sec-wn .mode-btn").forEach(btn => {
-    btn.style.cursor = "pointer";
-    btn.addEventListener("click", () => {
-      const isArc = (btn.textContent || "").toLowerCase().includes("start");
-      document.getElementById("wn-pane-ver").classList.toggle("active", !isArc);
-      document.getElementById("wn-pane-jrn").classList.toggle("active", isArc);
     });
-  });
+    renderRoom();
+  }
+
+  // ================================================================
+  // 4. MACHINE MEMORY BUDGET CALCULATOR (#sec-mem)
+  // ================================================================
+  const memRoot = document.getElementById("sec-mem");
+  if (memRoot) {
+    const PACKS = [
+      {
+        name: "CPU-Only Voice", disk: "485 MiB", mem: 0.40, dl: "tier1-cpu", profile: "cpu-fast",
+        ggufs: [
+          ["DPDFNet-8", "4 MiB", "clean-mic", "dpdfnet"],
+          ["SAVA", "26 MiB", "wake-turn", "sava"],
+          ["Wake", "5 MiB", "wake-turn", "openwakeword"],
+          ["Cohere Nano", "315 MiB", "stt", "cohere-nano"],
+          ["Kokoro-82M", "162 MiB", "tts", "kokoro"]
+        ],
+        tradeoff: "0 MiB GPU touched at all. Great for 8 GB laptops or machines keeping 100% of VRAM for a local LLM. Skips 600+ lang cloning."
+      },
+      {
+        name: "Smart Home + Daily", disk: "834 MiB", mem: 0.93, dl: "tier2-allrounder", profile: "smart-home",
+        ggufs: [
+          ["DPDFNet-8", "4 MiB", "clean-mic", "dpdfnet"],
+          ["SAVA", "26 MiB", "wake-turn", "sava"],
+          ["Wake", "5 MiB", "wake-turn", "openwakeword"],
+          ["WeSpeaker", "13 MiB", "speaker-id", "wespeaker"],
+          ["Cohere Nano", "315 MiB", "stt", "cohere-nano"],
+          ["OmniVoice", "414 MiB", "tts", "omnivoice"],
+          ["HiggsDAC", "43 MiB", "tts", "reverb"],
+          ["LavaSR", "15 MiB", "studio-48k", "lavasr"]
+        ],
+        tradeoff: "Borrows ~0.5 GiB GPU briefly while transcribing/speaking (0 MiB asleep). Skips 3B acting voices and full-duplex calls."
+      },
+      {
+        name: "Live Two-Way Call", disk: "1.65 GiB", mem: 2.10, dl: "duplex-edgein", profile: "duplex",
+        ggufs: [
+          ["EdgeIn-Omni-2B", "1.63 GiB", "full-duplex", "edgein"],
+          ["DPDFNet-8", "4 MiB", "clean-mic", "dpdfnet"],
+          ["Loopback AEC", "0 B", "clean-mic", "dsp"]
+        ],
+        tradeoff: "71 ms interruptible full-duplex voice calls in one unified model. Best on 16 GB+ machines when you want live back-and-forth talk."
+      },
+      {
+        name: "48 kHz Studio + Notes", disk: "986 MiB", mem: 1.55, dl: "tier3-studio", profile: "studio",
+        ggufs: [
+          ["Nemotron Diarize", "145 MiB", "speaker-id", "nemotron"],
+          ["WeSpeaker", "13 MiB", "speaker-id", "wespeaker"],
+          ["Cohere Nano", "315 MiB", "stt", "cohere-nano"],
+          ["OmniVoice", "414 MiB", "tts", "omnivoice"],
+          ["Overtone 48k", "84 MiB", "studio-48k", "overtone"],
+          ["LavaSR v2", "15 MiB", "studio-48k", "lavasr"]
+        ],
+        tradeoff: "8-speaker meeting transcription plus 48 kHz studio restoration. Drops GPU VRAM back to 0 MiB when idle."
+      }
+    ];
+    let ramGb = 32, llmGb = 20.5, llmLabel = "Local LLM (35B MoE)", isDocker = false, packIdx = 1, osMode = "linux";
+
+    function renderMem() {
+      const p = PACKS[packIdx];
+      const osGb = ramGb <= 8 ? 3.2 : (ramGb <= 16 ? 4.0 : 4.5);
+      const dkGb = isDocker ? 1.4 : 0.0;
+      const used = osGb + dkGb + llmGb + p.mem;
+      const free = ramGb - used;
+
+      const bTitle = memRoot.querySelector(".b-title");
+      if (bTitle) bTitle.innerHTML = "Real Memory Stack <span>(" + ramGb + " GB machine · " + (isDocker ? "Docker + " : "") + "GPU voice weights unload to 0 MiB when idle)</span>";
+      const bFree = memRoot.querySelector(".b-free");
+      if (bFree) {
+        bFree.classList.toggle("tight", free < 1.5);
+        bFree.innerHTML = free >= 0
+          ? (free.toFixed(1) + " GiB <span>free headroom</span>")
+          : ("-" + Math.abs(free).toFixed(1) + " GiB <span>over budget (drop LLM or use CPU-Only)</span>");
+      }
+      const track = memRoot.querySelector(".stack-track");
+      if (track) {
+        const pct = (v) => Math.max(v > 0 ? 2.2 : 0, Math.min(100, (v / ramGb) * 100)).toFixed(1) + "%";
+        track.innerHTML =
+          '<div class="seg seg-os" style="width:' + pct(osGb) + '" title="OS & Apps"></div>' +
+          (dkGb > 0 ? '<div class="seg seg-dk" style="width:' + pct(dkGb) + '" title="Docker Runtime"></div>' : '') +
+          (llmGb > 0 ? '<div class="seg seg-llm" style="width:' + pct(llmGb) + '" title="' + esc(llmLabel) + '"></div>' : '') +
+          '<div class="seg seg-vc" style="width:' + pct(p.mem) + '" title="llama-voice.cpp"></div>';
+      }
+      const leg = memRoot.querySelector(".legend");
+      if (leg) {
+        leg.innerHTML =
+          '<span><i class="sw sw-os"></i>OS &amp; Apps <b>' + osGb.toFixed(1) + ' GiB</b></span>' +
+          (dkGb > 0 ? '<span><i class="sw sw-dk"></i>Docker <b>' + dkGb.toFixed(1) + ' GiB</b></span>' : '') +
+          (llmGb > 0 ? '<span><i class="sw sw-llm"></i>' + esc(llmLabel) + ' <b>' + llmGb.toFixed(1) + ' GiB</b></span>' : '') +
+          '<span class="v-hi"><i class="sw sw-vc"></i>llama-voice.cpp <b>' + p.mem.toFixed(2) + ' GiB</b></span>' +
+          '<span><i class="sw sw-fr"></i>Free <b>' + Math.max(0, free).toFixed(1) + ' GiB</b></span>';
+      }
+
+      memRoot.querySelectorAll(".pr").forEach((r, i) => r.classList.toggle("active", i === packIdx));
+      const dRows = memRoot.querySelectorAll(".detail-box .d-row");
+      if (dRows[0]) {
+        dRows[0].querySelector(".d-k").textContent = "GGUFs (" + p.ggufs.length + ")";
+        dRows[0].querySelector(".d-v").innerHTML = p.ggufs.map(g =>
+          '<strong class="gguf-jump" data-st="' + g[2] + '" data-mk="' + g[3] + '">' + esc(g[0]) + '</strong> <code>' + esc(g[1]) + '</code>'
+        ).join(" &middot; ");
+        dRows[0].querySelectorAll(".gguf-jump").forEach(el => {
+          el.addEventListener("click", () => jumpToModel(el.getAttribute("data-st"), el.getAttribute("data-mk")));
+        });
+      }
+      if (dRows[1]) dRows[1].querySelector(".d-v").textContent = p.tradeoff;
+
+      // OS commands
+      const codeEl = memRoot.querySelector("pre.code");
+      const effOs = isDocker ? "docker" : osMode;
+      memRoot.querySelectorAll(".os-p").forEach(pill => {
+        pill.classList.toggle("active", (pill.textContent || "").trim().toLowerCase() === effOs);
+      });
+      if (codeEl) {
+        let s1, s2, s3;
+        if (effOs === "windows") {
+          s1 = ["# Download Windows Vulkan zip from GitHub Releases", "Expand-Archive llama-voice-v0.7.1-windows-x64-vulkan.zip -DestinationPath .\\llama-voice"];
+          s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", ".\\llama-voice\\llama-voice-cli.exe --download " + p.dl];
+          s3 = ["# Launch server (drops GPU to 0 MiB after 5 min idle)", ".\\llama-voice\\llama-voice-server.exe --profile " + p.profile + " --idle-sleep-s 300"];
+        } else if (effOs === "macos") {
+          s1 = ["# Download macOS Apple Silicon (Metal) archive", "tar -xzf llama-voice-v0.7.1-macos-arm64-metal.tar.gz && cd llama-voice"];
+          s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "./llama-voice-cli --download " + p.dl];
+          s3 = ["# Launch server (Metal GPU, drops to 0 MiB asleep)", "./llama-voice-server --profile " + p.profile + " --idle-sleep-s 300"];
+        } else if (effOs === "docker") {
+          s1 = ["# Pull official GHCR v0.7.1 image (+1.4 GiB container RAM)", "docker pull ghcr.io/arifilabs/llama-voice.cpp:v0.7.1"];
+          s2 = ["# Download " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "docker run --rm -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:v0.7.1 llama-voice-cli --download " + p.dl];
+          s3 = ["# Run unified OpenAI + Wyoming + Web UI container", "docker run -p 8080:8080 -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:v0.7.1 --profile " + p.profile];
+        } else {
+          s1 = ["# Download native Linux x64 Vulkan binary", "tar -xzf llama-voice-v0.7.1-linux-x64-vulkan.tar.gz && cd llama-voice"];
+          s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "./llama-voice-cli --download " + p.dl];
+          s3 = ["# Run alongside llama.cpp (frees GPU to 0 MiB after 5 min)", "./llama-voice-server --profile " + p.profile + " --idle-sleep-s 300"];
+        }
+        codeEl.innerHTML =
+          '<span class="step">1</span><span class="com">' + esc(s1[0]) + '</span>\n' +
+          '<span class="cmd">' + esc(s1[1]) + '</span>\n' +
+          '<span class="step">2</span><span class="com">' + esc(s2[0]) + '</span>\n' +
+          '<span class="cmd">' + esc(s2[1]) + '</span>\n' +
+          '<span class="step">3</span><span class="com">' + esc(s3[0]) + '</span>\n' +
+          '<span class="cmd">' + esc(s3[1]) + '</span>';
+      }
+    }
+
+    const ctrlGroups = memRoot.querySelectorAll(".ctrl-grp");
+    // Group 0: RAM
+    if (ctrlGroups[0]) {
+      ctrlGroups[0].querySelectorAll(".cp").forEach(btn => {
+        btn.addEventListener("click", () => {
+          ctrlGroups[0].querySelectorAll(".cp").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          ramGb = parseInt(btn.textContent, 10) || 32;
+          renderMem();
+        });
+      });
+    }
+    // Group 1: Also Running LLM
+    if (ctrlGroups[1]) {
+      ctrlGroups[1].querySelectorAll(".cp").forEach(btn => {
+        btn.addEventListener("click", () => {
+          ctrlGroups[1].querySelectorAll(".cp").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          const t = (btn.textContent || "").toLowerCase();
+          if (t.includes("no llm")) { llmGb = 0; llmLabel = "No LLM"; }
+          else if (t.includes("8b")) { llmGb = 6.0; llmLabel = "Local LLM (8B)"; }
+          else { llmGb = 20.5; llmLabel = "Local LLM (35B MoE)"; }
+          renderMem();
+        });
+      });
+    }
+    // Group 2: Runtime
+    if (ctrlGroups[2]) {
+      ctrlGroups[2].querySelectorAll(".cp").forEach(btn => {
+        btn.addEventListener("click", () => {
+          ctrlGroups[2].querySelectorAll(".cp").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          isDocker = (btn.textContent || "").toLowerCase().includes("docker");
+          if (!isDocker && osMode === "docker") osMode = "linux";
+          renderMem();
+        });
+      });
+    }
+    memRoot.querySelectorAll(".pr").forEach((row, idx) => {
+      row.addEventListener("click", () => { packIdx = idx; renderMem(); });
+    });
+    memRoot.querySelectorAll(".os-p").forEach(pill => {
+      pill.addEventListener("click", () => {
+        const m = (pill.textContent || "").trim().toLowerCase();
+        osMode = m;
+        isDocker = (m === "docker");
+        if (ctrlGroups[2]) {
+          ctrlGroups[2].querySelectorAll(".cp").forEach(b => {
+            b.classList.toggle("active", b.textContent.toLowerCase().includes(isDocker ? "docker" : "native"));
+          });
+        }
+        renderMem();
+      });
+    });
+    const copyBtn = memRoot.querySelector(".copy");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => {
+        const cmds = Array.from(memRoot.querySelectorAll("pre.code .cmd")).map(el => el.textContent).join("\n");
+        copyText(cmds, copyBtn);
+      });
+    }
+    renderMem();
+  }
+
+  // ================================================================
+  // 5. BUILT-IN WEB CONSOLE TABS (#sec-int)
+  // ================================================================
+  const intRoot = document.getElementById("sec-int");
+  if (intRoot) {
+    const CONSOLE_TABS = [
+      { url: "http://127.0.0.1:8080/?tab=diar", img: ASSETS_BASE + "/real_ui_diar.png", cap: "Live Diarize (?tab=diar): real-time 8-speaker timeline, overlap flags, guest naming, and 1-click SRT/VTT export." },
+      { url: "http://127.0.0.1:8080/?tab=duplex", img: ASSETS_BASE + "/real_ui_duplex.png", cap: "Duplex Talk (?tab=duplex): 48 kHz WebRTC interruptible two-way voice calls powered by EdgeIn-Omni-2B (71 ms first audio)." },
+      { url: "http://127.0.0.1:8080/?tab=tts", img: ASSETS_BASE + "/real_ui_diar.png", cap: "TTS Studio (?tab=tts): test all 6 local TTS engines, clone from a 5 s WAV, and run 48 kHz LavaSR v2 / Overtone mastering in your browser." },
+      { url: "http://127.0.0.1:8080/?tab=denoise", img: ASSETS_BASE + "/real_ui_duplex.png", cap: "Denoise Lab (?tab=denoise): drag-and-drop noisy room recordings to compare Raw vs DPDFNet-8 Adaptive vs VoxLock + 48 kHz restoration." }
+    ];
+    const INT_SNIPS = [
+      { lbl: "OpenAI API Drop-In", cmd: "curl http://127.0.0.1:8080/v1/audio/speech -d '{\"model\":\"omnivoice\",\"input\":\"Hello local voice.\"}' -o out.wav" },
+      { lbl: "Home Assistant Wyoming", cmd: "llama-voice-server --profile smart-home --wyoming-stt-port 10301 --wyoming-tts-port 10207 --wyoming-wake-port 10400" },
+      { lbl: "AI Coding Agents (MCP)", cmd: "curl -X POST http://127.0.0.1:8080/mcp -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'" },
+      { lbl: "Local LLMs (llama.cpp)", cmd: "llama-voice-server --profile smart-home --idle-sleep-s 300 --llm-wake-url http://127.0.0.1:8081/health" },
+      { lbl: "Live Browser Calls (WebRTC)", cmd: "llama-voice-server --edgein-omni models/edgein-omni-2b.gguf --port 8080  # Open http://127.0.0.1:8080/?tab=duplex" },
+      { lbl: "Desktop Push-to-Talk CLI", cmd: "llama-voice-cli --stt models/cohere-nano-q5_0.gguf --input mic_clip.wav" }
+    ];
+    const intGrid = intRoot.querySelector(".int-grid");
+    if (intGrid) {
+      const snip = document.createElement("div");
+      snip.className = "int-snip";
+      intGrid.insertAdjacentElement("afterend", snip);
+      function showInt(idx) {
+        intRoot.querySelectorAll(".int-cell").forEach((c, i) => c.classList.toggle("active", i === idx));
+        const s = INT_SNIPS[idx] || INT_SNIPS[0];
+        snip.innerHTML = '<code>' + esc(s.cmd) + '</code><button type="button">Copy ' + esc(s.lbl) + '</button>';
+        snip.querySelector("button").addEventListener("click", (e) => copyText(s.cmd, e.currentTarget));
+      }
+      intRoot.querySelectorAll(".int-cell").forEach((c, i) => c.addEventListener("click", () => showInt(i)));
+      showInt(0);
+    }
+    intRoot.querySelectorAll(".ui-tab").forEach((tab, idx) => {
+      tab.addEventListener("click", () => {
+        intRoot.querySelectorAll(".ui-tab").forEach(t => t.classList.remove("active"));
+        tab.classList.add("active");
+        const cfg = CONSOLE_TABS[idx] || CONSOLE_TABS[0];
+        const urlEl = intRoot.querySelector(".b-bar .url");
+        if (urlEl) urlEl.textContent = cfg.url;
+        const imgEl = intRoot.querySelector("img.shot");
+        if (imgEl) imgEl.src = cfg.img;
+        const capEl = intRoot.querySelector(".b-cap span:first-child");
+        if (capEl) capEl.textContent = cfg.cap;
+      });
+    });
+  }
+
+  // ================================================================
+  // 6. WHAT CHANGED, VERSION TO VERSION (#sec-wn)
+  // ================================================================
+  const wnRoot = document.getElementById("sec-wn");
+  if (wnRoot) {
+    const v071Highlights = (FACTS.release_ledger && FACTS.release_ledger[0] && FACTS.release_ledger[0].highlights) || [];
+    const RELEASES = {
+      "v0.7.1": {
+        tag: "LATEST RELEASE", note: "Full-duplex calls, desktop echo cancellation, and neural turn-taking.",
+        items: v071Highlights.map(h => ({
+          kind: (h.kind || "NEW").toUpperCase(),
+          title: h.title, sub: h.sub || "", gain: h.gain || "",
+          plain_problem: h.plain_problem || "", plain_solution: h.plain_solution || "",
+          before_box: h.before_box || "", after_box: h.after_box || "",
+          engineering: h.engineering || {}
+        })).concat([
+          { kind: "FIXED", title: "Neural-First SAVA Turn Gate + UTF-8 Multilingual", sub: "Confident neural EOT no longer overruled by English word lists.", gain: "0 false holds · Arabic/FR/EN", plain_problem: "Hardcoded English trailing-word heuristics overrode confident SAVA turn completion on commands like 'Set ecobee to off' and broke non-ASCII scripts.", plain_solution: "Let confident neural SAVA (>= 0.65) lead with language-agnostic UTF-8 structural checks.", before_box: "~2.0 s extra hold", after_box: "224 ms clean close", engineering: { architecture: "WyomingEosTracker + UTF-8 StreamChunker", footprint: "0 B extra", flag: "GGML_ARIFI_WYOMING_SAVA_CONFIDENT_THRESH=0.65", tests: "test_stream_chunker 16/16", commit: "4065298" } },
+          { kind: "FIXED", title: "Nutrition Units + VoxLock Logprob Guard", sub: "Natural speech for g/ml/kcal and clean-room VoxLock protection.", gain: "0 false VoxLock overwrites", plain_problem: "Compact units like '241.3g' or '500ml' read awkwardly, and VoxLock could override clean single-speaker turns on rare embeddings.", plain_solution: "Expanded g/ml/kcal in TextNormalizer and added a logprob-collapse safety guard on VoxLock.", before_box: "Raw '241.3g'", after_box: "'241.3 grams'", engineering: { architecture: "TextNormalizer kUnits + Wyoming VoxLock guard", footprint: "0 B extra", flag: "Enabled by default", tests: "47/47 ctests", commit: "5e17ac2" } },
+          { kind: "FASTER", title: "Custom 616 KiB Wake Heads (hey_raha.gguf)", sub: "Train and load tiny 0-VRAM custom wake classifiers alongside Hey Jarvis.", gain: "616 KiB · 0 MiB GPU", plain_problem: "Custom wake words previously relied on silence-gated spotters that starved during continuous music.", plain_solution: "Added dedicated tiny KWS GGUF loading via --wake-extra working seamlessly behind host loopback AEC.", before_box: "Yell +4.1 dB over TV", after_box: "Normal voice @ 0% FP", engineering: { architecture: "Custom openWakeWord GGUF head + Loopback AEC", footprint: "616 KiB CPU", flag: "--wake-extra models/hey_raha.gguf", tests: "test_aec + live 780M", commit: "26b248a" } },
+          { kind: "SMALLER", title: "AP-BWE 48 kHz Restoration (70.5 MiB Q8_0)", sub: "Amplitude + phase bandwidth extension from 8/16/24 kHz to 48 kHz.", gain: "23.1x RT GPU · 70.5 MiB", plain_problem: "Low-sample-rate speech sounded dull and muffled even after denoising.", plain_solution: "Ported AP-BWE dual-stream amplitude/phase network to C++20/ggml.", before_box: "16 kHz phone audio", after_box: "48 kHz studio highs", engineering: { architecture: "ConvNeXt dual-stream Amplitude + Phase BWE", footprint: "70.5 MiB Q8_0", flag: "--ap-bwe models/ap-bwe-q8_0.gguf", tests: "test_ap_bwe PASS", commit: "v0.7.1" } }
+        ])
+      },
+      "v0.7.0": {
+        tag: "RELEASED", note: "48 kHz Overtone restoration, Breeze-TTS-2 acting, Qwen3-TTS, and VoxLock isolation.",
+        items: [
+          { kind: "NEW", title: "Overtone Base 48 kHz Audio Restoration", sub: "Rebuilds +42.9 dB of studio air above 8 kHz offline.", gain: "1.76x RT Vulkan · corr=1.0", plain_problem: "Muffled recordings lacked crisp high frequencies.", plain_solution: "Ported Overtone Base diffusion restoration natively to C++20 Vulkan.", before_box: "Muffled intercom", after_box: "+42.9 dB >8 kHz air", engineering: { architecture: "Engine #22 Overtone Base Q8_0", footprint: "84 MiB Q8_0", flag: "--overtone models/overtone-q8_0.gguf", tests: "41/41 ctests", commit: "v0.7.0" } },
+          { kind: "NEW", title: "Breeze-TTS-2 Expressive Voice Acting", sub: "Theatrical English/Mandarin delivery with [laugh] and [sigh].", gain: "1.14x RT · 1.70 GiB", plain_problem: "Standard TTS sounded flat for character acting and narration.", plain_solution: "Native C++20 port with arifi-q4hq quantization and Q8_0 BigVGAN.", before_box: "Flat monotone TTS", after_box: "DNSMOS 3.42 / 3.94", engineering: { architecture: "Breeze-TTS-2 arifi-q4hq + BigVGAN Q8_0", footprint: "1.70 GiB", flag: "--breeze-tts models/breeze-arifi-q4hq.gguf", tests: "Parity verified", commit: "v0.7.0" } },
+          { kind: "NEW", title: "VoxLock 24 ms Target-Speaker Isolation", sub: "Locks onto enrolled owner voice during overlapping TV or second voices.", gain: "18.3% -> 1.1% WER", plain_problem: "Background voices corrupted home assistant transcription.", plain_solution: "24 ms causal target-speaker extractor gated by WeSpeaker.", before_box: "18.3% competing WER", after_box: "1.1% locked WER", engineering: { architecture: "Causal 24 ms TSE Q8_0", footprint: "27.0 MiB CPU (0 VRAM)", flag: "--voxlock models/voxlock-q8_0.gguf", tests: "test_voxlock PASS", commit: "v0.7.0" } }
+        ]
+      },
+      "v0.6.0": {
+        tag: "RELEASED", note: "600+ language OmniVoice cloning, 8-speaker Nemotron diarization, and MCP server.",
+        items: [
+          { kind: "NEW", title: "k2-fsa OmniVoice (600+ Languages + Voice Design)", sub: "Zero-shot 5 s voice cloning or text-described voice casting.", gain: "4.5x RT · 414 MiB Q5_0", plain_problem: "Multi-language voice cloning required multi-GB Python stacks.", plain_solution: "Quantized 3x smaller to Q5_0 with Clause-1 streaming and CFG likeness fix.", before_box: "1.3 GB + Python", after_box: "414 MiB · 0.44 s start", engineering: { architecture: "OmniVoice Q5_0 + shared 42.7 MiB HiggsDAC", footprint: "414 MiB (0 MiB idle)", flag: "--omnivoice models/omnivoice-q5_0.gguf", tests: "WeSpeaker 0.827", commit: "v0.6.0" } },
+          { kind: "NEW", title: "NVIDIA Nemotron-3 8-Speaker Diarization", sub: "Streaming speaker timelines directly in the embedded Web UI.", gain: "360.7x RT Vulkan", plain_problem: "Meeting transcription could not separate overlapping speakers.", plain_solution: "Native C++20 streaming diarizer with browser timeline & SRT/VTT export.", before_box: "Unlabeled text wall", after_box: "8-speaker live timeline", engineering: { architecture: "Nemotron-3-Diarization GGUF", footprint: "145 MiB", flag: "--diarize models/nemotron-diar.gguf", tests: "test_diarize PASS", commit: "v0.6.0" } },
+          { kind: "NEW", title: "Built-In MCP Endpoint (POST /mcp)", sub: "Direct voice tools for Claude, Cursor, Antigravity, and Open-WebUI.", gain: "0 extra bridges", plain_problem: "Coding agents needed fragile Python wrappers to speak or transcribe.", plain_solution: "Native JSON-RPC MCP server built directly into llama-voice-server.", before_box: "External Python bridge", after_box: "Native POST /mcp", engineering: { architecture: "Embedded C++20 HTTP/MCP server", footprint: "0 B extra", flag: "Enabled by default", tests: "MCP E2E PASS", commit: "v0.6.0" } }
+        ]
+      },
+      "v0.5.0": {
+        tag: "RELEASED", note: "Cohere Transcribe 2.0 STT, LavaSR v2 48 kHz restoration, and DPDFNet AVX-512.",
+        items: [
+          { kind: "FASTER", title: "Cohere Transcribe 2.0 Nano STT", sub: "14-language blazing-fast speech recognition on Vulkan and CPU.", gain: "177.4x RT batched · 315 MiB", plain_problem: "Large Whisper models were too slow for instant home assistant turns.", plain_solution: "Native Vulkan + CPU port of Cohere 2.0 Nano Q5_0.", before_box: "Slow multi-GB STT", after_box: "56x single / 177x batch", engineering: { architecture: "Cohere 2.0 Nano Q5_0", footprint: "315 MiB", flag: "--cohere-stt models/cohere-nano-q5_0.gguf", tests: "0.0% clean WER", commit: "v0.5.0" } },
+          { kind: "NEW", title: "LavaSR v2 48 kHz Bandwidth Extender", sub: "Instant studio crispness for 16/24 kHz TTS and mic recordings.", gain: "311x RT GPU · 15 MiB", plain_problem: "24 kHz TTS sounded noticeably flatter than 48 kHz studio speech.", plain_solution: "Ported LavaSR v2 to 14.95 MiB Q8_0 GGUF.", before_box: "24 kHz flat audio", after_box: "48 kHz studio air", engineering: { architecture: "LavaSR v2 Q8_0", footprint: "14.95 MiB", flag: "--lavasr models/lavasr-v2-q8_0.gguf", tests: "DNSMOS 3.29", commit: "v0.5.0" } }
+        ]
+      },
+      "v0.4.3": {
+        tag: "RELEASED", note: "Home Assistant Wyoming unified server, idle GPU sleep, and WeSpeaker ID.",
+        items: [
+          { kind: "SMALLER", title: "Idle-Sleep GPU Unload (0 MiB Asleep)", sub: "Frees 100% of GPU memory back to llama.cpp when nobody is talking.", gain: "0 MiB GPU idle", plain_problem: "Always-on voice servers starved local LLMs of VRAM.", plain_solution: "Added --idle-sleep-s auto-unload with instant lazy wake.", before_box: "Permanent VRAM lock", after_box: "0 MiB GPU when idle", engineering: { architecture: "Lazy Vulkan model residency", footprint: "0 MiB idle", flag: "--idle-sleep-s 300", tests: "24/7 780M verified", commit: "v0.4.3" } },
+          { kind: "NEW", title: "Unified OpenAI + Wyoming Single Binary", sub: "Serves HTTP API, HA Wyoming Wake/STT/TTS, and Web UI in one PID.", gain: "1 process · 0 Python", plain_problem: "Home Assistant required 4 separate Docker containers.", plain_solution: "Consolidated wake, VAD, STT, TTS, and HTTP into one C++20 binary.", before_box: "4-6 Python daemons", after_box: "1 native binary", engineering: { architecture: "Multi-protocol C++20 server", footprint: "3.5 MB binary", flag: "--profile smart-home", tests: "Wyoming E2E PASS", commit: "v0.4.3" } }
+        ]
+      },
+      "v0.3.0": {
+        tag: "RELEASED", note: "Kokoro-82M 54-voice TTS, Silero VAD v5, and openWakeWord on CPU.",
+        items: [
+          { kind: "NEW", title: "Kokoro-82M Native GGUF (54 Voices)", sub: "Fast Apache-2.0 daily speech across 9 languages.", gain: "13.5x RT · 162 MiB", plain_problem: "Fast commercial-safe TTS lacked a native C++20 runtime.", plain_solution: "Ported Kokoro-82M with built-in pronunciation lexicon.", before_box: "ONNX + Python runtime", after_box: "162 MiB pure C++20", engineering: { architecture: "Kokoro-82M Q8_0", footprint: "162 MiB", flag: "--kokoro models/kokoro-q8_0.gguf", tests: "test_kokoro PASS", commit: "v0.3.0" } }
+        ]
+      },
+      "v0.2.0": {
+        tag: "RELEASED", note: "Moonshine Streaming STT and Kale-TTS-1-Nano ultra-light CPU voice.",
+        items: [
+          { kind: "FASTER", title: "Moonshine Streaming STT + Kale Nano", sub: "Sub-300 MiB streaming STT and 22.6 MiB 118x RT CPU TTS.", gain: "118x RT CPU TTS", plain_problem: "Edge CPUs without GPUs needed instant local voice.", plain_solution: "Ported Moonshine Medium and Kale-TTS-1-Nano to pure C++20.", before_box: "GPU required", after_box: "Runs on any CPU", engineering: { architecture: "Moonshine + Kale Nano", footprint: "22.6 MiB TTS", flag: "--profile cpu-fast", tests: "CPU parity PASS", commit: "v0.2.0" } }
+        ]
+      },
+      "v0.1.0": {
+        tag: "INITIAL", note: "First pure C++20 + ggml-vulkan foundation with Reverb-TTS & Higgs Audio V2 Codec.",
+        items: [
+          { kind: "NEW", title: "Reverb-TTS + Higgs Audio V2 Codec", sub: "First pure C++20 + Vulkan voice cloning prototype.", gain: "12x RT · 0 Python", plain_problem: "Local voice AI depended on fragile PyTorch environments.", plain_solution: "Built native ggml-vulkan inference for Reverb-TTS and HiggsDAC.", before_box: "PyTorch venv sprawl", after_box: "Single C++20 binary", engineering: { architecture: "Reverb-TTS Q8_0 + HiggsDAC", footprint: "311 + 43 MiB", flag: "--reverb-tts", tests: "Initial parity PASS", commit: "v0.1.0" } }
+        ]
+      }
+    };
+
+    const VER_ORDER = ["v0.1.0","v0.2.0","v0.3.0","v0.4.3","v0.5.0","v0.6.0","v0.7.0","v0.7.1"];
+    let curVer = "v0.7.1";
+    let curFilter = "all";
+    let showAll = false;
+
+    function renderRelease() {
+      const rel = RELEASES[curVer] || RELEASES["v0.7.1"];
+      wnRoot.querySelectorAll(".vbtn:not(.arrow)").forEach(b => {
+        b.classList.toggle("active", b.textContent.trim() === curVer);
+      });
+      const vnum = wnRoot.querySelector(".vnum");
+      const vtag = wnRoot.querySelector(".vtag");
+      const vnote = wnRoot.querySelector(".vnote");
+      if (vnum) vnum.textContent = curVer;
+      if (vtag) vtag.textContent = rel.tag;
+      if (vnote) vnote.textContent = rel.note;
+
+      const allItems = rel.items || [];
+      const counts = { all: allItems.length, new: 0, faster: 0, smaller: 0, fixed: 0 };
+      allItems.forEach(it => {
+        const k = (it.kind || "new").toLowerCase();
+        if (counts[k] != null) counts[k]++;
+      });
+      wnRoot.querySelectorAll(".ftab").forEach(tab => {
+        const key = tab.childNodes[0].textContent.trim().toLowerCase();
+        tab.classList.toggle("active", key === curFilter);
+        const sp = tab.querySelector("span");
+        if (sp && counts[key] != null) sp.textContent = String(counts[key]);
+      });
+
+      const filtered = curFilter === "all" ? allItems : allItems.filter(it => (it.kind || "").toLowerCase() === curFilter);
+      const visible = showAll ? filtered : filtered.slice(0, 5);
+      const rowsEl = wnRoot.querySelector(".rows");
+      if (rowsEl) {
+        rowsEl.innerHTML = visible.map((h) => {
+          const e = h.engineering || {};
+          const kCls = (h.kind || "").toLowerCase() === "new" ? " new" : "";
+          return '<div class="item">' +
+            '<div class="row">' +
+              '<div class="chev">&#9656;</div>' +
+              '<div class="kind' + kCls + '">' + esc(h.kind) + '</div>' +
+              '<div class="desc"><strong>' + esc(h.title) + '</strong><span>' + esc(h.sub) + '</span></div>' +
+              '<div class="gain">' + esc(h.gain) + '</div>' +
+            '</div>' +
+            '<div class="drawer">' +
+              '<div class="human">' +
+                '<div class="col-kicker">IN PLAIN ENGLISH</div>' +
+                '<p><strong>What it fixes:</strong> ' + esc(h.plain_problem) + '</p>' +
+                '<p><strong>How it works:</strong> ' + esc(h.plain_solution) + '</p>' +
+                '<div class="ba-strip"><div class="ba-box"><div class="ba-lbl">BEFORE</div><div class="ba-val">' + esc(h.before_box) + '</div></div>' +
+                '<div class="ba-box"><div class="ba-lbl after">AFTER</div><div class="ba-val">' + esc(h.after_box) + '</div></div></div>' +
+              '</div>' +
+              '<div>' +
+                '<div class="col-kicker eng">ENGINEERING DETAILS</div>' +
+                '<div class="eng-grid">' +
+                  '<div class="ek">ARCHITECTURE</div><div class="ev">' + esc(e.architecture || "") + '</div>' +
+                  '<div class="ek">FOOTPRINT</div><div class="ev">' + esc(e.footprint || "") + '</div>' +
+                  '<div class="ek">ENABLE / FLAG</div><div class="ev"><code>' + esc(e.flag || "") + '</code></div>' +
+                '</div>' +
+                '<div class="chips"><span class="chip">' + esc(e.tests || "Verified") + '</span><span class="chip">' + esc(e.commit || curVer) + '</span></div>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        }).join("");
+        rowsEl.querySelectorAll(".item").forEach(item => {
+          const row = item.querySelector(".row");
+          if (row) {
+            row.addEventListener("click", () => {
+              const open = item.classList.toggle("open");
+              const ch = row.querySelector(".chev");
+              if (ch) ch.innerHTML = open ? "&#9662;" : "&#9656;";
+            });
+          }
+        });
+      }
+      const footLeft = wnRoot.querySelector("#wn-pane-ver .foot > div:first-child");
+      if (footLeft) {
+        if (filtered.length > 5) {
+          footLeft.innerHTML = 'Showing ' + (showAll ? ('all <strong>' + filtered.length + '</strong>') : ('top <strong>' + visible.length + ' of ' + filtered.length + '</strong>')) +
+            ' in ' + esc(curVer) + ' &middot; <a href="#sec-wn" class="wn-show-all">' + (showAll ? 'Show less &uarr;' : ('Show all ' + filtered.length + ' &darr;')) + '</a>';
+          const btn = footLeft.querySelector(".wn-show-all");
+          if (btn) btn.addEventListener("click", (e) => { e.preventDefault(); showAll = !showAll; renderRelease(); });
+        } else {
+          footLeft.innerHTML = 'Showing <strong>' + filtered.length + '</strong> verified ' + (filtered.length === 1 ? 'change' : 'changes') + ' in ' + esc(curVer);
+        }
+      }
+    }
+
+    wnRoot.querySelectorAll(".vbtn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const t = btn.textContent.trim();
+        if (btn.classList.contains("arrow")) {
+          const idx = VER_ORDER.indexOf(curVer);
+          if (t === "<" && idx > 0) curVer = VER_ORDER[idx - 1];
+          else if (t === ">" && idx < VER_ORDER.length - 1) curVer = VER_ORDER[idx + 1];
+        } else if (RELEASES[t]) {
+          curVer = t;
+        }
+        curFilter = "all";
+        showAll = false;
+        renderRelease();
+      });
+    });
+
+    wnRoot.querySelectorAll(".ftab").forEach(tab => {
+      tab.addEventListener("click", () => {
+        curFilter = tab.childNodes[0].textContent.trim().toLowerCase();
+        showAll = false;
+        renderRelease();
+      });
+    });
+
+    wnRoot.querySelectorAll(".mode-btn").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const isArc = (btn.textContent || "").toLowerCase().includes("start");
+        document.getElementById("wn-pane-ver").classList.toggle("active", !isArc);
+        document.getElementById("wn-pane-jrn").classList.toggle("active", isArc);
+      });
+    });
+
+    const selFrom = wnRoot.querySelector(".cmp-from");
+    const selTo = wnRoot.querySelector(".cmp-to");
+    const vhdr = wnRoot.querySelector(".vhdr");
+    let cmpBox = null;
+    if (selFrom && selTo && vhdr) {
+      const opts = VER_ORDER.map(v => '<option value="' + v + '">' + v + '</option>').join("");
+      selFrom.innerHTML = opts;
+      selTo.innerHTML = opts;
+      selFrom.value = "v0.7.0";
+      selTo.value = "v0.7.1";
+      cmpBox = document.createElement("div");
+      cmpBox.className = "cmp-banner";
+      cmpBox.style.display = "none";
+      vhdr.insertAdjacentElement("afterend", cmpBox);
+      function updateCompare() {
+        const iA = VER_ORDER.indexOf(selFrom.value);
+        const iB = VER_ORDER.indexOf(selTo.value);
+        const lo = Math.min(iA, iB), hi = Math.max(iA, iB);
+        if (lo === hi) { cmpBox.style.display = "none"; return; }
+        let total = 0, newC = 0, fastC = 0, fixC = 0;
+        for (let i = lo + 1; i <= hi; i++) {
+          const items = (RELEASES[VER_ORDER[i]] && RELEASES[VER_ORDER[i]].items) || [];
+          total += items.length;
+          items.forEach(it => {
+            const k = (it.kind || "").toLowerCase();
+            if (k === "new") newC++;
+            else if (k === "faster" || k === "smaller") fastC++;
+            else fixC++;
+          });
+        }
+        curVer = VER_ORDER[hi];
+        renderRelease();
+        cmpBox.style.display = "flex";
+        cmpBox.innerHTML = '<span>Comparing <strong>' + VER_ORDER[lo] + ' &rarr; ' + VER_ORDER[hi] + '</strong>: ' +
+          total + ' tracked highlights (' + newC + ' new engines/features, ' + fastC + ' speed/size gains, ' + fixC + ' fixes).</span>' +
+          '<button type="button" style="background:none;border:1px solid #33415e;color:#cbd5e1;border-radius:6px;padding:3px 8px;cursor:pointer;font-size:11px">Clear</button>';
+        cmpBox.querySelector("button").addEventListener("click", () => { cmpBox.style.display = "none"; });
+      }
+      selFrom.addEventListener("change", updateCompare);
+      selTo.addEventListener("change", updateCompare);
+    }
+    renderRelease();
+  }
 })();
 </script>
 </body>

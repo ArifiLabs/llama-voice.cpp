@@ -189,7 +189,7 @@ footer {{ border-top: 1px solid #222634; padding: 26px 0 40px; font-size: 13px; 
     <div class="panel"><table><thead><tr><th>DROPPED / SUPERSEDED</th><th>MEASURED RESULT</th><th>WHY DROPPED</th><th>REPLACED BY</th></tr></thead><tbody>{''.join(ruled_rows)}</tbody></table></div>
   </div></section>
 </main>
-<footer><div class="wrap" style="display:flex;justify-content:space-between"><span>Auto-generated from docs/facts/latest.json</span><a href="index.html" style="color:#f07d22">&larr; Return to llama-voice.cpp</a></div></footer>
+<footer><div class="wrap" style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px"><span>Arifi Labs &middot; llama-voice.cpp Capability Index</span><a href="index.html" style="color:#f07d22">&larr; Return to llama-voice.cpp</a></div></footer>
 </body>
 </html>
 """
