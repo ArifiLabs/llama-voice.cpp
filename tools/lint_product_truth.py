@@ -143,6 +143,10 @@ def lint_text_file(path: Path, facts: dict, errors: list[str], warnings: list[st
 def main() -> int:
     ap = argparse.ArgumentParser(description="Lint product truth, visual taste, and quantization gates.")
     ap.add_argument("--website", type=Path, default=None, help="Optional path to live/staged landing index.html")
+    ap.add_argument("--capabilities", type=Path, default=None, help="Optional path to staged capabilities.html")
+    ap.add_argument("--readme", type=Path, default=None, help="Optional path to staged README.md (default: repo README.md)")
+    ap.add_argument("--hf-space", type=Path, default=None, help="Optional path to staged HF Space index.html")
+    ap.add_argument("--skip-web-ui", action="store_true", help="Skip checking repo include/llama_voice/web_ui.hpp")
     ap.add_argument("--facts-only", action="store_true", help="Only validate docs/facts/latest.json and quantization gates")
     args = ap.parse_args()
 
@@ -151,10 +155,15 @@ def main() -> int:
 
     facts = check_facts(errors, warnings)
     if facts and not args.facts_only:
-        lint_text_file(ROOT / "README.md", facts, errors, warnings, is_public_site=False)
-        lint_text_file(ROOT / "include" / "llama_voice" / "web_ui.hpp", facts, errors, warnings, is_public_site=False)
+        lint_text_file(args.readme or (ROOT / "README.md"), facts, errors, warnings, is_public_site=False)
+        if not args.skip_web_ui:
+            lint_text_file(ROOT / "include" / "llama_voice" / "web_ui.hpp", facts, errors, warnings, is_public_site=False)
         if args.website:
             lint_text_file(args.website, facts, errors, warnings, is_public_site=True)
+        if args.capabilities:
+            lint_text_file(args.capabilities, facts, errors, warnings, is_public_site=True)
+        if args.hf_space:
+            lint_text_file(args.hf_space, facts, errors, warnings, is_public_site=True)
 
     print(f"Product Truth Linter (target={facts.get('target_release', '?')}, engines={facts.get('summary', {}).get('engines_total', '?')}):")
     for w in warnings:
