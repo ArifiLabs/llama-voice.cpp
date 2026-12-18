@@ -932,5 +932,39 @@
         }
       ]
     }
-  ]
+  ],
+  "codebase_ground_truth": {
+    "model_sources": [
+      "ap_bwe.cpp",
+      "bpe_tokenizer.cpp",
+      "breeze_tts.cpp",
+      "cohere_asr.cpp",
+      "dpdfnet.cpp",
+      "edgein_omni.cpp",
+      "gguf_quantize.cpp",
+      "higgs_dac.cpp",
+      "higgs_encoder.cpp",
+      "kale_tts.cpp",
+      "kokoro_tts.cpp",
+      "moonshine_stt.cpp",
+      "nemotron_diarizer.cpp",
+      "omni_bridge.cpp",
+      "overtone.cpp",
+      "qwen3_tts.cpp",
+      "reverb_tts.cpp",
+      "sava.cpp",
+      "sidechat.cpp",
+      "silero_vad.cpp",
+      "speaker_id.cpp",
+      "speech_restorer.cpp",
+      "srota_turn.cpp",
+      "stt_pipeline.cpp",
+      "text_normalizer.cpp",
+      "voice_isolator.cpp",
+      "voice_profile.cpp",
+      "voxlock.cpp",
+      "wakeword.cpp",
+      "whisper_stt.cpp"
+    ]
+  }
 }

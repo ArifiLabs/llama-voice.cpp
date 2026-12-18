@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+echo "[pre-push] Checking code-vs-facts sync, TEMPLATE.lock, and quantization gates..."
+python3 "$REPO_ROOT/tools/lint_product_truth.py" --code-sync

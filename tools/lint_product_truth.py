@@ -32,6 +32,14 @@ SUB_Q8_RE = re.compile(r"\b(Q4|Q3|Q2|IQ4|IQ3|IQ2|Q5_0|Q5_K)\b", re.I)
 # without false-positives on GPU model names ('Radeon 780M') or parameter counts ('82M', '613M').
 BARE_M_MEM_RE = re.compile(r"(?<![A-Za-z0-9_-])(\d+(?:\.\d+)?)M\s+(?:RAM|VRAM|disk|GGUF|memory)\b")
 
+FORBIDDEN_DEPLOY_EXTS = {
+    ".py", ".pyc", ".pyo", ".sh", ".bash", ".zsh", ".ts", ".tsx",
+    ".cpp", ".cc", ".c", ".hpp", ".h", ".rs", ".go",
+    ".bak", ".orig", ".tmp", ".log", ".db", ".sqlite", ".sqlite3", ".env",
+}
+FORBIDDEN_DEPLOY_PREFIXES = ("_preview", "_staged", "_tmp", "_v", ".env")
+FORBIDDEN_DEPLOY_DIRS = {"__pycache__", ".git", ".pytest_cache", "node_modules"}
+
 
 def parse_semver(name: str) -> tuple[int, ...]:
     m = re.search(r"v(\d+)\.(\d+)\.(\d+)", name)
@@ -104,6 +112,74 @@ def check_facts(errors: list[str], warnings: list[str]) -> dict:
     return data
 
 
+def check_code_sync(facts: dict, errors: list[str], warnings: list[str]) -> None:
+    """Verify docs/facts/latest.json stays synced with actual C++ codebase ground truth."""
+    # 1. CMakeLists.txt add_test count == facts.summary.ctest_suites_total
+    cm_path = ROOT / "CMakeLists.txt"
+    if cm_path.exists():
+        actual_tests = len(re.findall(r"add_test\s*\(\s*NAME\s+([A-Za-z0-9_.-]+)", cm_path.read_text(encoding="utf-8")))
+        facts_tests = facts.get("summary", {}).get("ctest_suites_total")
+        if facts_tests != actual_tests:
+            errors.append(
+                f"Code-vs-facts drift: CMakeLists.txt has {actual_tests} add_test() suites, "
+                f"but docs/facts/latest.json reports ctest_suites_total={facts_tests}"
+            )
+
+    # 2. src/models/*.cpp == facts.codebase_ground_truth.model_sources (catches any newly added engine!)
+    models_dir = ROOT / "src" / "models"
+    gt = facts.get("codebase_ground_truth", {})
+    tracked = set(gt.get("model_sources", []))
+    if models_dir.exists():
+        actual = {p.name for p in models_dir.glob("*.cpp")}
+        if not tracked:
+            errors.append("docs/facts/latest.json missing codebase_ground_truth.model_sources[]")
+        else:
+            added = sorted(actual - tracked)
+            removed = sorted(tracked - actual)
+            if added:
+                errors.append(
+                    f"Code-vs-facts drift: new model source file(s) in src/models/ not registered in docs/facts/latest.json: {added}"
+                )
+            if removed:
+                errors.append(
+                    f"Code-vs-facts drift: removed src/models/ file(s) still listed in docs/facts/latest.json: {removed}"
+                )
+
+    # 3. CHANGELOG.md top release heading == facts.target_release
+    cl_path = ROOT / "CHANGELOG.md"
+    if cl_path.exists():
+        m = re.search(r"##\s+\[Unreleased\]\s+\(`(v\d+\.\d+\.\d+)(?:-dev)?`\)|##\s+\[(v\d+\.\d+\.\d+)\]", cl_path.read_text(encoding="utf-8"))
+        if m:
+            cl_ver = m.group(1) or m.group(2)
+            target_ver = facts.get("target_release", "")
+            if cl_ver != target_ver:
+                errors.append(
+                    f"Code-vs-facts drift: CHANGELOG.md top version is '{cl_ver}', "
+                    f"but docs/facts/latest.json target_release is '{target_ver}'"
+                )
+
+
+def check_deploy_dir(deploy_dir: Path, errors: list[str]) -> None:
+    """Block stray scripts (.py/.sh), temp previews, caches, or DB files from being uploaded to Cloudflare Pages."""
+    if not deploy_dir.exists() or not deploy_dir.is_dir():
+        errors.append(f"Deploy directory does not exist: {deploy_dir}")
+        return
+    bad = []
+    for p in deploy_dir.rglob("*"):
+        rel_parts = p.relative_to(deploy_dir).parts
+        if any(part in FORBIDDEN_DEPLOY_DIRS for part in rel_parts):
+            bad.append(str(p.relative_to(deploy_dir)))
+            continue
+        if p.is_file():
+            if p.suffix.lower() in FORBIDDEN_DEPLOY_EXTS or p.name.startswith(FORBIDDEN_DEPLOY_PREFIXES):
+                bad.append(str(p.relative_to(deploy_dir)))
+    if bad:
+        errors.append(
+            f"Deploy hygiene violation in {deploy_dir}: forbidden non-web/script/temp file(s) found: {sorted(bad)[:10]} "
+            "(never upload .py/.sh/_preview*/tmp files to static hosting)"
+        )
+
+
 def lint_text_file(path: Path, facts: dict, errors: list[str], warnings: list[str], is_public_site: bool = False) -> None:
     if not path.exists():
         warnings.append(f"Skipped missing file: {path}")
@@ -154,11 +230,13 @@ def lint_text_file(path: Path, facts: dict, errors: list[str], warnings: list[st
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Lint product truth, visual taste, and quantization gates.")
+    ap = argparse.ArgumentParser(description="Lint product truth, visual taste, code-vs-facts sync, deploy hygiene, and quantization gates.")
     ap.add_argument("--website", type=Path, default=None, help="Optional path to live/staged landing index.html")
     ap.add_argument("--capabilities", type=Path, default=None, help="Optional path to staged capabilities.html")
     ap.add_argument("--readme", type=Path, default=None, help="Optional path to staged README.md (default: repo README.md)")
     ap.add_argument("--hf-space", type=Path, default=None, help="Optional path to staged HF Space index.html")
+    ap.add_argument("--deploy-dir", type=Path, default=None, help="Optional static publish directory to scan for forbidden .py/.sh/tmp files")
+    ap.add_argument("--code-sync", action="store_true", help="Run pre-push facts + TEMPLATE.lock + CMake/models/CHANGELOG code-vs-facts checks")
     ap.add_argument("--skip-web-ui", action="store_true", help="Skip checking repo include/llama_voice/web_ui.hpp")
     ap.add_argument("--facts-only", action="store_true", help="Only validate docs/facts/latest.json and quantization gates")
     args = ap.parse_args()
@@ -167,7 +245,11 @@ def main() -> int:
     warnings: list[str] = []
 
     facts = check_facts(errors, warnings)
-    if facts and not args.facts_only:
+    if facts:
+        check_code_sync(facts, errors, warnings)
+    if args.deploy_dir:
+        check_deploy_dir(args.deploy_dir, errors)
+    if facts and not args.facts_only and not args.code_sync:
         lint_text_file(args.readme or (ROOT / "README.md"), facts, errors, warnings, is_public_site=False)
         if not args.skip_web_ui:
             lint_text_file(ROOT / "include" / "llama_voice" / "web_ui.hpp", facts, errors, warnings, is_public_site=False)
