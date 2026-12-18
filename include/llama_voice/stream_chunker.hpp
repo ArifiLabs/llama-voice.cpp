@@ -592,6 +592,28 @@ public:
                     }
                 }
             }
+            // Terminal state-assignment endings: "<verb> <object> to on/off"
+            // e.g. "Set the thermostat to off.", "Switch the heater to on.", "Change it to off."
+            // Still rejects dangling conditionals ("If you set the thermostat to off") and bare "to off".
+            if ((last_w == "on" || last_w == "off") && prev_w == "to" && words.size() >= 4) {
+                static const char * const kSubordFirst[] = {
+                    "if", "when", "while", "because", "although", "though", "since", "unless", "until", "whether"
+                };
+                static const char * const kStateVerbs[] = {
+                    "set", "switch", "switched", "turn", "turned", "change", "changed",
+                    "put", "flip", "flipped", "toggle", "toggled", "power", "powered",
+                    "move", "moved", "adjust", "adjusted", "keep", "leave"
+                };
+                const std::string & obj_w = words[words.size() - 3];
+                if (!is_in_list(words.front(), kSubordFirst, sizeof(kSubordFirst) / sizeof(kSubordFirst[0])) &&
+                    !is_in_list(obj_w, kNonObjectBeforeParticle, sizeof(kNonObjectBeforeParticle) / sizeof(kNonObjectBeforeParticle[0]))) {
+                    for (size_t wi = 0; wi + 3 < words.size(); ++wi) {
+                        if (is_in_list(words[wi], kStateVerbs, sizeof(kStateVerbs) / sizeof(kStateVerbs[0]))) {
+                            return true;
+                        }
+                    }
+                }
+            }
             // Elliptical smart-home commands without an explicit leading verb:
             // "Kitchen light on.", "Living room lights off.", "Lamp on.", "Volume up.", "Fan down."
             // Still reject dangling clauses ("What is on", "If the light is on", "I am working on", "Turn on").
@@ -646,9 +668,17 @@ public:
         };
         if (last_w == "please") {
             // "Can you please" / "Could you please" / "Just please" -> waiting for the command.
-            // "Let's have quiet, please." / "Turn off the lights, please." -> complete polite command!
+            // "Let's have quiet, please." / "Turn off the lights, please." / "Set the lamp to on, please." -> complete!
             if (words.size() < 3) return false;
             const std::string & prev_w = words[words.size() - 2];
+            if (prev_w == "on" || prev_w == "off" || prev_w == "up" || prev_w == "down") {
+                std::string without_please;
+                for (size_t wi = 0; wi + 1 < words.size(); ++wi) {
+                    if (wi > 0) without_please.push_back(' ');
+                    without_please += words[wi];
+                }
+                return is_utterance_complete(without_please);
+            }
             static const char * const kPrePleaseDangling[] = {
                 "you", "just", "now", "also", "then", "uh", "um", "hey", "jarvis", "hal"
             };

@@ -363,6 +363,25 @@ int main() {
         CHECK(!StreamChunker::is_utterance_complete("Turn off the kitchen and turn on"), "compound dangling verb must remain dangling");
     }
 
+    // 15. Terminal state-assignment endings ("Set the thermostat to off/on/auto/heat/cool.")
+    //     close immediately on SAVA/Smart-EOS instead of extending patience to 1824 ms!
+    {
+        CHECK(StreamChunker::is_utterance_complete("Set the ecobee to off."), "'Set the ecobee to off.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Set the thermostat to on."), "'Set the thermostat to on.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Set the thermostat to auto."), "'Set the thermostat to auto.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Set the thermostat to heat."), "'Set the thermostat to heat.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Set the thermostat to cool."), "'Set the thermostat to cool.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Switch the heater to off."), "'Switch the heater to off.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Set it to off."), "'Set it to off.' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Can you set the bedroom fan to on, please?"), "polite '... to on, please?' must be complete");
+        CHECK(StreamChunker::is_utterance_complete("Turn the kitchen light on, please."), "polite 'Turn ... on, please.' must be complete");
+        // Negative guards: genuine unfinished clauses must still extend patience
+        CHECK(!StreamChunker::is_utterance_complete("Set the thermostat to"), "trailing 'to' must stay dangling");
+        CHECK(!StreamChunker::is_utterance_complete("Set to off"), "objectless 'Set to off' must stay dangling");
+        CHECK(!StreamChunker::is_utterance_complete("If you set the thermostat to off"), "subordinate 'if' clause must stay dangling");
+        CHECK(!StreamChunker::is_utterance_complete("Turn on, please."), "objectless 'Turn on, please.' must stay dangling");
+    }
+
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap, cohesive short-reply & Smart-EOS checks passed)\n");
     return EXIT_SUCCESS;
 }
