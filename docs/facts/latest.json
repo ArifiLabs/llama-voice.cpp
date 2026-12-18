@@ -1,0 +1,385 @@
+{
+  "schema_version": 4,
+  "product": "llama-voice.cpp",
+  "org": "ArifiLabs",
+  "target_release": "v0.7.1",
+  "published_release": "v0.7.0",
+  "status": "verified_local_ready_for_release",
+  "updated_at": "2026-12-17",
+  "links": {
+    "github": "https://github.com/ArifiLabs/llama-voice.cpp",
+    "website": "https://arifilabs.com/llama-voice-cpp/",
+    "hf_collection": "https://huggingface.co/collections/ArifiLabs",
+    "hf_space": "https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase"
+  },
+  "reference_rig": {
+    "label": "Linux x64 consumer iGPU desktop (AMD Ryzen 7 7840HS, Radeon 780M RDNA3 iGPU, Mesa RADV)",
+    "gpu_class": "consumer integrated GPU",
+    "python_in_hot_path": false
+  },
+  "summary": {
+    "engines_total": 25,
+    "dsp_stages_total": 5,
+    "hf_gguf_repos_total": 26,
+    "hf_gguf_files_total": 70,
+    "ctest_suites_total": 47,
+    "portable_x86_64_v3_passed": true,
+    "compiler_warnings": 0,
+    "protocols": [
+      "OpenAI HTTP API",
+      "Home Assistant Wyoming",
+      "Native POST /mcp",
+      "OpenAI Realtime WebSocket",
+      "WebRTC",
+      "Built-in Web Console"
+    ]
+  },
+  "quantization_policy": {
+    "vocoder_codec_min_dtype": "Q8_0",
+    "tiny_kv_cache_allowed_dtypes": ["F16", "F32"],
+    "require_f16_or_q8_reference_on_hf": true,
+    "require_measured_parity_gate": true
+  },
+  "memory_tiers": [
+    {
+      "id": "tier1-cpu-8gb",
+      "label": "Tier 1: Lightweight CPU (8 GB Laptop / Mini-PC)",
+      "disk_mib": 198,
+      "voice_cpu_ram_mib": 396,
+      "voice_gpu_vram_mib": 0,
+      "voice_idle_gpu_vram_mib": 0,
+      "models": ["dpdfnet8-q8_0", "sava-q8_0", "openwakeword", "wespeaker-f16", "moonshine-or-cohere-cpu", "kale-nano"]
+    },
+    {
+      "id": "tier2-daily-16gb",
+      "label": "Tier 2: Smart Home + Daily Voice (16 GB Machine)",
+      "disk_mib": 834,
+      "voice_cpu_ram_mib": 456,
+      "voice_gpu_vram_mib": 495,
+      "voice_idle_gpu_vram_mib": 0,
+      "models": [
+        {"name": "dpdfnet8-q8_0", "disk_mib": 3.9, "device": "CPU"},
+        {"name": "sava-q8_0", "disk_mib": 26.4, "device": "CPU"},
+        {"name": "openwakeword", "disk_mib": 4.7, "device": "CPU"},
+        {"name": "wespeaker-resnet34-f16", "disk_mib": 12.7, "device": "CPU"},
+        {"name": "cohere-transcribe-2.0-nano-q5_0", "disk_mib": 315.2, "device": "GPU"},
+        {"name": "omnivoice-q5_0", "disk_mib": 413.5, "device": "GPU (lazy)"},
+        {"name": "higgs-dac-decoder-f16", "disk_mib": 42.7, "device": "GPU (shared)"},
+        {"name": "lavasr-v2-q8_0", "disk_mib": 14.9, "device": "GPU"}
+      ]
+    },
+    {
+      "id": "tier3-studio-32gb",
+      "label": "Tier 3: 48 kHz Studio, Diarization & Full-Duplex (32 GB+ Machine)",
+      "disk_mib": 986,
+      "voice_cpu_ram_mib": 620,
+      "voice_gpu_vram_mib": 1680,
+      "voice_idle_gpu_vram_mib": 0,
+      "models": [
+        {"name": "nemotron-3-diarization-q8_0", "disk_mib": 102.1, "device": "CPU/GPU"},
+        {"name": "voxlock-q8_0", "disk_mib": 27.0, "device": "CPU"},
+        {"name": "ap-bwe-24k-48k-q8_0", "disk_mib": 33.8, "device": "CPU/GPU"},
+        {"name": "overtone-base-q8_0", "disk_mib": 35.2, "device": "GPU"}
+      ]
+    }
+  ],
+  "quantization_gates": [
+    {
+      "model": "Inworld SAVA",
+      "role": "vad_eot",
+      "dtype": "Q8_0",
+      "disk_mib": 26.4,
+      "kv_cache_dtype": "F32",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "corr=0.99998 vs F16 (F16 corr=1.000000 vs PyTorch), 29.3x RT 1-core CPU, 0 MiB GPU"
+    },
+    {
+      "model": "EdgeIn-Omni-2B",
+      "role": "full_duplex_s2s",
+      "dtype": "Q4_K (thinker) + Q5_0 (audio/duplex) + Q8_0 (12 Hz decoder)",
+      "disk_mib": 1669.0,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0/F16/F32",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "6.4 -> 1.63 GiB, 70.9 ms first audio; 12 Hz decoder RVQ/convs kept F16/F32, output head Q6_K, EOS/read heads F32"
+    },
+    {
+      "model": "k2-fsa OmniVoice",
+      "role": "tts_clone",
+      "dtype": "Q5_0 (audio heads locked Q8_0)",
+      "disk_mib": 413.5,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0 + HiggsDAC F16",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "WeSpeaker similarity 0.827, 4.5x RT GPU, 440 ms Clause-1 TTFA; Q4_K rejected due to timbre drift"
+    },
+    {
+      "model": "Qwen3-TTS-12Hz 1.7B",
+      "role": "tts_streaming",
+      "dtype": "Q5_0 talker + Q4_K CodePredictor + Q8_0 12 Hz decoder",
+      "disk_mib": 1451.3,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0/F16",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "2.18-2.24x RT GPU, 512 ms streaming TTFA, DNSMOS + ear-verified; 12 Hz decoder convs/RVQ kept F16"
+    },
+    {
+      "model": "Breeze-TTS-2",
+      "role": "tts_acting",
+      "dtype": "arifi-q4hq (Q4_K backbone + Q8_0 heads)",
+      "disk_mib": 1741.0,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0 BigVGAN + F16 encoder",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "WeSpeaker likeness 0.8238 vs F16, 1.14x RT GPU, -763 MiB savings with zero ear-test loss"
+    },
+    {
+      "model": "Cohere Transcribe 2.0 Nano",
+      "role": "stt",
+      "dtype": "Q5_0",
+      "disk_mib": 315.2,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "0.0% WER on clean close-mic, 25.5% WER far-field with adaptive DPDFNet, 56x RT single clip / 177.4x RT batched"
+    },
+    {
+      "model": "AP-BWE 24k->48k",
+      "role": "bwe_vocoder",
+      "dtype": "Q8_0",
+      "disk_mib": 33.8,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "corr=0.9998 vs F16, 26-34x RT, zero high-band hiss"
+    },
+    {
+      "model": "Overtone Base 48 kHz",
+      "role": "bwe_vocoder",
+      "dtype": "Q8_0",
+      "disk_mib": 35.2,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "corr=1.000000 vs F16, 1.91-2.73x RT Vulkan"
+    },
+    {
+      "model": "LavaSR v2 48 kHz",
+      "role": "bwe_vocoder",
+      "dtype": "Q8_0",
+      "disk_mib": 14.9,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "310.9x RT Vulkan / 153.6x RT CPU, DNSMOS SIG 3.49 / BAK 4.21 / OVRL 3.29"
+    },
+    {
+      "model": "Higgs Audio V2 DAC",
+      "role": "vocoder_codec",
+      "dtype": "F16",
+      "disk_mib": 42.7,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "F16",
+      "hf_reference_dtype": "F32",
+      "measured_gate": "282x RT shared 24 kHz vocoder, lossless F16 parity"
+    },
+    {
+      "model": "DPDFNet-8 (16 kHz / 48 kHz)",
+      "role": "denoiser",
+      "dtype": "Q8_0",
+      "disk_mib": 3.9,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "83x RT CPU (16 kHz), 0 MiB GPU, far-field WER 60.8% -> 25.5%"
+    },
+    {
+      "model": "VoxLock TSE",
+      "role": "target_speaker_extraction",
+      "dtype": "Q8_0",
+      "disk_mib": 27.0,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "24 ms causal, 0 MiB GPU, competing-speech WER 18.3% -> 1.1% (+10.8 dB SI-SDR)"
+    },
+    {
+      "model": "WeSpeaker ResNet34-LM",
+      "role": "speaker_id",
+      "dtype": "F16",
+      "disk_mib": 12.7,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "F16",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "EER 0.00%, AUC 1.0000 across 122 real far-field house clips"
+    }
+  ],
+  "ruled_out": [
+    {
+      "id": "srota-turn-q4k-primary",
+      "dropped": "Srota-Turn Q4_K (123.3 MiB) as primary Wyoming turn detector",
+      "measured": "70% natural end-of-turn @ 240 ms vs 100% SAVA; tighter Q4_K parity vs F16",
+      "why": "4.7x heavier and less accurate than SAVA Q8_0; kept only as optional legacy fallback",
+      "replaced_by": "Inworld SAVA Q8_0 (26.4 MiB, 0 MiB GPU, 29.3x RT CPU, corr=0.99998)"
+    },
+    {
+      "id": "english-eot-hard-veto",
+      "dropped": "Hardcoded English word-list hard-veto over neural SAVA end-of-turn",
+      "measured": "Overruled confident SAVA (p_eot=0.67 at 224 ms) to 1,824 ms; stripped Arabic/Chinese UTF-8 text",
+      "why": "English word lists cannot scale to multilingual speech and cause endless whack-a-mole",
+      "replaced_by": "Neural-first SAVA EOT (p_eot >= 0.65) + language-agnostic UTF-8 structural gate"
+    },
+    {
+      "id": "whisper-clean-oov-escalation",
+      "dropped": "Escalating clean-room OOV proper nouns to Whisper-large-v3-turbo",
+      "measured": "Worse spelling in 770-1,188 ms (8-12x slower than Cohere 61.6 ms)",
+      "why": "10x latency penalty with lower accuracy on clean proper nouns",
+      "replaced_by": "Clean-room adaptive attenuation gate (skips redundant raw rescue below 1.2 dB attenuation)"
+    },
+    {
+      "id": "clip-wide-snr",
+      "dropped": "Clip-wide p90 - p15 SNR estimator",
+      "measured": "Reported 25.5 dB on heavy reverb clip (fooled by one 100 ms dip)",
+      "why": "Single clip number misses mid-sentence fan/TV bursts and misleads adaptive gates",
+      "replaced_by": "1.2 s sliding-window sub-band local SNR (audio_snr.hpp)"
+    },
+    {
+      "id": "always-on-wpe-dereverb",
+      "dropped": "Always-on WPE dereverb before DPDFNet on mixed-noise smart-home mics",
+      "measured": "Harsh fan WER 22.6% -> 52.7%; real far-field WER 25.5% -> 37.3%",
+      "why": "Linear WPE amplifies broadband fan noise before denoising; opt-in only for quiet echo rooms",
+      "replaced_by": "Per-frame adaptive DPDFNet (--audio-filter-adaptive), --dereverb opt-in"
+    },
+    {
+      "id": "dpdfnet-over-6db-asr",
+      "dropped": "DPDFNet STFT attenuation above 6 dB (9/12 dB / 100% wet) for ASR",
+      "measured": "Far-field WER degraded monotonically from 25.5% to 60.8%",
+      "why": "Heavy neural masking erases faint far-field consonants (/f/, /t/, /s/)",
+      "replaced_by": "Per-frame adaptive 0 / 3.5 / 6.0 dB STFT attenuation ceiling"
+    },
+    {
+      "id": "omnivoice-q4k-and-low-steps",
+      "dropped": "OmniVoice Q4_K quantization and < 12 diffusion steps",
+      "measured": "Audible pronunciation and speaker timbre drift across 6-language audit",
+      "why": "Cutting diffusion steps or dropping below Q5_0 hurt zero-shot likeness",
+      "replaced_by": "Q5_0 (audio heads locked Q8_0) + 16-step (12 Clause-1) + cfg_cutoff=1.0"
+    },
+    {
+      "id": "flashsr-bwe",
+      "dropped": "FlashSR 48 kHz speech bandwidth extension",
+      "measured": "Higher artifact floor in blind A/B listening tests",
+      "why": "Outperformed by deterministic AP-BWE and LavaSR v2",
+      "replaced_by": "AP-BWE Q8_0 (corr=0.9998) + LavaSR v2 Q8_0 (310.9x RT)"
+    },
+    {
+      "id": "six-speaker-id-challengers",
+      "dropped": "6 heavier Speaker-ID challengers (CAM++, ERes2NetV2, etc.)",
+      "measured": "WeSpeaker ResNet34-LM F16 ranked #1 (0.00% EER, 1.0000 AUC across 122 clips)",
+      "why": "Heavier models added latency without beating WeSpeaker far-field separation",
+      "replaced_by": "WeSpeaker ResNet34-LM F16 (12.7 MiB) + adaptive VoicePrint & guest clustering"
+    },
+    {
+      "id": "breeze-default-studiofx",
+      "dropped": "Default StudioFx + LavaSR chain on Breeze-TTS-2 & alternate sub-Q4 depth quants",
+      "measured": "Pumped/over-processed audio; weaker actor likeness on alternate quants",
+      "why": "Clean BigVGAN output beat stacked post-FX; Q8_0 heads preserved acting timbre",
+      "replaced_by": "Breeze arifi-q4hq (Q4_K backbone + Q8_0 heads + F16 KV) with clean BigVGAN default"
+    }
+  ],
+  "release_ledger": [
+    {
+      "version": "v0.7.1",
+      "tag": "NEXT RELEASE",
+      "summary": "Full-duplex calls, desktop echo cancellation, and neural turn-taking.",
+      "counts": {"all": 19, "new": 4, "faster": 6, "smaller": 3, "fixed": 6},
+      "highlights": [
+        {
+          "kind": "NEW",
+          "title": "EdgeIn-Omni-2B Full-Duplex",
+          "human_one_liner": "Talk, pause, and interrupt live in one local model.",
+          "surface_gain": "6.4 -> 1.63 GiB · 71 ms reply start",
+          "plain_problem": "Normal voice stacks chain speech-to-text, an LLM, and text-to-speech in rigid turns, so interrupting mid-sentence feels clunky.",
+          "plain_solution": "EdgeIn-Omni-2B listens, thinks, and speaks in one live stream with 160 ms turn ticks and optional handoff to your larger local LLM + tools.",
+          "before_box": "Turn-based pipeline; interrupts cancel late or feel robotic.",
+          "after_box": "71 ms first audio, mid-sentence barge-in, 1.63 GiB footprint.",
+          "engineering": {
+            "architecture": "2B multimodal Thinker (Q4_K, output head Q6_K) + Q5_0 audio/duplex + Q8_0 12 Hz codec decoder (F16 RVQ/convs, F16 KV).",
+            "footprint": "1.63 GiB on disk, zero Python.",
+            "flag": "--edgein-dir models/edgein-omni-2b",
+            "tests": "test_edgein_omni",
+            "commit": "41ac66b"
+          }
+        },
+        {
+          "kind": "NEW",
+          "title": "Inworld SAVA Turn Detector",
+          "human_one_liner": "Detects finished speech by tone, not silence timers.",
+          "surface_gain": "-770 ms faster turn · 28 MiB CPU",
+          "plain_problem": "Most assistants guess you finished talking by waiting for a fixed 1-second silence timer. Running water or kitchen fans keep resetting that timer.",
+          "plain_solution": "Inworld SAVA reads the cadence and tone of your voice and closes finished turns in 0.22 seconds without cutting you off mid-thought.",
+          "before_box": "Waits ~1.0 s after every command; water noise delays reply.",
+          "after_box": "Closes in 0.22 s on tone; -770 ms faster in kitchen water test.",
+          "engineering": {
+            "architecture": "25.5M Mamba-2 + sliding-window RoPE GQA with 4 end-of-turn horizons (0/200/400/800 ms) and F32 KV cache.",
+            "footprint": "26.4 MiB Q8_0 on disk (27.9 MiB RAM, 0 MiB GPU), 29.3x real-time on 1 CPU core.",
+            "flag": "--sava models/sava-q8_0.gguf",
+            "tests": "test_sava + test_wyoming_eos",
+            "commit": "4065298"
+          }
+        },
+        {
+          "kind": "NEW",
+          "title": "Host Speaker Echo Cancel",
+          "human_one_liner": "Cancels desktop YouTube and music out of your mic.",
+          "surface_gain": "-30.2 dB speaker echo · 0 MiB GPU",
+          "plain_problem": "Smart-speaker mics only cancel their own tiny built-in speaker, so YouTube or music on desk speakers drowns out wake words.",
+          "plain_solution": "Reads your computer's live speaker output stream and subtracts it from the mic signal before wake detection and transcription.",
+          "before_box": "Had to yell over desk speakers to trigger custom wake words.",
+          "after_box": "-30.2 dB speaker echo removed; normal voice triggers at 0 dB music.",
+          "engineering": {
+            "architecture": "Zero-dep PipeWire/Pulse monitor capture feeding burst-tolerant PBFDAF + residual echo suppressor on CPU.",
+            "footprint": "0 bytes model weights, 0 MiB GPU.",
+            "flag": "--aec-loopback auto --aec-res",
+            "tests": "test_aec + test_server_helpers",
+            "commit": "26b248a"
+          }
+        },
+        {
+          "kind": "FASTER",
+          "title": "Stateful Streaming Voice Decoder",
+          "human_one_liner": "Reuses audio cache between chunks instead of redoing work.",
+          "surface_gain": "3.6x faster GPU · 6.3x CPU",
+          "plain_problem": "Streaming text-to-speech previously re-decoded overlapping context windows from scratch on every new chunk.",
+          "plain_solution": "Carries causal convolution and transformer caches forward across chunks for bit-identical audio at a fraction of the compute.",
+          "before_box": "Recomputed full window per chunk on every streaming frame.",
+          "after_box": "3.6x faster on GPU and 6.3x faster on CPU with exact parity.",
+          "engineering": {
+            "architecture": "Stateful causal CodecStream ring buffers across 12 Hz decoder blocks.",
+            "footprint": "0 MiB extra model weights.",
+            "flag": "Enabled automatically on streaming TTS",
+            "tests": "test_qwen3_tts",
+            "commit": "c30c84b"
+          }
+        },
+        {
+          "kind": "FIXED",
+          "title": "Per-Frame Adaptive Mic Cleaning",
+          "human_one_liner": "Cleans noisy frames while leaving quiet speech untouched.",
+          "surface_gain": "60.8% -> 25.5% misheard",
+          "plain_problem": "Always-on neural noise removal smeared faint far-field consonants, turning clear room commands into garbled text.",
+          "plain_solution": "Measures local signal-to-noise every 10 ms and passes clean frames untouched while capping attenuation on noisy frames.",
+          "before_box": "60.8% word errors on far-field rooms with hard noise suppression.",
+          "after_box": "25.5% word errors far-field; 0.0% errors on clean close mic.",
+          "engineering": {
+            "architecture": "1.2 s sliding-window sub-band SNR + 10 ms per-frame 0 / 3.5 / 6.0 dB STFT dry floor in DPDFNet.",
+            "footprint": "3.9 MiB Q8_0 CPU, 0 MiB GPU.",
+            "flag": "--audio-filter-adaptive",
+            "tests": "test_audio_snr + test_dpdfnet",
+            "commit": "60741a1"
+          }
+        }
+      ]
+    }
+  ]
+}
