@@ -20,6 +20,9 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 namespace llama_voice::dsp {
@@ -456,7 +459,8 @@ void HostLoopbackCapture::worker_loop(std::string mode, std::string target) {
         if (mode == "file" || mode == "stdin") {
             std::ifstream fin;
             std::istream * in_ptr = nullptr;
-            if (mode == "file") {
+            const bool is_regular_file = (mode == "file");
+            if (is_regular_file) {
                 fin.open(target, std::ios::binary);
                 if (!fin) {
                     set_connected(false, "file", "Cannot open loopback file: " + target);
@@ -464,6 +468,8 @@ void HostLoopbackCapture::worker_loop(std::string mode, std::string target) {
                 }
                 in_ptr = &fin;
             } else {
+                // Ensure raw s16le PCM on Windows stdin is never truncated by text-mode 0x1A (Ctrl-Z) EOF.
+                (void) _setmode(_fileno(stdin), _O_BINARY);
                 in_ptr = &std::cin;
             }
             set_connected(true, mode);
@@ -471,12 +477,31 @@ void HostLoopbackCapture::worker_loop(std::string mode, std::string target) {
             while (!stop_.load() && *in_ptr) {
                 in_ptr->read(reinterpret_cast<char *>(tmp.data()), static_cast<std::streamsize>(tmp.size()));
                 const std::streamsize got = in_ptr->gcount();
-                if (got > 0) push_bytes(tmp.data(), static_cast<size_t>(got));
-                else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (got > 0) {
+                    push_bytes(tmp.data(), static_cast<size_t>(got));
+                    if (is_regular_file) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    }
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
             }
-            set_connected(false, mode);
-            if (on_disconnect_) on_disconnect_();
+            // Flush any remaining complete samples on EOF (matches POSIX branch).
+            const size_t rem_samples = byte_buf.size() / sizeof(int16_t);
+            if (rem_samples > 0 && on_pcm16_) {
+                std::vector<int16_t> tail(rem_samples);
+                std::memcpy(tail.data(), byte_buf.data(), rem_samples * sizeof(int16_t));
+                byte_buf.clear();
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    stats_.samples_read += rem_samples;
+                }
+                on_pcm16_(tail, 16000);
+            }
+            // Regular file / stdin finished cleanly; stay idle while connected until stop() (matches POSIX branch).
             while (!stop_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            set_connected(false, mode);
+            if (!is_regular_file && on_disconnect_) on_disconnect_();
             break;
         }
         break;

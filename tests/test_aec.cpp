@@ -1,6 +1,7 @@
 #include "llama_voice/aec.hpp"
 #include "llama_voice/host_loopback.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -490,12 +491,12 @@ int main() {
         PlaybackRefRing ring;
         HostLoopbackCapture cap;
         std::string err;
-        int64_t fake_now = 5000;
+        std::atomic<int64_t> fake_now{5000};
         const bool ok = cap.start(
             std::string("file:") + tmp_path.string(),
             [&](std::span<const int16_t> pcm, uint32_t sr) {
-                fake_now += 20;
-                ring.push_live_reference_pcm16(pcm, sr, fake_now);
+                const int64_t ts = fake_now.fetch_add(20) + 20;
+                ring.push_live_reference_pcm16(pcm, sr, ts);
             },
             [&]() { ring.mark_live_disconnected(); },
             &err);
@@ -509,13 +510,16 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
         const auto st = cap.stats();
+        const int64_t check_now = fake_now.load();
+        const bool playing = ring.is_playing(check_now);
         cap.stop();
         std::error_code ec;
         std::filesystem::remove(tmp_path, ec);
-        if (ring.total_live_samples() < 1600 || st.samples_read < 1600 || !ring.is_playing(fake_now)) {
-            std::fprintf(stderr, "FAIL: HostLoopbackCapture read too few samples (%llu / %llu)\n",
+        if (ring.total_live_samples() < 1600 || st.samples_read < 1600 || !playing) {
+            std::fprintf(stderr, "FAIL: HostLoopbackCapture read too few samples (%llu / %llu, is_playing=%d)\n",
                          static_cast<unsigned long long>(st.samples_read),
-                         static_cast<unsigned long long>(ring.total_live_samples()));
+                         static_cast<unsigned long long>(ring.total_live_samples()),
+                         playing ? 1 : 0);
             return EXIT_FAILURE;
         }
         std::printf("[AEC HostLoopbackCapture] file capture (%llu samples, rms=%.1f dBFS) PASS\n",
