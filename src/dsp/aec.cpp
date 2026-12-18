@@ -770,18 +770,89 @@ void PlaybackRefRing::push_audio(std::span<const float> audio, uint32_t sample_r
     last_push_ms_ = now_ms;
 }
 
+void PlaybackRefRing::push_live_reference(std::span<const float> audio, uint32_t sample_rate, int64_t now_ms) {
+    if (audio.empty() || sample_rate == 0) return;
+    std::vector<float> resamp;
+    std::span<const float> src = audio;
+    if (sample_rate != 16000) {
+        resamp = resample_linear(audio, static_cast<int>(sample_rate), 16000);
+        src = resamp;
+    }
+    double sum2 = 0.0;
+    for (float v : src) sum2 += static_cast<double>(v) * static_cast<double>(v);
+    const float rms = static_cast<float>(std::sqrt(sum2 / static_cast<double>(std::max<size_t>(1, src.size()))));
+    const float rms_db = 20.0f * std::log10(std::max(rms, 1e-6f));
+
+    std::lock_guard<std::mutex> lk(mu_);
+    const size_t cap = ring_.size();
+    for (float v : src) {
+        ring_[static_cast<size_t>(total_written_ % cap)] = v;
+        ++total_written_;
+    }
+    live_connected_     = true;
+    live_last_rx_ms_    = now_ms;
+    live_rms_db_        = rms_db;
+    total_live_samples_ += src.size();
+    // Only consider host playback active when monitor carries actual audio above digital silence (-72 dBFS).
+    if (rms >= 2.5e-4f) {
+        live_active_ms_ = now_ms;
+    }
+}
+
+void PlaybackRefRing::push_live_reference_pcm16(std::span<const int16_t> pcm, uint32_t sample_rate, int64_t now_ms) {
+    if (pcm.empty() || sample_rate == 0) return;
+    std::vector<float> f32(pcm.size());
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        f32[i] = static_cast<float>(pcm[i]) / 32768.0f;
+    }
+    push_live_reference(f32, sample_rate, now_ms);
+}
+
+void PlaybackRefRing::mark_live_disconnected() {
+    std::lock_guard<std::mutex> lk(mu_);
+    live_connected_ = false;
+    live_rms_db_    = -120.0f;
+}
+
 void PlaybackRefRing::read_reference(uint64_t & cursor, size_t n_samples, int64_t now_ms, std::vector<float> & out_ref) const {
     out_ref.assign(n_samples, 0.0f);
     if (n_samples == 0) return;
     std::lock_guard<std::mutex> lk(mu_);
-    // Discard stale reference audio only after the real-time playback horizon ended > 3 seconds ago.
+    const uint64_t cap = static_cast<uint64_t>(ring_.size());
+    const uint64_t earliest = (total_written_ > cap) ? (total_written_ - cap) : 0;
+
+    // Live continuous loopback mode: tight drift-proof read anchored near the real-time write head.
+    // Prevents USB-mic vs Bluetooth-speaker quartz clock skew from accumulating lag over 24/7 uptime.
+    if (live_connected_ && live_last_rx_ms_ > 0 && now_ms <= live_last_rx_ms_ + 2500) {
+        constexpr uint64_t kTargetLag = 1024;  // 64 ms jitter buffer ahead of acoustic/BT delay
+        constexpr uint64_t kMaxLag    = 24000; // 1.5 s burst tolerance (absorbs STT/TCP bursts without snapping delay lock)
+        const uint64_t snap_pos = (total_written_ > kTargetLag)
+            ? std::max(earliest, total_written_ - kTargetLag)
+            : earliest;
+        const bool live_silent_idle = (live_active_ms_ == 0 || now_ms > live_active_ms_ + 1500);
+        if (cursor == kCursorAuto || cursor < earliest || cursor > total_written_ ||
+            (total_written_ - cursor) > kMaxLag ||
+            (live_silent_idle && (total_written_ - cursor) > 2 * kTargetLag)) {
+            cursor = snap_pos;
+        }
+        if (cursor >= total_written_) {
+            return;
+        }
+        const uint64_t avail = total_written_ - cursor;
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(n_samples, avail));
+        for (size_t i = 0; i < take; ++i) {
+            out_ref[i] = ring_[static_cast<size_t>((cursor + i) % cap)];
+        }
+        cursor += take;
+        return;
+    }
+
+    // Discard stale TTS burst reference audio only after the real-time playback horizon ended > 3 seconds ago.
     const int64_t end_ms = std::max(last_push_ms_, playback_end_ms_);
     if (last_push_ms_ == 0 || now_ms >= end_ms + 3000) {
         cursor = total_written_;
         return;
     }
-    const uint64_t cap = static_cast<uint64_t>(ring_.size());
-    const uint64_t earliest = (total_written_ > cap) ? (total_written_ - cap) : 0;
     const uint64_t min_valid = std::max(earliest, burst_start_sample_);
     if (cursor == kCursorAuto) {
         // Late-joining consumer (e.g. mid-reply STT barge-in): align to current wall-clock playback offset!
@@ -818,8 +889,31 @@ void PlaybackRefRing::pop_reference(size_t n_samples, int64_t now_ms, std::vecto
 
 bool PlaybackRefRing::is_playing(int64_t now_ms, int64_t hold_ms) const {
     std::lock_guard<std::mutex> lk(mu_);
+    if (live_connected_ && live_last_rx_ms_ > 0 && now_ms <= live_last_rx_ms_ + 2500) {
+        return (live_active_ms_ > 0 && now_ms <= live_active_ms_ + hold_ms);
+    }
     const int64_t end_ms = std::max(last_push_ms_, playback_end_ms_);
     return (last_push_ms_ > 0 && now_ms <= end_ms + hold_ms);
+}
+
+bool PlaybackRefRing::is_live_connected(int64_t now_ms, int64_t timeout_ms) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return live_connected_ && live_last_rx_ms_ > 0 && now_ms <= live_last_rx_ms_ + timeout_ms;
+}
+
+bool PlaybackRefRing::is_live_active(int64_t now_ms, int64_t hold_ms) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return live_connected_ && live_active_ms_ > 0 && now_ms <= live_active_ms_ + hold_ms;
+}
+
+float PlaybackRefRing::live_rms_db() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return live_rms_db_;
+}
+
+uint64_t PlaybackRefRing::total_live_samples() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return total_live_samples_;
 }
 
 int64_t PlaybackRefRing::playback_end_ms() const {
@@ -835,6 +929,10 @@ void PlaybackRefRing::clear() {
     legacy_cursor_      = total_written_;
     last_push_ms_       = 0;
     playback_end_ms_    = 0;
+    live_connected_     = false;
+    live_last_rx_ms_    = 0;
+    live_active_ms_     = 0;
+    live_rms_db_        = -120.0f;
 }
 
 } // namespace llama_voice::dsp

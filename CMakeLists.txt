@@ -127,6 +127,7 @@ add_library(llama_voice_dsp STATIC
     src/dsp/vad.cpp
     src/dsp/audio_codecs.cpp
     src/dsp/aec.cpp
+    src/dsp/host_loopback.cpp
     src/dsp/agc.cpp
     src/dsp/beamformer.cpp
     src/dsp/dereverb.cpp
@@ -138,6 +139,7 @@ target_include_directories(llama_voice_dsp PUBLIC
 target_include_directories(llama_voice_dsp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
+target_link_libraries(llama_voice_dsp PUBLIC Threads::Threads)
 if(UNIX AND NOT APPLE)
     target_link_libraries(llama_voice_dsp PUBLIC ${CMAKE_DL_LIBS})
 endif()

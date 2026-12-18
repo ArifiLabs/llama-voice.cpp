@@ -1146,6 +1146,52 @@ int main() {
         CHECK(d_kill.accept);
     }
 
+    // 19. Continuous-Audio Custom Wake Spotting (continuous media/TV + custom wake phrase root fixes)
+    {
+        // 19a. Speaker-agnostic conversational jump arms custom phrases; enrolled installs keep steady TV
+        // out of heavy capture so the 384 ms CPU WeSpeaker sliding probe handles normal-volume owner wakes.
+        CHECK(llama_voice::decide_vad_spotter_barge_in(true, true, 5000, 4000, 0.032f, 0.022f, false));
+        CHECK(!llama_voice::decide_vad_spotter_barge_in(true, true, 5000, 4000, 0.032f, 0.022f, true));
+        CHECK(llama_voice::decide_vad_spotter_barge_in(true, true, 5000, 4000, 0.060f, 0.022f, true));
+        // Legacy mode (no custom phrases) still demands 1.60x and >= 0.045
+        CHECK(!llama_voice::decide_vad_spotter_barge_in(false, true, 5000, 4000, 0.032f, 0.022f, false));
+        // Cooldown blocks both modes cleanly
+        CHECK(!llama_voice::decide_vad_spotter_barge_in(true, true, 3500, 4000, 0.250f, 0.022f, true));
+
+        // 19b. Miss cooldown drops from 2000 ms lockout to 550 ms for continuous custom phrases
+        CHECK(llama_voice::compute_vad_spotter_miss_cooldown_ms(false, true, 2.0f, true) == 550);
+        CHECK(llama_voice::compute_vad_spotter_miss_cooldown_ms(false, false, 2.0f, true) == 2000);
+        CHECK(llama_voice::compute_vad_spotter_miss_cooldown_ms(true, true, 2.0f, true) == 400);
+
+        // 19c. Peak speech window isolates mid-clip custom wake burst flanked by continuous media
+        std::vector<float> mix(16000 * 2 + 5760, 0.015f); // 2.36 s background floor
+        for (size_t i = 15200; i < 21600; ++i) mix[i] = 0.22f * std::sin(0.08f * static_cast<float>(i)); // [0.95..1.35 s] burst
+        const auto pw = llama_voice::analyze_peak_speech_window(mix, 16000, 6400);
+        CHECK(pw.len == 16000);
+        CHECK(pw.start <= 15200 && pw.start + pw.len >= 21600);
+        CHECK(pw.prominence_ratio > 5.0f);
+
+        // 19d. Continuous slide gate: steady YouTube (owner_cos 0.08, no jump) -> SKIP (0 ms GPU STT!)
+        const auto d_yt = llama_voice::decide_continuous_wake_slide(true, false, 0.08f, 0.09f, 0.020f, 1.10f);
+        CHECK(!d_yt.run_stt);
+
+        // 19e. Continuous slide gate: self TTS echo -> HARD BLOCK
+        const auto d_self = llama_voice::decide_continuous_wake_slide(true, true, 0.45f, 0.50f, 0.15f, 4.0f);
+        CHECK(!d_self.run_stt);
+
+        // 19f. Continuous slide gate: normal-volume owner speaking over YouTube (peak_cos=0.31) -> RUN PEAK CROP!
+        const auto d_own = llama_voice::decide_continuous_wake_slide(true, false, 0.14f, 0.31f, 0.030f, 1.35f);
+        CHECK(d_own.run_stt && d_own.use_peak_crop);
+
+        // 19g. Continuous slide gate: clipped foreground burst lowering cosine (like 20:01:04) -> RUN PEAK CROP!
+        const auto d_clip = llama_voice::decide_continuous_wake_slide(true, false, 0.02f, 0.05f, 0.18f, 6.0f);
+        CHECK(d_clip.run_stt && d_clip.use_peak_crop);
+
+        // 19h. Speaker-agnostic mode (no enrolled speakers): prominence rise runs peak crop
+        const auto d_ag = llama_voice::decide_continuous_wake_slide(false, false, 0.0f, 0.0f, 0.028f, 1.40f);
+        CHECK(d_ag.run_stt && d_ag.use_peak_crop);
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }

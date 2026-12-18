@@ -92,6 +92,13 @@ public:
     // Push mono float32 TTS audio at `sample_rate` (automatically resampled to 16 kHz).
     void push_audio(std::span<const float> audio, uint32_t sample_rate, int64_t now_ms);
 
+    // Push continuous 1.0x real-time host speaker loopback/monitor reference audio (e.g. PipeWire/Pulse
+    // monitor or FIFO pipe). Tracks audible energy independently so digital silence never holds
+    // `is_playing()` true, and prevents cumulative clock-drift lag across 24/7 operation.
+    void push_live_reference(std::span<const float> audio, uint32_t sample_rate, int64_t now_ms);
+    void push_live_reference_pcm16(std::span<const int16_t> pcm, uint32_t sample_rate, int64_t now_ms);
+    void mark_live_disconnected();
+
     // Multi-consumer broadcast read: each session tracks its own monotonic `cursor` so concurrent
     // Wyoming Wake, Wyoming STT, and /v1/realtime sessions all receive identical reference audio!
     // Pass `cursor = kCursorAuto` on first read to snap automatically to the live playback position.
@@ -100,8 +107,14 @@ public:
     // Backwards-compatible single-consumer pop wrapper (uses internal cursor).
     void pop_reference(size_t n_samples, int64_t now_ms, std::vector<float> & out_ref);
 
-    // True if non-silent reference playback is queued or finished within `hold_ms`.
+    // True if non-silent reference playback is queued/audible or finished within `hold_ms`.
     bool is_playing(int64_t now_ms, int64_t hold_ms = 1200) const;
+
+    // Live host loopback telemetry (for /v1/aec/status and duplicate TTS-tap arbitration).
+    bool     is_live_connected(int64_t now_ms, int64_t timeout_ms = 2500) const;
+    bool     is_live_active(int64_t now_ms, int64_t hold_ms = 1200) const;
+    float    live_rms_db() const;
+    uint64_t total_live_samples() const;
 
     // Real-time millisecond timestamp when current/last TTS audio finishes playing out of the speaker (0 if none).
     int64_t playback_end_ms() const;
@@ -117,6 +130,12 @@ private:
     uint64_t           legacy_cursor_      = 0;
     int64_t            last_push_ms_       = 0;
     int64_t            playback_end_ms_    = 0;
+    // Live host loopback state (continuous 1x RT stream)
+    bool               live_connected_     = false;
+    int64_t            live_last_rx_ms_    = 0;
+    int64_t            live_active_ms_     = 0;
+    float              live_rms_db_        = -120.0f;
+    uint64_t           total_live_samples_ = 0;
 };
 
 } // namespace llama_voice::dsp

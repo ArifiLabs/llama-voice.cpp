@@ -174,6 +174,16 @@ int main(int argc, char ** argv) {
         }
     }
 
+    // Verify bit-exact C++ embedding extraction API (used for custom KWS training via --wake-embed-out)
+    {
+        const auto embs = eng.extract_embeddings_16k(silence);
+        if (embs.size() < 96 * 16 || (embs.size() % 96) != 0) {
+            std::fprintf(stderr, "FAIL: extract_embeddings_16k returned unexpected size %zu\n", embs.size());
+            return EXIT_FAILURE;
+        }
+        std::printf("[PASS] extract_embeddings_16k returned %zu frames (%zu floats)\n", embs.size() / 96, embs.size());
+    }
+
     std::printf("PASS: test_wakeword\n");
     return EXIT_SUCCESS;
 }

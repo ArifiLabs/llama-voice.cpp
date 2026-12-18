@@ -139,6 +139,8 @@ void print_usage(const char * prog) {
         "  --quantize-recipe <spec> Role-aware mixed-precision overrides (e.g. attn=q6_k,cp_attn=q6_k,cp_ffn=iq4_xs,head=q8_0)\n"
         "  --omni <mmproj.gguf>     LFM3-Omni mmproj GGUF for multimodal audio embeddings\n"
         "  --wake <openwakeword.gguf> Native C++20 openWakeWord GGUF bundle\n"
+        "  --wake-extra <custom.gguf> Additional standalone custom wake classifier GGUF (repeatable)\n"
+        "  --wake-embed-out <path>    Export bit-exact [N,96] float32 speech embeddings from --in WAV\n"
         "  --speaker-id <gguf>      Native C++20/ggml Wespeaker ResNet34-LM speaker embedding & diarization\n"
         "  --speaker <name=audio>   Enroll reference speaker clip (repeatable) for identification/diarization\n"
         "  --diarize                Enable per-segment speaker diarization on STT output\n"
@@ -223,6 +225,8 @@ int main(int argc, char ** argv) {
     std::string quant_recipe;
     std::string omni_path;
     std::string wake_path;
+    std::vector<std::string> wake_extra_paths;
+    std::string wake_embed_out;
     std::string wake_word;
     float       wake_thresh      = 0.5f;
     bool        wake_room_filter = false;
@@ -386,6 +390,8 @@ int main(int argc, char ** argv) {
         else if (a == "--quantize-recipe" && i + 1 < argc) quant_recipe = argv[++i];
         else if (a == "--omni" && i + 1 < argc) omni_path = argv[++i];
         else if (a == "--wake" && i + 1 < argc) wake_path = argv[++i];
+        else if (a == "--wake-extra" && i + 1 < argc) wake_extra_paths.push_back(argv[++i]);
+        else if (a == "--wake-embed-out" && i + 1 < argc) wake_embed_out = argv[++i];
         else if (a == "--speaker-id" && i + 1 < argc) speaker_id_path = argv[++i];
         else if (a == "--speaker" && i + 1 < argc) {
             std::string kv = argv[++i];
@@ -1519,6 +1525,12 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "Error loading openWakeWord GGUF: %s\n", err.c_str());
             return EXIT_FAILURE;
         }
+        for (const auto & ep : wake_extra_paths) {
+            if (!eng.load_extra_classifiers(ep, nullptr, &err)) {
+                std::fprintf(stderr, "Error loading --wake-extra GGUF (%s): %s\n", ep.c_str(), err.c_str());
+                return EXIT_FAILURE;
+            }
+        }
         if (in_wav_path.empty()) {
             std::printf("Loaded %s (%zu wake words):", wake_path.c_str(), eng.models().size());
             for (const auto & m : eng.models()) std::printf(" %s", m.name.c_str());
@@ -1548,6 +1560,19 @@ int main(int argc, char ** argv) {
                 const float s = static_cast<float>(f32[i0] * (1.0 - frac) + f32[i1] * frac);
                 pcm[i] = static_cast<int16_t>(std::lround(std::clamp(s, -1.0f, 1.0f) * 32767.0f));
             }
+        }
+        if (!wake_embed_out.empty()) {
+            const auto emb = eng.extract_embeddings_16k(pcm);
+            std::ofstream ofs(wake_embed_out, std::ios::binary);
+            if (!ofs) {
+                std::fprintf(stderr, "Error opening --wake-embed-out: %s\n", wake_embed_out.c_str());
+                return EXIT_FAILURE;
+            }
+            if (!emb.empty()) {
+                ofs.write(reinterpret_cast<const char *>(emb.data()), static_cast<std::streamsize>(emb.size() * sizeof(float)));
+            }
+            std::printf("Wrote %zu frames (%zu floats) to %s\n", emb.size() / 96, emb.size(), wake_embed_out.c_str());
+            return EXIT_SUCCESS;
         }
         std::vector<std::string> targets;
         if (!wake_word.empty()) {

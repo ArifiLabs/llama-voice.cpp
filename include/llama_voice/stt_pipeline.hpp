@@ -817,4 +817,150 @@ private:
     std::chrono::steady_clock::time_point next_retry_{};
 };
 
+// ============================================================================
+// Continuous-Audio Custom Wake Spotting Helpers (100% phrase & speaker agnostic)
+// ============================================================================
+
+inline bool decide_vad_spotter_barge_in(
+    bool    has_custom_phrases,
+    bool    continuous_enabled,
+    int64_t now_ms,
+    int64_t cooldown_until_ms,
+    float   frame_rms,
+    float   bg_rms_ema,
+    bool    has_enrolled_speakers = false) noexcept {
+    if (now_ms < cooldown_until_ms || bg_rms_ema <= 2.0e-3f) return false;
+    if (has_custom_phrases && continuous_enabled) {
+        if (has_enrolled_speakers) {
+            // When enrolled speakers are loaded, normal-volume continuous-audio wakes (-2 to +4 dB)
+            // are handled by the 384 ms CPU WeSpeaker sliding probe with 0 ms STT on steady TV/YouTube.
+            // Keep mid-stream barge-in capture reserved for loud foreground onsets / clipped yells.
+            return (frame_rms >= bg_rms_ema * 1.65f && frame_rms >= 0.048f) || (frame_rms >= 0.110f);
+        }
+        // Speaker-agnostic fallback (no enrolled speakers): lower barge-in onset for conversational speech.
+        return (frame_rms >= bg_rms_ema * 1.38f && frame_rms >= 0.026f) || (frame_rms >= 0.075f);
+    }
+    return (frame_rms >= bg_rms_ema * 1.60f && frame_rms >= 0.045f);
+}
+
+inline int64_t compute_vad_spotter_miss_cooldown_ms(
+    bool  non_speech_blip,
+    bool  has_custom_phrases,
+    float configured_cooldown_s,
+    bool  continuous_enabled) noexcept {
+    if (non_speech_blip) return 400;
+    if (has_custom_phrases && continuous_enabled) {
+        // Keep custom-wake spotting responsive during continuous TV/music instead of a 2.0 s blind lockout.
+        const int64_t cfg_ms = static_cast<int64_t>(std::max(0.2f, configured_cooldown_s) * 1000.0f);
+        return std::min<int64_t>(550, cfg_ms);
+    }
+    return static_cast<int64_t>(std::max(0.2f, configured_cooldown_s) * 1000.0f);
+}
+
+struct PeakSpeechWindow {
+    size_t start            = 0;
+    size_t len              = 0;
+    float  peak_rms         = 0.0f;
+    float  floor_rms        = 0.0f;
+    float  prominence_ratio = 1.0f;
+};
+
+// Locate the highest-energy 400 ms foreground burst inside a clip and return a centered
+// `window_samples` (default 1.00 s @ 16 kHz) span around it, plus peak-to-floor prominence.
+// Isolates a mid-clip or tail custom wake word spoken over continuous TV/media dialogue.
+inline PeakSpeechWindow analyze_peak_speech_window(
+    std::span<const float> audio,
+    size_t                 window_samples = 16000,
+    size_t                 burst_samples  = 6400) {
+    PeakSpeechWindow out;
+    if (audio.empty()) return out;
+    const size_t n = audio.size();
+    const size_t b_len = std::min(n, std::max<size_t>(1600, burst_samples));
+    const size_t hop   = 1280; // 80 ms @ 16 kHz
+
+    std::vector<float> block_rms;
+    size_t best_off = 0;
+    float  best_rms = 0.0f;
+    for (size_t off = 0; off + b_len <= n; off += hop) {
+        double s2 = 0.0;
+        for (size_t k = 0; k < b_len; ++k) {
+            const float v = audio[off + k];
+            s2 += static_cast<double>(v) * static_cast<double>(v);
+        }
+        const float rms = static_cast<float>(std::sqrt(s2 / static_cast<double>(b_len)));
+        block_rms.push_back(rms);
+        if (rms > best_rms) {
+            best_rms = rms;
+            best_off = off;
+        }
+    }
+    if (block_rms.empty()) {
+        double s2 = 0.0;
+        for (float v : audio) s2 += static_cast<double>(v) * static_cast<double>(v);
+        best_rms = static_cast<float>(std::sqrt(s2 / static_cast<double>(n)));
+        out.start = 0;
+        out.len = n;
+        out.peak_rms = best_rms;
+        out.floor_rms = best_rms;
+        out.prominence_ratio = 1.0f;
+        return out;
+    }
+
+    std::sort(block_rms.begin(), block_rms.end());
+    const float p25 = block_rms[block_rms.size() / 4];
+    const size_t w_len = std::min(n, std::max(b_len, window_samples));
+    const size_t peak_center = best_off + b_len / 2;
+    size_t w_start = (peak_center > w_len / 2) ? (peak_center - w_len / 2) : 0;
+    if (w_start + w_len > n) w_start = n - w_len;
+
+    out.start            = w_start;
+    out.len              = w_len;
+    out.peak_rms         = best_rms;
+    out.floor_rms        = p25;
+    out.prominence_ratio = best_rms / std::max(p25, 1.0e-4f);
+    return out;
+}
+
+struct ContinuousWakeSlideDecision {
+    bool         run_stt       = false;
+    bool         use_peak_crop = false;
+    const char * reason        = "skip";
+};
+
+// Decide whether a sliding-window probe during continuous background audio should invoke
+// Stage-2 wake STT verification. Uses fast CPU Speaker-ID when speakers are enrolled so
+// continuous TV/YouTube speech consumes 0 ms GPU STT and 0 false wakes while normal-volume
+// household speech wakes immediately without silence gaps or yells.
+inline ContinuousWakeSlideDecision decide_continuous_wake_slide(
+    bool  has_enrolled_speakers,
+    bool  speaker_blocked,
+    float full_owner_cos,
+    float peak_owner_cos,
+    float peak_rms,
+    float prominence_ratio) noexcept {
+    if (speaker_blocked) {
+        return {false, false, "self_blocked"};
+    }
+    if (has_enrolled_speakers) {
+        const float best_cos = std::max(full_owner_cos, peak_owner_cos);
+        if (best_cos >= 0.22f) {
+            const bool prefer_peak = (peak_owner_cos > full_owner_cos + 0.05f);
+            return {true, prefer_peak, prefer_peak ? "peak_owner_probe" : "owner_probe"};
+        }
+        // Fallback for clipped yells (which lower cosine) or un-enrolled guests speaking clearly above TV:
+        if (prominence_ratio >= 1.75f && peak_rms >= 0.048f) {
+            return {true, true, "foreground_prominence"};
+        }
+        return {false, false, "non_owner_background"};
+    }
+    // Speaker-agnostic mode (no enrolled speakers):
+    if (prominence_ratio >= 1.32f && peak_rms >= 0.020f) {
+        return {true, true, "agnostic_prominence"};
+    }
+    if (peak_rms >= 0.014f) {
+        return {true, false, "agnostic_periodic"};
+    }
+    return {false, false, "quiet_floor"};
+}
+
 } // namespace llama_voice

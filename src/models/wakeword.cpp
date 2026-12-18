@@ -2093,11 +2093,177 @@ bool WakeWordEngine::load(const std::string & gguf_path, std::string * err) {
         cleanup();
         return false;
     }
-    const size_t n_models = gguf_get_arr_n(gctx, mid);
-    for (size_t mi = 0; mi < n_models; ++mi) {
-        const std::string mname = gguf_get_arr_str(gctx, mid, mi);
-        const std::string pfx   = "oww." + mname;
+    auto load_classifiers_into_impl = [&](gguf_context * cgctx, ggml_context * cctx, bool allow_replace, std::vector<std::string> * added) -> bool {
+        const int64_t cmid = gguf_find_key(cgctx, "oww.models");
+        if (cmid < 0) {
+            if (err) *err = "GGUF missing oww.models metadata array";
+            return false;
+        }
+        const size_t n_m = gguf_get_arr_n(cgctx, cmid);
+        for (size_t mi = 0; mi < n_m; ++mi) {
+            const std::string mname = gguf_get_arr_str(cgctx, cmid, mi);
+            const std::string pfx   = "oww." + mname;
 
+            auto get_u32 = [&](const std::string & k, uint32_t def) -> uint32_t {
+                const int64_t idx = gguf_find_key(cgctx, k.c_str());
+                return (idx >= 0) ? gguf_get_val_u32(cgctx, idx) : def;
+            };
+            auto get_f32 = [&](const std::string & k, float def) -> float {
+                const int64_t idx = gguf_find_key(cgctx, k.c_str());
+                return (idx >= 0) ? gguf_get_val_f32(cgctx, idx) : def;
+            };
+            auto get_bool = [&](const std::string & k, bool def) -> bool {
+                const int64_t idx = gguf_find_key(cgctx, k.c_str());
+                return (idx >= 0) ? gguf_get_val_bool(cgctx, idx) : def;
+            };
+
+            ClassifierEntry ce;
+            ce.info.name          = mname;
+            ce.info.phrase        = make_phrase(mname);
+            ce.info.in_dim        = static_cast<int>(get_u32(pfx + ".in_dim", 1536));
+            ce.info.hidden        = static_cast<int>(get_u32(pfx + ".hidden", 128));
+            ce.info.has_ln        = get_bool(pfx + ".has_ln", true);
+            ce.info.has_stage2    = get_bool(pfx + ".has_stage2", false);
+            ce.info.stage2_hidden = static_cast<int>(get_u32(pfx + ".stage2_hidden", 64));
+            ce.info.stage2_thresh = get_f32(pfx + ".stage2_thresh", 0.5f);
+
+            ce.primary.in_dim = ce.info.in_dim;
+            ce.primary.hidden = ce.info.hidden;
+            ce.primary.has_ln = ce.info.has_ln;
+            if (!load_f32_tensor(cctx, pfx + ".fc1.weight", ce.primary.fc1_w, err) ||
+                !load_f32_tensor(cctx, pfx + ".fc1.bias",   ce.primary.fc1_b, err) ||
+                !load_f32_tensor(cctx, pfx + ".fc2.weight", ce.primary.fc2_w, err) ||
+                !load_f32_tensor(cctx, pfx + ".fc2.bias",   ce.primary.fc2_b, err) ||
+                !load_f32_tensor(cctx, pfx + ".fc3.weight", ce.primary.fc3_w, err) ||
+                !load_f32_tensor(cctx, pfx + ".fc3.bias",   ce.primary.fc3_b, err)) {
+                return false;
+            }
+            if (ce.primary.has_ln) {
+                if (!load_f32_tensor(cctx, pfx + ".ln1.weight", ce.primary.ln1_w, err) ||
+                    !load_f32_tensor(cctx, pfx + ".ln1.bias",   ce.primary.ln1_b, err) ||
+                    !load_f32_tensor(cctx, pfx + ".ln2.weight", ce.primary.ln2_w, err) ||
+                    !load_f32_tensor(cctx, pfx + ".ln2.bias",   ce.primary.ln2_b, err)) {
+                    return false;
+                }
+            }
+            if (ce.info.has_stage2) {
+                ce.stage2.in_dim = ce.info.in_dim;
+                ce.stage2.hidden = ce.info.stage2_hidden;
+                ce.stage2.has_ln = true;
+                if (!load_f32_tensor(cctx, pfx + ".s2.fc1.weight", ce.stage2.fc1_w, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.fc1.bias",   ce.stage2.fc1_b, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.ln1.weight", ce.stage2.ln1_w, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.ln1.bias",   ce.stage2.ln1_b, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.fc2.weight", ce.stage2.fc2_w, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.fc2.bias",   ce.stage2.fc2_b, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.ln2.weight", ce.stage2.ln2_w, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.ln2.bias",   ce.stage2.ln2_b, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.fc3.weight", ce.stage2.fc3_w, err) ||
+                    !load_f32_tensor(cctx, pfx + ".s2.fc3.bias",   ce.stage2.fc3_b, err)) {
+                    return false;
+                }
+            }
+
+            if (allow_replace && impl_->classifiers.count(mname)) {
+                impl_->classifiers[mname] = ce;
+                for (auto & info : impl_->model_infos) {
+                    if (info.name == mname) { info = ce.info; break; }
+                }
+            } else {
+                impl_->model_infos.push_back(ce.info);
+                impl_->classifiers.emplace(mname, std::move(ce));
+            }
+            if (added) added->push_back(mname);
+        }
+        return true;
+    };
+
+    if (!load_classifiers_into_impl(gctx, ctx, /*allow_replace=*/false, nullptr)) {
+        cleanup();
+        return false;
+    }
+
+    cleanup();
+    impl_->loaded = true;
+
+    // Precompute exact zero-silence steady-state mel & embedding once (eliminates 8s cold-start work!)
+    std::array<float, 1760> zeros{};
+    std::array<float, 8 * 32> zmel{};
+    compute_mels_1760(zeros.data(), zmel.data());
+    std::memcpy(impl_->zero_mel_row.data(), zmel.data(), 32 * sizeof(float));
+
+    std::array<float, 76 * 32> zmel_patch{};
+    for (int f = 0; f < 76; ++f) {
+        std::memcpy(zmel_patch.data() + static_cast<size_t>(f) * 32, impl_->zero_mel_row.data(), 32 * sizeof(float));
+    }
+    compute_embedding(zmel_patch.data(), impl_->zero_emb.data());
+
+    return true;
+}
+
+bool WakeWordEngine::load_extra_classifiers(
+    const std::string &        gguf_path,
+    std::vector<std::string> * out_names,
+    std::string *              err) {
+    if (!is_loaded()) {
+        if (err) *err = "Base openWakeWord backbone must be loaded before loading extra classifiers";
+        return false;
+    }
+    platform::MappedFile mapped;
+    const bool use_mmap = mapped.open(gguf_path, nullptr);
+    ggml_context * ctx = nullptr;
+    gguf_init_params params{/*no_alloc=*/use_mmap, &ctx};
+    gguf_context * gctx = gguf_init_from_file(gguf_path.c_str(), params);
+    if (!gctx || !ctx) {
+        if (err) *err = "Failed to load extra wake classifier GGUF: " + gguf_path;
+        if (gctx) gguf_free(gctx);
+        if (ctx) ggml_free(ctx);
+        return false;
+    }
+    auto cleanup = [&]() {
+        gguf_free(gctx);
+        ggml_free(ctx);
+        mapped.close();
+    };
+    if (use_mmap) {
+        const size_t data_off = gguf_get_data_offset(gctx);
+        if (data_off >= mapped.size()) {
+            if (err) *err = "Invalid GGUF data offset in extra wake classifier: " + gguf_path;
+            cleanup();
+            return false;
+        }
+        uint8_t * base = mapped.data() + data_off;
+        const size_t data_sz = mapped.size() - data_off;
+        const int64_t n_tensors = gguf_get_n_tensors(gctx);
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * tname = gguf_get_tensor_name(gctx, i);
+            ggml_tensor * t = ggml_get_tensor(ctx, tname);
+            if (!t) continue;
+            const size_t toff = gguf_get_tensor_offset(gctx, i);
+            if (toff + ggml_nbytes(t) > data_sz) {
+                if (err) *err = std::string("Truncated extra wake classifier tensor: ") + tname;
+                cleanup();
+                return false;
+            }
+            t->data = base + toff;
+        }
+    }
+
+    const int64_t cmid = gguf_find_key(gctx, "oww.models");
+    if (cmid < 0) {
+        if (err) *err = "Extra wake GGUF missing oww.models metadata array: " + gguf_path;
+        cleanup();
+        return false;
+    }
+    const size_t n_m = gguf_get_arr_n(gctx, cmid);
+    if (n_m == 0) {
+        if (err) *err = "Extra wake GGUF contains 0 models: " + gguf_path;
+        cleanup();
+        return false;
+    }
+    for (size_t mi = 0; mi < n_m; ++mi) {
+        const std::string mname = gguf_get_arr_str(gctx, cmid, mi);
+        const std::string pfx   = "oww." + mname;
         auto get_u32 = [&](const std::string & k, uint32_t def) -> uint32_t {
             const int64_t idx = gguf_find_key(gctx, k.c_str());
             return (idx >= 0) ? gguf_get_val_u32(gctx, idx) : def;
@@ -2161,25 +2327,19 @@ bool WakeWordEngine::load(const std::string & gguf_path, std::string * err) {
             }
         }
 
-        impl_->model_infos.push_back(ce.info);
-        impl_->classifiers.emplace(mname, std::move(ce));
+        if (impl_->classifiers.count(mname)) {
+            impl_->classifiers[mname] = ce;
+            for (auto & info : impl_->model_infos) {
+                if (info.name == mname) { info = ce.info; break; }
+            }
+        } else {
+            impl_->model_infos.push_back(ce.info);
+            impl_->classifiers.emplace(mname, std::move(ce));
+        }
+        if (out_names) out_names->push_back(mname);
     }
 
     cleanup();
-    impl_->loaded = true;
-
-    // Precompute exact zero-silence steady-state mel & embedding once (eliminates 8s cold-start work!)
-    std::array<float, 1760> zeros{};
-    std::array<float, 8 * 32> zmel{};
-    compute_mels_1760(zeros.data(), zmel.data());
-    std::memcpy(impl_->zero_mel_row.data(), zmel.data(), 32 * sizeof(float));
-
-    std::array<float, 76 * 32> zmel_patch{};
-    for (int f = 0; f < 76; ++f) {
-        std::memcpy(zmel_patch.data() + static_cast<size_t>(f) * 32, impl_->zero_mel_row.data(), 32 * sizeof(float));
-    }
-    compute_embedding(zmel_patch.data(), impl_->zero_emb.data());
-
     return true;
 }
 
@@ -2343,6 +2503,24 @@ float WakeWordEngine::classify(const std::string & model_name, const float * emb
         return ce.stage2.run(emb_16x96);
     }
     return p1;
+}
+
+std::vector<float> WakeWordEngine::extract_embeddings_16k(std::span<const int16_t> pcm16) const {
+    if (!is_loaded() || pcm16.empty()) return {};
+    WakeWordSession::FeaturePipe pipe;
+    pipe.reset(*this);
+    std::vector<float> flat;
+    std::vector<std::array<float, 96>> embs;
+    flat.reserve((pcm16.size() / 1280 + 2) * 96);
+    for (size_t off = 0; off < pcm16.size(); off += 1280) {
+        const size_t n = std::min<size_t>(1280, pcm16.size() - off);
+        embs.clear();
+        pipe.push(*this, pcm16.subspan(off, n), embs);
+        for (const auto & e : embs) {
+            flat.insert(flat.end(), e.begin(), e.end());
+        }
+    }
+    return flat;
 }
 
 float WakeWordEngine::scan_clip_peak(

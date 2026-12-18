@@ -1,10 +1,14 @@
 #include "llama_voice/aec.hpp"
+#include "llama_voice/host_loopback.hpp"
 
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <numeric>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -392,6 +396,130 @@ int main() {
                          st.delay_updates, st.detected_delay_ms, post_erle);
             return EXIT_FAILURE;
         }
+    }
+
+    // 10. Test PlaybackRefRing live loopback mode (silence gating + drift-proof re-anchor + fallback)
+    {
+        PlaybackRefRing ring(16000 * 4);
+        std::vector<float> zeros(320, 0.0f);
+        ring.push_live_reference(zeros, 16000, 1000);
+        if (!ring.is_live_connected(1020) || ring.is_playing(1020)) {
+            std::fprintf(stderr, "FAIL: live loopback digital silence must keep is_playing=false\n");
+            return EXIT_FAILURE;
+        }
+        // Push audible host YouTube chunks (20 ms each for 2.0 s)
+        std::vector<float> audible(320);
+        for (int blk = 0; blk < 100; ++blk) {
+            for (int i = 0; i < 320; ++i) audible[static_cast<size_t>(i)] = 0.25f * std::sin(0.1f * static_cast<float>(blk * 320 + i));
+            ring.push_live_reference(audible, 16000, 1020 + blk * 20);
+        }
+        const int64_t t_now = 1020 + 99 * 20;
+        if (!ring.is_playing(t_now) || !ring.is_live_active(t_now)) {
+            std::fprintf(stderr, "FAIL: live loopback audible playback must set is_playing=true\n");
+            return EXIT_FAILURE;
+        }
+        // Moderate 0.9 s STT/TCP stall lag (14400 samples) stays sample-accurate WITHOUT snapping!
+        uint64_t stall_cur = ring.total_live_samples() - 14400;
+        std::vector<float> stall_ref;
+        ring.read_reference(stall_cur, 1280, t_now, stall_ref);
+        if (stall_cur != ring.total_live_samples() - 14400 + 1280) {
+            std::fprintf(stderr, "FAIL: live loopback snapped too early during 0.9s burst stall\n");
+            return EXIT_FAILURE;
+        }
+        // Simulate severe clock-drift lag (cursor >1.5s behind write head -> snaps cleanly near live!)
+        uint64_t drifted_cur = 100;
+        std::vector<float> ref_chunk;
+        ring.read_reference(drifted_cur, 1280, t_now, ref_chunk);
+        const uint64_t total_w = ring.total_live_samples();
+        if (drifted_cur < total_w - 2048 || drifted_cur > total_w) {
+            std::fprintf(stderr, "FAIL: live loopback cursor failed drift re-anchor (cur=%llu total=%llu)\n",
+                         static_cast<unsigned long long>(drifted_cur),
+                         static_cast<unsigned long long>(total_w));
+            return EXIT_FAILURE;
+        }
+        // After silence resumes for > 1600 ms -> is_playing must turn false and idle drift re-anchors silently!
+        for (int blk = 0; blk < 90; ++blk) {
+            ring.push_live_reference(zeros, 16000, t_now + 20 + blk * 20);
+        }
+        const int64_t t_quiet = t_now + 20 + 89 * 20;
+        if (!ring.is_live_connected(t_quiet) || ring.is_playing(t_quiet, 1200)) {
+            std::fprintf(stderr, "FAIL: live loopback did not return to idle after silence\n");
+            return EXIT_FAILURE;
+        }
+        uint64_t quiet_lag_cur = ring.total_live_samples() - 8000;
+        std::vector<float> qref;
+        ring.read_reference(quiet_lag_cur, 320, t_quiet, qref);
+        if (quiet_lag_cur < ring.total_live_samples() - 2048) {
+            std::fprintf(stderr, "FAIL: live loopback did not softly re-anchor during silent idle\n");
+            return EXIT_FAILURE;
+        }
+        std::printf("[AEC Live Loopback Ring] silence gate + 0.9s burst safety + drift/idle re-anchor PASS\n");
+    }
+
+    // 11. Test HostLoopbackCapture spec parsing & raw file capture -> PlaybackRefRing
+    {
+        std::string mode, target;
+        if (!HostLoopbackCapture::parse_spec("auto", mode, target) || mode != "auto") {
+            std::fprintf(stderr, "FAIL: parse_spec('auto') failed\n");
+            return EXIT_FAILURE;
+        }
+        if (!HostLoopbackCapture::parse_spec("pulse:bluez_output.test.monitor", mode, target) ||
+            mode != "pulse" || target != "bluez_output.test.monitor") {
+            std::fprintf(stderr, "FAIL: parse_spec('pulse:...') failed\n");
+            return EXIT_FAILURE;
+        }
+        if (!HostLoopbackCapture::parse_spec("pw:my-sink", mode, target) || mode != "pw" || target != "my-sink") {
+            std::fprintf(stderr, "FAIL: parse_spec('pw:...') failed\n");
+            return EXIT_FAILURE;
+        }
+        if (HostLoopbackCapture::parse_spec("bogus:invalid", mode, target)) {
+            std::fprintf(stderr, "FAIL: parse_spec should reject invalid spec\n");
+            return EXIT_FAILURE;
+        }
+
+        const auto tmp_path = std::filesystem::temp_directory_path() / "llama_voice_test_loopback.pcm";
+        {
+            std::vector<int16_t> tone(1600);
+            for (size_t i = 0; i < tone.size(); ++i) {
+                tone[i] = static_cast<int16_t>(std::lround(10000.0 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / 16000.0)));
+            }
+            std::ofstream out(tmp_path, std::ios::binary);
+            out.write(reinterpret_cast<const char *>(tone.data()), static_cast<std::streamsize>(tone.size() * sizeof(int16_t)));
+        }
+
+        PlaybackRefRing ring;
+        HostLoopbackCapture cap;
+        std::string err;
+        int64_t fake_now = 5000;
+        const bool ok = cap.start(
+            std::string("file:") + tmp_path.string(),
+            [&](std::span<const int16_t> pcm, uint32_t sr) {
+                fake_now += 20;
+                ring.push_live_reference_pcm16(pcm, sr, fake_now);
+            },
+            [&]() { ring.mark_live_disconnected(); },
+            &err);
+        if (!ok) {
+            std::fprintf(stderr, "FAIL: HostLoopbackCapture::start(file) failed: %s\n", err.c_str());
+            std::error_code ec;
+            std::filesystem::remove(tmp_path, ec);
+            return EXIT_FAILURE;
+        }
+        for (int wait_i = 0; wait_i < 60 && ring.total_live_samples() < 1600; ++wait_i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        const auto st = cap.stats();
+        cap.stop();
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        if (ring.total_live_samples() < 1600 || st.samples_read < 1600 || !ring.is_playing(fake_now)) {
+            std::fprintf(stderr, "FAIL: HostLoopbackCapture read too few samples (%llu / %llu)\n",
+                         static_cast<unsigned long long>(st.samples_read),
+                         static_cast<unsigned long long>(ring.total_live_samples()));
+            return EXIT_FAILURE;
+        }
+        std::printf("[AEC HostLoopbackCapture] file capture (%llu samples, rms=%.1f dBFS) PASS\n",
+                    static_cast<unsigned long long>(st.samples_read), ring.live_rms_db());
     }
 
     std::printf("PASS: test_aec\n");

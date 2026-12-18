@@ -47,6 +47,12 @@ public:
     WakeWordEngine & operator=(WakeWordEngine &&) noexcept;
 
     bool load(const std::string & gguf_path, std::string * err = nullptr);
+    // Load one or more standalone custom classifier heads (e.g. ~200 KB "hey_atlas.gguf")
+    // sharing the already-loaded mel + speech-embedding backbone (0 extra VRAM, ~0.03 ms/frame CPU).
+    bool load_extra_classifiers(
+        const std::string &        gguf_path,
+        std::vector<std::string> * out_names = nullptr,
+        std::string *              err       = nullptr);
     void unload();
     bool is_loaded() const noexcept;
 
@@ -60,6 +66,10 @@ public:
     void  compute_mels_1760(const float * samples_1760, float * out_8x32) const;
     void  compute_embedding(const float * mel_76x32, float * out_96) const;
     float classify(const std::string & model_name, const float * emb_16x96) const;
+
+    // Extract sequential 96-dim speech embeddings from 16 kHz mono PCM16 using the exact streaming
+    // FeaturePipe (returns flattened [N_frames * 96] float32; used for custom KWS training & parity).
+    std::vector<float> extract_embeddings_16k(std::span<const int16_t> pcm16) const;
 
     // Convenience offline clip scan (16 kHz mono PCM16): returns peak probability across all streaming windows.
     float scan_clip_peak(const std::string & model_name, std::span<const int16_t> pcm16, bool with_room_noise_filter = false) const;
@@ -157,6 +167,7 @@ public:
     size_t total_dpdf_samples() const noexcept { return total_dpdf_samples_; }
 
 private:
+    friend class WakeWordEngine;
     struct FeaturePipe {
         static constexpr size_t kMaxSamples   = 10 * 16000;
         static constexpr size_t kMaxMels      = 80; // Exact L1d-resident active window (72 history + 8 new -> 76-frame emb)
