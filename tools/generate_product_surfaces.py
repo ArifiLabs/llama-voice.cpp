@@ -224,7 +224,7 @@ def build_readme_md(facts: dict) -> str:
 - **Interactive Hugging Face Space (Full Web Showcase):** {facts['links']['hf_space']}
 - **Hugging Face GGUF Collections ({s['hf_gguf_repos_total']} repos, {s['hf_gguf_files_total']} verified GGUFs):** {facts['links']['hf_collection']}
 
-![llama-voice.cpp 6-Stage Architecture](docs/assets/01-v070-architecture-overview.png)
+![llama-voice.cpp 6-Stage Architecture](docs/assets/v070/01-v070-architecture-overview.png)
 
 ---
 

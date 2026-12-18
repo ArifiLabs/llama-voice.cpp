@@ -2,7 +2,7 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
-## [Unreleased] (`v0.7.1-dev`)
+## [v0.7.1] - 2026-12-18
 
 - **Neural-First SAVA EOT & Multilingual UTF-8 Structural Gate (`include/llama_voice/stream_chunker.hpp`, `include/llama_voice/wyoming_eos.hpp`, `src/server/main.cpp`, `tests/test_stream_chunker.cpp`, `tests/test_wyoming_eos.cpp`):**
   - Replaced hardcoded English word-list hard-veto over Inworld SAVA with a neural-first hierarchy: confident SAVA EOT (`p_eot >= 0.65`, override via `GGML_ARIFI_WYOMING_SAVA_CONFIDENT_THRESH`) now closes immediately (`mode=neural`) whenever the language-agnostic UTF-8 structural gate (`is_structurally_complete_for_neural_eot`: non-empty, non-wake-filler, multi-word / multi-CJK-char, and no ASCII/Arabic/CJK continuation punctuation) passes, keeping hard protection against lone wake-tail/TV fragments (`"Jobs."`, `"Absolutely."`).
