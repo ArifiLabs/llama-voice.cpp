@@ -814,7 +814,8 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
 .sec-audio .play-orb { display: inline-flex !important; align-items: center !important; justify-content: center !important; padding: 0 !important; line-height: 1 !important; }
 .sec-audio .play-orb svg { width: 20px; height: 20px; display: block; fill: currentColor; }
 .sec-audio .waveform { display: flex; align-items: flex-end; gap: 3px; height: 42px; cursor: pointer; }
-.sec-audio .wf-bar { transition: height 60ms linear, background-color 120ms ease; }
+.sec-audio .wf-bar { min-height: 4px; background: rgba(148,163,184,.36) !important; transition: height 55ms linear, background-color 120ms ease; }
+.sec-audio .wf-bar.lit { background: linear-gradient(180deg, #ffb347, #ff7a00) !important; }
 .sec-audio .cat-rail { max-height: 490px; overflow-y: auto; scrollbar-width: thin; }
 .sec-exp .m-rows { max-height: 430px; overflow-y: auto; scrollbar-width: thin; }
 .sec-rw .rstep { cursor: pointer; transition: border-color .16s ease, background-color .16s ease, transform .14s ease; }
@@ -1977,14 +1978,14 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
         const val = freqBins[bin] / 255;
         const pct = Math.max(12, Math.min(100, Math.round(14 + val * 86)));
         b.style.height = pct + "%";
-        b.classList.toggle("lit", i <= litIdx);
+        b.classList.toggle("lit", i <= litIdx || pct > 36);
       });
     } else {
       const t = performance.now() * 0.008;
       bars.forEach((b, i) => {
         const pct = Math.max(16, Math.min(96, Math.round(35 + 45 * Math.abs(Math.sin(t + i * 0.45)))));
         b.style.height = pct + "%";
-        b.classList.toggle("lit", i <= litIdx);
+        b.classList.toggle("lit", i <= litIdx || pct > 36);
       });
     }
     rafId = requestAnimationFrame(animateBars);
@@ -2013,8 +2014,7 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       clips: [
         { art: ASSETS_BASE + "/scene_fan.jpg", title: "1. Before: Roaring +5 dB Kitchen Fan", short: "1. Raw Noisy (+5 dB Fan)", sub: "Unprocessed Mic Input", dur: "0:08", hook: "Raw microphone capture recorded right next to a roaring kitchen exhaust fan before any cleanup.", quote: '"Raw noisy room input (DNSMOS 1.19)."', url: AUDIO_BASE + "01_noisy_fan_48khz_5db.wav" },
         { art: ASSETS_BASE + "/scene_fan.jpg", title: "2. Interim: DPDFNet-8 Adaptive (0 VRAM)", short: "2. DPDFNet-8 Natural v3", sub: "CPU Per-Frame Adaptive", dur: "0:08", hook: "Per-frame adaptive STFT masking strips the fan roar on CPU while keeping consonants natural.", quote: '"Fan removed on CPU with 0 MiB GPU memory."', url: AUDIO_BASE + "03_dpdfnet8_48khz_natural_v3.wav" },
-        { art: ASSETS_BASE + "/scene_intercom.jpg", title: "3. Final: DPDFNet-8 + LavaSR v2 48 kHz", short: "3. + LavaSR v2 48 kHz", sub: "Denoised + Restored", dur: "0:08", hook: "Coupled DPDFNet-8 denoiser + LavaSR v2 48 kHz studio restoration (DNSMOS 1.19 -> 3.29).", quote: '"Crisp 48 kHz studio air restored completely offline."', url: AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav" },
-        { art: ASSETS_BASE + "/scene_code.jpg", title: "4. Quiet Room 0 dB Pass-Through Proof", short: "4. Quiet Room Untouched", sub: "Adaptive 0 dB Bypass", dur: "0:07", hook: "When the room is quiet, per-frame adaptive capping applies 0 dB attenuation so speech stays crystal clear.", quote: '"Zero muffled consonants in quiet rooms."', url: AUDIO_BASE + "dpdfnet_48khz_clean.wav" }
+        { art: ASSETS_BASE + "/scene_intercom.jpg", title: "3. Final: DPDFNet-8 + LavaSR v2 48 kHz", short: "3. + LavaSR v2 48 kHz", sub: "Denoised + Restored", dur: "0:08", hook: "Coupled DPDFNet-8 denoiser + LavaSR v2 48 kHz studio restoration (DNSMOS 1.19 -> 3.29).", quote: '"Crisp 48 kHz studio air restored completely offline."', url: AUDIO_BASE + "03_dpdfnet8_plus_lavasr_v2_48khz.wav" }
       ]
     },
     {
@@ -2210,7 +2210,7 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       },
       {
         audio: [
-          { label: "Hear Clean 48 kHz Turn", url: AUDIO_BASE + "dpdfnet_48khz_clean.wav" }
+          { label: "Hear Clean Studio Voice", url: AUDIO_BASE + "af_heart_spoken_prose.wav" }
         ],
         stages: [
           { k: "INPUT", t: "Natural Pauses & Barge-In", p: "User pauses mid-thought ('Wait... turn on the kitchen light') or interrupts a speaking assistant.", eng: "Traditional fixed 1.2 s silence timers either cut people off mid-thought or add 1+ second lag.", m: "Live 16 kHz stream" },
