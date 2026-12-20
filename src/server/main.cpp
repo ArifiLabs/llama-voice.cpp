@@ -1008,6 +1008,13 @@ struct ServerState {
     llama_voice::dsp::AecStats         live_aec_stats;
     bool                               beamform_enabled = false;
     llama_voice::dsp::BeamformerConfig beamform_cfg;
+    std::vector<std::pair<float, float>> ignore_doa_ranges;
+    int64_t                            doa_max_age_ms   = 3000;
+    mutable std::mutex                 live_doa_mu;
+    float                              live_doa_deg     = 0.0f;
+    int64_t                            live_doa_ms      = 0;
+    std::string                        live_doa_source;
+    std::atomic<uint64_t>              doa_ignore_drops{0};
     bool                               dereverb_enabled = false;
     llama_voice::dsp::DereverbConfig   dereverb_cfg;
     std::string                        wake_path;
@@ -1563,6 +1570,83 @@ struct ServerState {
         return true;
     }
 
+    void update_live_doa(float deg, const std::string & source) {
+        if (!std::isfinite(deg)) return;
+        const float norm = llama_voice::dsp::MultiMicBeamformer::normalize_angle_360(deg);
+        std::lock_guard<std::mutex> lk(live_doa_mu);
+        live_doa_deg    = norm;
+        live_doa_ms     = now_ms();
+        live_doa_source = source.empty() ? "external" : source;
+    }
+
+    bool angle_in_any_ignore_cone(float deg) const {
+        for (const auto & r : ignore_doa_ranges) {
+            if (llama_voice::dsp::MultiMicBeamformer::angle_in_cone_deg(deg, r.first, r.second)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool get_live_doa(float & deg_out, int64_t & age_ms_out, std::string & src_out, bool & ignored_out) const {
+        const int64_t now = now_ms();
+        std::lock_guard<std::mutex> lk(live_doa_mu);
+        if (live_doa_ms <= 0) {
+            deg_out     = 0.0f;
+            age_ms_out  = -1;
+            src_out.clear();
+            ignored_out = false;
+            return false;
+        }
+        deg_out     = live_doa_deg;
+        age_ms_out  = std::max<int64_t>(0, now - live_doa_ms);
+        src_out     = live_doa_source;
+        ignored_out = (age_ms_out <= doa_max_age_ms) && angle_in_any_ignore_cone(deg_out);
+        return true;
+    }
+
+    bool is_live_doa_ignored(float * deg_out = nullptr, std::string * src_out = nullptr, int64_t * age_out = nullptr) const {
+        static const bool doa_gate_enabled = []() {
+            const char * e = std::getenv("GGML_ARIFI_DOA_GATE");
+            return !(e && std::strcmp(e, "0") == 0);
+        }();
+        if (!doa_gate_enabled || ignore_doa_ranges.empty()) return false;
+        float deg = 0.0f;
+        int64_t age = -1;
+        std::string src;
+        bool ignored = false;
+        if (!get_live_doa(deg, age, src, ignored)) return false;
+        if (deg_out) *deg_out = deg;
+        if (src_out) *src_out = src;
+        if (age_out) *age_out = age;
+        return ignored;
+    }
+
+    std::string build_live_doa_json() const {
+        float deg = 0.0f;
+        int64_t age = -1;
+        std::string src;
+        bool ignored = false;
+        const bool has = get_live_doa(deg, age, src, ignored);
+        const bool fresh = has && age >= 0 && age <= doa_max_age_ms;
+        std::ostringstream js;
+        js << "{\"has_doa\":" << (has ? "true" : "false")
+           << ",\"fresh\":" << (fresh ? "true" : "false")
+           << ",\"doa_deg\":" << deg
+           << ",\"age_ms\":" << age
+           << ",\"max_age_ms\":" << doa_max_age_ms
+           << ",\"source\":\"" << json_escape(src) << "\""
+           << ",\"ignored\":" << (ignored ? "true" : "false")
+           << ",\"ignore_drops\":" << doa_ignore_drops.load()
+           << ",\"ignore_ranges\":[";
+        for (size_t i = 0; i < ignore_doa_ranges.size(); ++i) {
+            if (i > 0) js << ",";
+            js << "[" << ignore_doa_ranges[i].first << "," << ignore_doa_ranges[i].second << "]";
+        }
+        js << "]}";
+        return js.str();
+    }
+
     std::string build_voice_context_json_locked() const {
         const int64_t now = now_ms();
         const int64_t wake_age = (last_wake_ms > 0) ? std::max<int64_t>(0, now - last_wake_ms) : -1;
@@ -1575,6 +1659,11 @@ struct ServerState {
             : last_wake_speaker_cos;
         llama_voice::SpeakerPersonCard active_card;
         const bool has_card = get_speaker_card_cached(active_spk, active_card);
+        float doa_deg = 0.0f;
+        int64_t doa_age = -1;
+        std::string doa_src;
+        bool doa_ignored = false;
+        (void) get_live_doa(doa_deg, doa_age, doa_src, doa_ignored);
         std::ostringstream js;
         js << "{\"speaker\":\"" << json_escape(active_spk)
            << "\",\"speaker_cos\":" << active_cos
@@ -1585,7 +1674,11 @@ struct ServerState {
            << "\",\"wake_age_ms\":" << wake_age
            << ",\"last_transcript\":\"" << json_escape(last_stt_text)
            << "\",\"transcript_speaker\":\"" << json_escape(last_stt_speaker)
-           << "\",\"transcript_age_ms\":" << stt_age;
+           << "\",\"transcript_age_ms\":" << stt_age
+           << ",\"doa_deg\":" << doa_deg
+           << ",\"doa_age_ms\":" << doa_age
+           << ",\"doa_source\":\"" << json_escape(doa_src) << "\""
+           << ",\"doa_ignored\":" << (doa_ignored ? "true" : "false");
         if (has_card) {
             js << ",\"speaker_card\":" << speaker_card_to_json(active_card);
         }
@@ -10858,6 +10951,10 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"aec_loopback_connected\":" << (state.playback_ref_ring.is_live_connected(ServerState::now_ms()) ? "true" : "false")
            << ",\"aec_loopback_active\":" << (state.playback_ref_ring.is_live_active(ServerState::now_ms()) ? "true" : "false")
            << ",\"beamform_enabled\":" << (state.beamform_enabled ? "true" : "false")
+           << ",\"beamform_auto_steer\":" << (state.beamform_cfg.auto_steer ? "true" : "false")
+           << ",\"beamform_has_null\":" << (state.beamform_cfg.has_null_angle ? "true" : "false")
+           << ",\"doa_ignore_ranges\":" << state.ignore_doa_ranges.size()
+           << ",\"doa_ignore_drops\":" << state.doa_ignore_drops.load()
            << ",\"dereverb_enabled\":" << (state.dereverb_enabled ? "true" : "false")
            << ",\"followup_s\":" << state.wake_followup_s
            << ",\"followup_triggers\":" << state.followup_triggers.load()
@@ -13379,6 +13476,19 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             bcfg.mic_spacing_m = std::clamp(std::strtof(sp_s.c_str(), nullptr) / 1000.0f, 0.01f, 1.0f);
         }
         if (get_query_param("circular") == "1") bcfg.circular = true;
+        if (get_query_param("auto_steer") == "1") bcfg.auto_steer = true;
+        if (const std::string n_s = get_query_param("null_angle"); !n_s.empty()) {
+            bcfg.has_null_angle = true;
+            bcfg.null_angle_deg = std::strtof(n_s.c_str(), nullptr);
+        }
+        if (const std::string ig_s = get_query_param("ignore_range"); !ig_s.empty()) {
+            float lo = 0.0f, hi = 0.0f;
+            if (llama_voice::dsp::MultiMicBeamformer::parse_doa_range(ig_s, lo, hi)) {
+                bcfg.has_ignore_cone = true;
+                bcfg.ignore_min_deg  = lo;
+                bcfg.ignore_max_deg  = hi;
+            }
+        }
         llama_voice::dsp::MultiMicBeamformer bf(bcfg);
         llama_voice::dsp::BeamformerStats bst{};
         auto clean_f = bf.process_offline(interleaved, &bst);
@@ -13397,11 +13507,53 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
             close_socket(fd);
             return;
         }
-        char bhdr[256];
+        char bhdr[384];
         std::snprintf(bhdr, sizeof(bhdr),
-                      "X-Beamform-Channels: %u\r\nX-Beamform-Angle-Deg: %.1f\r\nX-Beamform-DOA-Deg: %.1f\r\nX-Beamform-Suppression-dB: %.2f\r\nX-Beamform-Ms: %.2f\r\n",
-                      wav_ch, bcfg.target_angle_deg, bst.detected_doa_deg, bst.suppression_db, bst.total_ms);
+                      "X-Beamform-Channels: %u\r\nX-Beamform-Angle-Deg: %.1f\r\nX-Beamform-Steer-Deg: %.1f\r\nX-Beamform-DOA-Deg: %.1f\r\nX-Beamform-DOA-Ignored: %d\r\nX-Beamform-Suppression-dB: %.2f\r\nX-Beamform-Ms: %.2f\r\n",
+                      wav_ch, bcfg.target_angle_deg, bst.active_steer_deg, bst.detected_doa_deg,
+                      bst.doa_in_ignored_cone ? 1 : 0, bst.suppression_db, bst.total_ms);
         send_http_response(fd, 200, "OK", "audio/wav", reinterpret_cast<const char *>(encoded.data()), encoded.size(), bhdr);
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "GET" && path == "/v1/audio/doa") {
+        const std::string js = state.build_live_doa_json();
+        send_http_response(fd, 200, "OK", "application/json", js.data(), js.size());
+        close_socket(fd);
+        return;
+    }
+
+    if (method == "POST" && path == "/v1/audio/doa") {
+        double deg_v = 0.0;
+        bool has_deg = false;
+        if (const std::string d_s = get_query_param("deg"); !d_s.empty()) {
+            char * endp = nullptr;
+            deg_v = std::strtod(d_s.c_str(), &endp);
+            has_deg = (endp && endp != d_s.c_str() && std::isfinite(deg_v));
+        }
+        if (!has_deg && !body.empty()) {
+            has_deg = json_get_number(body, "doa_deg", deg_v) ||
+                      json_get_number(body, "azimuth_deg", deg_v) ||
+                      json_get_number(body, "angle_deg", deg_v);
+        }
+        if (!has_deg || !std::isfinite(deg_v)) {
+            const std::string e = "{\"error\":{\"message\":\"POST /v1/audio/doa requires numeric doa_deg (or azimuth_deg / angle_deg / ?deg=)\"}}";
+            send_http_response(fd, 400, "Bad Request", "application/json", e.data(), e.size());
+            close_socket(fd);
+            return;
+        }
+        std::string src = get_query_param("source");
+        if (src.empty() && !body.empty()) {
+            (void) json_get_string(body, "source", src);
+        }
+        state.update_live_doa(static_cast<float>(deg_v), src);
+        if (!state.voice_context_file.empty()) {
+            std::lock_guard<std::mutex> lk(state.last_wake_mu);
+            state.flush_voice_context_file_locked();
+        }
+        const std::string js = state.build_live_doa_json();
+        send_http_response(fd, 200, "OK", "application/json", js.data(), js.size());
         close_socket(fd);
         return;
     }
@@ -17392,6 +17544,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         wyo_wake_bf = std::make_unique<llama_voice::dsp::MultiMicBeamformer>(bcfg);
                     }
                     mono = wyo_wake_bf->process_interleaved_pcm16(std::span<const int16_t>(p16, frames * wake_ch));
+                    const auto bst_live = wyo_wake_bf->stats();
+                    if (bst_live.doa_valid) {
+                        state.update_live_doa(static_cast<float>(bst_live.detected_doa_deg), "beamformer");
+                    }
                 } else {
                     mono.resize(frames);
                     for (size_t i = 0; i < frames; ++i) {
@@ -17455,6 +17611,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 for (const auto & h : hits) {
                     if (h.is_nearmiss && !state.wake_verify) {
                         continue; // Never fire unverified soft-ear near-misses
+                    }
+                    {
+                        float ig_deg = 0.0f;
+                        int64_t ig_age = -1;
+                        std::string ig_src;
+                        if (state.is_live_doa_ignored(&ig_deg, &ig_src, &ig_age)) {
+                            state.doa_ignore_drops.fetch_add(1);
+                            if (!h.is_nearmiss) wake_sess->clear_refractory(h.model);
+                            std::fprintf(stderr,
+                                         "[Wyoming Wake] DOA-IGNORE-DROP %s prob=%.3f (doa=%.1f deg, src=%s, age=%lldms)\n",
+                                         h.model.c_str(), h.probability, ig_deg, ig_src.c_str(),
+                                         static_cast<long long>(ig_age));
+                            continue;
+                        }
                     }
                     auto recent_pcm       = wake_sess->recent_audio_16k(40000); // last 2.5 s @ 16 kHz
                     auto recent_clean_f32 = (wake_sess->has_dpdfnet_branch() && state.wake_cfg.dpdfnet_blend >= 0.70f)
@@ -17636,6 +17806,21 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     const bool ready_eval = fu_in_speech &&
                         ((fu_speech_chunks >= 22) || (fu_speech_chunks >= 6 && fu_sil_chunks >= 10));
                     if (ready_eval && fu_speech_pcm.size() >= 4800) {
+                        {
+                            float ig_deg = 0.0f;
+                            int64_t ig_age = -1;
+                            std::string ig_src;
+                            if (state.is_live_doa_ignored(&ig_deg, &ig_src, &ig_age)) {
+                                state.doa_ignore_drops.fetch_add(1);
+                                state.followup_chatter_drops.fetch_add(1);
+                                std::fprintf(stderr,
+                                             "[Wyoming Wake] FOLLOW-UP DOA-IGNORE-DROP (doa=%.1f deg, src=%s, age=%lldms)\n",
+                                             ig_deg, ig_src.c_str(), static_cast<long long>(ig_age));
+                                reset_followup_vad();
+                                fu_cooldown_until_ms = fu_now + 1200;
+                                continue;
+                            }
+                        }
                         const auto fu_clean = wake_sess->has_dpdfnet_branch()
                             ? wake_sess->recent_dpdfnet_audio_16k(fu_speech_pcm.size())
                             : std::vector<float>{};
@@ -17951,6 +18136,19 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                 const std::string vs_model = !wake_primary_name.empty()
                                     ? wake_primary_name
                                     : (!state.wake.models().empty() ? state.wake.models().front().name : std::string("custom"));
+                                {
+                                    float ig_deg = 0.0f;
+                                    int64_t ig_age = -1;
+                                    std::string ig_src;
+                                    if (state.is_live_doa_ignored(&ig_deg, &ig_src, &ig_age)) {
+                                        state.doa_ignore_drops.fetch_add(1);
+                                        std::fprintf(stderr,
+                                                     "[Wyoming Wake] VAD-SPOTTER SLIDE DOA-IGNORE-DROP (doa=%.1f deg, src=%s, age=%lldms)\n",
+                                                     ig_deg, ig_src.c_str(), static_cast<long long>(ig_age));
+                                        vs_cooldown_until_ms = fu_now + 800;
+                                        continue;
+                                    }
+                                }
                                 state.wake_vad_checked.fetch_add(1);
                                 auto vver = state.verify_vad_spotter(vs_model, probe_raw, probe_clean, playback_on);
                                 if (vver.accepted) {
@@ -18024,6 +18222,20 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                             const std::string vs_model = !wake_primary_name.empty()
                                 ? wake_primary_name
                                 : (!state.wake.models().empty() ? state.wake.models().front().name : std::string("custom"));
+                            {
+                                float ig_deg = 0.0f;
+                                int64_t ig_age = -1;
+                                std::string ig_src;
+                                if (state.is_live_doa_ignored(&ig_deg, &ig_src, &ig_age)) {
+                                    state.doa_ignore_drops.fetch_add(1);
+                                    std::fprintf(stderr,
+                                                 "[Wyoming Wake] VAD-SPOTTER DOA-IGNORE-DROP (doa=%.1f deg, src=%s, age=%lldms)\n",
+                                                 ig_deg, ig_src.c_str(), static_cast<long long>(ig_age));
+                                    reset_vad_spotter(false);
+                                    vs_cooldown_until_ms = fu_now + 800;
+                                    continue;
+                                }
+                            }
                             state.wake_vad_checked.fetch_add(1);
                             auto vver = state.verify_vad_spotter(vs_model, vs_speech_raw, vs_speech_clean, playback_on);
                             if (vver.accepted) {
@@ -18060,6 +18272,15 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const int64_t stop_now = ServerState::now_ms();
                 const bool playback_on = state.is_playback_active();
                 if (stop_now >= vs_cooldown_until_ms && !(playback_on && !state.aec_enabled)) {
+                    float ig_deg = 0.0f;
+                    int64_t ig_age = -1;
+                    std::string ig_src;
+                    if (state.is_live_doa_ignored(&ig_deg, &ig_src, &ig_age)) {
+                        state.doa_ignore_drops.fetch_add(1);
+                        std::fprintf(stderr,
+                                     "[Wyoming Wake] VAD-SPOTTER EOS DOA-IGNORE-DROP (doa=%.1f deg, src=%s, age=%lldms)\n",
+                                     ig_deg, ig_src.c_str(), static_cast<long long>(ig_age));
+                    } else {
                     const std::string vs_model = !wake_primary_name.empty()
                         ? wake_primary_name
                         : (!state.wake.models().empty() ? state.wake.models().front().name : std::string("custom"));
@@ -18072,6 +18293,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                                      "[Wyoming Wake] VAD-SPOTTER EOS-DROP (reason=%s, sp=%d, sil=%d, stt=%s)\n",
                                      vver.reason.c_str(), vs_speech_chunks, vs_sil_chunks,
                                      vver.stt_text.empty() ? "-" : vver.stt_text.c_str());
+                    }
                     }
                 }
             }
@@ -18214,6 +18436,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         wyo_asr_bf = std::make_unique<llama_voice::dsp::MultiMicBeamformer>(bcfg);
                     }
                     chunk_mono = wyo_asr_bf->process_interleaved_pcm16(std::span<const int16_t>(p16, frames * asr_ch));
+                    const auto bst_asr = wyo_asr_bf->stats();
+                    if (bst_asr.doa_valid) {
+                        state.update_live_doa(static_cast<float>(bst_asr.detected_doa_deg), "beamformer");
+                    }
                 } else {
                     chunk_mono.resize(frames);
                     for (size_t i = 0; i < frames; ++i) {
@@ -18574,6 +18800,10 @@ void print_usage(const char * prog) {
         "  --beamform-angle <deg>     Target look azimuth in degrees for multi-mic beamformer (default: 0.0)\n"
         "  --beamform-spacing-mm <mm> Inter-mic spacing or circular diameter in mm (default: 65.0)\n"
         "  --beamform-circular        Use uniform circular array geometry instead of linear array\n"
+        "  --beamform-auto-steer      Auto-track active speaker via M-mic SRP-PHAT 360-deg DOA\n"
+        "  --beamform-null-angle <d>  Fixed interferer azimuth (e.g. TV/fan) for instant LCMV spatial nulling\n"
+        "  --ignore-doa-range <a:b>   Repeatable physical ignore cone (e.g. 20:50 or 345:15) dropping wakes from TV/noise direction\n"
+        "  --doa-max-age-ms <ms>      Freshness window for external/live DOA gating (default: 3000)\n"
         "  --dereverb                 Enable zero-VRAM causal Online WPE + Lebart dereverberation on Wyoming Wake/STT\n"
         "  --dereverb-strength <f>    Online dereverberation wet blend 0..1 (default: 0.85)\n"
         "  --dereverb-rt60 <sec>      Estimated room RT60 in seconds for late-tail suppression (default: 0.55)\n"
@@ -18760,6 +18990,8 @@ int main(int argc, char ** argv) {
     llama_voice::dsp::AecConfig aec_cfg;
     bool        beamform_enabled   = false;
     llama_voice::dsp::BeamformerConfig beamform_cfg;
+    std::vector<std::pair<float, float>> ignore_doa_ranges;
+    int64_t     doa_max_age_ms     = 3000;
     bool        dereverb_enabled   = false;
     llama_voice::dsp::DereverbConfig dereverb_cfg;
     if (const char * ev_dr = std::getenv("GGML_ARIFI_DEREVERB"); ev_dr && ev_dr[0] == '1') {
@@ -19093,6 +19325,22 @@ int main(int argc, char ** argv) {
         else if (a == "--beamform-angle" && i + 1 < argc) { beamform_cfg.target_angle_deg = std::strtof(argv[++i], nullptr); beamform_enabled = true; }
         else if (a == "--beamform-spacing-mm" && i + 1 < argc) { beamform_cfg.mic_spacing_m = std::clamp(std::strtof(argv[++i], nullptr) / 1000.0f, 0.01f, 1.0f); beamform_enabled = true; }
         else if (a == "--beamform-circular") { beamform_cfg.circular = true; beamform_enabled = true; }
+        else if (a == "--beamform-auto-steer") { beamform_cfg.auto_steer = true; beamform_enabled = true; }
+        else if (a == "--beamform-null-angle" && i + 1 < argc) { beamform_cfg.has_null_angle = true; beamform_cfg.null_angle_deg = std::strtof(argv[++i], nullptr); beamform_enabled = true; }
+        else if (a == "--ignore-doa-range" && i + 1 < argc) {
+            float lo = 0.0f, hi = 0.0f;
+            if (!llama_voice::dsp::MultiMicBeamformer::parse_doa_range(argv[++i], lo, hi)) {
+                std::fprintf(stderr, "Invalid --ignore-doa-range (expected min:max degrees, e.g. 20:50 or 345:15): %s\n", argv[i]);
+                return 1;
+            }
+            ignore_doa_ranges.emplace_back(lo, hi);
+            if (!beamform_cfg.has_ignore_cone) {
+                beamform_cfg.has_ignore_cone = true;
+                beamform_cfg.ignore_min_deg  = lo;
+                beamform_cfg.ignore_max_deg  = hi;
+            }
+        }
+        else if (a == "--doa-max-age-ms" && i + 1 < argc) { doa_max_age_ms = std::clamp<int64_t>(std::atoll(argv[++i]), 200, 60000); }
         else if (a == "--dereverb") dereverb_enabled = true;
         else if (a == "--dereverb-strength" && i + 1 < argc) { dereverb_cfg.strength = std::clamp(std::strtof(argv[++i], nullptr), 0.0f, 1.0f); dereverb_enabled = true; }
         else if (a == "--dereverb-rt60" && i + 1 < argc) { dereverb_cfg.estimated_rt60_s = std::clamp(std::strtof(argv[++i], nullptr), 0.15f, 2.0f); dereverb_enabled = true; }
@@ -19509,6 +19757,8 @@ int main(int argc, char ** argv) {
     }
     state.beamform_enabled        = beamform_enabled;
     state.beamform_cfg            = beamform_cfg;
+    state.ignore_doa_ranges       = ignore_doa_ranges;
+    state.doa_max_age_ms          = doa_max_age_ms;
     state.dereverb_enabled        = dereverb_enabled;
     state.dereverb_cfg            = dereverb_cfg;
     state.wake_verify             = wake_verify;

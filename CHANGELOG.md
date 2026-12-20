@@ -2,6 +2,13 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
+## [Unreleased] (Stacking v0.7.2)
+
+- **Multi-Mic 360° SRP-PHAT DOA, Auto-Steer, Deterministic LCMV Fixed Spatial Nulling & Physical DOA Ignore-Cone Gate (`include/llama_voice/beamformer.hpp`, `src/dsp/beamformer.cpp`, `src/server/main.cpp`, `tests/test_beamformer.cpp`):**
+  - **Full M-Mic 360° Broadband SRP-PHAT DOA (`estimate_doa_multimic_deg`):** Replaced the 2-channel `(c0, c1)` shortcut in offline stats and added streaming broadband SRP-PHAT across all `M*(M-1)/2` mic pairs (`300-4000 Hz`, zero heap allocations per hop), resolving all 4 quadrants around circular 4-to-8 mic arrays (`0°`, `45°`, `135°`, `210°`, `315°`) to **`0.0°` error (`conf=1.00`)** with zero 180° front/back ambiguity.
+  - **Streaming Auto-Steering (`--beamform-auto-steer`) & Deterministic LCMV Fixed Spatial Nulling (`--beamform-null-angle <deg>`):** Added WNG-bounded closed-form LCMV quiescent weights delivering an **`18.91 dB` instantaneous null from block #0** (`target_corr=0.9981`, degenerate `null==target` safe) and circular EMA auto-steering that tracks speakers behind the mic (`210° -> 213.8°`, lifting simultaneous speech `corr 0.510 -> 0.881`) while resetting GSC basis cleanly on `>=15°` jumps and refusing to steer into configured TV/noise cones.
+  - **Live External DOA Bridge & Physical TV/Noise Ignore Cone (`POST/GET /v1/audio/doa`, `--ignore-doa-range <a:b>`, `--doa-max-age-ms <ms>`, `GGML_ARIFI_DOA_GATE=0|1`):** Works seamlessly for BOTH USB multi-mic arrays (`source="beamformer"`) AND Wi-Fi satellites (e.g. ReSpeaker XVF3800 `LEDBeamSensor` via Home Assistant). Rejects wake, follow-up, and VAD-spotter false triggers from configured physical TV/fan cones (including `345:15` wrap-around) in `0 ms` (`0 MiB` VRAM) before Stage-2 STT/WeSpeaker run, and publishes live `doa_deg`, `doa_age_ms`, `doa_source`, and `doa_ignored` into `voice_context.json` and `/health`. Verified across 7 adversarial cases in `test_beamformer` (native + portable `-march=x86-64-v3`, `0` warnings, `0` `%zmm`) and isolated `:18199` HTTP E2E checks.
+
 ## [v0.7.1] - 2026-12-18
 
 - **Neural-First SAVA EOT & Multilingual UTF-8 Structural Gate (`include/llama_voice/stream_chunker.hpp`, `include/llama_voice/wyoming_eos.hpp`, `src/server/main.cpp`, `tests/test_stream_chunker.cpp`, `tests/test_wyoming_eos.cpp`):**
