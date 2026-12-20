@@ -416,6 +416,136 @@ int main() {
               "trailing fullwidth CJK comma must fail structural gate");
     }
 
-    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap, cohesive short-reply & Smart-EOS checks passed)\n");
+    // 17. Directive-tag spoken-char measurement & Chunk 1 -> Chunk 2 runway-aware pacing:
+    //     Guards against the 9/9 mid-reply playback starvation bug where leading `[expr:...]` / `[mood:...]`
+    //     tags counted toward `first_sentence_min_chars=28` (flushing tiny 0.5s "Oh?" openers) and Chunk 2
+    //     buffered 106-132 chars in one pass while Chunk 1 only had 0.50-2.95s of playback runway.
+    {
+        // (a) Leading invisible tags must NEVER trigger a tiny 0.5s opener in pop_ready_clause or WyomingTtsState
+        std::string raw_pending = "[expr:expressive] [mood:manic] Oh? ";
+        CHECK(StreamChunker::pop_ready_clause(raw_pending, true).empty(),
+              "pop_ready_clause must ignore invisible directive bytes and NOT flush 'Oh?' alone");
+        raw_pending += "Well, well. ";
+        CHECK(StreamChunker::pop_ready_clause(raw_pending, true).empty(),
+              "pop_ready_clause must keep buffering while spoken chars remain < first_sentence_min_chars (28)");
+        raw_pending += "You really think you can catch me tonight? ";
+        const std::string opened = StreamChunker::pop_ready_clause(raw_pending, true);
+        CHECK(!opened.empty(), "full opening sentence with leading tags must flush once >= 28 spoken chars");
+        CHECK(opened.find("[expr:expressive] [mood:manic] Oh?") == 0,
+              "opening flush must preserve leading directive tags and 'Oh?' intact");
+        CHECK(StreamChunker::spoken_char_count(opened) >= 45,
+              "opening flush must carry substantial spoken runway (>= 45 spoken chars)");
+
+        // Same check through WyomingTtsState streaming chunks (including tag-only delta first)
+        WyomingTtsState st_tag;
+        st_tag.on_start();
+        CHECK(st_tag.on_chunk("[expr:expressive] [mood:manic] ").empty(), "tag-only opener must buffer");
+        CHECK(st_tag.on_chunk("Oh? ").empty(), "tiny 'Oh?' after tags must NOT flush as a 0.5s Chunk 1");
+        const std::string c1_tag = st_tag.on_chunk("You really think you can catch me tonight? Next line starts here");
+        CHECK(c1_tag == "[expr:expressive] [mood:manic] Oh? You really think you can catch me tonight?",
+              "WyomingTtsState must merge tiny tagged opener with the following sentence");
+        const auto rem_tag = st_tag.on_stop();
+        CHECK(rem_tag.size() == 1 && rem_tag[0] == "Next line starts here",
+              "remainder after merged tagged opener must stay intact");
+
+        // (b) Runway-aware Chunk 2 pacing on live streaming deltas (exact 2.95s Chunk 1 / RTF 0.6537 scenario)
+        WyomingTtsState st_pace;
+        st_pace.on_start();
+        const std::string c1_joker = st_pace.on_chunk(
+            "[expr:expressive] [mood:dark] The shadows never really sleep around here. Next ");
+        CHECK(c1_joker == "[expr:expressive] [mood:dark] The shadows never really sleep around here.",
+              "43-spoken-char Chunk 1 must emit cleanly with tags intact");
+        st_pace.record_emitted_audio(2.95, 1.928); // RTF = 0.6537, runway = 2.95 s
+        const auto tight_cfg = st_pace.effective_follow_cfg();
+        CHECK(tight_cfg.max_oneshot_chars <= 64 && tight_cfg.allow_sub120_clause_split,
+              "short 2.95s Chunk 1 at high RTF must tighten Chunk 2 cap to <= 64 spoken chars");
+
+        const std::string chunk2_body =
+            "Every single time you try to hide the truth, the shadows in Gotham just laugh a little louder in the dark. ";
+        std::vector<std::string> emitted_c2;
+        for (size_t off = 0; off < chunk2_body.size(); off += 14) {
+            std::string r = st_pace.on_chunk(chunk2_body.substr(off, 14));
+            while (!r.empty()) {
+                emitted_c2.push_back(r);
+                // Simulate Chunk 2 finishing with 5.10s audio in 1.75s synth -> runway jumps to 6.30s
+                if (emitted_c2.size() == 1) {
+                    st_pace.record_emitted_audio(5.10, 1.75);
+                }
+                r = st_pace.on_chunk("");
+            }
+        }
+        CHECK(!emitted_c2.empty(), "108-char Chunk 2 behind short 2.95s Chunk 1 must emit early before buffering all 108 chars");
+        CHECK(StreamChunker::spoken_char_count(emitted_c2[0]) <= 64,
+              "paced Chunk 2 head must stay <= 64 spoken chars so synth finishes inside Chunk 1 playback");
+        CHECK(st_pace.play_runway_s() > 5.0, "runway must accumulate cleanly after Chunk 2 finishes");
+        CHECK(st_pace.effective_follow_cfg().max_oneshot_chars == StreamChunkerConfig{}.max_oneshot_chars,
+              "Chunk 3+ must relax back to full 155-char cohesive cap once runway >= 4.8s");
+        const auto tail_c2 = st_pace.on_stop();
+        std::string joined_c2;
+        for (const auto & s : emitted_c2) {
+            if (!joined_c2.empty()) joined_c2 += " ";
+            joined_c2 += s;
+        }
+        for (const auto & s : tail_c2) {
+            if (!joined_c2.empty()) joined_c2 += " ";
+            joined_c2 += s;
+        }
+        CHECK(joined_c2 == "Next " + StreamChunker::trim(chunk2_body),
+              "runway-paced Chunk 2 streaming split must preserve every word verbatim");
+
+        // (c) Runway-aware Chunk 2 split on on_stop() + runway readable after on_stop() + no tiny orphan tails
+        WyomingTtsState st_stop;
+        st_stop.on_start();
+        CHECK(!st_stop.on_chunk("[expr:expressive] [mood:dark] The shadows never really sleep around here. ").empty(),
+              "Chunk 1 emits before on_stop test");
+        st_stop.record_emitted_audio(2.95, 1.928);
+        // Feed 40-char partial + remaining 67 chars right at stop (total 107 chars in pending_)
+        CHECK(st_stop.on_chunk("Every single time you try to hide the ").empty(), "38-char partial stays buffered");
+        const auto stop_clauses = st_stop.on_stop();
+        CHECK(stop_clauses.size() == 1, "38-char pending on_stop stays 1 clause");
+
+        WyomingTtsState st_stop2;
+        st_stop2.on_start();
+        CHECK(!st_stop2.on_chunk("[expr:expressive] [mood:dark] The shadows never really sleep around here. ").empty(),
+              "Chunk 1 emits before 107-char on_stop test");
+        st_stop2.record_emitted_audio(2.95, 1.928);
+        // Suppose on_chunk saw a 72-char complete sentence (slightly above 60, within +18 orphan tolerance)
+        const std::string cohesive_72 = "I checked all the downstairs lights and everything looks locked up tight.";
+        CHECK(st_stop2.on_chunk(cohesive_72) == cohesive_72,
+              "73-char complete Chunk 2 within orphan tolerance stays 1 cohesive clause instead of leaving a 2-word tail");
+        CHECK(st_stop2.on_stop().empty(), "no orphan tail after cohesive 73-char Chunk 2");
+
+        // Now verify a 108-char single sentence delivered in one burst at on_stop (or split on on_chunk) splits cleanly
+        WyomingTtsState st_stop3;
+        st_stop3.on_start();
+        CHECK(!st_stop3.on_chunk("[expr:expressive] [mood:dark] The shadows never really sleep around here. ").empty(),
+              "Chunk 1 emits before 108-char burst test");
+        st_stop3.record_emitted_audio(2.95, 1.928);
+        const std::string burst_108 =
+            "Every single time you try to hide the truth, the shadows in Gotham just laugh a little louder in the dark.";
+        const std::string c2_head = st_stop3.on_chunk(burst_108);
+        CHECK(!c2_head.empty() && StreamChunker::spoken_char_count(c2_head) <= 64,
+              "108-char Chunk 2 burst behind 2.95s Chunk 1 must split early at <= 64 spoken chars");
+        const auto c2_tail = st_stop3.on_stop();
+        CHECK(c2_tail.size() == 1 && StreamChunker::spoken_char_count(c2_tail[0]) >= 24,
+              "remainder after 108-char Chunk 2 split must be a substantial natural clause (>= 24 spoken chars)");
+        CHECK(st_stop3.play_runway_s() > 2.9 && st_stop3.last_synth_rtf() > 0.6,
+              "play_runway_s and last_synth_rtf must remain readable right after on_stop for speak_clauses_pipelined");
+        st_stop3.reset_runway();
+        CHECK(st_stop3.play_runway_s() < 0.0 && st_stop3.last_synth_rtf() == 0.0,
+              "reset_runway must clear runway & RTF cleanly for next one-shot synthesize");
+
+        // (d) split_for_synthesis counts spoken chars (ignoring invisible tags) so 135 spoken + 31 tag bytes stays 1 pass
+        const std::string tagged_135 =
+            "[expr:expressive] [mood:manic] "
+            "The living room lights are dimmed to thirty percent and the kitchen speakers are paused while everyone settles in for the movie tonight.";
+        CHECK(tagged_135.size() > 155 && StreamChunker::spoken_char_count(tagged_135) <= 155,
+              "test fixture must exceed 155 raw bytes while staying <= 155 spoken chars");
+        const auto sp_tagged = StreamChunker::split_for_synthesis(tagged_135, {}, false);
+        CHECK(sp_tagged.size() == 1 && sp_tagged[0] == tagged_135,
+              "split_for_synthesis must keep <= 155 spoken chars cohesive even when invisible tags push raw length > 155");
+    }
+
+    std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap, cohesive short-reply, Smart-EOS & runway-pacing checks passed)\n");
     return EXIT_SUCCESS;
 }

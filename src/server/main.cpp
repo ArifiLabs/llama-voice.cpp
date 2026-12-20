@@ -17313,6 +17313,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             auto bres = state.synthesize_breeze_tts_stream_locked(
                 text, bopts, on_chunk, breeze_first_cf, 16, 25, /*restore_48k=*/breeze_neural_48k);
             const double rtf = (bres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+            wyo_tts.record_emitted_audio(audio_s, bres.total_ms / 1000.0);
             std::fprintf(stderr, "[Wyoming TTS breeze-tts-2 stream] voice=%s mode=%s cfg=%dB sr=%u chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          voice_name.c_str(), bres.mode.c_str(), bres.cfg_branches, rate, text.size(), bres.ttfa_ms, audio_s, bres.total_ms, rtf);
         } else {
@@ -17324,6 +17325,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             const int qwen_first_cf = audio_started ? 6 : 12;
             auto qres = state.synthesize_qwen3_tts_stream_locked(text, qopts, on_chunk, qwen_first_cf, 10);
             const double rtf = (qres.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
+            wyo_tts.record_emitted_audio(audio_s, qres.total_ms / 1000.0);
             std::fprintf(stderr, "[Wyoming TTS qwen3-tts-12hz stream] voice=%s lang=%s chars=%zu ttfa=%.1f ms audio=%.2fs in %.1f ms (RTF=%.4f)\n",
                          qres.speaker.c_str(), qres.language.c_str(), text.size(), qres.ttfa_ms, audio_s, qres.total_ms, rtf);
         }
@@ -17361,6 +17363,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             }
             item.synth_ms = kres.total_ms;
             item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+            wyo_tts.record_emitted_audio(item.audio_s, kres.total_ms / 1000.0);
             const double rtf = (kres.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
             std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS kokoro-82m] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
                           kopts.voice.c_str(), text.size(), item.audio_s, kres.total_ms, rtf);
@@ -17381,6 +17384,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             }
             item.synth_ms = kres.total_ms;
             item.audio_s  = static_cast<double>(kres.audio.size()) / kres.sample_rate;
+            wyo_tts.record_emitted_audio(item.audio_s, kres.total_ms / 1000.0);
             const double rtf = (kres.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
             std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS kale-nano] voice=%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
                           kopts.voice.c_str(), text.size(), item.audio_s, kres.total_ms, rtf);
@@ -17388,10 +17392,21 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             return item;
         }
         // For Clause 1 before audio has started on live Wyoming, use 12-step OmniVoice so first-audio
-        // stays sub-second (~900 ms) while Clause 2..N (pipelined during playback) run full 16-step studio!
+        // stays sub-second (~900 ms) while Clause 2..N (pipelined during playback) run full 16-step studio.
+        // If playback runway is still tight (<3.2 s) under slow expressive voices or live LLM GPU contention
+        // (observed RTF >= 0.45), also keep 12-step on that follow-on clause to prevent mid-reply underrun
+        // (switches back to full 16-step automatically once runway builds >= 3.2 s; kill-switch: GGML_ARIFI_WYOMING_C2_PACING=0).
+        static const bool wyo_c2_pacing = []() {
+            const char * e = std::getenv("GGML_ARIFI_WYOMING_C2_PACING");
+            return !(e && e[0] == '0');
+        }();
+        const bool is_first_clause = (ci == 0 && !audio_started);
+        const bool tight_runway_guard = wyo_c2_pacing && !is_first_clause &&
+            wyo_tts.play_runway_s() >= 0.0 && wyo_tts.play_runway_s() < 3.2 &&
+            wyo_tts.last_synth_rtf() >= 0.45;
         llama_voice::SynthesisOptions wyo_c1_opts;
         const llama_voice::SynthesisOptions * wyo_override = nullptr;
-        if (!audio_started && ci == 0 && !llama_voice::BreezeActorRouter::is_fast_preset(voice_name)) {
+        if ((is_first_clause || tight_runway_guard) && !llama_voice::BreezeActorRouter::is_fast_preset(voice_name)) {
             VoiceEntry ve;
             if (state.try_resolve_voice(voice_name, ve) && ve.defaults.sampler.steps > 12) {
                 wyo_c1_opts = ve.defaults;
@@ -17415,6 +17430,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         }
         item.synth_ms = res.total_ms;
         item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
+        wyo_tts.record_emitted_audio(item.audio_s, res.total_ms / 1000.0);
         const double rtf = (res.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
         std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s%s%s%s%s%s%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
                       voice_name.c_str(),
@@ -18648,6 +18664,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             // "en" by default even when the assistant answers a multilingual question in French/Spanish/Italian.
             wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
             audio_started   = false;
+            wyo_tts.reset_runway();
             const auto probe_dir = llama_voice::VoiceDirectives::parse_segments(text);
             const size_t spoken_n = llama_voice::StreamChunker::spoken_char_count(text);
             // Breeze-TTS-2 is causal streaming with constant KV memory: keep cohesive multi-sentence replies

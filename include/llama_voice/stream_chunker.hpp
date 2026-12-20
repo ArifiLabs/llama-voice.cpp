@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -20,6 +21,8 @@ struct StreamChunkerConfig {
     size_t next_sentence_min_chars  = 90;
     // Split long non-streaming or trailing text into natural sentence chunks (~155 chars max).
     size_t max_oneshot_chars        = 155;
+    // Internal opt-in for runway-aware Chunk 2 pacing: allows clause splitting even when max_oneshot_chars is 60..119.
+    bool   allow_sub120_clause_split = false;
 };
 
 class StreamChunker {
@@ -299,14 +302,19 @@ public:
 
     // Attempt to extract one ready clause from `pending` (mutating `pending` to keep the remainder).
     // Returns empty string if more text should be buffered.
+    // All character thresholds are measured in SPOKEN characters (ignoring invisible `[expr:...]` / `[mood:...]`
+    // directives) so leading tag prefixes never trigger tiny 0.5s openers.
     static std::string pop_ready_clause(
         std::string &               pending,
         bool                        first_chunk,
         const StreamChunkerConfig & cfg = {}) {
+        const size_t total_spoken = spoken_char_count(pending);
         const size_t min_sent = first_chunk ? cfg.first_sentence_min_chars : cfg.next_sentence_min_chars;
 
-        auto find_sentence_cut = [&](size_t min_pos) -> size_t {
-            if (pending.size() < min_pos) return std::string::npos;
+        auto find_sentence_cut = [&](size_t min_spoken) -> size_t {
+            if (total_spoken < min_spoken) return std::string::npos;
+            const size_t min_pos = std::max<size_t>(1, byte_offset_for_spoken_chars(pending, min_spoken));
+            if (min_pos > pending.size()) return std::string::npos;
             if (first_chunk) {
                 // Scan forward for the opening chunk so a multi-sentence burst emits
                 // sentence 1 immediately for low TTFA instead of buffering every sentence.
@@ -324,9 +332,9 @@ public:
                     }
                 }
             } else {
-                // Scan backward up to max_oneshot_chars first so multi-sentence streaming bursts
-                // never concatenate two long sentences into a single >200-char Reverb-TTS pass.
-                const size_t cap = std::min(pending.size(), cfg.max_oneshot_chars);
+                // Scan backward up to max_oneshot_chars (spoken) first so multi-sentence streaming bursts
+                // never concatenate two long sentences into a single >max_oneshot_chars TTS pass.
+                const size_t cap = std::min(pending.size(), byte_offset_for_spoken_chars(pending, cfg.max_oneshot_chars) + 1);
                 if (cap > min_pos) {
                     for (size_t i = cap; i-- > min_pos; ) {
                         const char prev = pending[i - 1];
@@ -358,7 +366,7 @@ public:
                 }
             }
             // Also allow immediate flush when pending ends right on a sentence terminator (e.g., end of a chunk)
-            if (pending.size() >= min_pos && !is_inside_brackets(pending, pending.size())) {
+            if (total_spoken >= min_spoken && !is_inside_brackets(pending, pending.size())) {
                 const char last = pending.back();
                 if (last == '!' || last == '?' || last == '\n') {
                     return pending.size();
@@ -375,15 +383,17 @@ public:
         size_t cut = find_sentence_cut(min_sent);
 
         // Hard streaming cap on oversized single sentences (> max_oneshot_chars):
-        // Prevents a single 250+ char follow-on sentence from stalling TTS until its final period
-        // and causing multi-second OmniVoice synthesis / GPU scratch spikes.
-        if (cfg.max_oneshot_chars >= 120) {
+        // Prevents a single 250+ char follow-on sentence (or a 108-char Chunk 2 behind a short Chunk 1)
+        // from stalling TTS until its final period and starving playback.
+        const size_t split_floor = cfg.allow_sub120_clause_split ? 60 : 120;
+        if (cfg.max_oneshot_chars >= split_floor) {
+            const size_t cut_oversize_tol = cfg.allow_sub120_clause_split ? (cfg.max_oneshot_chars + 18) : cfg.max_oneshot_chars;
             const bool no_cut_oversized = (cut == std::string::npos &&
-                                           spoken_char_count(pending) > cfg.max_oneshot_chars);
+                                           total_spoken > cfg.max_oneshot_chars);
             const bool cut_oversized    = (cut != std::string::npos &&
-                                           spoken_char_count(pending.substr(0, cut)) > cfg.max_oneshot_chars);
+                                           spoken_char_count(pending.substr(0, cut)) > cut_oversize_tol);
             if (no_cut_oversized || cut_oversized) {
-                const bool balanced = cut_oversized || (spoken_char_count(pending) > cfg.max_oneshot_chars + 40);
+                const bool balanced = cut_oversized || (total_spoken > cfg.max_oneshot_chars + 40);
                 const size_t clause_cut = find_oversized_clause_cut(pending, cfg.max_oneshot_chars, balanced);
                 if (clause_cut != std::string::npos) {
                     cut = clause_cut;
@@ -392,11 +402,12 @@ public:
         }
 
         // Optional fast first-burst sub-clause flush (for live LLM->TTS SSE streaming):
-        // Flush the first natural comma/semicolon/colon or conjunction boundary once >= first_subclause_min_chars
+        // Flush the first natural comma/semicolon/colon or conjunction boundary once >= first_subclause_min_chars (spoken)
         // so TTS starts synthesizing immediately while the LLM is still streaming the opening sentence.
         if (cut == std::string::npos && first_chunk &&
-            cfg.first_subclause_min_chars > 0 && pending.size() >= cfg.first_subclause_min_chars) {
-            for (size_t i = cfg.first_subclause_min_chars; i < pending.size(); ++i) {
+            cfg.first_subclause_min_chars > 0 && total_spoken >= cfg.first_subclause_min_chars) {
+            const size_t sub_start = std::max<size_t>(1, byte_offset_for_spoken_chars(pending, cfg.first_subclause_min_chars));
+            for (size_t i = sub_start; i < pending.size(); ++i) {
                 const char prev = pending[i - 1];
                 const char cur  = pending[i];
                 if ((prev == ',' || prev == ';' || prev == ':') &&
@@ -411,20 +422,25 @@ public:
                     break;
                 }
             }
-            if (cut == std::string::npos && pending.size() >= cfg.first_subclause_min_chars + 16) {
+            if (cut == std::string::npos && total_spoken >= cfg.first_subclause_min_chars + 16) {
                 for (const char * conj : {" and ", " but ", " so ", " because ", " while "}) {
-                    const size_t p = pending.find(conj, cfg.first_subclause_min_chars);
-                    if (p != std::string::npos && !is_inside_brackets(pending, p)) {
-                        cut = p;
-                        break;
+                    size_t p = pending.find(conj, sub_start);
+                    while (p != std::string::npos) {
+                        if (!is_inside_brackets(pending, p)) {
+                            cut = p;
+                            break;
+                        }
+                        p = pending.find(conj, p + 1);
                     }
+                    if (cut != std::string::npos) break;
                 }
             }
         }
 
-        // For the very first chunk only, also allow flushing on a strong clause break (';' or ':') once long enough
-        if (cut == std::string::npos && first_chunk && pending.size() >= cfg.first_clause_min_chars) {
-            for (size_t i = cfg.first_clause_min_chars; i < pending.size(); ++i) {
+        // For the very first chunk only, also allow flushing on a strong clause break (';' or ':') once long enough (spoken)
+        if (cut == std::string::npos && first_chunk && total_spoken >= cfg.first_clause_min_chars) {
+            const size_t cl_start = std::max<size_t>(1, byte_offset_for_spoken_chars(pending, cfg.first_clause_min_chars));
+            for (size_t i = cl_start; i < pending.size(); ++i) {
                 const char prev = pending[i - 1];
                 const char cur  = pending[i];
                 if ((prev == ';' || prev == ':') &&
@@ -455,7 +471,7 @@ public:
         std::vector<std::string> out;
         const std::string cleaned = trim(text);
         if (!has_speech_chars(cleaned)) return out;
-        if (!low_ttfa_first && cleaned.size() <= cfg.max_oneshot_chars) {
+        if (!low_ttfa_first && spoken_char_count(cleaned) <= cfg.max_oneshot_chars) {
             out.push_back(cleaned);
             return out;
         }
@@ -468,6 +484,7 @@ public:
             const bool is_nl = (c == '\n');
             const bool is_end_punct = (c == '.' || c == '!' || c == '?') &&
                                       (i + 1 == cleaned.size() || std::isspace(static_cast<unsigned char>(cleaned[i + 1]))) &&
+                                      !is_inside_brackets(cleaned, i) &&
                                       !(c == '.' && is_abbreviation_dot(cleaned, i));
             if (is_nl || is_end_punct) {
                 std::string piece = trim(cleaned.substr(start, i - start + (is_nl ? 0 : 1)));
@@ -483,7 +500,8 @@ public:
 
         // Break any single oversized sentence (> max_oneshot_chars) at a natural balanced comma/clause
         // boundary outside '[...]' so long stories never produce an orphan 15-char setup + 280-char block.
-        if (cfg.max_oneshot_chars >= 120) {
+        const size_t split_floor = cfg.allow_sub120_clause_split ? 60 : 120;
+        if (cfg.max_oneshot_chars >= split_floor) {
             std::vector<std::string> balanced;
             balanced.reserve(sents.size() + 2);
             for (auto & raw_s : sents) {
@@ -502,28 +520,36 @@ public:
             sents = std::move(balanced);
         }
 
-        // Progressive low-TTFA first-clause split: if the opening sentence is long (> first_clause_min_chars),
-        // split it cleanly at the earliest natural comma/semicolon/colon or conjunction boundary (>= 18 chars)
+        // Progressive low-TTFA first-clause split: if the opening sentence is long (> first_clause_min_chars spoken),
+        // split it cleanly at the earliest natural comma/semicolon/colon or conjunction boundary (>= 18 spoken chars)
         // so first audio starts playing in ~320-400 ms while the rest synthesizes concurrently!
-        if (low_ttfa_first && sents[0].size() > cfg.first_clause_min_chars) {
+        if (low_ttfa_first && spoken_char_count(sents[0]) > cfg.first_clause_min_chars) {
             const std::string & s0 = sents[0];
             size_t cut = std::string::npos;
-            const size_t max_scan = std::min(s0.size() - 12, std::max<size_t>(cfg.first_clause_min_chars + 24, 80));
-            for (size_t i = 18; i < max_scan; ++i) {
+            const size_t scan_lo = byte_offset_for_spoken_chars(s0, 18);
+            const size_t max_scan = std::min(
+                (s0.size() > 12) ? (s0.size() - 12) : s0.size(),
+                byte_offset_for_spoken_chars(s0, std::max<size_t>(cfg.first_clause_min_chars + 24, 80)));
+            for (size_t i = scan_lo; i < max_scan; ++i) {
                 const char c = s0[i];
                 if ((c == ',' || c == ';' || c == ':') && i + 1 < s0.size() &&
-                    std::isspace(static_cast<unsigned char>(s0[i + 1]))) {
+                    std::isspace(static_cast<unsigned char>(s0[i + 1])) &&
+                    !is_inside_brackets(s0, i)) {
                     cut = i + 1;
                     break;
                 }
             }
             if (cut == std::string::npos) {
                 for (const char * conj : {" and ", " but ", " so ", " because ", " while "}) {
-                    const size_t p = s0.find(conj, 18);
-                    if (p != std::string::npos && p < max_scan) {
-                        cut = p;
-                        break;
+                    size_t p = s0.find(conj, scan_lo);
+                    while (p != std::string::npos && p < max_scan) {
+                        if (!is_inside_brackets(s0, p)) {
+                            cut = p;
+                            break;
+                        }
+                        p = s0.find(conj, p + 1);
                     }
+                    if (cut != std::string::npos) break;
                 }
             }
             if (cut != std::string::npos) {
@@ -828,9 +854,73 @@ public:
     explicit WyomingTtsState(StreamChunkerConfig cfg = {}) : cfg_(cfg) {}
 
     void on_start() {
-        streaming_     = true;
-        audio_started_ = false;
+        streaming_           = true;
+        audio_started_       = false;
+        emitted_chunks_      = 0;
+        last_emitted_spoken_ = 0;
+        play_runway_s_       = -1.0;
+        last_synth_rtf_      = 0.0;
         pending_.clear();
+    }
+
+    // Feed actual synthesized duration & wall-clock synth time so follow-on chunk sizing adapts
+    // to slow dramatic voices or live LLM GPU contention (preventing Chunk 1 -> Chunk 2 starvation).
+    void record_emitted_audio(double audio_s, double synth_s) {
+        if (audio_s <= 0.0) return;
+        const double rtf = (synth_s > 0.0) ? (synth_s / audio_s) : 0.0;
+        if (rtf > 0.0) {
+            last_synth_rtf_ = (last_synth_rtf_ > 0.0) ? (0.4 * last_synth_rtf_ + 0.6 * rtf) : rtf;
+        }
+        if (play_runway_s_ < 0.0) {
+            // Chunk 1 playback begins right as Chunk 1 finishes synthesizing.
+            play_runway_s_ = audio_s;
+        } else {
+            // Subsequent chunks synthesize while previous audio is draining.
+            play_runway_s_ = std::max(0.0, play_runway_s_ - std::max(0.0, synth_s)) + audio_s;
+        }
+    }
+
+    void reset_runway() noexcept {
+        play_runway_s_  = -1.0;
+        last_synth_rtf_ = 0.0;
+    }
+
+    double play_runway_s() const noexcept { return play_runway_s_; }
+    double last_synth_rtf() const noexcept { return last_synth_rtf_; }
+
+    // Compute runway-aware chunking config for Chunk 2+ so synth latency stays safely inside
+    // the active playback runway (kill-switch: GGML_ARIFI_WYOMING_C2_PACING=0).
+    StreamChunkerConfig effective_follow_cfg() const {
+        static const bool pacing_enabled = []() {
+            const char * e = std::getenv("GGML_ARIFI_WYOMING_C2_PACING");
+            return !(e && e[0] == '0');
+        }();
+        if (!pacing_enabled || !audio_started_) return cfg_;
+        double runway_s = play_runway_s_;
+        if (runway_s < 0.0) {
+            if (emitted_chunks_ == 1 && last_emitted_spoken_ > 0) {
+                runway_s = static_cast<double>(last_emitted_spoken_) / 15.0;
+            } else {
+                return cfg_;
+            }
+        }
+        if (runway_s >= 4.8) return cfg_;
+
+        double sec_per_char = 0.042;
+        if (last_synth_rtf_ > 0.45) {
+            sec_per_char = std::clamp(last_synth_rtf_ / 11.0, 0.042, 0.065);
+        }
+        const double synth_budget_s = std::max(0.8, runway_s - 0.55);
+        const size_t safe_max = std::clamp<size_t>(
+            static_cast<size_t>(synth_budget_s / sec_per_char),
+            60, cfg_.max_oneshot_chars);
+        if (safe_max >= cfg_.max_oneshot_chars) return cfg_;
+
+        StreamChunkerConfig tight = cfg_;
+        tight.max_oneshot_chars         = safe_max;
+        tight.next_sentence_min_chars   = std::min(cfg_.next_sentence_min_chars, std::max<size_t>(48, safe_max - 14));
+        tight.allow_sub120_clause_split = true;
+        return tight;
     }
 
     // Returns zero or one ready clause to synthesize immediately.
@@ -848,12 +938,19 @@ public:
             if (sp_n >= cfg_.first_sentence_min_chars && sp_n <= cfg_.max_oneshot_chars &&
                 ends_with_sentence_terminal(trimmed)) {
                 pending_.clear();
-                audio_started_ = true;
+                audio_started_       = true;
+                emitted_chunks_     += 1;
+                last_emitted_spoken_ = sp_n;
                 return trimmed;
             }
         }
-        std::string ready = StreamChunker::pop_ready_clause(pending_, !audio_started_, cfg_);
-        if (!ready.empty()) audio_started_ = true;
+        const StreamChunkerConfig use_cfg = audio_started_ ? effective_follow_cfg() : cfg_;
+        std::string ready = StreamChunker::pop_ready_clause(pending_, !audio_started_, use_cfg);
+        if (!ready.empty()) {
+            audio_started_       = true;
+            emitted_chunks_     += 1;
+            last_emitted_spoken_ = StreamChunker::spoken_char_count(ready);
+        }
         return ready;
     }
 
@@ -914,11 +1011,30 @@ public:
         std::vector<std::string> chunks;
         if (!streaming_) return chunks;
         if (!pending_.empty()) {
-            chunks = StreamChunker::split_for_synthesis(pending_, cfg_, false);
+            const StreamChunkerConfig eff = audio_started_ ? effective_follow_cfg() : cfg_;
+            if (eff.max_oneshot_chars < cfg_.max_oneshot_chars &&
+                StreamChunker::spoken_char_count(pending_) > eff.max_oneshot_chars + 18) {
+                // Keep the immediate Chunk 2 safely inside Chunk 1's playback runway (avoiding
+                // tiny <24-char orphan tails), then let Chunk 3+ use the full max_oneshot_chars budget.
+                std::string trial = pending_;
+                std::string head = StreamChunker::pop_ready_clause(trial, /*first_chunk=*/false, eff);
+                if (!head.empty() && StreamChunker::spoken_char_count(trial) >= 24) {
+                    chunks.push_back(std::move(head));
+                    pending_ = std::move(trial);
+                }
+            }
+            if (!pending_.empty()) {
+                auto tail = StreamChunker::split_for_synthesis(pending_, cfg_, false);
+                chunks.insert(chunks.end(), std::make_move_iterator(tail.begin()), std::make_move_iterator(tail.end()));
+            }
             pending_.clear();
         }
-        streaming_     = false;
-        audio_started_ = false;
+        // Keep play_runway_s_ and last_synth_rtf_ readable while the caller synthesizes `chunks`
+        // returned by on_stop(); on_start() / reset_runway() clear them for the next reply.
+        streaming_           = false;
+        audio_started_       = false;
+        emitted_chunks_      = 0;
+        last_emitted_spoken_ = 0;
         return chunks;
     }
 
@@ -926,8 +1042,12 @@ public:
 
 private:
     StreamChunkerConfig cfg_;
-    bool                streaming_     = false;
-    bool                audio_started_ = false;
+    bool                streaming_           = false;
+    bool                audio_started_       = false;
+    size_t              emitted_chunks_      = 0;
+    size_t              last_emitted_spoken_ = 0;
+    double              play_runway_s_       = -1.0;
+    double              last_synth_rtf_      = 0.0;
     std::string         pending_;
 };
 
