@@ -1,4 +1,4 @@
-# llama-voice.cpp (v0.7.1)
+# llama-voice.cpp (v0.7.2)
 
 **One C++20 binary with 6 swappable voice pipeline stages (25 neural models + 5 CPU DSP filters). Swap any stage independently without rewriting your pipeline, from an 8 GB CPU laptop up to a 32 GB studio home server.**
 
@@ -14,19 +14,13 @@
 
 Typical local voice stacks glue together 4 to 6 separate Python/PyTorch/ONNX services (4 to 8 GiB RAM overhead, fragile venvs, competing GPU memory). `llama-voice.cpp` compiles **all 25 neural models + 5 CPU acoustic DSPs** into one C++20 binary (`ggml-vulkan`, CUDA, Apple Metal, AVX-512 / AVX2 / NEON) with **zero Python in the hot path** and automatic GPU idle sleep (`0 MiB` VRAM asleep).
 
-## What's New in v0.7.1
+## What's New in v0.7.2
 
-- **NEW | EdgeIn-Omni-2B Full-Duplex** (`6.4 -> 1.63 GiB · 71 ms reply start`): Talk, pause, and interrupt live in one local model.
-- **NEW | Inworld SAVA Turn Detector** (`-770 ms faster turn · 28 MiB CPU`): Detects finished speech by tone, not silence timers.
-- **NEW | Host Speaker Echo Cancel** (`-30.2 dB speaker echo · 0 MiB GPU`): Cancels desktop YouTube and music out of your mic.
-- **FASTER | Stateful Streaming Voice Decoder** (`3.6x faster GPU · 6.3x CPU`): Reuses audio cache between chunks instead of redoing work.
-- **FIXED | Per-Frame Adaptive Mic Cleaning** (`60.8% -> 25.5% misheard`): Cleans noisy frames while leaving quiet speech untouched.
-- **FASTER | AVX-512 VNNI / AVX2 / NEON SAVA SIMD Kernels** (`29.3x RT 1-core · 11.4x vs PyTorch`): Single-core 29.3x real-time streaming VAD + 4-horizon EOT on CPU.
-- **NEW | MIT AP-BWE 48 kHz Amplitude + Phase Restorer** (`26-34x RT Vulkan · 33.8 MiB`): Zero-hiss deterministic 8k/16k/24k -> 48 kHz bandwidth extension.
-- **NEW | Real-Time Speaker-Attributed Streaming Transcription** (`100% speaker match · 0.77x CPU`): Live 8-speaker WebSocket timeline aligning Cohere AlignAtt with Nemotron.
-- **NEW | Adaptive VoicePrint + Auto-Guest Discovery & Speaker Memory** (`0.00% EER · auto guest_NNN`): Learns multi-room acoustics safely and remembers enrolled speakers.
-- **FIXED | Neural-First SAVA Turn Gate + UTF-8 Multilingual Support** (`224 ms close · AR/FR/EN/ZH`): Confident neural EOT closes cleanly without English word-list vetoes.
-- **FIXED | WPE Dereverb Stability, Custom 616 KiB KWS & Nutrition Units** (`0 NaN · 616 KiB custom wake`): Zero 8 s WPE NaN blowups, --wake-extra heads, and natural g/ml/kcal.
+- **FIXED | Eliminated Mid-Reply Streaming TTS Cuts** (`0 ms stall (was 0.8 to 3.2 s cut)`): Replies no longer drop to silence after sentence 1 while sentence 2 renders.
+- **NEW | 360-Degree Multi-Mic Direction & Auto-Steer** (`0.0 deg error · 0.51 -> 0.88 speech corr`): Tracks speakers anywhere around a circular mic array without front/back confusion.
+- **NEW | Deterministic LCMV Fixed TV / Fan Nulling** (`18.91 dB instant null · corr 0.9981`): Carves a permanent quiet zone aimed straight at your TV or fan from frame zero.
+- **NEW | Live HTTP DOA Bridge & Physical TV Ignore Cone** (`0 ms TV wake drop · 0 MiB GPU`): Drops false wake words coming from the TV direction in 0 ms, even on Wi-Fi satellites.
+- **FIXED | Pinned Release Builds to llama.cpp v1.3.0-b13203 & Fixed Runtime Version Reporting** (`Win / Linux / macOS / Docker aligned`): GitHub downloads, Docker images, Wyoming info, and Web UI now all ship aligned on v0.7.2 + llama.cpp v1.3.0.
 
 ## 6 Swappable Pipeline Stages
 

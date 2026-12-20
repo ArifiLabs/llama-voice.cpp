@@ -2,10 +2,10 @@
   "schema_version": 4,
   "product": "llama-voice.cpp",
   "org": "ArifiLabs",
-  "target_release": "v0.7.1",
-  "published_release": "v0.7.1",
-  "status": "released_v0.7.1",
-  "updated_at": "2026-12-18",
+  "target_release": "v0.7.2",
+  "published_release": "v0.7.2",
+  "status": "released_v0.7.2",
+  "updated_at": "2026-12-20",
   "links": {
     "github": "https://github.com/ArifiLabs/llama-voice.cpp",
     "website": "https://arifilabs.com/llama-voice-cpp/",
@@ -348,9 +348,102 @@
   ],
   "release_ledger": [
     {
+      "version": "v0.7.2",
+      "date": "2026-12-20",
+      "tag": "LATEST RELEASE",
+      "note": "Eliminates mid-reply TTS playback cuts, adds 360-degree multi-mic DOA + 18.91 dB LCMV TV nulling + 0 ms DOA ignore-cone gate, and aligns all release builds to ArifiLabs/llama.cpp v1.3.0-b13203.",
+      "highlights": [
+        {
+          "kind": "FIXED",
+          "title": "Eliminated Mid-Reply Streaming TTS Cuts",
+          "human_one_liner": "Replies no longer drop to silence after sentence 1 while sentence 2 renders.",
+          "surface_gain": "0 ms stall (was 0.8 to 3.2 s cut)",
+          "plain_problem": "Streaming replies with expressive tags like [expr:expressive] [mood:dark] counted ~30 invisible tag characters toward the first-sentence split threshold, flushing tiny 0.5 s openers before a long Chunk 2 could finish rendering.",
+          "plain_solution": "StreamChunker now counts spoken characters only (ignoring directive tags), and WyomingTtsState tracks live audio runway and synthesis RTF to pace Chunk 2 on a natural clause boundary whenever runway is tight.",
+          "before_box": "Tiny 0.50 to 2.95 s Chunk 1 ran out before a 2.2 to 4.9 s Chunk 2 finished, causing 0.8 to 3.2 s silence gaps.",
+          "after_box": "Chunk 1 holds real spoken length and Chunk 2 paces tightly to runway, delivering 0 ms mid-reply underrun stalls.",
+          "engineering": {
+            "architecture": "spoken_char_count() / byte_offset_for_spoken_chars() in StreamChunker + voice-agnostic runway/RTF pacing in WyomingTtsState (tightens Chunk 2 when runway < 4.8 s, holds 12-step OmniVoice while runway < 3.2 s & RTF >= 0.45).",
+            "footprint": "0 MiB extra RAM/VRAM; relaxes Chunk 3+ back to full 155-char / 16-step studio output.",
+            "flag": "Default ON (kill-switch: GGML_ARIFI_WYOMING_C2_PACING=0)",
+            "tests": "test_stream_chunker Case 17 + live :10207 E2E",
+            "commit": "000e492"
+          }
+        },
+        {
+          "kind": "NEW",
+          "title": "360-Degree Multi-Mic Direction & Auto-Steer",
+          "human_one_liner": "Tracks speakers anywhere around a circular mic array without front/back confusion.",
+          "surface_gain": "0.0 deg error · 0.51 -> 0.88 speech corr",
+          "plain_problem": "2-channel delay math cannot tell whether a speaker is in front of or behind a circular 4-to-8 mic array, so voices behind the device lose focus when a TV is on.",
+          "plain_solution": "Broadband SRP-PHAT now scans all M*(M-1)/2 mic pairs across 300 to 4000 Hz with zero per-hop heap allocations, auto-steering the beamformer cleanly toward the live talker while refusing to steer into configured TV cones.",
+          "before_box": "2-channel shortcut had 180-degree front/back ambiguity; simultaneous speech correlation sat at 0.510.",
+          "after_box": "Resolves all 4 quadrants to 0.0 deg error (conf=1.00) and lifts simultaneous speech correlation to 0.881.",
+          "engineering": {
+            "architecture": "Streaming M-mic broadband SRP-PHAT DOA (estimate_doa_multimic_deg) + circular EMA auto-steer with GSC basis reset on >= 15 deg jumps.",
+            "footprint": "0 MiB GPU VRAM; pure CPU DSP (zero heap allocs per hop).",
+            "flag": "--beamform --beamform-auto-steer",
+            "tests": "test_beamformer (7 adversarial cases)",
+            "commit": "624058b"
+          }
+        },
+        {
+          "kind": "NEW",
+          "title": "Deterministic LCMV Fixed TV / Fan Nulling",
+          "human_one_liner": "Carves a permanent quiet zone aimed straight at your TV or fan from frame zero.",
+          "surface_gain": "18.91 dB instant null · corr 0.9981",
+          "plain_problem": "Adaptive noise cancellers take time to converge after a TV commercial or scene cut starts, letting bursts of dialogue leak into wake detection and STT.",
+          "plain_solution": "Closed-form WNG-bounded LCMV quiescent weights lock a spatial null onto any fixed interferer angle from block #0 while keeping the target speaker undistorted.",
+          "before_box": "Adaptive GSC waited to converge whenever TV audio jumped in level or direction.",
+          "after_box": "Delivers an immediate 18.91 dB spatial null from block #0 with 0.9981 target-speech correlation.",
+          "engineering": {
+            "architecture": "Closed-form WNG-bounded LCMV quiescent weights in MultiMicBeamformer (degenerate null==target safe).",
+            "footprint": "0 MiB GPU VRAM; deterministic per-block linear algebra on CPU.",
+            "flag": "--beamform --beamform-null-angle <deg>",
+            "tests": "test_beamformer (LCMV Null @90deg)",
+            "commit": "624058b"
+          }
+        },
+        {
+          "kind": "NEW",
+          "title": "Live HTTP DOA Bridge & Physical TV Ignore Cone",
+          "human_one_liner": "Drops false wake words coming from the TV direction in 0 ms, even on Wi-Fi satellites.",
+          "surface_gain": "0 ms TV wake drop · 0 MiB GPU",
+          "plain_problem": "Wi-Fi smart-home voice satellites send mono audio over the network, so the server cannot beamform raw mics to know whether a wake trigger came from the TV.",
+          "plain_solution": "Any multi-mic USB array or Wi-Fi satellite (such as ReSpeaker XVF3800 via Home Assistant) can post its live angle to POST /v1/audio/doa. Repeatable wrap-safe --ignore-doa-range cones drop triggers from the TV direction before Stage-2 STT or speaker ID ever run.",
+          "before_box": "TV dialogue that sounded like a wake word still woke Stage-2 STT and speaker verification.",
+          "after_box": "Triggers inside configured ignore cones (including 345:15 wrap-around) drop in 0 ms with live doa_* telemetry in /health and voice_context.json.",
+          "engineering": {
+            "architecture": "POST/GET /v1/audio/doa + repeatable wrap-safe --ignore-doa-range <min:max> + --doa-max-age-ms 3000 gate before Stage-2 wake/follow-up/VAD-spotter.",
+            "footprint": "0 MiB VRAM; 0 ms rejection latency.",
+            "flag": "--ignore-doa-range 20:50 --doa-max-age-ms 3000 (kill-switch: GGML_ARIFI_DOA_GATE=0)",
+            "tests": "test_beamformer + isolated :18199 HTTP E2E",
+            "commit": "624058b"
+          }
+        },
+        {
+          "kind": "FIXED",
+          "title": "Pinned Release Builds to llama.cpp v1.3.0-b13203 & Fixed Runtime Version Reporting",
+          "human_one_liner": "GitHub downloads, Docker images, Wyoming info, and Web UI now all ship aligned on v0.7.2 + llama.cpp v1.3.0.",
+          "surface_gain": "Win / Linux / macOS / Docker aligned",
+          "plain_problem": "CI, GitHub Releases, and Dockerfiles were still pinned to ArifiLabs/llama.cpp v1.2.8-b13176 while local builds ran v1.3.0, and Wyoming describe still reported version 0.7.0.",
+          "plain_solution": "Pinned all CI workflows, cross-platform release builders, Vulkan Docker, and CUDA Docker to ArifiLabs/llama.cpp v1.3.0-b13203 and synced runtime version reporting across Wyoming describe and the Web Console.",
+          "before_box": "Release archives compiled against v1.2.8-b13176 and Wyoming describe reported 0.7.0.",
+          "after_box": "All shipped binaries and containers build against ArifiLabs/llama.cpp v1.3.0-b13203 and report v0.7.2 cleanly.",
+          "engineering": {
+            "architecture": "Aligned .github/workflows/{ci,release}.yml, Dockerfile, Dockerfile.cuda, src/server/main.cpp, and include/llama_voice/web_ui.hpp.",
+            "footprint": "Zero runtime overhead; 47/47 native + portable x86-64-v3 ctests passing with 0 warnings.",
+            "flag": "Built-in default",
+            "tests": "47/47 native + portable ctests + GitHub Actions CI",
+            "commit": "v0.7.2"
+          }
+        }
+      ]
+    },
+    {
       "version": "v0.7.1",
       "date": "2026-12-18",
-      "tag": "LATEST RELEASE",
+      "tag": "RELEASED",
       "note": "Full-duplex EdgeIn-2B, AVX-512 SAVA turn-taking, Loopback AEC, 3.6x-6.3x stateful decoder, and AP-BWE 48 kHz.",
       "highlights": [
         {
@@ -1479,7 +1572,7 @@
           "languages": "Language-agnostic audio",
           "hf_repo": "ArifiLabs/llama-voice-gguf",
           "cmd": "llama-voice-server --aec-loopback auto --aec-res --audio-filter-adaptive",
-          "what_we_did": "Built zero-dependency Host Speaker Loopback AEC (PipeWire/Pulse monitor), PBFDAF + RES, MVDR/DS beamformer, Hermitian-safe WPE dereverb, and 1.2 s sub-band local SNR.",
+          "what_we_did": "Built zero-dependency Host Speaker Loopback AEC (PipeWire/Pulse monitor), PBFDAF + RES, M-mic 360-degree broadband SRP-PHAT DOA + auto-steer + deterministic 18.91 dB LCMV fixed TV/fan nulling, HTTP /v1/audio/doa ignore-cone wake gate (0 ms), Hermitian-safe WPE dereverb, MMSE-LSA, and Speech-Gated AGC.",
           "before_after": "30.2 dB Bluetooth echo removed (-3 dB SNR); fixed 8 s WPE NaN blowup (clean WER 18.7% -> 0.0%).",
           "ruled_out": "Kept --dereverb opt-in because always-on WPE before DPDFNet amplified broadband fan noise (22.6% -> 52.7% WER)."
         }

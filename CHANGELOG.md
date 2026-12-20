@@ -2,7 +2,7 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
-## [Unreleased] (Stacking v0.7.2)
+## [v0.7.2] - 2026-12-20 (Pinned to `ArifiLabs/llama.cpp v1.3.0-b13203`)
 
 - **Wyoming Streaming TTS Directive-Aware Chunking & Runway-Aware Chunk 2 Pacing (`include/llama_voice/stream_chunker.hpp`, `src/server/main.cpp`, `tests/test_stream_chunker.cpp`):**
   - **Spoken-Character Thresholding in `StreamChunker::pop_ready_clause()` & `split_for_synthesis()`:** Replaced raw byte-length checks with `spoken_char_count()` and `byte_offset_for_spoken_chars()` (ignoring invisible `[expr:...]` / `[mood:...]` directive tags), eliminating tiny `0.50 s` opening flushes like `"[expr:expressive] [mood:manic] Oh?"` that starved Chunk 2 playback.
@@ -12,6 +12,10 @@ All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
   - **Full M-Mic 360° Broadband SRP-PHAT DOA (`estimate_doa_multimic_deg`):** Replaced the 2-channel `(c0, c1)` shortcut in offline stats and added streaming broadband SRP-PHAT across all `M*(M-1)/2` mic pairs (`300-4000 Hz`, zero heap allocations per hop), resolving all 4 quadrants around circular 4-to-8 mic arrays (`0°`, `45°`, `135°`, `210°`, `315°`) to **`0.0°` error (`conf=1.00`)** with zero 180° front/back ambiguity.
   - **Streaming Auto-Steering (`--beamform-auto-steer`) & Deterministic LCMV Fixed Spatial Nulling (`--beamform-null-angle <deg>`):** Added WNG-bounded closed-form LCMV quiescent weights delivering an **`18.91 dB` instantaneous null from block #0** (`target_corr=0.9981`, degenerate `null==target` safe) and circular EMA auto-steering that tracks speakers behind the mic (`210° -> 213.8°`, lifting simultaneous speech `corr 0.510 -> 0.881`) while resetting GSC basis cleanly on `>=15°` jumps and refusing to steer into configured TV/noise cones.
   - **Live External DOA Bridge & Physical TV/Noise Ignore Cone (`POST/GET /v1/audio/doa`, `--ignore-doa-range <a:b>`, `--doa-max-age-ms <ms>`, `GGML_ARIFI_DOA_GATE=0|1`):** Works seamlessly for BOTH USB multi-mic arrays (`source="beamformer"`) AND Wi-Fi satellites (e.g. ReSpeaker XVF3800 `LEDBeamSensor` via Home Assistant). Rejects wake, follow-up, and VAD-spotter false triggers from configured physical TV/fan cones (including `345:15` wrap-around) in `0 ms` (`0 MiB` VRAM) before Stage-2 STT/WeSpeaker run, and publishes live `doa_deg`, `doa_age_ms`, `doa_source`, and `doa_ignored` into `voice_context.json` and `/health`. Verified across 7 adversarial cases in `test_beamformer` (native + portable `-march=x86-64-v3`, `0` warnings, `0` `%zmm`) and isolated `:18199` HTTP E2E checks.
+
+- **Release Alignment & Runtime Version Fixes (`.github/workflows/{ci,release}.yml`, `Dockerfile`, `Dockerfile.cuda`, `src/server/main.cpp`, `include/llama_voice/web_ui.hpp`):**
+  - Pinned CI, cross-platform GitHub Release builds (Linux/Windows/macOS), Vulkan Docker, and CUDA Docker cleanly to `ArifiLabs/llama.cpp v1.3.0-b13203`.
+  - Fixed stale `"version":"0.7.0"` in Wyoming `describe` (`src/server/main.cpp`) and updated the embedded Web Voice Console badge to `v0.7.2`.
 
 ## [v0.7.1] - 2026-12-18
 

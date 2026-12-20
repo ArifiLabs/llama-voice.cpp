@@ -29,7 +29,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ArifiLabs/llama.cpp
-          ref: v1.2.8-b13176
+          ref: v1.3.0-b13203
           path: third_party/llama.cpp
           sparse-checkout: ggml
           sparse-checkout-cone-mode: true
@@ -70,7 +70,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ArifiLabs/llama.cpp
-          ref: v1.2.8-b13176
+          ref: v1.3.0-b13203
           path: third_party/llama.cpp
           sparse-checkout: ggml
           sparse-checkout-cone-mode: true
@@ -120,7 +120,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ArifiLabs/llama.cpp
-          ref: v1.2.8-b13176
+          ref: v1.3.0-b13203
           path: third_party/llama.cpp
           sparse-checkout: ggml
           sparse-checkout-cone-mode: true
@@ -159,7 +159,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: ArifiLabs/llama.cpp
-          ref: v1.2.8-b13176
+          ref: v1.3.0-b13203
           path: third_party/llama.cpp
           sparse-checkout: ggml
           sparse-checkout-cone-mode: true

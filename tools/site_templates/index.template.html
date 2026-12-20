@@ -1021,13 +1021,13 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
     <div class="hero-grid">
       <div>
         <div class="hero-tags">
-          <span class="ver-pill"><span class="ver-dot"></span>v0.7.1</span>
+          <span class="ver-pill"><span class="ver-dot"></span>{{VERSION}}</span>
           <span class="eyebrow">OPEN SOURCE &middot; PURE C++20 &middot; LINUX / WINDOWS / MACOS</span>
         </div>
         <h1>One C++20 engine for local voice AI.</h1>
         <p class="lead">Noise removal, turn detection, transcription, speaker ID, voice cloning, and 48 kHz studio polish in one native server.</p>
         <div class="ctas">
-          <a class="btn primary" href="https://github.com/ArifiLabs/llama-voice.cpp/releases" target="_blank" rel="noopener">Download v0.7.1 (Win &middot; Linux &middot; macOS)</a>
+          <a class="btn primary" href="https://github.com/ArifiLabs/llama-voice.cpp/releases" target="_blank" rel="noopener">Download {{VERSION}} (Win &middot; Linux &middot; macOS)</a>
           <a class="btn" href="#sec-audio">Hear Samples &darr;</a>
           <a class="btn" href="#sec-mem">Quickstart (2 Commands) &darr;</a>
           <a class="btn" href="https://huggingface.co/ArifiLabs/collections" target="_blank" rel="noopener">26 Models on HF &nearr;</a>
@@ -1036,7 +1036,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
 
       <div class="stat-card">
         <div class="sc-lbl">LATEST PUBLIC RELEASE</div>
-        <div class="sc-ver">v0.7.1</div>
+        <div class="sc-ver">{{VERSION}}</div>
         <div class="sc-date">MIT C++20 &middot; Win / Linux / macOS</div>
         <div class="stat-kv"><span>Engines</span><strong>25 Neural + 5 DSP</strong></div>
         <div class="stat-kv"><span>HF Hub</span><strong>26 Repos (70 GGUFs)</strong></div>
@@ -1421,7 +1421,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
     </div>
     <div class="mode-switch">
       <div class="mode-btn active">By Version</div>
-      <div class="mode-btn">Start &rarr; Now (v0.1 &rarr; v0.7.1)</div>
+      <div class="mode-btn">Start &rarr; Now (v0.1 &rarr; {{VERSION}})</div>
     </div>
   </div>
 
@@ -1436,7 +1436,8 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
         <div class="vbtn">v0.5.0</div>
         <div class="vbtn">v0.6.0</div>
         <div class="vbtn">v0.7.0</div>
-        <div class="vbtn active">v0.7.1</div>
+        <div class="vbtn">v0.7.1</div>
+        <div class="vbtn active">v0.7.2</div>
         <div class="vbtn arrow">&gt;</div>
       </div>
       <div class="compare"><span>COMPARE</span><select class="cmp-from" aria-label="Compare from version"></select><span>&rarr;</span><select class="cmp-to" aria-label="Compare to version"></select></div>
@@ -1444,9 +1445,9 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
 
     <div class="vhdr">
       <div class="vtitle-wrap">
-        <span class="vnum">v0.7.1</span>
+        <span class="vnum">{{VERSION}}</span>
         <span class="vtag">LATEST RELEASE</span>
-        <span class="vnote">Full-duplex calls, desktop echo cancellation, and neural turn-taking.</span>
+        <span class="vnote">Eliminates mid-reply TTS playback cuts, adds 360-deg multi-mic DOA, 18.91 dB LCMV TV nulling, and 0 ms ignore-cone gate.</span>
       </div>
       <div class="filters">
         <div class="ftab active">All<span>19</span></div>
@@ -1538,7 +1539,7 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
     </div>
 
     <div class="foot">
-      <div>Showing top <strong>5 of 19</strong> in v0.7.1 &middot; <a href="#sec-wn" class="wn-show-all">Show all &darr;</a></div>
+      <div>Showing <strong>5</strong> verified changes in {{VERSION}}</div>
       <div><a href="https://github.com/ArifiLabs/llama-voice.cpp/releases" target="_blank" rel="noopener">All releases on GitHub &nearr;</a></div>
     </div>
   </div>
@@ -1549,23 +1550,23 @@ footer.site-footer { border-top: 1px solid #1e2331; background: #08090d; padding
   <div class="top-row">
     <div>
       <h2>What Changed, Version to Version</h2>
-      <p class="sub">From our first 5-model prototype to today's unified local voice stack across 8 milestones.</p>
+      <p class="sub">From our first 5-model prototype to today's unified local voice stack across 9 milestones.</p>
     </div>
     <div class="mode-switch">
       <div class="mode-btn">By Version</div>
-      <div class="mode-btn active">Start &rarr; Now (v0.1 &rarr; v0.7.1)</div>
+      <div class="mode-btn active">Start &rarr; Now (v0.1 &rarr; {{VERSION}})</div>
     </div>
   </div>
 
   <div class="panel">
     <div class="chart-box">
-      <svg viewBox="0 0 1020 195" width="100%" style="display:block"><defs><linearGradient id="og" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f07d22" stop-opacity="0.22"/><stop offset="100%" stop-color="#f07d22" stop-opacity="0.0"/></linearGradient></defs><circle cx="14" cy="12" r="4" fill="#f07d22"/><text x="25" y="16" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">NEURAL ENGINES (5 &rarr; 25)</text><line x1="230" y1="12" x2="250" y2="12" stroke="#7c859c" stroke-width="2" stroke-dasharray="4 3"/><text x="258" y="16" font-family="Geist Mono, monospace" font-size="11" font-weight="600" fill="#8c94a8">VERIFIED TEST SUITES (6 &rarr; 47)</text><text x="1010" y="16" text-anchor="end" font-family="Geist Mono, monospace" font-size="11" fill="#636b7f">Native + portable x86-64-v3 verified</text><line x1="36" y1="44" x2="996" y2="44" stroke="#1c202e" stroke-width="1"/><line x1="36" y1="78" x2="996" y2="78" stroke="#1c202e" stroke-width="1"/><line x1="36" y1="112" x2="996" y2="112" stroke="#1c202e" stroke-width="1"/><line x1="36" y1="142" x2="996" y2="142" stroke="#1c202e" stroke-width="1"/><polygon points="54.0,122.7 186.0,115.0 318.0,107.3 450.0,91.9 582.0,88.0 714.0,76.4 846.0,57.1 978.0,45.6 978.0,142 54.0,142" fill="url(#og)"/><polyline points="54.0,129.5 186.0,117.1 318.0,102.5 450.0,83.8 582.0,75.5 714.0,69.3 846.0,56.8 978.0,44.4" fill="none" stroke="#6f788f" stroke-width="2" stroke-dasharray="5 4"/><polyline points="54.0,122.7 186.0,115.0 318.0,107.3 450.0,91.9 582.0,88.0 714.0,76.4 846.0,57.1 978.0,45.6" fill="none" stroke="#f07d22" stroke-width="2.6"/><circle cx="54" cy="129.5" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="54" y="145.5" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">6</text><circle cx="54" cy="122.7" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="54" y="112.7" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">5</text><text x="54" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.1</text><text x="54" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Core TTS/STT</text><circle cx="186" cy="117.1" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="186" y="133.1" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">12</text><circle cx="186" cy="115.0" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="186" y="105.0" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">7</text><text x="186" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.2</text><text x="186" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Whisper + Sleep</text><circle cx="318" cy="102.5" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="318" y="92.5" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">19</text><circle cx="318" cy="107.3" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="318" y="124.3" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">9</text><text x="318" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.3</text><text x="318" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Kokoro + SpkID</text><circle cx="450" cy="83.8" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="450" y="73.8" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">28</text><circle cx="450" cy="91.9" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="450" y="108.9" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">13</text><text x="450" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.4</text><text x="450" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">5 DSPs + WebUI</text><circle cx="582" cy="75.5" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="582" y="65.5" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">32</text><circle cx="582" cy="88.0" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="582" y="105.0" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">14</text><text x="582" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.5</text><text x="582" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Cohere 2.0</text><circle cx="714" cy="69.3" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="714" y="59.3" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">35</text><circle cx="714" cy="76.4" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="714" y="93.4" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">17</text><text x="714" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.6</text><text x="714" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">600+ Langs</text><circle cx="846" cy="56.8" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="846" y="46.8" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">41</text><circle cx="846" cy="57.1" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="846" y="74.1" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">22</text><text x="846" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.7</text><text x="846" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">48 kHz Studio</text><circle cx="978" cy="44.4" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="978" y="34.4" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">47</text><circle cx="978" cy="45.6" r="5.5" fill="#f07d22" stroke="#f07d22" stroke-width="2.2"/><text x="978" y="62.6" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f07d22">25</text><text x="978" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#f4f6fa">v0.7.1</text><text x="978" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#f07d22">Duplex + SAVA</text></svg>
+      <svg viewBox="0 0 1020 195" width="100%" style="display:block"><defs><linearGradient id="og" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#f07d22" stop-opacity="0.22"/><stop offset="100%" stop-color="#f07d22" stop-opacity="0.0"/></linearGradient></defs><circle cx="14" cy="12" r="4" fill="#f07d22"/><text x="25" y="16" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">NEURAL ENGINES (5 &rarr; 25)</text><line x1="230" y1="12" x2="250" y2="12" stroke="#7c859c" stroke-width="2" stroke-dasharray="4 3"/><text x="258" y="16" font-family="Geist Mono, monospace" font-size="11" font-weight="600" fill="#8c94a8">VERIFIED TEST SUITES (6 &rarr; 47)</text><text x="1010" y="16" text-anchor="end" font-family="Geist Mono, monospace" font-size="11" fill="#636b7f">Native + portable x86-64-v3 verified</text><line x1="36" y1="44" x2="996" y2="44" stroke="#1c202e" stroke-width="1"/><line x1="36" y1="78" x2="996" y2="78" stroke="#1c202e" stroke-width="1"/><line x1="36" y1="112" x2="996" y2="112" stroke="#1c202e" stroke-width="1"/><line x1="36" y1="142" x2="996" y2="142" stroke="#1c202e" stroke-width="1"/><polygon points="54.0,122.7 169.5,115.0 285.0,107.3 400.5,91.9 516.0,88.0 631.5,76.4 747.0,57.2 862.5,45.6 978.0,45.6 978.0,142 54.0,142" fill="url(#og)"/><polyline points="54.0,129.5 169.5,117.1 285.0,102.5 400.5,83.9 516.0,75.5 631.5,69.3 747.0,56.9 862.5,44.4 978.0,44.4" fill="none" stroke="#6f788f" stroke-width="2" stroke-dasharray="5 4"/><polyline points="54.0,122.7 169.5,115.0 285.0,107.3 400.5,91.9 516.0,88.0 631.5,76.4 747.0,57.2 862.5,45.6 978.0,45.6" fill="none" stroke="#f07d22" stroke-width="2.6"/><circle cx="54.0" cy="129.5" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="54.0" y="145.5" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">6</text><circle cx="54.0" cy="122.7" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="54.0" y="112.7" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">5</text><text x="54.0" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.1</text><text x="54.0" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Core TTS/STT</text><circle cx="169.5" cy="117.1" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="169.5" y="133.1" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">12</text><circle cx="169.5" cy="115.0" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="169.5" y="105.0" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">7</text><text x="169.5" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.2</text><text x="169.5" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Whisper + Sleep</text><circle cx="285.0" cy="102.5" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="285.0" y="92.5" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">19</text><circle cx="285.0" cy="107.3" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="285.0" y="124.3" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">9</text><text x="285.0" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.3</text><text x="285.0" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Kokoro + SpkID</text><circle cx="400.5" cy="83.9" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="400.5" y="73.9" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">28</text><circle cx="400.5" cy="91.9" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="400.5" y="108.9" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">13</text><text x="400.5" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.4</text><text x="400.5" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">5 DSPs + WebUI</text><circle cx="516.0" cy="75.5" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="516.0" y="65.5" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">32</text><circle cx="516.0" cy="88.0" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="516.0" y="105.0" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">14</text><text x="516.0" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.5</text><text x="516.0" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Cohere 2.0</text><circle cx="631.5" cy="69.3" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="631.5" y="59.3" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">35</text><circle cx="631.5" cy="76.4" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="631.5" y="93.4" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">17</text><text x="631.5" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.6</text><text x="631.5" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">600+ Langs</text><circle cx="747.0" cy="56.9" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="747.0" y="46.9" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">41</text><circle cx="747.0" cy="57.2" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="747.0" y="74.2" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">22</text><text x="747.0" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.7</text><text x="747.0" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">48 kHz Studio</text><circle cx="862.5" cy="44.4" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="862.5" y="34.4" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">47</text><circle cx="862.5" cy="45.6" r="4" fill="#11131a" stroke="#f07d22" stroke-width="2.2"/><text x="862.5" y="62.6" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f4f6fa">25</text><text x="862.5" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#a8b0c4">v0.7.1</text><text x="862.5" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#636b7f">Duplex + SAVA</text><circle cx="978.0" cy="44.4" r="3.5" fill="#11131a" stroke="#8c94a8" stroke-width="1.8"/><text x="978.0" y="34.4" text-anchor="middle" font-family="Geist Mono, monospace" font-size="10.5" fill="#8c94a8">47</text><circle cx="978.0" cy="45.6" r="5.5" fill="#f07d22" stroke="#f07d22" stroke-width="2.2"/><text x="978.0" y="62.6" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11" font-weight="700" fill="#f07d22">25</text><text x="978.0" y="169" text-anchor="middle" font-family="Geist Mono, monospace" font-size="11.5" font-weight="700" fill="#f4f6fa">v0.7.2</text><text x="978.0" y="186" text-anchor="middle" font-family="Arifi Sans, sans-serif" font-size="11" fill="#f07d22">DOA + Cuts Fix</text></svg>
     </div>
     <div class="jtable">
       <div class="jhead">
         <div>AREA</div>
         <div>WHERE WE STARTED (v0.1.0)</div>
-        <div>WHERE WE ARE TODAY (v0.7.1)</div>
+        <div>WHERE WE ARE TODAY ({{VERSION}})</div>
         <div>NET GAIN</div>
       </div>
       <div class="jrow">
@@ -2298,7 +2299,7 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
             viz: '<rect x="12" y="16" width="40" height="16" rx="4" fill="#1a2434"/><text x="32" y="27" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8" fill="#38bdf8">word 1</text><rect x="58" y="16" width="40" height="16" rx="4" fill="#1a2434"/><text x="78" y="27" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8" fill="#38bdf8">word 2</text><rect x="104" y="38" width="42" height="16" rx="4" fill="#261910"/><text x="125" y="49" text-anchor="middle" font-family="Geist Mono,monospace" font-size="8" fill="#f07d22">reply</text>',
             p: "Aligns streaming Cohere AlignAtt committed tokens directly onto the 10 ms speaker tracks in real time.", eng: "<code>LiveDiarizeSession</code> verified <b>216/216 checks</b>, <b>100%</b> live attribution at 0.77x RT CPU." },
           { k: "OUTPUT", t: "Live Timeline + SRT", m1: "1-click export", m2: "0 cloud upload",
-            viz: '<text x="14" y="22" font-family="Geist Mono,monospace" font-size="8.5" fill="#38bdf8">00:01 Ahmed:</text><text x="14" y="34" font-family="Geist Mono,monospace" font-size="8.5" fill="#cbd5e1">"Ship v0.7.1."</text><text x="14" y="52" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">[SRT] [VTT] [JSON]</text>',
+            viz: '<text x="14" y="22" font-family="Geist Mono,monospace" font-size="8.5" fill="#38bdf8">00:01 Ahmed:</text><text x="14" y="34" font-family="Geist Mono,monospace" font-size="8.5" fill="#cbd5e1">"Ship {{VERSION}}."</text><text x="14" y="52" font-family="Geist Mono,monospace" font-size="8.5" fill="#4ade80">[SRT] [VTT] [JSON]</text>',
             p: "Live color-coded speaker timeline in the built-in browser console with 1-click SRT, VTT, and JSON export.", eng: "Open <code>http://localhost:8080/?tab=diar</code> right after launch." }
         ]
       },
@@ -2587,19 +2588,19 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       if (codeEl) {
         let s1, s2, s3;
         if (cmdMode === "windows") {
-          s1 = ["# Download Windows Vulkan zip from GitHub Releases", "Expand-Archive llama-voice-v0.7.1-windows-x64-vulkan.zip -DestinationPath .\\llama-voice"];
+          s1 = ["# Download Windows Vulkan zip from GitHub Releases", "Expand-Archive llama-voice-{{VERSION}}-windows-x64-vulkan.zip -DestinationPath .\\llama-voice"];
           s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", ".\\llama-voice\\llama-voice-cli.exe --download " + p.dl];
           s3 = ["# Launch server (drops GPU to 0 MiB after 5 min idle)", ".\\llama-voice\\llama-voice-server.exe --profile " + p.profile + " --idle-sleep-s 300"];
         } else if (cmdMode === "macos") {
-          s1 = ["# Download macOS Apple Silicon (Metal) archive", "tar -xzf llama-voice-v0.7.1-macos-arm64-metal.tar.gz && cd llama-voice"];
+          s1 = ["# Download macOS Apple Silicon (Metal) archive", "tar -xzf llama-voice-{{VERSION}}-macos-arm64-metal.tar.gz && cd llama-voice"];
           s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "./llama-voice-cli --download " + p.dl];
           s3 = ["# Launch server (Metal GPU, drops to 0 MiB asleep)", "./llama-voice-server --profile " + p.profile + " --idle-sleep-s 300"];
         } else if (cmdMode === "docker") {
-          s1 = ["# Pull official GHCR v0.7.1 image (+" + osInfo.dockerGb.toFixed(1) + " GiB " + osInfo.dockerLbl + ")", "docker pull ghcr.io/arifilabs/llama-voice.cpp:v0.7.1"];
-          s2 = ["# Download " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "docker run --rm -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:v0.7.1 llama-voice-cli --download " + p.dl];
-          s3 = ["# Run unified OpenAI + Wyoming + Web UI container", "docker run -p 8080:8080 -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:v0.7.1 --profile " + p.profile];
+          s1 = ["# Pull official GHCR {{VERSION}} image (+" + osInfo.dockerGb.toFixed(1) + " GiB " + osInfo.dockerLbl + ")", "docker pull ghcr.io/arifilabs/llama-voice.cpp:{{VERSION}}"];
+          s2 = ["# Download " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "docker run --rm -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:{{VERSION}} llama-voice-cli --download " + p.dl];
+          s3 = ["# Run unified OpenAI + Wyoming + Web UI container", "docker run -p 8080:8080 -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:{{VERSION}} --profile " + p.profile];
         } else {
-          s1 = ["# Download native Linux x64 Vulkan binary", "tar -xzf llama-voice-v0.7.1-linux-x64-vulkan.tar.gz && cd llama-voice"];
+          s1 = ["# Download native Linux x64 Vulkan binary", "tar -xzf llama-voice-{{VERSION}}-linux-x64-vulkan.tar.gz && cd llama-voice"];
           s2 = ["# Pull " + p.ggufs.length + " verified GGUFs (" + p.disk + " on disk)", "./llama-voice-cli --download " + p.dl];
           s3 = ["# Run alongside llama.cpp (frees GPU to 0 MiB after 5 min)", "./llama-voice-server --profile " + p.profile + " --idle-sleep-s 300"];
         }
@@ -2753,13 +2754,13 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
         }))
       };
     });
-    const VER_ORDER = ["v0.1.0","v0.2.0","v0.3.0","v0.4.3","v0.5.0","v0.6.0","v0.7.0","v0.7.1"];
-    let curVer = "v0.7.1";
+    const VER_ORDER = ["v0.1.0","v0.2.0","v0.3.0","v0.4.3","v0.5.0","v0.6.0","v0.7.0","v0.7.1","v0.7.2"];
+    let curVer = "{{VERSION}}";
     let curFilter = "all";
     let showAll = false;
 
     function renderRelease() {
-      const rel = RELEASES[curVer] || RELEASES["v0.7.1"];
+      const rel = RELEASES[curVer] || RELEASES["{{VERSION}}"];
       wnRoot.querySelectorAll(".vbtn:not(.arrow)").forEach(b => {
         b.classList.toggle("active", b.textContent.trim() === curVer);
       });
@@ -2881,8 +2882,8 @@ window.__ARIFI_FACTS__ = {{FACTS_JSON}};
       const opts = VER_ORDER.map(v => '<option value="' + v + '">' + v + '</option>').join("");
       selFrom.innerHTML = opts;
       selTo.innerHTML = opts;
-      selFrom.value = "v0.7.0";
-      selTo.value = "v0.7.1";
+      selFrom.value = "v0.7.1";
+      selTo.value = "{{VERSION}}";
       cmpBox = document.createElement("div");
       cmpBox.className = "cmp-banner";
       cmpBox.style.display = "none";

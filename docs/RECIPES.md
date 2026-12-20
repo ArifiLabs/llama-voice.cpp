@@ -254,6 +254,28 @@ llama-voice-server --edgein-dir ./models/edgein-omni-2b --port 8080
 
 ---
 
+### Recipe M (`v0.7.2`): 360-Degree Multi-Mic Beamforming, Fixed TV Nulling & Physical DOA Ignore Cone (`0 MiB` GPU)
+
+Track speakers anywhere around a circular 4-to-8 mic array with zero 180-degree ambiguity, place an instant `18.91 dB` spatial null on a fixed TV or fan direction, or reject false wakes from a TV cone in `0 ms` over HTTP (`POST /v1/audio/doa`) for Wi-Fi voice satellites:
+
+```bash
+# USB multi-mic array: 360-deg auto-steer + instant LCMV spatial null on TV at 45 deg + 0 ms ignore cone
+llama-voice-server --profile smart-home --models-dir models \
+  --beamform --beamform-auto-steer --beamform-null-angle 45 \
+  --ignore-doa-range 25:65 --doa-max-age-ms 3000
+
+# Wi-Fi satellite (e.g. ReSpeaker XVF3800): bridge live angle into the 0 ms ignore-cone gate
+curl -X POST http://127.0.0.1:10208/v1/audio/doa \
+  -H "Content-Type: application/json" \
+  -d '{"doa_deg": 42, "source": "respeaker_xvf3800"}'
+curl -s http://127.0.0.1:10208/v1/audio/doa
+```
+
+- Repeatable `--ignore-doa-range <min:max>` supports 360-degree wrap-around (for example `345:15`) and drops TV-cone wake, follow-up, and VAD-spotter triggers before Stage-2 STT or speaker ID run (kill-switch `GGML_ARIFI_DOA_GATE=0`).
+- Live `doa_deg`, `doa_age_ms`, `doa_source`, and `doa_ignored` are also published in `voice_context.json` and `GET /health`.
+
+---
+
 ## 3. Overriding Profile Defaults & Useful Flags
 
 Every `--profile` sets sensible defaults first, and **any explicit CLI flag overrides it**:

@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . /src/llama-voice.cpp
 
-RUN git clone --depth 1 --filter=blob:none --sparse https://github.com/ArifiLabs/llama.cpp.git /src/llama.cpp \
+RUN git clone --depth 1 --branch v1.3.0-b13203 --filter=blob:none --sparse https://github.com/ArifiLabs/llama.cpp.git /src/llama.cpp \
     && git -C /src/llama.cpp sparse-checkout set ggml
 
 ARG CUDA_ARCHITECTURES="75;80;86;89;90"
