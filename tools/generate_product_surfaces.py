@@ -130,13 +130,57 @@ def build_capabilities_html(facts: dict) -> str:
         f"<td style='color:#f07d22'>{esc(r['replaced_by'])}</td></tr>"
         for r in facts["ruled_out"]
     ]
+    page_title = f"Full Capability Index | llama-voice.cpp {ver}"
+    page_desc = (
+        f"Complete index of all {s['engines_total']} neural models, {s['dsp_stages_total']} DSP stages, "
+        f"quantization parity gates, and ruled-out experiments in llama-voice.cpp {ver}."
+    )
+    canonical_url = facts["links"]["website"].rstrip("/") + "/capabilities"
+    og_image = "https://arifilabs.com/assets/og-llamavoice.jpg"
+    cap_ld_json = json.dumps({
+        "@context": "https://schema.org",
+        "@type": "TechArticle",
+        "headline": page_title,
+        "name": page_title,
+        "url": canonical_url,
+        "description": page_desc,
+        "image": og_image,
+        "inLanguage": "en",
+        "about": {
+            "@type": "SoftwareApplication",
+            "name": "llama-voice.cpp",
+            "softwareVersion": ver,
+            "applicationCategory": "DeveloperApplication",
+            "operatingSystem": "Linux, Windows, macOS",
+            "url": facts["links"]["website"],
+            "codeRepository": facts["links"]["github"],
+        },
+        "isPartOf": {"@type": "WebSite", "name": "Arifi Labs", "url": "https://arifilabs.com/"},
+        "publisher": {"@type": "Organization", "name": "Arifi Labs", "url": "https://arifilabs.com/"},
+    }, ensure_ascii=False)
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Full Capability Index | llama-voice.cpp {esc(ver)}</title>
-<meta name="description" content="Complete auto-generated index of all {s['engines_total']} neural models, {s['dsp_stages_total']} DSP stages, quantization parity gates, and ruled-out experiments in llama-voice.cpp {esc(ver)}.">
+<title>{esc(page_title)}</title>
+<meta name="description" content="{esc(page_desc)}">
+<link rel="canonical" href="{esc(canonical_url)}">
+<link rel="alternate" type="text/plain" title="LLMs.txt" href="/llms.txt">
+<meta name="theme-color" content="#060606">
+<meta name="color-scheme" content="dark">
+<meta property="og:site_name" content="Arifi Labs">
+<meta property="og:type" content="website">
+<meta property="og:title" content="{esc(page_title)}">
+<meta property="og:description" content="{esc(page_desc)}">
+<meta property="og:url" content="{esc(canonical_url)}">
+<meta property="og:image" content="{esc(og_image)}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@ArifiLabs">
+<meta name="twitter:title" content="{esc(page_title)}">
+<meta name="twitter:description" content="{esc(page_desc)}">
+<meta name="twitter:image" content="{esc(og_image)}">
+<script type="application/ld+json">{cap_ld_json}</script>
 <style>
 @font-face {{ font-family: "Arifi Sans"; src: url("../assets/ArifiSans.woff2") format("woff2"); font-weight: 300 800; font-display: swap; }}
 @font-face {{ font-family: "Geist Mono"; src: url("../assets/GeistMono.woff2") format("woff2"); font-weight: 400 700; font-display: swap; }}
