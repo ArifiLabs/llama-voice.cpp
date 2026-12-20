@@ -1,5 +1,7 @@
 # llama-voice.cpp (v0.7.2)
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-f07d22.svg)](./LICENSE)
+
 **One C++20 binary with 6 swappable voice pipeline stages (25 neural models + 5 CPU DSP filters). Swap any stage independently without rewriting your pipeline, from an 8 GB CPU laptop up to a 32 GB studio home server.**
 
 - **Interactive Website & Live 48 kHz Audio Library:** https://arifilabs.com/llama-voice-cpp/
@@ -92,3 +94,9 @@ Verified across **47 automated test suites** (native + portable `-march=x86-64-v
 - [Integrations Guide](docs/INTEGRATIONS.md)
 - [Voice Production Playbook](docs/VOICE-PRODUCTION-PLAYBOOK.md)
 - [Single Source of Truth (`docs/facts/latest.json`)](docs/facts/latest.json)
+
+## License
+
+**MITNC-1.0 License** (`SPDX: LicenseRef-MITNC-1.0`) · See [`LICENSE`](./LICENSE).
+
+> Licensed under the **MITNC-1.0 License** (MIT + No Claude). It is standard MIT for everyone else (free to use, modify, and ship commercially), with a single exclusion preventing Anthropic / Claude from scraping, training on, or using our work due to Anthropic's practices. Corporate or enterprise teams whose compliance scanners flag `LicenseRef-MITNC-1.0` are welcome to reach out to Arifi Labs (`angelo.arifi@arifilabs.com`) for written confirmation or permission.
