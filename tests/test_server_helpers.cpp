@@ -1192,6 +1192,154 @@ int main() {
         CHECK(d_ag.run_stt && d_ag.use_peak_crop);
     }
 
+    // 20. INC-065: Product-agnostic --wake-extra Stage-2 requirement, empty-STT strong_verified veto,
+    //     and LLR-only owner + confidence-gap + phonetic-similarity gating (with no-owner graceful fallback)
+    {
+        // 20a. --wake-extra models NEVER skip Stage-2 phonetic confirmation when STT is loaded
+        // (neither strong+owner nor playback+owner), while gracefully degrading if no STT is loaded.
+        CHECK(llama_voice::allow_owner_wake_without_phonetic_confirm(0.85f, 0.62f, true, false, true, false));
+        CHECK(llama_voice::allow_owner_wake_without_phonetic_confirm(0.50f, 0.62f, true, true,  true, false));
+        CHECK(!llama_voice::allow_owner_wake_without_phonetic_confirm(0.95f, 0.62f, true, false, true, true));
+        CHECK(!llama_voice::allow_owner_wake_without_phonetic_confirm(0.95f, 0.62f, true, true,  true, true));
+        CHECK(llama_voice::allow_owner_wake_without_phonetic_confirm(0.95f, 0.62f, true, false, false, true)); // no STT -> graceful fallback
+
+        // 20b. strong_verified empty-room / thump veto (stt="", owner_cos < min, llr_avg = -7.05)
+        {
+            llama_voice::StrongWakeVerifyInput empty_room;
+            empty_room.stt_is_wake     = false;
+            empty_room.stt_empty       = true;
+            empty_room.owner_ok        = false;
+            empty_room.has_llr         = true;
+            empty_room.llr_avg_logprob = -7.05f;
+            empty_room.llr_key_logprob = -6.10f;
+            CHECK(std::string(llama_voice::evaluate_strong_verified_wake_veto(empty_room)) == "strong_empty_stt_veto");
+
+            // Empty STT with strong LLR support (noisy real wake where DPDFNet suppressed greedy text) still passes
+            llama_voice::StrongWakeVerifyInput noisy_real = empty_room;
+            noisy_real.llr_avg_logprob = -2.10f;
+            noisy_real.llr_key_logprob = -2.40f;
+            CHECK(std::string(llama_voice::evaluate_strong_verified_wake_veto(noisy_real)).empty());
+
+            // Non-empty literal STT wake match ALWAYS passes (even with no enrolled owner)
+            llama_voice::StrongWakeVerifyInput guest_ok;
+            guest_ok.stt_is_wake = true;
+            guest_ok.owner_ok    = false;
+            CHECK(std::string(llama_voice::evaluate_strong_verified_wake_veto(guest_ok)).empty());
+
+            // Absent keyword (-5.80) on non-wake transcript is vetoed
+            llama_voice::StrongWakeVerifyInput absent_kw;
+            absent_kw.stt_is_wake     = false;
+            absent_kw.stt_empty       = false;
+            absent_kw.stt_word_count  = 2;
+            absent_kw.stt_avg_logprob = -1.80f;
+            absent_kw.has_llr         = true;
+            absent_kw.llr_avg_logprob = -5.80f;
+            absent_kw.llr_key_logprob = -5.70f;
+            CHECK(std::string(llama_voice::evaluate_strong_verified_wake_veto(absent_kw)) == "strong_homophone_veto");
+
+            // Fluent multi-word TV/podcast non-wake sentence from non-owner is vetoed even when LLR ~ -3.0
+            llama_voice::StrongWakeVerifyInput fluent_tv;
+            fluent_tv.stt_is_wake     = false;
+            fluent_tv.stt_empty       = false;
+            fluent_tv.stt_word_count  = llama_voice::count_wake_transcript_words("That's so great to see you, right? Just added Jobin");
+            fluent_tv.stt_avg_logprob = -0.05f;
+            fluent_tv.owner_ok        = false;
+            fluent_tv.has_llr         = true;
+            fluent_tv.llr_avg_logprob = -3.04f;
+            fluent_tv.llr_key_logprob = -3.10f;
+            CHECK(fluent_tv.stt_word_count == 10);
+            CHECK(std::string(llama_voice::evaluate_strong_verified_wake_veto(fluent_tv)) == "strong_homophone_veto");
+            CHECK(llama_voice::count_wake_transcript_words("Driver's lights off.") == 3);
+        }
+
+        // 20c. Language- & wake-phrase-agnostic phonetic similarity (zero hardcoded word blocklists)
+        CHECK(llama_voice::wake_transcript_phonetic_similarity("Driver's lights off", "Hey Jarvis") >= 0.50f);
+        CHECK(llama_voice::wake_transcript_phonetic_similarity("Nervous.", "Hey Jarvis") >= 0.65f);
+        CHECK(llama_voice::wake_transcript_phonetic_similarity("Hey Nofa.", "Hey Nova") >= 0.70f);
+        CHECK(llama_voice::wake_transcript_phonetic_similarity("Okay naboo", "Okay Nabu") >= 0.75f);
+        CHECK(llama_voice::wake_transcript_phonetic_similarity("Trump!", "Hey Jarvis") < 0.40f);
+        CHECK(llama_voice::wake_transcript_phonetic_similarity("Sir, Mr.", "Hey Jarvis") < 0.40f);
+        CHECK(llama_voice::wake_transcript_phonetic_similarity("Journalist.", "Hey Jarvis") < 0.50f);
+
+        // 20d. LLR-only rescue gate: enrolled household blocks non-owner TV/guest false rescues
+        {
+            llama_voice::WakeLlrRescueGateInput tv_non_owner;
+            tv_non_owner.has_household_profiles = true;
+            tv_non_owner.owner_ok               = false;
+            tv_non_owner.stt_empty              = false;
+            tv_non_owner.stt_avg_logprob        = -0.15f;
+            tv_non_owner.stt_text               = "Trump!";
+            tv_non_owner.target_phrase          = "Hey Jarvis";
+            tv_non_owner.llr_avg_logprob        = -3.41f;
+            tv_non_owner.llr_key_logprob        = -3.30f;
+            CHECK(!llama_voice::allow_wake_llr_only_rescue(tv_non_owner));
+
+            // Even with enrolled owner voice, high-confidence unrelated English word with large LLR gap is blocked
+            llama_voice::WakeLlrRescueGateInput conf_unrelated = tv_non_owner;
+            conf_unrelated.owner_ok        = true;
+            conf_unrelated.stt_text        = "Journalist.";
+            conf_unrelated.stt_avg_logprob = -0.12f;
+            conf_unrelated.llr_avg_logprob = -3.02f;
+            conf_unrelated.llr_key_logprob = -3.10f;
+            CHECK(!llama_voice::allow_wake_llr_only_rescue(conf_unrelated));
+
+            // Real owner wake softened by denoiser ("Nervous." / "Jonas." / "Driver's lights off." with strong LLR) PASSES!
+            llama_voice::WakeLlrRescueGateInput real_owner_slur;
+            real_owner_slur.has_household_profiles = true;
+            real_owner_slur.owner_ok               = true;
+            real_owner_slur.stt_empty              = false;
+            real_owner_slur.stt_avg_logprob        = -0.45f;
+            real_owner_slur.stt_text               = "Nervous.";
+            real_owner_slur.target_phrase          = "Hey Jarvis";
+            real_owner_slur.llr_avg_logprob        = -0.80f;
+            real_owner_slur.llr_key_logprob        = -0.85f;
+            CHECK(llama_voice::allow_wake_llr_only_rescue(real_owner_slur));
+
+            llama_voice::WakeLlrRescueGateInput real_owner_jonas = real_owner_slur;
+            real_owner_jonas.stt_text        = "Jonas.";
+            real_owner_jonas.stt_avg_logprob = -0.26f;
+            real_owner_jonas.llr_avg_logprob = -1.55f;
+            real_owner_jonas.llr_key_logprob = -1.55f;
+            CHECK(llama_voice::allow_wake_llr_only_rescue(real_owner_jonas));
+
+            llama_voice::WakeLlrRescueGateInput real_owner_drivers = real_owner_slur;
+            real_owner_drivers.stt_text        = "Driver's lights off.";
+            real_owner_drivers.stt_avg_logprob = -0.10f;
+            real_owner_drivers.llr_avg_logprob = -2.15f;
+            real_owner_drivers.llr_key_logprob = -2.15f;
+            CHECK(llama_voice::allow_wake_llr_only_rescue(real_owner_drivers));
+
+            // Unrelated short phrases with mediocre LLR stay blocked even if owner_ok were true
+            llama_voice::WakeLlrRescueGateInput sir_mr = real_owner_slur;
+            sir_mr.stt_text        = "Sir, Mr.";
+            sir_mr.stt_avg_logprob = -0.10f;
+            sir_mr.llr_avg_logprob = -2.07f;
+            sir_mr.llr_key_logprob = -2.10f;
+            CHECK(!llama_voice::allow_wake_llr_only_rescue(sir_mr));
+
+            llama_voice::WakeLlrRescueGateInput real_owner_empty;
+            real_owner_empty.has_household_profiles = true;
+            real_owner_empty.owner_ok               = true;
+            real_owner_empty.stt_empty              = true;
+            real_owner_empty.target_phrase          = "Hey Jarvis";
+            real_owner_empty.llr_avg_logprob        = -1.00f;
+            real_owner_empty.llr_key_logprob        = -1.10f;
+            CHECK(llama_voice::allow_wake_llr_only_rescue(real_owner_empty));
+
+            // Graceful degradation when NO owner profile is enrolled:
+            // real noisy/close mishearing STILL passes, while high-conf unrelated words stay blocked!
+            llama_voice::WakeLlrRescueGateInput no_owner_real = real_owner_slur;
+            no_owner_real.has_household_profiles = false;
+            no_owner_real.owner_ok               = false;
+            CHECK(llama_voice::allow_wake_llr_only_rescue(no_owner_real));
+
+            llama_voice::WakeLlrRescueGateInput no_owner_tv = tv_non_owner;
+            no_owner_tv.has_household_profiles = false;
+            no_owner_tv.owner_ok               = false;
+            CHECK(!llama_voice::allow_wake_llr_only_rescue(no_owner_tv));
+        }
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }

@@ -526,6 +526,132 @@ int main() {
                     static_cast<unsigned long long>(st.samples_read), ring.live_rms_db());
     }
 
+    // 12. Test Bluetooth A2DP 280 ms & 380 ms delay with nonlinear saturation + >3.6 kHz phase scrambling
+    {
+        for (const int delay_ms : {280, 380}) {
+            const int delay_samp = (delay_ms * kSr) / 1000;
+            auto ref = make_speech_like(kSr * 6, kSr, 700 + delay_ms, 130.0f);
+            // Simulate Bluetooth A2DP speaker: nonlinear saturation + alternating-sample HF phase distortion
+            std::vector<float> bt(ref.size());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const float nl = 0.55f * std::tanh(2.5f * ref[i]);
+                // Add uncorrelated >4 kHz SBC-like quantization/phase hiss
+                const float hf = ((i & 1u) ? 0.04f : -0.04f) * std::sin(static_cast<float>(i) * 0.37f);
+                bt[i] = nl + hf;
+            }
+            auto echo = apply_room_echo(bt, delay_samp);
+            AecConfig cfg;
+            cfg.sample_rate  = kSr;
+            cfg.tail_ms      = 160;
+            cfg.delay_ms     = 0;
+            cfg.auto_delay   = true;
+            cfg.max_delay_ms = 1000;
+            cfg.post_filter  = true;
+            AcousticEchoCanceller aec(cfg);
+            std::vector<float> out;
+            out.reserve(echo.size());
+            for (size_t off = 0; off < echo.size(); off += 1280) {
+                const size_t n = std::min<size_t>(1280, echo.size() - off);
+                auto c = aec.process(std::span<const float>(echo.data() + off, n),
+                                     std::span<const float>(ref.data() + off, n));
+                out.insert(out.end(), c.begin(), c.end());
+            }
+            const auto st = aec.stats();
+            const double erle = 10.0 * std::log10(
+                energy(echo, kSr * 3, out.size()) / std::max(energy(out, kSr * 3, out.size()), 1e-12));
+            const double expected_ms = static_cast<double>(delay_ms - 16);
+            std::printf("[AEC BT A2DP %dms] locked=%d updates=%d detected=%.1f ms conf=%.2f ERLE=%.2f dB\n",
+                        delay_ms, st.delay_locked ? 1 : 0, st.delay_updates, st.detected_delay_ms, st.delay_confidence, erle);
+            if (!st.delay_locked || std::fabs(st.detected_delay_ms - expected_ms) > 24.0 || erle < 12.0) {
+                std::fprintf(stderr, "FAIL: BT A2DP %dms delay lock failed (locked=%d det=%.1f expected=%.1f erle=%.2f)\n",
+                             delay_ms, st.delay_locked ? 1 : 0, st.detected_delay_ms, expected_ms, erle);
+                return EXIT_FAILURE;
+            }
+        }
+    }
+
+    // 13. Test INC-065 false 0 ms initial lock recovery under RES (--aec-res):
+    // First 1.2 s has a spurious 0 ms correlation forcing an initial 0 ms lock, then 6.0 s has real 280 ms BT echo.
+    // Linear ERLE monitor MUST unlock from 0 ms and re-lock onto ~264 ms instead of freezing at 0 ms / ~0.6 dB ERLE.
+    {
+        auto ref = make_speech_like(kSr * 8, kSr, 919, 135.0f);
+        auto echo0   = apply_room_echo(ref, 0);
+        auto echo280 = apply_room_echo(ref, (280 * kSr) / 1000);
+        std::vector<float> mic(ref.size());
+        for (size_t i = 0; i < mic.size(); ++i) {
+            mic[i] = (i < static_cast<size_t>(kSr * 12 / 10)) ? echo0[i] : echo280[i];
+        }
+        AecConfig cfg;
+        cfg.sample_rate  = kSr;
+        cfg.tail_ms      = 160;
+        cfg.delay_ms     = 0;
+        cfg.auto_delay   = true;
+        cfg.max_delay_ms = 1000;
+        cfg.post_filter  = true;
+        AcousticEchoCanceller aec(cfg);
+        std::vector<float> out;
+        out.reserve(mic.size());
+        for (size_t off = 0; off < mic.size(); off += 1280) {
+            const size_t n = std::min<size_t>(1280, mic.size() - off);
+            auto c = aec.process(std::span<const float>(mic.data() + off, n),
+                                 std::span<const float>(ref.data() + off, n));
+            out.insert(out.end(), c.begin(), c.end());
+        }
+        const auto st = aec.stats();
+        const double post_erle = 10.0 * std::log10(
+            energy(mic, kSr * 6, out.size()) / std::max(energy(out, kSr * 6, out.size()), 1e-12));
+        std::printf("[AEC 0ms->280ms RES Recovery] locked=%d updates=%d detected=%.1f ms post_ERLE=%.2f dB\n",
+                    st.delay_locked ? 1 : 0, st.delay_updates, st.detected_delay_ms, post_erle);
+        if (!st.delay_locked || st.delay_updates < 2 || std::fabs(st.detected_delay_ms - 264.0) > 24.0 || post_erle < 12.0) {
+            std::fprintf(stderr, "FAIL: AEC stayed stuck after 0ms lock (locked=%d updates=%d det=%.1f erle=%.2f)\n",
+                         st.delay_locked ? 1 : 0, st.delay_updates, st.detected_delay_ms, post_erle);
+            return EXIT_FAILURE;
+        }
+    }
+
+    // 14. Test Phase-Scrambled Envelope-Only Bulk Delay Estimation (240 ms Bluetooth codec phase destruction):
+    // Modulates an aperiodic speech-like word-burst envelope onto an independent broadband noise carrier
+    // delayed by 240 ms so fine waveform GCC-PHAT has ~0 phase coherence, proving Stage-2 log-RMS envelope
+    // NCC still locks accurately.
+    {
+        const size_t n_tot = static_cast<size_t>(kSr * 3);
+        const int true_lag = (240 * kSr) / 1000; // 3840 samples
+        std::vector<float> ref(n_tot, 0.0f);
+        std::vector<float> mic(n_tot, 0.0f);
+        uint32_t s1 = 444u, s2 = 999u, s_env = 12345u;
+        auto rng = [](uint32_t & st) -> float {
+            st = st * 1664525u + 1013904223u;
+            return static_cast<float>(static_cast<int32_t>(st) >> 8) * (1.0f / 8388608.0f);
+        };
+        // Aperiodic word/pause amplitude envelope (varying 80..320 ms bursts + silences like real speech)
+        std::vector<float> word_env(n_tot, 0.02f);
+        size_t pos = 800;
+        while (pos < n_tot) {
+            const size_t burst = 1280u + (static_cast<size_t>(std::fabs(rng(s_env)) * 3200.0f));
+            const size_t pause = 960u  + (static_cast<size_t>(std::fabs(rng(s_env)) * 2800.0f));
+            const float  amp   = 0.20f + 0.30f * std::fabs(rng(s_env));
+            for (size_t i = pos; i < std::min(n_tot, pos + burst); ++i) {
+                word_env[i] = amp;
+            }
+            pos += burst + pause;
+        }
+        for (size_t i = 0; i < n_tot; ++i) {
+            ref[i] = word_env[i] * rng(s1);
+            const float e_del = (static_cast<int>(i) >= true_lag) ? word_env[i - static_cast<size_t>(true_lag)] : 0.02f;
+            mic[i] = e_del * rng(s2); // completely uncorrelated waveform phase!
+        }
+        float conf = 0.0f;
+        const int est = AcousticEchoCanceller::estimate_delay_samples(mic, ref, (1000 * kSr) / 1000, &conf);
+        const int diff = std::abs(est - true_lag);
+        std::printf("[AEC Envelope NCC Phase-Scrambled 240ms] true=%d est=%d diff=%d conf=%.2f\n",
+                    true_lag, est, diff, conf);
+        if (conf < 0.35f || diff > 384) {
+            std::fprintf(stderr, "FAIL: phase-scrambled envelope NCC missed 240ms delay (est=%d true=%d conf=%.2f)\n",
+                         est, true_lag, conf);
+            return EXIT_FAILURE;
+        }
+    }
+
     std::printf("PASS: test_aec\n");
     return EXIT_SUCCESS;
 }

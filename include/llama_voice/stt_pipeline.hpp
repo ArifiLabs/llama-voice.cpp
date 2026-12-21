@@ -237,18 +237,233 @@ inline VoxLockOverrideDecision decide_voxlock_override(const VoxLockOverrideInpu
 // - Strong Stage-1 wake (wake_prob >= strong_thresh, e.g. 0.62), OR
 // - Active external playback barge-in (playback_on), OR
 // - No fast phonetic STT backend is available (fail-open to speaker verification).
-// Weak non-playback owner wakes (< strong_thresh) MUST run Stage-2 phonetic confirmation so owner
-// conversation homophones ("jealous", etc.) cannot trigger false wakes.
+// Weak non-playback owner wakes (< strong_thresh) AND any custom --wake-extra model when STT is
+// available MUST run Stage-2 phonetic confirmation so room homophones / synthetic KWS heads cannot
+// bypass STT verification.
 inline bool allow_owner_wake_without_phonetic_confirm(
     float wake_prob,
     float strong_thresh,
     bool  owner_ok,
     bool  playback_on,
-    bool  has_phonetic_stt) noexcept {
+    bool  has_phonetic_stt,
+    bool  is_wake_extra = false) noexcept {
     if (!owner_ok) return false;
-    if (playback_on) return true;
     if (!has_phonetic_stt) return true;
+    if (is_wake_extra) return false;
+    if (playback_on) return true;
     return wake_prob >= strong_thresh;
+}
+
+struct StrongWakeVerifyInput {
+    bool  stt_is_wake     = false;
+    bool  stt_empty       = false;
+    int   stt_word_count  = 0;
+    float stt_avg_logprob = -10.0f;
+    bool  owner_ok        = false;
+    bool  has_llr         = false;
+    float llr_avg_logprob = -100.0f;
+    float llr_key_logprob = -100.0f;
+};
+
+// Count words while keeping contractions/possessives ("Driver's", "I'll") as a single word.
+inline int count_wake_transcript_words(const std::string & s) noexcept {
+    int n = 0;
+    bool in_w = false;
+    for (unsigned char c : s) {
+        if (std::isalnum(c)) {
+            if (!in_w) { ++n; in_w = true; }
+        } else if (c == '\'' && in_w) {
+            // keep inside contraction/possessive
+        } else {
+            in_w = false;
+        }
+    }
+    return n;
+}
+
+// Product-agnostic Stage-2 sanity veto for strong unverified Stage-1 hits (--wake-verify-strong).
+// Returns "" if accepted, or a non-empty veto reason ("strong_empty_stt_veto" / "strong_homophone_veto"):
+//  1) Literal STT wake match ALWAYS passes (including guests / setups with no enrolled owner).
+//  2) Empty STT with an unverified speaker (!owner_ok) is rejected unless acoustic LLR clearly
+//     supports the wake phrase (blocks empty-room thumps/clicks with stt="" and llr_avg=-7.05).
+//  3) Fluent multi-word non-wake dialogue (>= 4 words, confident STT, weak LLR) from a non-owner is rejected.
+//  4) Confident non-wake transcript or absent wake keyword in acoustic LLR (< -5.20) is rejected.
+inline const char * evaluate_strong_verified_wake_veto(const StrongWakeVerifyInput & in) noexcept {
+    if (in.stt_is_wake) return "";
+    const bool has_valid_llr = in.has_llr && in.llr_avg_logprob > -99.0f;
+    if (in.stt_empty && !in.owner_ok) {
+        if (!has_valid_llr || in.llr_avg_logprob < -4.20f || in.llr_key_logprob < -4.50f) {
+            return "strong_empty_stt_veto";
+        }
+    }
+    const bool fluent_non_wake = !in.owner_ok && !in.stt_empty && in.stt_word_count >= 4 &&
+                                 in.stt_avg_logprob >= -0.75f &&
+                                 (!has_valid_llr || in.llr_avg_logprob < -1.80f);
+    const bool conf_non_wake = !in.stt_empty && in.stt_avg_logprob >= -1.10f &&
+                               (!has_valid_llr || in.llr_key_logprob < -4.20f);
+    const bool absent_keyword = has_valid_llr &&
+                                (in.llr_key_logprob < -5.20f || in.llr_avg_logprob < -5.20f);
+    if (fluent_non_wake || conf_non_wake || absent_keyword) {
+        return "strong_homophone_veto";
+    }
+    return "";
+}
+
+// Language- and wake-phrase-agnostic normalized phonetic/character similarity in [0, 1] between a
+// greedy non-wake STT transcript and the distinctive keyword of `target_phrase` (zero word blocklists).
+// Combines normalized character edit similarity with coarse articulatory consonant-skeleton similarity
+// across single words and adjacent 2-word joins (to catch split mishearings like "jar vis" / "our bus").
+inline float wake_transcript_phonetic_similarity(
+    const std::string & transcript,
+    const std::string & target_phrase) {
+    auto tokenize_lower = [](const std::string & s) {
+        std::vector<std::string> out;
+        std::string cur;
+        for (unsigned char c : s) {
+            if (std::isalnum(c)) {
+                cur.push_back(static_cast<char>(std::tolower(c)));
+            } else if (c == '\'') {
+                continue;
+            } else if (!cur.empty()) {
+                out.push_back(std::move(cur));
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) out.push_back(std::move(cur));
+        return out;
+    };
+
+    auto to_consonant_skeleton = [](const std::string & w) {
+        std::string sk;
+        sk.reserve(w.size());
+        auto map_ch = [](char c) -> char {
+            switch (c) {
+                case 'a': case 'e': case 'i': case 'o': case 'u': case 'y': case 'h': case 'w': return 0;
+                case 'b': case 'p': return 'B';
+                case 'f': case 'v': return 'F';
+                case 'c': case 'k': case 'q': case 'g': case 'x': return 'K';
+                case 'd': case 't': return 'T';
+                case 'j': return 'J';
+                case 'l': case 'r': return 'R';
+                case 'm': case 'n': return 'N';
+                case 's': case 'z': return 'S';
+                default: return c;
+            }
+        };
+        for (char c : w) {
+            const char m = map_ch(c);
+            if (m != 0 && (sk.empty() || sk.back() != m)) sk.push_back(m);
+        }
+        return sk;
+    };
+
+    auto norm_lev_sim = [](const std::string & a, const std::string & b) -> float {
+        if (a.empty() || b.empty()) return 0.0f;
+        const size_t n = a.size(), m = b.size();
+        std::vector<size_t> prev(m + 1), cur(m + 1);
+        for (size_t j = 0; j <= m; ++j) prev[j] = j;
+        for (size_t i = 1; i <= n; ++i) {
+            cur[0] = i;
+            for (size_t j = 1; j <= m; ++j) {
+                const size_t cost = (a[i - 1] == b[j - 1]) ? 0u : 1u;
+                cur[j] = std::min({prev[j] + 1u, cur[j - 1] + 1u, prev[j - 1] + cost});
+            }
+            std::swap(prev, cur);
+        }
+        const size_t mx = std::max(n, m);
+        return std::max(0.0f, 1.0f - static_cast<float>(prev[m]) / static_cast<float>(mx));
+    };
+
+    const auto tgt_toks = tokenize_lower(target_phrase);
+    const auto stt_toks = tokenize_lower(transcript);
+    if (tgt_toks.empty() || stt_toks.empty()) return 0.0f;
+
+    // Pick the most distinctive target keyword token (longest token after any short greeting prefix).
+    std::string kw = tgt_toks.back();
+    for (size_t i = (tgt_toks.size() > 1 ? 1u : 0u); i < tgt_toks.size(); ++i) {
+        if (tgt_toks[i].size() >= kw.size()) kw = tgt_toks[i];
+    }
+    const std::string kw_sk = to_consonant_skeleton(kw);
+
+    float best = 0.0f;
+    auto eval_cand = [&](const std::string & cand) {
+        if (cand.empty()) return;
+        const float cs = norm_lev_sim(cand, kw);
+        float s = cs;
+        const std::string csk = to_consonant_skeleton(cand);
+        if (kw_sk.size() >= 2 && csk.size() >= 2) {
+            const float ss = norm_lev_sim(csk, kw_sk);
+            // Weight consonant-skeleton higher than raw vowels (accents/denoisers shift vowels far more than consonants)
+            s = std::max(cs, 0.25f * cs + 0.75f * ss);
+        }
+        if (s > best) best = s;
+    };
+
+    for (size_t i = 0; i < stt_toks.size(); ++i) {
+        eval_cand(stt_toks[i]);
+        if (i + 1 < stt_toks.size()) {
+            eval_cand(stt_toks[i] + stt_toks[i + 1]);
+        }
+    }
+    return best;
+}
+
+struct WakeLlrRescueGateInput {
+    bool        has_household_profiles = false; // true iff >= 1 non-blocked owner profile is enrolled
+    bool        owner_ok               = false; // true iff owner_cos >= wake_owner_min_cos
+    bool        stt_empty              = false;
+    bool        has_stt_logprob        = true;
+    float       stt_avg_logprob        = -10.0f;
+    std::string stt_text;
+    std::string target_phrase;
+    float       llr_avg_logprob        = -100.0f;
+    float       llr_key_logprob        = -100.0f;
+};
+
+// Product-agnostic gate for acoustic LLR-only wake rescues (when greedy STT did NOT match the wake phrase):
+//  1) Owner gate (with graceful degradation): when household speaker profile(s) are enrolled, LLR-only
+//     guesses require an enrolled owner match (literal STT wake matches remain speaker-agnostic for guests).
+//     When no owner profile is enrolled, degrades gracefully instead of blocking wakes.
+//  2) General confidence-gap & phonetic-similarity gate (zero hardcoded word blocklists): blocks confident
+//     unrelated greedy transcripts whose acoustic likelihood strongly beats the forced wake phrase.
+inline bool allow_wake_llr_only_rescue(const WakeLlrRescueGateInput & in) {
+    if (in.has_household_profiles && !in.owner_ok) {
+        return false;
+    }
+    if (in.stt_empty) {
+        return true;
+    }
+
+    const int n_words = count_wake_transcript_words(in.stt_text);
+
+    const float sim = wake_transcript_phonetic_similarity(in.stt_text, in.target_phrase);
+    const float gap = in.has_stt_logprob ? (in.stt_avg_logprob - in.llr_avg_logprob) : 0.0f;
+
+    // Fluent multi-word unrelated sentence
+    if (n_words >= 4 && (!in.has_stt_logprob || in.stt_avg_logprob >= -0.75f) && sim < 0.65f) {
+        return false;
+    }
+
+    if (in.has_stt_logprob) {
+        // Confident non-wake transcript beating the forced wake phrase by a large log-likelihood margin
+        // (allow slightly wider gap when transcript is phonetically close to the wake keyword, e.g. accent/denoiser).
+        const float max_gap = (sim >= 0.50f) ? 2.35f : 2.10f;
+        if (in.stt_avg_logprob >= -0.55f && gap >= max_gap) {
+            return false;
+        }
+        // Confident phonetically unrelated non-wake transcript (e.g. unrelated TV/guest words).
+        if (in.stt_avg_logprob >= -0.60f && sim < 0.50f) {
+            const bool overwhelming_llr = (in.llr_avg_logprob >= -1.65f && in.llr_key_logprob >= -1.75f && gap < 1.55f);
+            if (!overwhelming_llr) {
+                return false;
+            }
+        }
+        // Without enrolled owner profiles, require tighter agreement on confident non-wake transcripts.
+        if (!in.has_household_profiles && in.stt_avg_logprob >= -0.60f && sim < 0.60f && gap >= 1.00f) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Strip a leading wake phrase ("Hey Jarvis, ...", "Jarvis, ...", "Okay Jarvis ...") from a transcript

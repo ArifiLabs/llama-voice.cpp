@@ -175,16 +175,20 @@ struct AcousticEchoCanceller::Impl {
     int    delay_updates     = 0;
     bool   delay_locked      = false;
 
-    // Streaming online GCC-PHAT bulk-delay estimator ring (only active when delay_ms == 0 && auto_delay)
-    static constexpr size_t kEstBuf = 32768; // 2.048 s @ 16 kHz (~256 KB total, 0 VRAM)
+    // Streaming online GCC-PHAT + envelope NCC bulk-delay estimator ring (only active when delay_ms == 0 && auto_delay)
+    static constexpr size_t kEstBuf = 49152; // 3.072 s @ 16 kHz (~384 KB total, 0 VRAM; >85% overlap even at 450 ms BT delay)
     std::vector<float> est_mic_ring;
     std::vector<float> est_ref_ring;
     size_t             est_pos                = 0;
     size_t             est_filled             = 0;
     size_t             est_active_ref_samples = 0;
     int                blocks_since_est       = 0;
+    int                low_erle_blocks        = 0;
+    int                failed_delay_samp      = -1;
+    bool               ever_converged_at_delay = false;
     double             recent_e_d             = 1e-8;
     double             recent_e_err           = 1e-8;
+    double             recent_lin_e_err       = 1e-8;
 
     // Per-bin Spectral Residual Echo Suppressor (RES) state (kills nonlinear BT/speaker harmonics!)
     std::array<float, kFft>  res_err_window{};
@@ -236,7 +240,7 @@ struct AcousticEchoCanceller::Impl {
         res_Sey_re.fill(0.0f);
         res_Sey_im.fill(0.0f);
         env_d = env_efg = env_esh = env_x = 1e-8;
-        recent_e_d = recent_e_err = 1e-8;
+        recent_e_d = recent_e_err = recent_lin_e_err = 1e-8;
     }
 
     void set_delay(int d) {
@@ -265,10 +269,255 @@ struct AcousticEchoCanceller::Impl {
         est_filled = 0;
         est_active_ref_samples = 0;
         blocks_since_est = 0;
+        low_erle_blocks = 0;
+        failed_delay_samp = -1;
+        ever_converged_at_delay = false;
     }
 
-    // Streaming online GCC-PHAT delay tracker: locks Bluetooth / HA speaker delay automatically
-    // within ~1.0 s of active far-end playback, and re-locks only if ERLE collapses on a device switch.
+    static bool auto_relock_enabled() {
+        static const bool enabled = []() {
+            const char * e = std::getenv("GGML_ARIFI_AEC_AUTO_RELOCK");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        return enabled;
+    }
+
+    // Dual-stage bulk acoustic delay estimator (product-agnostic: wired, USB, HDMI, Bluetooth A2DP, AirPlay):
+    // Stage 1: DC-removed, speech-band (200..3600 Hz) overlap-normalized GCC-PHAT (sample-accurate when phase is coherent).
+    // Stage 2: Phase-invariant 8 ms log-RMS envelope normalized cross-correlation (immune to BT SBC/AAC phase scrambling
+    //          and room reverb smearing), with local GCC-PHAT refinement around the envelope lock.
+    static int estimate_delay_internal(
+        std::span<const float> mic,
+        std::span<const float> ref,
+        int                    max_delay_samples,
+        int                    sample_rate,
+        int                    exclude_center,
+        int                    exclude_radius,
+        float *                out_confidence) {
+        if (out_confidence) *out_confidence = 0.0f;
+        const size_t n_avail = std::min(mic.size(), ref.size());
+        if (n_avail < 512 || max_delay_samples <= 0) return 0;
+
+        constexpr size_t kMaxFft = 65536;
+        const size_t clamped_max_d = static_cast<size_t>(std::min(max_delay_samples, 24000));
+        const size_t n_use = std::min<size_t>(n_avail, kMaxFft - clamped_max_d);
+        if (n_use < 512) return 0;
+
+        int fft_n = 1024;
+        while (static_cast<size_t>(fft_n) < n_use + clamped_max_d && static_cast<size_t>(fft_n) < kMaxFft) {
+            fft_n <<= 1;
+        }
+        const int bins = fft_n / 2 + 1;
+        Radix2Fft fft;
+        fft.init(fft_n);
+
+        // DC removal prevents zero-lag mains/offset bias in GCC-PHAT
+        double mean_m = 0.0, mean_r = 0.0;
+        for (size_t i = 0; i < n_use; ++i) {
+            mean_m += mic[i];
+            mean_r += ref[i];
+        }
+        mean_m /= static_cast<double>(n_use);
+        mean_r /= static_cast<double>(n_use);
+
+        std::vector<float> tmp_re(static_cast<size_t>(fft_n), 0.0f);
+        std::vector<float> tmp_im(static_cast<size_t>(fft_n), 0.0f);
+        std::vector<float> buf(static_cast<size_t>(fft_n), 0.0f);
+        std::vector<float> M_re(static_cast<size_t>(bins)), M_im(static_cast<size_t>(bins));
+        std::vector<float> R_re(static_cast<size_t>(bins)), R_im(static_cast<size_t>(bins));
+
+        for (size_t i = 0; i < n_use; ++i) buf[i] = static_cast<float>(mic[i] - mean_m);
+        fft.rfft(buf.data(), M_re.data(), M_im.data(), tmp_re.data(), tmp_im.data());
+
+        std::fill(buf.begin(), buf.end(), 0.0f);
+        for (size_t i = 0; i < n_use; ++i) buf[i] = static_cast<float>(ref[i] - mean_r);
+        fft.rfft(buf.data(), R_re.data(), R_im.data(), tmp_re.data(), tmp_im.data());
+
+        // Speech-band weighted GCC-PHAT (200..3600 Hz passband, smooth edges 150..200 and 3600..4200 Hz).
+        // Suppresses DC/60 Hz hum and Bluetooth SBC/AAC phase-scrambled upper-band bins (>4 kHz).
+        const float sr_f = static_cast<float>(std::max(8000, sample_rate));
+        const float bin_hz = sr_f / static_cast<float>(fft_n);
+        std::vector<float> C_re(static_cast<size_t>(bins), 0.0f), C_im(static_cast<size_t>(bins), 0.0f);
+        for (int k = 1; k < bins; ++k) {
+            const float hz = static_cast<float>(k) * bin_hz;
+            float w = 1.0f;
+            if (hz < 150.0f || hz > 4200.0f) {
+                w = 0.0f;
+            } else if (hz < 200.0f) {
+                w = (hz - 150.0f) / 50.0f;
+            } else if (hz > 3600.0f) {
+                w = (4200.0f - hz) / 600.0f;
+            }
+            if (w <= 0.0f) continue;
+            const float cr = M_re[k] * R_re[k] + M_im[k] * R_im[k];
+            const float ci = M_im[k] * R_re[k] - M_re[k] * R_im[k];
+            const float mag = std::sqrt(cr * cr + ci * ci) + 1e-6f;
+            C_re[k] = w * (cr / mag);
+            C_im[k] = w * (ci / mag);
+        }
+        fft.irfft(C_re.data(), C_im.data(), buf.data(), tmp_re.data(), tmp_im.data());
+
+        const int search_max = std::min(static_cast<int>(clamped_max_d), fft_n / 2 - 1);
+        auto is_excluded = [&](int lag) -> bool {
+            return exclude_center >= 0 && std::abs(lag - exclude_center) <= exclude_radius;
+        };
+
+        int best_lag_phat = 0;
+        float best_val_phat = -1e30f;
+        double sum_sq_phat = 0.0;
+        int n_phat = 0;
+        for (int lag = 0; lag <= search_max; ++lag) {
+            if (is_excluded(lag)) continue;
+            // Compensate linearly for shorter overlap at larger lags (e.g. 250-450 ms BT delay)
+            const float ov = static_cast<float>(n_use) / static_cast<float>(std::max<size_t>(256, n_use - static_cast<size_t>(lag)));
+            const float v = buf[static_cast<size_t>(lag)] * ov;
+            sum_sq_phat += static_cast<double>(v) * static_cast<double>(v);
+            ++n_phat;
+            if (v > best_val_phat) {
+                best_val_phat = v;
+                best_lag_phat = lag;
+            }
+        }
+        const double rms_phat = std::sqrt(sum_sq_phat / static_cast<double>(std::max(1, n_phat)) + 1e-12);
+        const float z_phat = static_cast<float>(best_val_phat / rms_phat);
+        const float conf_phat = std::clamp((z_phat - 3.0f) / 10.0f, 0.0f, 1.0f);
+
+        // Stage 2: Phase-invariant 8 ms (128-sample) log-RMS speech envelope NCC
+        constexpr int kEnvHop = 128;
+        const int n_frames = static_cast<int>(n_use / static_cast<size_t>(kEnvHop));
+        const int max_f_lag = std::min(search_max / kEnvHop, n_frames - 40);
+        int   best_f_lag = 0;
+        float best_r_env = -1.0f;
+        float z_env      = 0.0f;
+        float conf_env   = 0.0f;
+        std::vector<float> r_env_curve;
+
+        if (max_f_lag >= 4 && n_frames >= 64) {
+            std::vector<float> em(static_cast<size_t>(n_frames), 0.0f);
+            std::vector<float> er(static_cast<size_t>(n_frames), 0.0f);
+            for (int f = 0; f < n_frames; ++f) {
+                double sm = 0.0, sr = 0.0;
+                const size_t base = static_cast<size_t>(f * kEnvHop);
+                for (int i = 0; i < kEnvHop; ++i) {
+                    const float mv = mic[base + static_cast<size_t>(i)];
+                    const float rv = ref[base + static_cast<size_t>(i)];
+                    sm += static_cast<double>(mv) * static_cast<double>(mv);
+                    sr += static_cast<double>(rv) * static_cast<double>(rv);
+                }
+                em[static_cast<size_t>(f)] = std::log(1e-4f + std::sqrt(static_cast<float>(sm / kEnvHop)));
+                er[static_cast<size_t>(f)] = std::log(1e-4f + std::sqrt(static_cast<float>(sr / kEnvHop)));
+            }
+
+            r_env_curve.assign(static_cast<size_t>(max_f_lag + 1), -1.0f);
+            double r_sum = 0.0, r_sum2 = 0.0;
+            int r_cnt = 0;
+            for (int fl = 0; fl <= max_f_lag; ++fl) {
+                const int lag_s = fl * kEnvHop;
+                if (is_excluded(lag_s)) continue;
+                const int m_cnt = n_frames - fl;
+                if (m_cnt < 40) break;
+                double mm = 0.0, mr = 0.0;
+                for (int f = 0; f < m_cnt; ++f) {
+                    mm += em[static_cast<size_t>(f + fl)];
+                    mr += er[static_cast<size_t>(f)];
+                }
+                mm /= static_cast<double>(m_cnt);
+                mr /= static_cast<double>(m_cnt);
+                double num = 0.0, dm = 0.0, dr = 0.0;
+                for (int f = 0; f < m_cnt; ++f) {
+                    const double am = em[static_cast<size_t>(f + fl)] - mm;
+                    const double ar = er[static_cast<size_t>(f)] - mr;
+                    num += am * ar;
+                    dm  += am * am;
+                    dr  += ar * ar;
+                }
+                const float r = (dm > 1e-6 && dr > 1e-6)
+                    ? static_cast<float>(num / std::sqrt(dm * dr))
+                    : 0.0f;
+                r_env_curve[static_cast<size_t>(fl)] = r;
+                r_sum  += r;
+                r_sum2 += static_cast<double>(r) * static_cast<double>(r);
+                ++r_cnt;
+                if (r > best_r_env) {
+                    best_r_env = r;
+                    best_f_lag = fl;
+                }
+            }
+            if (r_cnt > 2 && best_r_env > 0.0f) {
+                // Compute background mean/std EXCLUDING the +-10-frame (+-80 ms) syllable lobe around best_f_lag
+                // so natural 3-5 Hz speech syllable width never inflates std and masks a real BT echo peak!
+                double bg_sum = 0.0, bg_sum2 = 0.0;
+                int bg_cnt = 0;
+                for (int fl = 0; fl <= max_f_lag; ++fl) {
+                    if (std::abs(fl - best_f_lag) <= 10) continue;
+                    const float rv = r_env_curve[static_cast<size_t>(fl)];
+                    if (rv < -0.99f) continue;
+                    bg_sum  += rv;
+                    bg_sum2 += static_cast<double>(rv) * static_cast<double>(rv);
+                    ++bg_cnt;
+                }
+                const double mu  = (bg_cnt > 4) ? (bg_sum / static_cast<double>(bg_cnt))
+                                                : (r_sum / static_cast<double>(r_cnt));
+                const double var = (bg_cnt > 4) ? std::max(1e-4, bg_sum2 / static_cast<double>(bg_cnt) - mu * mu)
+                                                : std::max(1e-4, r_sum2 / static_cast<double>(r_cnt) - mu * mu);
+                z_env = static_cast<float>((best_r_env - mu) / std::sqrt(var));
+                if (best_r_env >= 0.42f && z_env >= 2.4f) {
+                    const float zc = std::clamp((z_env - 2.0f) / 4.0f, 0.0f, 1.0f);
+                    const float rc = std::clamp((best_r_env - 0.25f) / 0.55f, 0.0f, 1.0f);
+                    conf_env = std::max(0.40f, zc * rc);
+                }
+            }
+        }
+
+        float r_at_phat = -1.0f;
+        if (!r_env_curve.empty()) {
+            const int pf = std::clamp(best_lag_phat / kEnvHop, 0, static_cast<int>(r_env_curve.size()) - 1);
+            for (int df = -1; df <= 1; ++df) {
+                const int idx = pf + df;
+                if (idx >= 0 && idx < static_cast<int>(r_env_curve.size())) {
+                    r_at_phat = std::max(r_at_phat, r_env_curve[static_cast<size_t>(idx)]);
+                }
+            }
+        }
+
+        // Prefer GCC-PHAT when it has a sharp coherent impulse that agrees with the envelope (or no strong envelope exists).
+        // When BT A2DP / nonlinear distortion weakens or misleads GCC-PHAT while envelope NCC has a clear echo peak,
+        // lock onto the envelope peak and refine locally with GCC-PHAT inside +-256 samples.
+        const bool phat_strong = (conf_phat >= 0.45f) && (best_r_env < 0.42f || r_at_phat >= 0.65f * best_r_env);
+        if (phat_strong) {
+            const float c = std::max(conf_phat, conf_env);
+            if (out_confidence) *out_confidence = c;
+            return best_lag_phat;
+        }
+        if (conf_env >= 0.38f && best_r_env >= 0.42f && z_env >= 2.4f) {
+            const int env_lag = best_f_lag * kEnvHop;
+            const int lo = std::max(0, env_lag - 256);
+            const int hi = std::min(search_max, env_lag + 256);
+            int loc_best = env_lag;
+            float loc_val = -1e30f;
+            for (int lag = lo; lag <= hi; ++lag) {
+                if (is_excluded(lag)) continue;
+                const float ov = static_cast<float>(n_use) / static_cast<float>(std::max<size_t>(256, n_use - static_cast<size_t>(lag)));
+                const float v = buf[static_cast<size_t>(lag)] * ov;
+                if (v > loc_val) {
+                    loc_val  = v;
+                    loc_best = lag;
+                }
+            }
+            const float loc_z = static_cast<float>(loc_val / rms_phat);
+            const int chosen = (loc_z >= 4.0f) ? loc_best : env_lag;
+            const float c = std::max(conf_env, std::clamp((loc_z - 3.0f) / 10.0f, 0.0f, 1.0f));
+            if (out_confidence) *out_confidence = c;
+            return chosen;
+        }
+
+        if (out_confidence) *out_confidence = conf_phat;
+        return (conf_phat >= 0.20f) ? best_lag_phat : 0;
+    }
+
+    // Streaming online GCC-PHAT + envelope NCC delay tracker: locks wired / USB / HDMI / Bluetooth A2DP
+    // speaker delay automatically within ~1.0 s of active far-end playback, and unlocks + re-searches
+    // automatically if linear MDF ERLE fails to converge (never freezes permanently at 0 ms / ~0 dB ERLE).
     void maybe_update_online_delay(const float * mic_256, const float * ref_256) {
         if (cfg.delay_ms != 0 || !cfg.auto_delay || est_mic_ring.empty()) return;
         double e_ref_raw = 0.0;
@@ -287,11 +536,38 @@ struct AcousticEchoCanceller::Impl {
             return;
         }
 
-        const bool need_initial_lock = (!delay_locked && est_active_ref_samples >= 16000 && blocks_since_est >= 32);
-        const double recent_erle_db  = (recent_e_d > 1e-6 && recent_e_err > 1e-12)
+        const double recent_lin_erle_db = (recent_e_d > 1e-6 && recent_lin_e_err > 1e-12)
+            ? (10.0 * std::log10(recent_e_d / recent_lin_e_err))
+            : 0.0;
+        const double recent_erle_db = (recent_e_d > 1e-6 && recent_e_err > 1e-12)
             ? (10.0 * std::log10(recent_e_d / recent_e_err))
             : 0.0;
-        const bool need_relock = (delay_locked && blocks_since_est >= 125 && recent_erle_db < 4.5);
+        const double eval_erle_db = auto_relock_enabled() ? recent_lin_erle_db : recent_erle_db;
+
+        // Never remain permanently delay_locked when linear echo cancellation is not actually working!
+        // Distinguish never-converged broken locks (unlock fast at ~1.28 s) from previously-converged locks
+        // experiencing temporary double-talk barge-in (require ~2.9 s sustained collapse before relock).
+        if (auto_relock_enabled() && delay_locked) {
+            if (recent_lin_erle_db >= 5.5) {
+                ever_converged_at_delay = true;
+                low_erle_blocks         = 0;
+                failed_delay_samp       = -1;
+            } else if (recent_lin_erle_db < 3.5) {
+                ++low_erle_blocks;
+                const int unlock_blocks = ever_converged_at_delay ? 115 : 80;
+                if (low_erle_blocks >= unlock_blocks) {
+                    failed_delay_samp = ever_converged_at_delay ? -1 : delay_samp;
+                    delay_locked      = false;
+                    low_erle_blocks   = 0;
+                    blocks_since_est  = std::max(blocks_since_est, 32);
+                }
+            } else {
+                low_erle_blocks = 0;
+            }
+        }
+
+        const bool need_initial_lock = (!delay_locked && est_active_ref_samples >= 16000 && blocks_since_est >= 32);
+        const bool need_relock       = (delay_locked && blocks_since_est >= 125 && eval_erle_db < 4.5 && !ever_converged_at_delay);
         if (!need_initial_lock && !need_relock) return;
 
         blocks_since_est = 0;
@@ -305,12 +581,34 @@ struct AcousticEchoCanceller::Impl {
         }
         const int max_d = (cfg.max_delay_ms * cfg.sample_rate) / 1000;
         float conf = 0.0f;
-        const int est = AcousticEchoCanceller::estimate_delay_samples(lin_mic, lin_ref, max_d, &conf);
+        int est = estimate_delay_internal(lin_mic, lin_ref, max_d, cfg.sample_rate, -1, 0, &conf);
+        int safe_delay = std::max(0, est - kBlock);
+
+        // If a previous delay failed to produce linear ERLE (e.g. false 0 ms lock on Bluetooth A2DP)
+        // and the unconstrained estimate repeats that same failed lag without overwhelming confidence,
+        // re-search excluding a +-256 sample zone around the failed delay so the true acoustic peak wins.
+        if (auto_relock_enabled() && failed_delay_samp >= 0 &&
+            (conf < 0.35f || (std::abs(safe_delay - failed_delay_samp) <= 192 && conf < 0.75f))) {
+            float alt_conf = 0.0f;
+            const int alt_est = estimate_delay_internal(
+                lin_mic, lin_ref, max_d, cfg.sample_rate, failed_delay_samp + kBlock, 256, &alt_conf);
+            if (alt_conf >= 0.35f) {
+                est        = alt_est;
+                conf       = alt_conf;
+                safe_delay = std::max(0, est - kBlock);
+            } else if (std::abs(safe_delay - failed_delay_samp) <= 192) {
+                // Do not falsely re-assert delay_locked on the same broken lag; keep searching on next window.
+                delay_confidence = conf;
+                return;
+            }
+        }
+
         if (conf >= 0.35f) {
-            const int safe_delay = std::max(0, est - kBlock);
-            if (!delay_locked || std::abs(safe_delay - delay_samp) > 192) {
+            const bool delay_changed = (delay_updates == 0) || (std::abs(safe_delay - delay_samp) > 192);
+            if (delay_changed) {
                 set_delay(safe_delay);
                 reset_filter_weights_only();
+                ever_converged_at_delay = false;
                 // Pre-fill delay line from the most recent est_ref_ring samples so cancellation starts immediately!
                 if (delay_samp > 0 && est_filled >= static_cast<size_t>(delay_samp)) {
                     const size_t dl_n = delay_line.size();
@@ -324,6 +622,7 @@ struct AcousticEchoCanceller::Impl {
             }
             delay_locked     = true;
             delay_confidence = conf;
+            low_erle_blocks  = 0;
         }
     }
 
@@ -432,11 +731,13 @@ struct AcousticEchoCanceller::Impl {
         // Output safeguard: never emit an amplified error if filter hasn't locked yet
         const float * chosen = use_shadow_out ? e_sh.data() : e_fg.data();
         const double chosen_e = use_shadow_out ? e_sh_blk : e_fg_blk;
+        double lin_e = chosen_e;
         double final_e = chosen_e;
         if (chosen_e <= e_d_blk * 1.05 || !ref_active) {
             std::memcpy(out_256, chosen, kBlock * sizeof(float));
         } else {
             std::memcpy(out_256, mic_256, kBlock * sizeof(float));
+            lin_e   = e_d_blk;
             final_e = e_d_blk;
         }
 
@@ -492,10 +793,11 @@ struct AcousticEchoCanceller::Impl {
         }
 
         if (ref_active) {
-            sum_e_d     += e_d_blk;
-            sum_e_err   += final_e;
-            recent_e_d   = 0.96 * recent_e_d   + 0.04 * e_d_blk;
-            recent_e_err = 0.96 * recent_e_err + 0.04 * final_e;
+            sum_e_d          += e_d_blk;
+            sum_e_err        += final_e;
+            recent_e_d        = 0.96 * recent_e_d       + 0.04 * e_d_blk;
+            recent_e_err      = 0.96 * recent_e_err     + 0.04 * final_e;
+            recent_lin_e_err  = 0.96 * recent_lin_e_err + 0.04 * lin_e;
         }
 
         // 6. Constrained PBFDAF update on shadow filter (when reference energy is active)
@@ -621,62 +923,7 @@ int AcousticEchoCanceller::estimate_delay_samples(
     std::span<const float> ref,
     int                    max_delay_samples,
     float *                out_confidence) {
-    if (out_confidence) *out_confidence = 0.0f;
-    const size_t n_avail = std::min(mic.size(), ref.size());
-    if (n_avail < 512 || max_delay_samples <= 0) return 0;
-
-    // GCC-PHAT over up to 4.0 seconds (65536-pt FFT at 16 kHz)
-    const size_t n_use = std::min<size_t>(n_avail, 32768);
-    int fft_n = 1024;
-    while (static_cast<size_t>(fft_n) < n_use + static_cast<size_t>(max_delay_samples) && fft_n < 65536) {
-        fft_n <<= 1;
-    }
-    const int bins = fft_n / 2 + 1;
-    Radix2Fft fft;
-    fft.init(fft_n);
-
-    std::vector<float> tmp_re(static_cast<size_t>(fft_n), 0.0f);
-    std::vector<float> tmp_im(static_cast<size_t>(fft_n), 0.0f);
-    std::vector<float> buf(static_cast<size_t>(fft_n), 0.0f);
-    std::vector<float> M_re(static_cast<size_t>(bins)), M_im(static_cast<size_t>(bins));
-    std::vector<float> R_re(static_cast<size_t>(bins)), R_im(static_cast<size_t>(bins));
-
-    std::memcpy(buf.data(), mic.data(), std::min(n_use, static_cast<size_t>(fft_n)) * sizeof(float));
-    fft.rfft(buf.data(), M_re.data(), M_im.data(), tmp_re.data(), tmp_im.data());
-
-    std::fill(buf.begin(), buf.end(), 0.0f);
-    std::memcpy(buf.data(), ref.data(), std::min(n_use, static_cast<size_t>(fft_n)) * sizeof(float));
-    fft.rfft(buf.data(), R_re.data(), R_im.data(), tmp_re.data(), tmp_im.data());
-
-    // Cross-power spectrum with PHAT whitening: M * conj(R) / (|M * conj(R)| + eps)
-    std::vector<float> C_re(static_cast<size_t>(bins)), C_im(static_cast<size_t>(bins));
-    for (int k = 0; k < bins; ++k) {
-        const float cr = M_re[k] * R_re[k] + M_im[k] * R_im[k];
-        const float ci = M_im[k] * R_re[k] - M_re[k] * R_im[k];
-        const float mag = std::sqrt(cr * cr + ci * ci) + 1e-6f;
-        C_re[k] = cr / mag;
-        C_im[k] = ci / mag;
-    }
-    fft.irfft(C_re.data(), C_im.data(), buf.data(), tmp_re.data(), tmp_im.data());
-
-    const int search_max = std::min(max_delay_samples, fft_n / 2 - 1);
-    int best_lag = 0;
-    float best_val = -1e30f;
-    double sum_sq = 0.0;
-    for (int lag = 0; lag <= search_max; ++lag) {
-        const float v = buf[static_cast<size_t>(lag)];
-        sum_sq += static_cast<double>(v) * static_cast<double>(v);
-        if (v > best_val) {
-            best_val = v;
-            best_lag = lag;
-        }
-    }
-    const double rms = std::sqrt(sum_sq / static_cast<double>(search_max + 1) + 1e-12);
-    const float z_score = static_cast<float>(best_val / rms);
-    // Confidence in [0..1]: z_score >= 6 is a strong acoustic impulse lock
-    const float conf = std::clamp((z_score - 3.0f) / 10.0f, 0.0f, 1.0f);
-    if (out_confidence) *out_confidence = conf;
-    return (conf >= 0.20f) ? best_lag : 0;
+    return Impl::estimate_delay_internal(mic, ref, max_delay_samples, 16000, -1, 0, out_confidence);
 }
 
 std::vector<float> AcousticEchoCanceller::cancel_offline(
@@ -824,7 +1071,7 @@ void PlaybackRefRing::read_reference(uint64_t & cursor, size_t n_samples, int64_
     // Live continuous loopback mode: tight drift-proof read anchored near the real-time write head.
     // Prevents USB-mic vs Bluetooth-speaker quartz clock skew from accumulating lag over 24/7 uptime.
     if (live_connected_ && live_last_rx_ms_ > 0 && now_ms <= live_last_rx_ms_ + 2500) {
-        constexpr uint64_t kTargetLag = 1024;  // 64 ms jitter buffer ahead of acoustic/BT delay
+        constexpr uint64_t kTargetLag = 512;   // 32 ms jitter buffer ahead of wired/BT/HDMI acoustic delay
         constexpr uint64_t kMaxLag    = 24000; // 1.5 s burst tolerance (absorbs STT/TCP bursts without snapping delay lock)
         const uint64_t snap_pos = (total_written_ > kTargetLag)
             ? std::max(earliest, total_written_ - kTargetLag)

@@ -1481,6 +1481,24 @@ struct ServerState {
         return nullptr;
     }
 
+    bool is_wake_extra_model(const std::string & model_name) const {
+        if (wake_extra_models.empty() || model_name.empty()) return false;
+        const std::string ml = to_lower_ascii(model_name);
+        for (const auto & ex : wake_extra_models) {
+            if (to_lower_ascii(ex) == ml) return true;
+        }
+        return false;
+    }
+
+    bool has_household_speaker_profiles() const {
+        if (!has_enrolled_speakers()) return false;
+        std::lock_guard<std::mutex> lk(speaker_id_mutex());
+        for (const auto & p : speaker_id.profiles()) {
+            if (!is_blocked_speaker_name(p.name)) return true;
+        }
+        return false;
+    }
+
     bool is_blocked_speaker_name(const std::string & name) const {
         const std::string nl = to_lower_ascii(name);
         if (nl.rfind("_self", 0) == 0 ||
@@ -2325,14 +2343,23 @@ struct ServerState {
 
         bool owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
         const bool has_phonetic_stt = has_stt() && !stt_is_whisper && audio_f32.size() >= 6400;
+        static const bool wake_extra_require_stt = []() {
+            const char * e = std::getenv("GGML_ARIFI_WAKE_EXTRA_REQUIRE_STT");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        static const bool wake_llr_owner_gate = []() {
+            const char * e = std::getenv("GGML_ARIFI_WAKE_LLR_OWNER_GATE");
+            return !(e && e[0] == '0' && e[1] == '\0');
+        }();
+        const bool is_wake_extra = wake_extra_require_stt && is_wake_extra_model(det.model);
 
         // Normal (non-nearmiss) fast paths:
+        // Custom --wake-extra models NEVER skip Stage-2 phonetic confirmation when STT is available.
         if (!det.is_nearmiss) {
             // Strong Stage-1 wake passes immediately (when not during active external playback).
             // With --wake-verify-strong, enrolled owners still wake in 0 ms while unknown voices
-            // get a fast fail-open homophone sanity veto (only rejects confident non-wake English
-            // whose keyword-protected acoustic LLR confirms the wake keyword is absent!).
-            if (det.probability >= wake_strong_thresh && !playback_on) {
+            // get a fast homophone/empty-STT sanity veto.
+            if (det.probability >= wake_strong_thresh && !playback_on && (!is_wake_extra || !has_phonetic_stt)) {
                 if (owner_ok || !wake_verify_strong || !has_stt() || stt_is_whisper || audio_f32.size() < 6400) {
                     return finish(true, owner_ok ? "strong+owner" : "strong", owner_ok);
                 }
@@ -2367,13 +2394,22 @@ struct ServerState {
                         out.llr_phrase     = s_ph;
                         out.llr_ms        += s_llr.ps.ms;
                     }
-                    const bool stt_is_wake = matches_wake_phrase_stt(det.model, sm.text) ||
-                                             matches_wake_phrase_strict_or_custom(det.model, sm.text, wake_custom_phrases);
-                    const bool conf_non_wake = !stt_is_wake && !sm.text.empty() && sm.avg_logprob >= -1.10f &&
-                                               (!wake_llr || s_llr.key_avg_logprob < -4.20f);
-                    const bool absent_keyword = !stt_is_wake && wake_llr &&
-                                                s_llr.ps.avg_logprob > -99.0f && s_llr.key_avg_logprob < -6.50f;
-                    if (conf_non_wake || absent_keyword) {
+                    auto eval_strong_veto = [&](const std::string & txt, float lp, const WakeLlrScore & sc) -> const char * {
+                        const bool is_wk = matches_wake_phrase_stt(det.model, txt) ||
+                                           matches_wake_phrase_strict_or_custom(det.model, txt, wake_custom_phrases);
+                        llama_voice::StrongWakeVerifyInput sv_in;
+                        sv_in.stt_is_wake     = is_wk;
+                        sv_in.stt_empty       = txt.empty();
+                        sv_in.stt_word_count  = llama_voice::count_wake_transcript_words(txt);
+                        sv_in.stt_avg_logprob = lp;
+                        sv_in.owner_ok        = owner_ok;
+                        sv_in.has_llr         = wake_llr && stt_has_llr();
+                        sv_in.llr_avg_logprob = sc.ps.avg_logprob;
+                        sv_in.llr_key_logprob = sc.key_avg_logprob;
+                        return llama_voice::evaluate_strong_verified_wake_veto(sv_in);
+                    };
+                    const char * veto_reason = eval_strong_veto(sm.text, sm.avg_logprob, s_llr);
+                    if (veto_reason && veto_reason[0] != '\0') {
                         bool raw_saved = false;
                         if (!strong_is_raw && (stt_is_cohere || estimate_clip_snr_db(audio_f32) >= 10.0f)) {
                             WakeLlrScore r_llr;
@@ -2381,9 +2417,8 @@ struct ServerState {
                             auto rm = transcribe_and_score_wake_locked(
                                 audio_f32, 16000, /*max_tokens=*/16, det.model,
                                 wake_llr, &r_llr, &r_ph);
-                            if (matches_wake_phrase_stt(det.model, rm.text) ||
-                                matches_wake_phrase_strict_or_custom(det.model, rm.text, wake_custom_phrases) ||
-                                (wake_llr && r_llr.key_avg_logprob >= -4.20f)) {
+                            const char * raw_veto = eval_strong_veto(rm.text, rm.avg_logprob, r_llr);
+                            if (!raw_veto || raw_veto[0] == '\0') {
                                 raw_saved = true;
                             } else if (rm.text.empty() || compute_clip_rms(audio_f32) < 0.035f) {
                                 auto raw_agc = (audio_f32.size() > 24000)
@@ -2396,27 +2431,25 @@ struct ServerState {
                                     auto rma = transcribe_and_score_wake_locked(
                                         raw_agc, 16000, /*max_tokens=*/16, det.model,
                                         wake_llr, &ra_llr, &ra_ph);
-                                    if (matches_wake_phrase_stt(det.model, rma.text) ||
-                                        matches_wake_phrase_strict_or_custom(det.model, rma.text, wake_custom_phrases) ||
-                                        (wake_llr && ra_llr.key_avg_logprob >= -4.20f)) {
+                                    const char * ra_veto = eval_strong_veto(rma.text, rma.avg_logprob, ra_llr);
+                                    if (!ra_veto || ra_veto[0] == '\0') {
                                         raw_saved = true;
                                     }
                                 }
                             }
                         }
                         if (!raw_saved) {
-                            return finish(false, "strong_homophone_veto", false);
+                            return finish(false, veto_reason, false);
                         }
                     }
                 } catch (...) {}
                 return finish(true, "strong_verified", false);
             }
 
-            // Playback barge-in (or non-STT fallback): enrolled household speaker passes immediately.
-            // Weak non-playback owner wakes (< wake_strong_thresh) MUST run Stage-2 phonetic STT/LLR
-            // confirmation so owner room/call homophones ("jealous", etc.) cannot trigger false wakes.
+            // Playback barge-in (or non-STT fallback): enrolled household speaker passes immediately
+            // for primary models; custom --wake-extra models always require Stage-2 STT confirmation.
             if (llama_voice::allow_owner_wake_without_phonetic_confirm(
-                    det.probability, wake_strong_thresh, owner_ok, playback_on, has_phonetic_stt)) {
+                    det.probability, wake_strong_thresh, owner_ok, playback_on, has_phonetic_stt, is_wake_extra)) {
                 return finish(true, playback_on ? "playback+owner" : "owner", true);
             }
         }
@@ -2474,7 +2507,7 @@ struct ServerState {
                 owner_ok = !best_owner_name.empty() && best_owner_cos >= wake_owner_min_cos;
                 if (!det.is_nearmiss &&
                     llama_voice::allow_owner_wake_without_phonetic_confirm(
-                        det.probability, wake_strong_thresh, owner_ok, playback_on, has_phonetic_stt)) {
+                        det.probability, wake_strong_thresh, owner_ok, playback_on, has_phonetic_stt, is_wake_extra)) {
                     return finish(true, playback_on ? "playback+owner_clean" : "owner_clean", true);
                 }
             }
@@ -2505,8 +2538,23 @@ struct ServerState {
         // Keyword-protected 3-axis Neyman-Pearson LLR gates + 2-sensor Bayes fusion:
         // Requires BOTH full-phrase acoustic match AND distinctive keyword-token match (zero "Hey"/","
         // greeting dilution that otherwise inflates homophones like "Hey Harvey" / "Hey Harris"!).
-        auto llr_pass_stage1 = [&](const WakeLlrScore & ws) -> bool {
+        auto llr_rescue_guard = [&](const WakeLlrScore & ws, const std::string & stt_txt, float stt_lp, const std::string & ph) -> bool {
+            if (!wake_llr_owner_gate) return true;
+            llama_voice::WakeLlrRescueGateInput gi;
+            gi.has_household_profiles = has_household_profiles;
+            gi.owner_ok               = owner_ok;
+            gi.stt_empty              = stt_txt.empty();
+            gi.has_stt_logprob        = !stt_is_whisper;
+            gi.stt_avg_logprob        = stt_lp;
+            gi.stt_text               = stt_txt;
+            gi.target_phrase          = ph.empty() ? det.model : ph;
+            gi.llr_avg_logprob        = ws.ps.avg_logprob;
+            gi.llr_key_logprob        = ws.key_avg_logprob;
+            return llama_voice::allow_wake_llr_only_rescue(gi);
+        };
+        auto llr_pass_stage1 = [&](const WakeLlrScore & ws, const std::string & stt_txt, float stt_lp, const std::string & ph) -> bool {
             if (!wake_llr || !stt_has_llr()) return false;
+            if (!llr_rescue_guard(ws, stt_txt, stt_lp, ph)) return false;
             if (ws.ps.avg_logprob >= -3.35f && ws.ps.min_tok_logprob >= -8.00f && ws.ps.avg_margin >= -2.55f &&
                 ws.key_avg_logprob >= -3.70f && ws.key_avg_margin >= -3.00f) return true;
             if (is_noisy_clip && det.probability >= 0.32f &&
@@ -2514,8 +2562,9 @@ struct ServerState {
                 ws.key_avg_logprob >= -3.70f && ws.key_min_logprob >= -8.00f && ws.key_avg_margin >= -3.00f) return true;
             return false;
         };
-        auto llr_pass_nearmiss = [&](const WakeLlrScore & ws) -> bool {
+        auto llr_pass_nearmiss = [&](const WakeLlrScore & ws, const std::string & stt_txt, float stt_lp, const std::string & ph) -> bool {
             if (!wake_llr || !stt_has_llr()) return false;
+            if (!llr_rescue_guard(ws, stt_txt, stt_lp, ph)) return false;
             if (ws.ps.avg_logprob >= -3.20f && ws.ps.min_tok_logprob >= -7.80f && ws.ps.avg_margin >= -2.50f &&
                 ws.key_avg_logprob >= -3.70f && ws.key_avg_margin >= -3.00f) return true;
             if (is_noisy_clip && det.probability >= 0.32f &&
@@ -2532,9 +2581,9 @@ struct ServerState {
             return !(ev && ev[0] == '0');
         }();
 
-        // When --wake-verify-strong is enabled, never allow Pass-2 / floor-recovery openWakeWord peaks
-        // to bypass STT + LLR verification on weak wakes (blocks meeting and owner conversation homophones).
-        const bool block_oww_bypass = wake_verify_strong && has_stt() && !stt_is_whisper;
+        // When --wake-verify-strong is enabled (or on any custom --wake-extra model), never allow Pass-2 /
+        // floor-recovery openWakeWord peaks to bypass STT + LLR verification.
+        const bool block_oww_bypass = (wake_verify_strong || is_wake_extra) && has_stt() && !stt_is_whisper;
 
         // Stage-2 pure-physics noisy over-suppression recovery (0% idle CPU, 0 VRAM):
         // Only invoked AFTER Pass-1 100%-wet DPDFNet8 failed AND estimate_clip_snr_db(raw) < 10 dB.
@@ -2588,7 +2637,7 @@ struct ServerState {
                         out_reason      = std::string(tag_prefix) + "_" + fl_tag + w_sfx + "_stt";
                         return true;
                     }
-                    if (llr_gate_fn(llr_r)) {
+                    if (llr_gate_fn(llr_r, mr.text, mr.avg_logprob, llr_r_ph)) {
                         out.stt_text    = mr.text;
                         out.stt_logprob = mr.avg_logprob;
                         out_reason      = std::string(tag_prefix) + "_" + fl_tag + w_sfx + "_llr";
@@ -2662,7 +2711,7 @@ struct ServerState {
                     }
                     // Fall through to LLR / active crop / Stage-2 recovery rather than discarding a low-conf hit!
                 }
-                if (llr_pass_nearmiss(llr_sc)) {
+                if (llr_pass_nearmiss(llr_sc, mres.text, mres.avg_logprob, llr_ph)) {
                     return finish(true, "nearmiss_llr_rescue", owner_ok);
                 }
                 // Focused 1.5 s active-speech peak crop when 2.5 s ring buffer caused <EOS>/noise dilution
@@ -2683,7 +2732,7 @@ struct ServerState {
                             out.stt_logprob = mcr.avg_logprob;
                             return finish(true, "nearmiss_stt_crop", owner_ok);
                         }
-                        if (llr_pass_nearmiss(llr_cr)) {
+                        if (llr_pass_nearmiss(llr_cr, mcr.text, mcr.avg_logprob, llr_cr_ph)) {
                             out.stt_text    = mcr.text;
                             out.stt_logprob = mcr.avg_logprob;
                             return finish(true, "nearmiss_llr_crop", owner_ok);
@@ -2706,7 +2755,7 @@ struct ServerState {
                         out.stt_logprob = mraw.avg_logprob;
                         return finish(true, "nearmiss_stt_raw", owner_ok);
                     }
-                    if (llr_pass_nearmiss(llr_raw)) {
+                    if (llr_pass_nearmiss(llr_raw, mraw.text, mraw.avg_logprob, llr_raw_ph)) {
                         out.stt_text    = mraw.text;
                         out.stt_logprob = mraw.avg_logprob;
                         return finish(true, "nearmiss_llr_raw", owner_ok);
@@ -2733,7 +2782,7 @@ struct ServerState {
                                 out.stt_logprob = mra.avg_logprob;
                                 return finish(true, "nearmiss_stt_raw_agc", owner_ok);
                             }
-                            if (llr_pass_nearmiss(llr_ra)) {
+                            if (llr_pass_nearmiss(llr_ra, mra.text, mra.avg_logprob, llr_ra_ph)) {
                                 out.stt_text    = mra.text;
                                 out.stt_logprob = mra.avg_logprob;
                                 return finish(true, "nearmiss_llr_raw_agc", owner_ok);
@@ -2773,7 +2822,7 @@ struct ServerState {
                                     out.stt_logprob = mc2.avg_logprob;
                                     return finish(true, "nearmiss_cascade2_stt", owner_ok);
                                 }
-                                if (llr_pass_nearmiss(llr_c2)) {
+                                if (llr_pass_nearmiss(llr_c2, mc2.text, mc2.avg_logprob, llr_c2_ph)) {
                                     out.stt_text    = mc2.text;
                                     out.stt_logprob = mc2.avg_logprob;
                                     return finish(true, "nearmiss_cascade2_llr", owner_ok);
@@ -2795,13 +2844,14 @@ struct ServerState {
             }
         }
 
-        // During external speaker playback, reject non-owner wakes to prevent echo/self loops
-        if (playback_on) {
+        // During external speaker playback, reject non-owner wakes to prevent echo/self loops.
+        // Enrolled owners on custom --wake-extra models continue to Stage-2 STT confirmation below.
+        if (playback_on && (!is_wake_extra || !owner_ok)) {
             return finish(false, "playback_non_owner", false);
         }
 
-        // Weak wake (owner or guest / phone / TV / call):
-        // require Stage-2 phonetic wake confirmation (greedy STT OR ~4ms cached GPU acoustic LLR).
+        // Weak wake (or custom --wake-extra model):
+        // require Stage-2 phonetic wake confirmation (greedy STT OR owner/confidence-gated acoustic LLR).
         if (has_stt() && audio_f32.size() >= 6400) {
             try {
                 const auto & stt_clip = !clean_wake_f32.empty() ? clean_wake_f32 : audio_f32;
@@ -2815,10 +2865,12 @@ struct ServerState {
                 if (wake_llr && stt_has_llr() && llr_sc.ps.avg_logprob > -99.0f) {
                     record_llr(llr_sc, llr_ph);
                 }
-                if (matches_wake_phrase_stt(det.model, mres.text) && mres.avg_logprob >= -1.15f) {
+                if ((matches_wake_phrase_stt(det.model, mres.text) ||
+                     (is_wake_extra && matches_wake_phrase_strict_or_custom(det.model, mres.text, wake_custom_phrases))) &&
+                    mres.avg_logprob >= -1.15f) {
                     return finish(true, !clean_wake_f32.empty() ? "stt_confirm_clean" : "stt_confirm", owner_ok);
                 }
-                if (llr_pass_stage1(llr_sc)) {
+                if (llr_pass_stage1(llr_sc, mres.text, mres.avg_logprob, llr_ph)) {
                     return finish(true, "stt_llr_confirm", owner_ok);
                 }
                 // Focused 1.5 s active-speech peak crop when 2.5 s buffer diluted Moonshine attention
@@ -2833,12 +2885,14 @@ struct ServerState {
                         if (wake_llr && stt_has_llr() && llr_cr.ps.avg_logprob > -99.0f) {
                             record_llr(llr_cr, llr_cr_ph);
                         }
-                        if (matches_wake_phrase_stt(det.model, mcr.text) && mcr.avg_logprob >= -1.15f) {
+                        if ((matches_wake_phrase_stt(det.model, mcr.text) ||
+                             (is_wake_extra && matches_wake_phrase_strict_or_custom(det.model, mcr.text, wake_custom_phrases))) &&
+                            mcr.avg_logprob >= -1.15f) {
                             out.stt_text    = mcr.text;
                             out.stt_logprob = mcr.avg_logprob;
                             return finish(true, "stt_confirm_crop", owner_ok);
                         }
-                        if (llr_pass_stage1(llr_cr)) {
+                        if (llr_pass_stage1(llr_cr, mcr.text, mcr.avg_logprob, llr_cr_ph)) {
                             out.stt_text    = mcr.text;
                             out.stt_logprob = mcr.avg_logprob;
                             return finish(true, "stt_llr_crop", owner_ok);
@@ -2856,12 +2910,14 @@ struct ServerState {
                     if (wake_llr && stt_has_llr() && llr_raw.ps.avg_logprob > -99.0f) {
                         record_llr(llr_raw, llr_raw_ph);
                     }
-                    if (matches_wake_phrase_stt(det.model, mraw.text) && mraw.avg_logprob >= -1.00f) {
+                    if ((matches_wake_phrase_stt(det.model, mraw.text) ||
+                         (is_wake_extra && matches_wake_phrase_strict_or_custom(det.model, mraw.text, wake_custom_phrases))) &&
+                        mraw.avg_logprob >= -1.00f) {
                         out.stt_text    = mraw.text;
                         out.stt_logprob = mraw.avg_logprob;
                         return finish(true, "stt_confirm_raw", owner_ok);
                     }
-                    if (llr_pass_stage1(llr_raw)) {
+                    if (llr_pass_stage1(llr_raw, mraw.text, mraw.avg_logprob, llr_raw_ph)) {
                         out.stt_text    = mraw.text;
                         out.stt_logprob = mraw.avg_logprob;
                         return finish(true, "stt_llr_confirm_raw", owner_ok);
@@ -2880,12 +2936,14 @@ struct ServerState {
                             if (wake_llr && stt_has_llr() && llr_ra.ps.avg_logprob > -99.0f) {
                                 record_llr(llr_ra, llr_ra_ph);
                             }
-                            if (matches_wake_phrase_stt(det.model, mra.text) && mra.avg_logprob >= -1.00f) {
+                            if ((matches_wake_phrase_stt(det.model, mra.text) ||
+                                 (is_wake_extra && matches_wake_phrase_strict_or_custom(det.model, mra.text, wake_custom_phrases))) &&
+                                mra.avg_logprob >= -1.00f) {
                                 out.stt_text    = mra.text;
                                 out.stt_logprob = mra.avg_logprob;
                                 return finish(true, "stt_confirm_raw_agc", owner_ok);
                             }
-                            if (llr_pass_stage1(llr_ra)) {
+                            if (llr_pass_stage1(llr_ra, mra.text, mra.avg_logprob, llr_ra_ph)) {
                                 out.stt_text    = mra.text;
                                 out.stt_logprob = mra.avg_logprob;
                                 return finish(true, "stt_llr_confirm_raw_agc", owner_ok);
@@ -2925,7 +2983,7 @@ struct ServerState {
                                     out.stt_logprob = mc2.avg_logprob;
                                     return finish(true, "cascade2_stt", owner_ok);
                                 }
-                                if (llr_pass_stage1(llr_c2)) {
+                                if (llr_pass_stage1(llr_c2, mc2.text, mc2.avg_logprob, llr_c2_ph)) {
                                     out.stt_text    = mc2.text;
                                     out.stt_logprob = mc2.avg_logprob;
                                     return finish(true, "cascade2_llr", owner_ok);
@@ -3185,9 +3243,29 @@ struct ServerState {
                 }
                 return n;
             };
-            auto llr_pass_vad = [&](const WakeLlrScore & ws, const std::string & stt_txt) -> bool {
+            const bool has_household_profiles = has_household_speaker_profiles();
+            static const bool vad_llr_owner_gate = []() {
+                const char * e = std::getenv("GGML_ARIFI_WAKE_LLR_OWNER_GATE");
+                return !(e && e[0] == '0' && e[1] == '\0');
+            }();
+            auto vad_llr_rescue_guard = [&](const WakeLlrScore & ws, const std::string & stt_txt, float stt_lp, const std::string & ph) -> bool {
+                if (!vad_llr_owner_gate) return true;
+                llama_voice::WakeLlrRescueGateInput gi;
+                gi.has_household_profiles = has_household_profiles;
+                gi.owner_ok               = owner_ok;
+                gi.stt_empty              = stt_txt.empty();
+                gi.has_stt_logprob        = !stt_is_whisper;
+                gi.stt_avg_logprob        = stt_lp;
+                gi.stt_text               = stt_txt;
+                gi.target_phrase          = ph.empty() ? model_name : ph;
+                gi.llr_avg_logprob        = ws.ps.avg_logprob;
+                gi.llr_key_logprob        = ws.key_avg_logprob;
+                return llama_voice::allow_wake_llr_only_rescue(gi);
+            };
+            auto llr_pass_vad = [&](const WakeLlrScore & ws, const std::string & stt_txt, float stt_lp, const std::string & ph) -> bool {
                 if (!wake_llr || !stt_has_llr()) return false;
                 if (count_words(stt_txt) >= 5) return false; // never override fluent multi-word dialogue/TV
+                if (!vad_llr_rescue_guard(ws, stt_txt, stt_lp, ph)) return false;
                 if (stt_is_cohere) {
                     if (ws.ps.avg_logprob >= -2.95f && ws.ps.min_tok_logprob >= -7.00f && ws.ps.avg_margin >= -2.15f &&
                         ws.key_avg_logprob >= -3.35f && ws.key_avg_margin >= -2.60f) return true;
@@ -3275,6 +3353,7 @@ struct ServerState {
                     }
                     const int pw = count_words(mp.text);
                     if (pw <= 3 && wake_llr && stt_has_llr() && stt_is_cohere &&
+                        vad_llr_rescue_guard(llr_p, mp.text, mp.avg_logprob, llr_p_ph) &&
                         llr_p.ps.avg_logprob >= -2.95f && llr_p.ps.min_tok_logprob >= -7.00f &&
                         llr_p.ps.avg_margin >= -2.15f &&
                         llr_p.key_avg_logprob >= -2.95f && llr_p.key_min_logprob >= -5.60f &&
@@ -3307,7 +3386,7 @@ struct ServerState {
                 }
                 // Fall through to LLR / active crop / Stage-2 noisy recovery rather than discarding a low-conf hit!
             }
-            if (llr_pass_vad(llr_sc, mres.text)) {
+            if (llr_pass_vad(llr_sc, mres.text, mres.avg_logprob, llr_ph)) {
                 return finish(true, "vad_llr_spotter", owner_ok);
             }
             {
@@ -3336,7 +3415,7 @@ struct ServerState {
                         out.stt_logprob = mpk.avg_logprob;
                         return finish(true, "vad_stt_peak", owner_ok);
                     }
-                    if (llr_pass_vad(llr_pk, mpk.text)) {
+                    if (llr_pass_vad(llr_pk, mpk.text, mpk.avg_logprob, llr_pk_ph)) {
                         out.stt_text    = mpk.text;
                         out.stt_logprob = mpk.avg_logprob;
                         return finish(true, "vad_llr_peak", owner_ok);
@@ -3361,7 +3440,7 @@ struct ServerState {
                         out.stt_logprob = mcr.avg_logprob;
                         return finish(true, "vad_stt_crop", owner_ok);
                     }
-                    if (llr_pass_vad(llr_cr, mcr.text)) {
+                    if (llr_pass_vad(llr_cr, mcr.text, mcr.avg_logprob, llr_cr_ph)) {
                         out.stt_text    = mcr.text;
                         out.stt_logprob = mcr.avg_logprob;
                         return finish(true, "vad_llr_crop", owner_ok);
@@ -3393,7 +3472,7 @@ struct ServerState {
                             out.stt_logprob = mraw.avg_logprob;
                             return finish(true, "vad_stt_raw", owner_ok);
                         }
-                        if (llr_pass_vad(llr_raw, mraw.text)) {
+                        if (llr_pass_vad(llr_raw, mraw.text, mraw.avg_logprob, llr_raw_ph)) {
                             out.stt_text    = mraw.text;
                             out.stt_logprob = mraw.avg_logprob;
                             return finish(true, "vad_llr_raw", owner_ok);
@@ -3424,7 +3503,7 @@ struct ServerState {
                                     out.stt_logprob = mra.avg_logprob;
                                     return finish(true, "vad_stt_raw_agc", owner_ok);
                                 }
-                                if (llr_pass_vad(llr_ra, mra.text)) {
+                                if (llr_pass_vad(llr_ra, mra.text, mra.avg_logprob, llr_ra_ph)) {
                                     out.stt_text    = mra.text;
                                     out.stt_logprob = mra.avg_logprob;
                                     return finish(true, "vad_llr_raw_agc", owner_ok);
@@ -3475,7 +3554,7 @@ struct ServerState {
                                     hit_reason      = std::string("vad_") + fl_tag + sfx + "_stt";
                                     return true;
                                 }
-                                if (llr_pass_vad(llr_r, mr.text)) {
+                                if (llr_pass_vad(llr_r, mr.text, mr.avg_logprob, llr_r_ph)) {
                                     out.stt_text    = mr.text;
                                     out.stt_logprob = mr.avg_logprob;
                                     hit_reason      = std::string("vad_") + fl_tag + sfx + "_llr";
@@ -3557,7 +3636,7 @@ struct ServerState {
                                 out.stt_logprob = mvl.avg_logprob;
                                 return finish(true, "vad_stt_voxlock", owner_ok);
                             }
-                            if (llr_pass_vad(llr_vl, mvl.text)) {
+                            if (llr_pass_vad(llr_vl, mvl.text, mvl.avg_logprob, llr_vl_ph)) {
                                 out.stt_text    = mvl.text;
                                 out.stt_logprob = mvl.avg_logprob;
                                 return finish(true, "vad_llr_voxlock", owner_ok);
@@ -8171,6 +8250,9 @@ void handle_realtime_websocket(
                         proc_s16 = aec_s16;
                         state.update_live_aec_stats(rt_aec->stats());
                     }
+                } else if (rt_aec) {
+                    // Re-anchor loopback cursor cleanly on playback idle so pauses never create stale negative lag
+                    rt_aec_cursor = llama_voice::dsp::PlaybackRefRing::kCursorAuto;
                 }
                 const size_t old_sz = input_pcm.size();
                 double sum_sq = 0.0;
@@ -17633,6 +17715,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         feed_span = aec_wake_pcm;
                         state.update_live_aec_stats(wyo_wake_aec->stats());
                     }
+                } else if (wyo_wake_aec) {
+                    wyo_wake_aec_cursor = llama_voice::dsp::PlaybackRefRing::kCursorAuto;
                 }
                 std::vector<int16_t> derev_wake_pcm;
                 state.mic_tap.push(feed_span);
@@ -18532,6 +18616,8 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                         chunk_mono = std::move(aec_out);
                         state.update_live_aec_stats(wyo_asr_aec->stats());
                     }
+                } else if (wyo_asr_aec) {
+                    wyo_asr_aec_cursor = llama_voice::dsp::PlaybackRefRing::kCursorAuto;
                 }
                 if (wyo_asr_dereverb && asr_rate == 16000 && !chunk_mono.empty()) {
                     auto dr_out = wyo_asr_dereverb->process_pcm16(chunk_mono);
