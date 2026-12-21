@@ -47,11 +47,12 @@ struct ReverbSamplerConfig {
 };
 
 struct ReverbLoadOptions {
-    bool   use_vulkan     = true;
-    int    gpu_device     = 0;
-    int    cpu_threads    = 8;
-    void * shared_backend = nullptr; // optional non-owning ggml_backend_t shared across server engines
-    void * shared_allocr  = nullptr; // optional non-owning ggml_gallocr_t shared across serialized GPU engines
+    bool   use_vulkan        = true;
+    int    gpu_device        = 0;
+    int    cpu_threads       = 8;
+    void * shared_backend    = nullptr; // optional non-owning ggml_backend_t shared across server engines
+    void * shared_allocr     = nullptr; // optional non-owning ggml_gallocr_t shared across serialized GPU engines
+    bool   vocoder_force_cpu = false;   // keep HiggsDAC vocoder on CPU (0 MiB VRAM, zero GPU contention)
 };
 
 // Lifecycle helpers for one shared Vulkan/Metal/CPU ggml_backend_t & ggml_gallocr_t owned by ServerState
@@ -61,6 +62,7 @@ void   free_shared_gpu_backend(void * backend);
 void * create_shared_gpu_allocr(void * backend);
 void   free_shared_gpu_allocr(void * allocr);
 size_t shared_gpu_allocr_bytes(void * allocr);
+bool   shared_gpu_backend_memory(void * backend, uint64_t * free_bytes, uint64_t * total_bytes);
 // Microscopic active-turn GPU keep-alive pulse (<0.1 ms, 256-float add) to prevent aggressive
 // auto-DPM / Apple Metal frequency drop during 100-800 ms wake->STT->LLM->TTS inter-stage gaps.
 bool   pulse_shared_gpu_keepalive(void * backend);
@@ -192,7 +194,9 @@ public:
     HiggsDacDecoder & vocoder_mut() noexcept { return dac_; }
     void set_shared_allocr(void * allocr) noexcept {
         reverb_.set_shared_allocr(allocr);
-        dac_.set_shared_allocr(allocr);
+        if (dac_.is_loaded() && dac_.backend_name() != "CPU") {
+            dac_.set_shared_allocr(allocr);
+        }
     }
 
     SynthesisResult synthesize(const std::string &      text,

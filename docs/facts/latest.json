@@ -22,7 +22,7 @@
     "dsp_stages_total": 5,
     "hf_gguf_repos_total": 26,
     "hf_gguf_files_total": 70,
-    "ctest_suites_total": 47,
+    "ctest_suites_total": 48,
     "portable_x86_64_v3_passed": true,
     "compiler_warnings": 0,
     "protocols": [

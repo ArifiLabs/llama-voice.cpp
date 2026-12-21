@@ -1,3 +1,4 @@
+#include "llama_voice/cpu_vocoder_ops.hpp"
 #include "llama_voice/higgs_dac.hpp"
 #include "llama_voice/reverb_tts.hpp"
 
@@ -58,12 +59,10 @@ ggml_tensor * require_tensor(ggml_context * ctx, const std::string & name, std::
 }
 
 // Snake1D on [L, C] tensor: y = x + inv_alpha * sin(alpha * x)^2
-// Because s.alpha and s.inv_alpha are pre-shaped [1, C] leaf tensors (zero RESHAPE ops),
-// ggml-vulkan fuses all 5 ops into a single SNAKE MUL shader.
-ggml_tensor * apply_snake_lc(ggml_context * ctx, ggml_tensor * x, const SnakeWeights & s) {
-    ggml_tensor * ax = ggml_mul(ctx, x, s.alpha);
-    ggml_tensor * s2 = ggml_sqr(ctx, ggml_sin(ctx, ax));
-    return ggml_add(ctx, x, ggml_mul(ctx, s2, s.inv_alpha));
+// On GPU: s.alpha and s.inv_alpha are pre-shaped [1, C] leaf tensors so ggml-vulkan fuses all 5 ops into SNAKE MUL.
+// On CPU: single-pass multi-threaded AVX-512/AVX2/NEON Snake1D custom op (kill-switch GGML_ARIFI_CPU_SNAKE_FUSED=0).
+ggml_tensor * apply_snake_lc(ggml_context * ctx, ggml_tensor * x, const SnakeWeights & s, bool is_gpu) {
+    return llama_voice::cpu_vocoder::apply_snake_lc_maybe_cpu_fused(ctx, x, s.alpha, s.inv_alpha, is_gpu);
 }
 
 // 1D Convolution on x [L, IC] with w [K, IC, OC], bias [OC], returning [OC, L].
@@ -122,6 +121,7 @@ uint32_t get_u32_kv(gguf_context * gctx, const char * key, uint32_t def) {
 struct HiggsDacDecoder::Impl {
     HiggsDacConfig cfg;
     std::string    backend_name_str;
+    bool           is_gpu = false;
 
     ggml_backend_t        backend      = nullptr;
     bool                  owns_backend = true;
@@ -223,6 +223,7 @@ bool HiggsDacDecoder::load(const std::string & gguf_path, HiggsDacLoadOptions op
         return false;
     }
     impl_->backend_name_str = ggml_backend_name(impl_->backend);
+    impl_->is_gpu = (impl_->backend_name_str != "CPU");
 
     // 2. Open GGUF metadata + create weight tensor descriptors (no_alloc = true)
     ggml_context * ctx_meta = nullptr;
@@ -471,7 +472,7 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
         const int64_t OC    = blk.conv_t1_b->ne[0];
 
         // Snake1d + ConvTranspose1d via GEMM + COL2IM_1D
-        x = apply_snake_lc(ctx, x, blk.snake1);
+        x = apply_snake_lc(ctx, x, blk.snake1, impl_->is_gpu);
         ggml_tensor * xt = nullptr;
         if (use_f16_xt && blk.conv_t1_w_gemm->type == GGML_TYPE_F16) {
             ggml_tensor * xt_dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, x->ne[1], cur_L);
@@ -504,10 +505,10 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
             const int d     = kDilations[r];
             const int rpad  = 3 * d;
 
-            ggml_tensor * h = apply_snake_lc(ctx, x, ru.snake1);                  // [cur_L, OC] (fused SNAKE)
+            ggml_tensor * h = apply_snake_lc(ctx, x, ru.snake1, impl_->is_gpu);   // [cur_L, OC] (fused SNAKE)
             if (block_lc && (ru.conv1_w->type == GGML_TYPE_F32 || ru.conv1_w->type == GGML_TYPE_F16)) {
                 h = conv1d_lc_to_lc(ctx, h, ru.conv1_w, ru.conv1_b, rpad, d);     // [cur_L, OC]
-                h = apply_snake_lc(ctx, h, ru.snake2);                            // [cur_L, OC]
+                h = apply_snake_lc(ctx, h, ru.snake2, impl_->is_gpu);             // [cur_L, OC]
                 if (ru.conv2_w->type == GGML_TYPE_F16) {
                     // Fuse transpose + F32->F16 cast into one half-size copy so F16xF16 outputs [cur_L, OC] directly!
                     ggml_tensor * ht_dst = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, OC, cur_L);
@@ -522,7 +523,7 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
             } else {
                 h = conv1d_lc_to_cl(ctx, h, ru.conv1_w, ru.conv1_b, rpad, d);     // [OC, cur_L]
                 h = ggml_cont(ctx, ggml_transpose(ctx, h));                       // [cur_L, OC]
-                h = apply_snake_lc(ctx, h, ru.snake2);                            // [cur_L, OC] (fused SNAKE)
+                h = apply_snake_lc(ctx, h, ru.snake2, impl_->is_gpu);             // [cur_L, OC] (fused SNAKE)
                 h = ggml_mul_mat(ctx, ru.conv2_w, ggml_cont(ctx, ggml_transpose(ctx, h))); // [OC, cur_L] (K=1 direct GEMM)
                 h = ggml_add(ctx, h, ggml_reshape_2d(ctx, ru.conv2_b, OC, 1));    // [OC, cur_L]
                 x = ggml_add(ctx, x, ggml_cont(ctx, ggml_transpose(ctx, h)));     // [cur_L, OC]
@@ -532,7 +533,7 @@ std::vector<float> HiggsDacDecoder::decode(std::span<const int32_t> codes, size_
 
     // 4. Final Snake1d + Conv1d(32 -> 1, K=7, p=3), no tanh.
     // On F16 models, using conv2_w_f16 halves both IM2COL (49K..104K x 224) and final MUL_MAT_VEC DRAM traffic!
-    x = apply_snake_lc(ctx, x, impl_->snake_out);                                 // [cur_L, 32]
+    x = apply_snake_lc(ctx, x, impl_->snake_out, impl_->is_gpu);                  // [cur_L, 32]
     ggml_tensor * w_out = (use_f16_out && impl_->conv2_w_f16) ? impl_->conv2_w_f16 : impl_->conv2_w;
     ggml_tensor * wav = (use_lc_gemm && (w_out->type == GGML_TYPE_F32 || w_out->type == GGML_TYPE_F16))
         ? conv1d_lc_to_lc(ctx, x, w_out, impl_->conv2_b, 3, 1)                    // [cur_L, 1]

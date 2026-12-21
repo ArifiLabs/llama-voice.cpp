@@ -13,11 +13,12 @@
 namespace llama_voice {
 
 struct BreezeTtsLoadOptions {
-    bool   use_vulkan     = true;
-    int    gpu_device     = 0;
-    int    cpu_threads    = 4;
-    void * shared_backend = nullptr;
-    void * shared_allocr  = nullptr;
+    bool   use_vulkan        = true;
+    int    gpu_device        = 0;
+    int    cpu_threads       = 4;
+    void * shared_backend    = nullptr;
+    void * shared_allocr     = nullptr;
+    bool   decoder_force_cpu = false;
 };
 
 struct BreezeTtsSynthOptions {
@@ -176,6 +177,7 @@ public:
 
     const BreezeTtsConfig & config() const noexcept;
     const std::string &     backend_name() const noexcept;
+    const std::string &     decoder_backend_name() const noexcept;
     void *                  raw_backend() const noexcept;
     void                    set_shared_allocr(void * shared) noexcept;
     size_t                  weight_bytes() const noexcept;

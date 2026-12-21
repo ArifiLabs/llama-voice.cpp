@@ -1,6 +1,7 @@
 #include "llama_voice/qwen3_tts.hpp"
 
 #include "llama_voice/bpe_tokenizer.hpp"
+#include "llama_voice/cpu_vocoder_ops.hpp"
 #include "llama_voice/pronunciation.hpp"
 #include "llama_voice/studio_fx.hpp"
 #include "llama_voice/voice_directives.hpp"
@@ -420,10 +421,9 @@ struct Qwen3TtsDecoder12Hz::Impl {
     }
 
     ggml_tensor * apply_snake_lc(ggml_context * ctx, ggml_tensor * x_lc, const SnakeW & s) const {
-        // s.a and s.inv_b are pre-shaped [1, C] leaf tensors so ggml-vulkan fuses all 5 ops into SNAKE!
-        ggml_tensor * ax = ggml_mul(ctx, x_lc, s.a);
-        ggml_tensor * s2 = ggml_sqr(ctx, ggml_sin(ctx, ax));
-        return ggml_add(ctx, x_lc, ggml_mul(ctx, s2, s.inv_b));
+        // GPU: s.a and s.inv_b are pre-shaped [1, C] leaf tensors so ggml-vulkan fuses all 5 ops into SNAKE.
+        // CPU: single-pass multi-threaded AVX-512/AVX2/NEON Snake1D custom op (kill-switch GGML_ARIFI_CPU_SNAKE_FUSED=0).
+        return cpu_vocoder::apply_snake_lc_maybe_cpu_fused(ctx, x_lc, s.a, s.inv_b, is_gpu);
     }
 
     // Causal Conv1d on x_lc [L, IC] -> [L, OC] with exact left-only zero padding (K-1)*dilation!
@@ -743,16 +743,24 @@ struct Qwen3TtsDecoder12Hz::Impl {
             ggml_build_forward_expand(gf, ggml_cpy(gctx, next_dw, s_out.ups_dw_tail[static_cast<size_t>(u)]));
 
             ggml_tensor * dw_acc = nullptr;
-            for (int k = 0; k < 7; ++k) {
-                ggml_tensor * sl = ggml_view_2d(gctx, xpad, Lu, latent_dim, xpad->nb[1],
-                                                static_cast<size_t>(k) * sizeof(float));
-                ggml_tensor * wk = (use_dec_opt2 && ub.dw_w_t)
-                    ? ggml_view_2d(gctx, ub.dw_w_t, 1, latent_dim, sizeof(float),
-                                   static_cast<size_t>(k) * static_cast<size_t>(latent_dim) * sizeof(float))
-                    : ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
-                                                   static_cast<size_t>(k) * sizeof(float)));
-                ggml_tensor * term = ggml_mul(gctx, sl, wk);
-                dw_acc = dw_acc ? ggml_add(gctx, dw_acc, term) : term;
+            if (use_dec_opt2 && ub.dw_w->type == GGML_TYPE_F32) {
+                // Single native CONV_2D_DW dispatch (replaces 7 MUL + 6 ADD = 13 dispatches per upsample block!)
+                ggml_tensor * x_4d  = ggml_reshape_4d(gctx, xpad, Lu + 6, 1, latent_dim, 1);
+                ggml_tensor * dw_k  = ggml_reshape_4d(gctx, ub.dw_w, 7, 1, 1, latent_dim);
+                ggml_tensor * dw_4d = ggml_conv_2d_dw_direct(gctx, dw_k, x_4d, 1, 1, 0, 0, 1, 1);
+                dw_acc = ggml_reshape_2d(gctx, dw_4d, Lu, latent_dim);
+            } else {
+                for (int k = 0; k < 7; ++k) {
+                    ggml_tensor * sl = ggml_view_2d(gctx, xpad, Lu, latent_dim, xpad->nb[1],
+                                                    static_cast<size_t>(k) * sizeof(float));
+                    ggml_tensor * wk = (use_dec_opt2 && ub.dw_w_t)
+                        ? ggml_view_2d(gctx, ub.dw_w_t, 1, latent_dim, sizeof(float),
+                                       static_cast<size_t>(k) * static_cast<size_t>(latent_dim) * sizeof(float))
+                        : ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
+                                                       static_cast<size_t>(k) * sizeof(float)));
+                    ggml_tensor * term = ggml_mul(gctx, sl, wk);
+                    dw_acc = dw_acc ? ggml_add(gctx, dw_acc, term) : term;
+                }
             }
             dw_acc = ggml_add(gctx, dw_acc, ggml_reshape_2d(gctx, ub.dw_b, 1, latent_dim));
 
@@ -982,16 +990,24 @@ struct Qwen3TtsDecoder12Hz::Impl {
             ggml_tensor * zpad = ggml_view_2d(gctx, zero_pad_pool, 6, latent_dim, zero_pad_pool->nb[1], 0);
             ggml_tensor * xpad = ggml_concat(gctx, zpad, h_lc, 0); // [Lu + 6, 1024]
             ggml_tensor * dw_acc = nullptr;
-            for (int k = 0; k < 7; ++k) {
-                ggml_tensor * sl = ggml_view_2d(gctx, xpad, Lu, latent_dim, xpad->nb[1],
-                                                static_cast<size_t>(k) * sizeof(float));
-                ggml_tensor * wk = (use_dec_opt2 && ub.dw_w_t)
-                    ? ggml_view_2d(gctx, ub.dw_w_t, 1, latent_dim, sizeof(float),
-                                   static_cast<size_t>(k) * static_cast<size_t>(latent_dim) * sizeof(float))
-                    : ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
-                                                   static_cast<size_t>(k) * sizeof(float)));
-                ggml_tensor * term = ggml_mul(gctx, sl, wk);
-                dw_acc = dw_acc ? ggml_add(gctx, dw_acc, term) : term;
+            if (use_dec_opt2 && ub.dw_w->type == GGML_TYPE_F32) {
+                // Single native CONV_2D_DW dispatch (replaces 7 MUL + 6 ADD = 13 dispatches per upsample block!)
+                ggml_tensor * x_4d  = ggml_reshape_4d(gctx, xpad, Lu + 6, 1, latent_dim, 1);
+                ggml_tensor * dw_k  = ggml_reshape_4d(gctx, ub.dw_w, 7, 1, 1, latent_dim);
+                ggml_tensor * dw_4d = ggml_conv_2d_dw_direct(gctx, dw_k, x_4d, 1, 1, 0, 0, 1, 1);
+                dw_acc = ggml_reshape_2d(gctx, dw_4d, Lu, latent_dim);
+            } else {
+                for (int k = 0; k < 7; ++k) {
+                    ggml_tensor * sl = ggml_view_2d(gctx, xpad, Lu, latent_dim, xpad->nb[1],
+                                                    static_cast<size_t>(k) * sizeof(float));
+                    ggml_tensor * wk = (use_dec_opt2 && ub.dw_w_t)
+                        ? ggml_view_2d(gctx, ub.dw_w_t, 1, latent_dim, sizeof(float),
+                                       static_cast<size_t>(k) * static_cast<size_t>(latent_dim) * sizeof(float))
+                        : ggml_cont(gctx, ggml_view_2d(gctx, ub.dw_w, 1, latent_dim, ub.dw_w->nb[1],
+                                                       static_cast<size_t>(k) * sizeof(float)));
+                    ggml_tensor * term = ggml_mul(gctx, sl, wk);
+                    dw_acc = dw_acc ? ggml_add(gctx, dw_acc, term) : term;
+                }
             }
             dw_acc = ggml_add(gctx, dw_acc, ggml_reshape_2d(gctx, ub.dw_b, 1, latent_dim));
 
@@ -2122,6 +2138,10 @@ Qwen3TtsModel::~Qwen3TtsModel() = default;
 bool Qwen3TtsModel::is_loaded() const noexcept { return impl_ && impl_->wbuf != nullptr && impl_->decoder.is_loaded(); }
 const Qwen3TtsConfig & Qwen3TtsModel::config() const noexcept { return impl_->cfg; }
 const std::string & Qwen3TtsModel::backend_name() const noexcept { return impl_->bname; }
+const std::string & Qwen3TtsModel::decoder_backend_name() const noexcept {
+    static const std::string kNone = "none";
+    return (impl_ && impl_->decoder.is_loaded()) ? impl_->decoder.backend_name() : kNone;
+}
 void * Qwen3TtsModel::raw_backend() const noexcept { return impl_ ? impl_->backend : nullptr; }
 size_t Qwen3TtsModel::weight_bytes() const noexcept {
     return impl_ ? (impl_->wbytes + impl_->decoder.weight_bytes()) : 0;
@@ -2129,7 +2149,9 @@ size_t Qwen3TtsModel::weight_bytes() const noexcept {
 void Qwen3TtsModel::set_shared_allocr(void * shared) noexcept {
     if (impl_) {
         impl_->shared_allocr = static_cast<ggml_gallocr_t>(shared);
-        impl_->decoder.set_shared_allocr(shared);
+        if (impl_->decoder.is_loaded() && impl_->decoder.raw_backend() == impl_->backend) {
+            impl_->decoder.set_shared_allocr(shared);
+        }
     }
 }
 void Qwen3TtsModel::unload() { if (impl_) impl_->reset(); }
@@ -2571,11 +2593,17 @@ bool Qwen3TtsModel::load(const std::string & talker_gguf,
         return false;
     }
 
-    // Load shared 12 Hz speech decoder reusing our backend & allocator!
+    // Load shared 12 Hz speech decoder (reusing backend & allocator unless decoder_force_cpu is set).
     Qwen3TtsLoadOptions dopts = opts;
-    dopts.shared_backend = impl_->backend;
-    dopts.shared_allocr  = impl_->shared_allocr ? static_cast<void *>(impl_->shared_allocr)
-                                                : static_cast<void *>(impl_->own_allocr);
+    if (opts.decoder_force_cpu) {
+        dopts.use_vulkan     = false;
+        dopts.shared_backend = nullptr;
+        dopts.shared_allocr  = nullptr;
+    } else {
+        dopts.shared_backend = impl_->backend;
+        dopts.shared_allocr  = impl_->shared_allocr ? static_cast<void *>(impl_->shared_allocr)
+                                                    : static_cast<void *>(impl_->own_allocr);
+    }
     if (!impl_->decoder.load(decoder_gguf, dopts, err)) {
         impl_->reset();
         return false;

@@ -169,6 +169,7 @@ void print_usage(const char * prog) {
         "  --para-pause-ms <int>    Silence pause between audiobook paragraphs in ms (default: 280)\n"
         "  --no-trim                Disable silence trimming\n"
         "  --cpu                    Force CPU backend instead of Vulkan\n"
+        "  --vocoder-backend <mode> Vocoder/codec backend: auto|gpu|cpu (or GGML_ARIFI_VOCODER_BACKEND)\n"
         "  --device <int>           Vulkan GPU device index (default: 0)\n"
         "  --threads <int>          CPU thread count (default: auto physical cores, capped 2..8)\n"
         "  --warmup                 Run one tiny warmup pass before timing\n"
@@ -290,6 +291,10 @@ int main(int argc, char ** argv) {
     {
         const unsigned hw = std::thread::hardware_concurrency();
         lopts.cpu_threads = hw > 0 ? std::clamp(static_cast<int>(hw / 2), 2, 8) : 4;
+    }
+    std::string vocoder_backend_mode = "auto";
+    if (const char * ev_vb = std::getenv("GGML_ARIFI_VOCODER_BACKEND"); ev_vb && ev_vb[0]) {
+        vocoder_backend_mode = ev_vb;
     }
     llama_voice::SynthesisOptions  sopts;
     bool speed_set  = false;
@@ -432,6 +437,7 @@ int main(int argc, char ** argv) {
         else if (a == "--para-pause-ms" && i + 1 < argc) para_pause_ms = std::clamp(std::atoi(argv[++i]), 0, 5000);
         else if (a == "--no-trim") sopts.trim_silence = false;
         else if (a == "--cpu") lopts.use_vulkan = false;
+        else if (a == "--vocoder-backend" && i + 1 < argc) vocoder_backend_mode = argv[++i];
         else if (a == "--device" && i + 1 < argc) lopts.gpu_device = std::atoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) lopts.cpu_threads = std::atoi(argv[++i]);
         else if (a == "--warmup") warmup = true;
@@ -442,6 +448,16 @@ int main(int argc, char ** argv) {
             print_usage(argv[0]);
             return EXIT_FAILURE;
         }
+    }
+
+    if (vocoder_backend_mode == "cpu" || vocoder_backend_mode == "CPU") {
+        lopts.vocoder_force_cpu = true;
+    } else if (vocoder_backend_mode == "gpu" || vocoder_backend_mode == "GPU" ||
+               vocoder_backend_mode == "auto" || vocoder_backend_mode == "AUTO") {
+        lopts.vocoder_force_cpu = false;
+    } else {
+        std::fprintf(stderr, "Invalid --vocoder-backend '%s' (use auto|gpu|cpu)\n", vocoder_backend_mode.c_str());
+        return EXIT_FAILURE;
     }
 
     if (list_models) {
@@ -1121,7 +1137,7 @@ int main(int argc, char ** argv) {
             };
         } else if (!kokoro_path.empty()) {
             llama_voice::KokoroLoadOptions kopts;
-            kopts.use_vulkan  = lopts.use_vulkan;
+            kopts.use_vulkan  = lopts.use_vulkan && !lopts.vocoder_force_cpu;
             kopts.gpu_device  = lopts.gpu_device;
             kopts.cpu_threads = lopts.cpu_threads;
             if (!kokoro_ab.load(kokoro_path, kopts, &err)) {
@@ -1149,9 +1165,10 @@ int main(int argc, char ** argv) {
                 }
             }
             llama_voice::Qwen3TtsLoadOptions qopts;
-            qopts.use_vulkan  = lopts.use_vulkan;
-            qopts.gpu_device  = lopts.gpu_device;
-            qopts.cpu_threads = lopts.cpu_threads;
+            qopts.use_vulkan        = lopts.use_vulkan;
+            qopts.gpu_device        = lopts.gpu_device;
+            qopts.cpu_threads       = lopts.cpu_threads;
+            qopts.decoder_force_cpu = lopts.vocoder_force_cpu;
             if (qwen3_dec_path.empty() || !qwen_ab.load(qwen3_tts_path, qwen3_dec_path, qopts, &err)) {
                 std::fprintf(stderr, "Error loading Qwen3-TTS: %s\n", err.empty() ? "missing --qwen3-dec" : err.c_str());
                 return EXIT_FAILURE;
@@ -1187,9 +1204,10 @@ int main(int argc, char ** argv) {
                 }
             }
             llama_voice::BreezeTtsLoadOptions bopts;
-            bopts.use_vulkan  = lopts.use_vulkan;
-            bopts.gpu_device  = lopts.gpu_device;
-            bopts.cpu_threads = lopts.cpu_threads;
+            bopts.use_vulkan        = lopts.use_vulkan;
+            bopts.gpu_device        = lopts.gpu_device;
+            bopts.cpu_threads       = lopts.cpu_threads;
+            bopts.decoder_force_cpu = lopts.vocoder_force_cpu;
             if (breeze_dec_path.empty() || !breeze_ab.load(breeze_tts_path, breeze_dec_path, breeze_enc_path, bopts, &err)) {
                 std::fprintf(stderr, "Error loading Breeze-TTS-2: %s\n", err.empty() ? "missing --breeze-dec" : err.c_str());
                 return EXIT_FAILURE;
@@ -2155,7 +2173,7 @@ int main(int argc, char ** argv) {
         if (out_path.empty()) out_path = "out.wav";
         llama_voice::KokoroTtsModel kokoro;
         llama_voice::KokoroLoadOptions kopts;
-        kopts.use_vulkan  = lopts.use_vulkan;
+        kopts.use_vulkan  = lopts.use_vulkan && !lopts.vocoder_force_cpu;
         kopts.gpu_device  = lopts.gpu_device;
         kopts.cpu_threads = lopts.cpu_threads;
         std::string err;
@@ -2209,9 +2227,10 @@ int main(int argc, char ** argv) {
         }
         llama_voice::Qwen3TtsModel qwen;
         llama_voice::Qwen3TtsLoadOptions qopts;
-        qopts.use_vulkan  = lopts.use_vulkan;
-        qopts.gpu_device  = lopts.gpu_device;
-        qopts.cpu_threads = lopts.cpu_threads;
+        qopts.use_vulkan        = lopts.use_vulkan;
+        qopts.gpu_device        = lopts.gpu_device;
+        qopts.cpu_threads       = lopts.cpu_threads;
+        qopts.decoder_force_cpu = lopts.vocoder_force_cpu;
         std::string err;
         if (!qwen.load(qwen3_tts_path, qwen3_dec_path, qopts, &err)) {
             std::fprintf(stderr, "Error loading Qwen3-TTS: %s\n", err.c_str());
@@ -2233,16 +2252,18 @@ int main(int argc, char ** argv) {
         const double audio_s = static_cast<double>(res.audio.size()) / res.sample_rate;
         const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
         if (json_stats) {
-            std::printf("{\"engine\":\"qwen3-tts-12hz\",\"model_size\":\"%s\",\"quant\":\"%s\",\"backend\":\"%s\",\"voice\":\"%s\",\"language\":\"%s\",\"frames\":%d,\"audio_s\":%.4f,\"prefill_ms\":%.2f,\"talker_ms\":%.2f,\"cp_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+            std::printf("{\"engine\":\"qwen3-tts-12hz\",\"model_size\":\"%s\",\"quant\":\"%s\",\"backend\":\"%s\",\"vocoder_backend\":\"%s\",\"voice\":\"%s\",\"language\":\"%s\",\"frames\":%d,\"audio_s\":%.4f,\"prefill_ms\":%.2f,\"talker_ms\":%.2f,\"cp_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
                         qwen.config().model_size.c_str(), qwen.config().quant.c_str(),
-                        qwen.backend_name().c_str(), res.speaker.c_str(), res.language.c_str(),
+                        qwen.backend_name().c_str(), qwen.decoder_backend_name().c_str(),
+                        res.speaker.c_str(), res.language.c_str(),
                         res.n_frames, audio_s, res.prefill_ms, res.talker_ms, res.cp_ms,
                         res.decode_ms, res.total_ms, rtf, max_rss_mb(), out_path.c_str());
         } else {
-            std::printf("Synthesized %s (%.2fs @ %uHz, engine=qwen3-tts-12hz, quant=%s, backend=%s, voice=%s, lang=%s, frames=%d)\n"
+            std::printf("Synthesized %s (%.2fs @ %uHz, engine=qwen3-tts-12hz, quant=%s, backend=%s, vocoder=%s, voice=%s, lang=%s, frames=%d)\n"
                         "  prefill=%.1fms  talker=%.1fms  cp=%.1fms  dec=%.1fms  |  TOTAL=%.1fms (RTF=%.4f, %.2fx RT, peak_rss=%.1fMB)\n",
                         out_path.c_str(), audio_s, res.sample_rate, qwen.config().quant.c_str(),
-                        qwen.backend_name().c_str(), res.speaker.c_str(), res.language.c_str(), res.n_frames,
+                        qwen.backend_name().c_str(), qwen.decoder_backend_name().c_str(),
+                        res.speaker.c_str(), res.language.c_str(), res.n_frames,
                         res.prefill_ms, res.talker_ms, res.cp_ms, res.decode_ms,
                         res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
         }
@@ -2279,9 +2300,10 @@ int main(int argc, char ** argv) {
         }
         llama_voice::BreezeTtsModel breeze;
         llama_voice::BreezeTtsLoadOptions bopts;
-        bopts.use_vulkan  = lopts.use_vulkan;
-        bopts.gpu_device  = lopts.gpu_device;
-        bopts.cpu_threads = lopts.cpu_threads;
+        bopts.use_vulkan        = lopts.use_vulkan;
+        bopts.gpu_device        = lopts.gpu_device;
+        bopts.cpu_threads       = lopts.cpu_threads;
+        bopts.decoder_force_cpu = lopts.vocoder_force_cpu;
         std::string berr;
         if (!breeze.load(breeze_tts_path, breeze_dec_path, breeze_enc_path, bopts, &berr)) {
             std::fprintf(stderr, "Error loading Breeze-TTS-2: %s\n", berr.c_str());
@@ -2314,16 +2336,18 @@ int main(int argc, char ** argv) {
         const double audio_s = static_cast<double>(res.audio.size()) / res.sample_rate;
         const double rtf     = (res.total_ms / 1000.0) / (audio_s > 1e-6 ? audio_s : 1e-6);
         if (json_stats) {
-            std::printf("{\"engine\":\"breeze-tts-2\",\"quant\":\"%s\",\"backend\":\"%s\",\"mode\":\"%s\",\"cfg_branches\":%d,\"frames\":%d,\"audio_s\":%.4f,\"text_enc_ms\":%.2f,\"ref_enc_ms\":%.2f,\"prefill_ms\":%.2f,\"backbone_ms\":%.2f,\"depth_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
-                        breeze.config().quant.c_str(), breeze.backend_name().c_str(), res.mode.c_str(),
+            std::printf("{\"engine\":\"breeze-tts-2\",\"quant\":\"%s\",\"backend\":\"%s\",\"vocoder_backend\":\"%s\",\"mode\":\"%s\",\"cfg_branches\":%d,\"frames\":%d,\"audio_s\":%.4f,\"text_enc_ms\":%.2f,\"ref_enc_ms\":%.2f,\"prefill_ms\":%.2f,\"backbone_ms\":%.2f,\"depth_ms\":%.2f,\"decode_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
+                        breeze.config().quant.c_str(), breeze.backend_name().c_str(),
+                        breeze.decoder_backend_name().c_str(), res.mode.c_str(),
                         res.cfg_branches, res.n_frames, audio_s, res.text_enc_ms, res.ref_enc_ms,
                         res.prefill_ms, res.backbone_ms, res.depth_ms, res.decode_ms, res.total_ms,
                         rtf, max_rss_mb(), out_path.c_str());
         } else {
-            std::printf("Synthesized %s (%.2fs @ %uHz, engine=breeze-tts-2, quant=%s, backend=%s, mode=%s, cfg=%dB, frames=%d)\n"
+            std::printf("Synthesized %s (%.2fs @ %uHz, engine=breeze-tts-2, quant=%s, backend=%s, vocoder=%s, mode=%s, cfg=%dB, frames=%d)\n"
                         "  te=%.1fms  ref_enc=%.1fms  prefill=%.1fms  bb=%.1fms  dd=%.1fms  dec=%.1fms  |  TOTAL=%.1fms (RTF=%.4f, %.2fx RT, peak_rss=%.1fMB)\n",
                         out_path.c_str(), audio_s, res.sample_rate, breeze.config().quant.c_str(),
-                        breeze.backend_name().c_str(), res.mode.c_str(), res.cfg_branches, res.n_frames,
+                        breeze.backend_name().c_str(), breeze.decoder_backend_name().c_str(),
+                        res.mode.c_str(), res.cfg_branches, res.n_frames,
                         res.text_enc_ms, res.ref_enc_ms, res.prefill_ms, res.backbone_ms, res.depth_ms,
                         res.decode_ms, res.total_ms, rtf, 1.0 / (rtf + 1e-9), max_rss_mb());
         }
@@ -2456,11 +2480,12 @@ int main(int argc, char ** argv) {
 
     if (json_stats) {
         std::printf(
-            "{\"engine\":\"%s\",\"backend\":\"%s\",\"voice\":\"%s\",\"steps\":%d,\"frames\":%d,\"audio_s\":%.4f,"
+            "{\"engine\":\"%s\",\"backend\":\"%s\",\"vocoder_backend\":\"%s\",\"voice\":\"%s\",\"steps\":%d,\"frames\":%d,\"audio_s\":%.4f,"
             "\"prefill_ms\":%.2f,\"main_steps_ms\":%.2f,\"polish_ms\":%.2f,\"dac_ms\":%.2f,"
             "\"dsp_ms\":%.2f,\"total_ms\":%.2f,\"rtf\":%.4f,\"peak_rss_mb\":%.1f,\"out\":\"%s\"}\n",
             eng_name,
             pipe.acoustic_model().backend_name().c_str(),
+            pipe.vocoder().backend_name().c_str(),
             voice.name.c_str(),
             res.llm_stats.steps,
             res.llm_stats.target_frames,
@@ -2476,13 +2501,14 @@ int main(int argc, char ** argv) {
             out_path.c_str());
     } else {
         std::printf(
-            "Synthesized %s (%.2fs @ %uHz, engine=%s, backend=%s, steps=%d, frames=%d)\n"
+            "Synthesized %s (%.2fs @ %uHz, engine=%s, backend=%s, vocoder=%s, steps=%d, frames=%d)\n"
             "  prefill=%.1fms  main=%.1fms  polish=%.1fms  dac=%.1fms  dsp=%.2fms  |  TOTAL=%.1fms (RTF=%.4f, %.1fx RT, peak_rss=%.1fMB)\n",
             out_path.c_str(),
             audio_s,
             res.sample_rate,
             eng_name,
             pipe.acoustic_model().backend_name().c_str(),
+            pipe.vocoder().backend_name().c_str(),
             res.llm_stats.steps,
             res.llm_stats.target_frames,
             res.llm_stats.prefill_ms,

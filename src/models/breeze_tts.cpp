@@ -1318,12 +1318,19 @@ struct BreezeTtsModel::Impl {
         dd_gumbel_buf.clear();
     }
 
-    bool ensure_bb_kv(int need_b, int need_seq = 512) {
-        const int target_b = (need_b > 1) ? 3 : 1;
+    bool ensure_bb_kv(int need_b, int need_seq = 512, bool exact_b = false) {
+        static const bool exact_kv_b_enabled = []() {
+            const char * e = std::getenv("GGML_ARIFI_BREEZE_EXACT_KV_B");
+            return !(e && e[0] == '0');
+        }();
+        const int target_b = exact_kv_b_enabled
+            ? std::clamp(need_b, 1, 3)
+            : ((need_b > 1) ? 3 : 1);
         int target_seq = 512;
         if (need_seq > 512) target_seq = 1024;
         if (need_seq > 1024) target_seq = kMaxBackboneSeq;
-        if (bb_kv.buf && bb_kv.max_b >= target_b && bb_kv.seq_cap >= target_seq) return true;
+        const bool b_ok = (exact_b && exact_kv_b_enabled) ? (bb_kv.max_b == target_b) : (bb_kv.max_b >= target_b);
+        if (bb_kv.buf && b_ok && bb_kv.seq_cap >= target_seq) return true;
         target_seq = std::max(target_seq, bb_kv.seq_cap);
         bb_cache.free_all();
         bb_kv.free_all();
@@ -2759,11 +2766,12 @@ bool BreezeTtsModel::load(const std::string & model_gguf,
         return false;
     }
     Qwen3TtsLoadOptions dec_opts;
-    dec_opts.use_vulkan     = opts.use_vulkan;
+    const bool dec_gpu      = opts.use_vulkan && !opts.decoder_force_cpu;
+    dec_opts.use_vulkan     = dec_gpu;
     dec_opts.gpu_device     = opts.gpu_device;
     dec_opts.cpu_threads    = opts.cpu_threads;
-    dec_opts.shared_backend = impl_->backend;
-    dec_opts.shared_allocr  = impl_->shared_allocr;
+    dec_opts.shared_backend = dec_gpu ? impl_->backend : nullptr;
+    dec_opts.shared_allocr  = dec_gpu ? impl_->shared_allocr : nullptr;
     if (!impl_->owned_decoder.load(decoder_gguf, dec_opts, err)) {
         impl_->reset();
         return false;
@@ -3443,12 +3451,20 @@ bool BreezeTtsModel::is_loaded() const noexcept { return impl_->wbuf != nullptr;
 bool BreezeTtsModel::has_encoder() const noexcept { return impl_->encoder.is_loaded(); }
 const BreezeTtsConfig & BreezeTtsModel::config() const noexcept { return impl_->cfg; }
 const std::string & BreezeTtsModel::backend_name() const noexcept { return impl_->bname; }
+const std::string & BreezeTtsModel::decoder_backend_name() const noexcept {
+    static const std::string kNone = "none";
+    return (impl_ && impl_->active_decoder && impl_->active_decoder->is_loaded())
+        ? impl_->active_decoder->backend_name()
+        : kNone;
+}
 void * BreezeTtsModel::raw_backend() const noexcept { return impl_->backend; }
 
 void BreezeTtsModel::set_shared_allocr(void * shared) noexcept {
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->shared_allocr = static_cast<ggml_gallocr_t>(shared);
-    if (impl_->owned_decoder.is_loaded()) impl_->owned_decoder.set_shared_allocr(shared);
+    if (impl_->owned_decoder.is_loaded() && impl_->owned_decoder.raw_backend() == impl_->backend) {
+        impl_->owned_decoder.set_shared_allocr(shared);
+    }
     if (impl_->encoder.is_loaded()) impl_->encoder.set_shared_allocr(shared);
 }
 
@@ -3792,7 +3808,7 @@ BreezeTtsResult BreezeTtsModel::synthesize_stream(const std::string &          t
     }
     const int est_audio_tok = std::min(opts.max_new_tokens, std::max(256, static_cast<int>(spoken_text.size()) * 2 + 96));
     const int need_seq = std::min(Impl::kMaxBackboneSeq, max_prompt_tok + est_audio_tok);
-    if (!impl_->ensure_bb_kv(B, need_seq)) return res;
+    if (!impl_->ensure_bb_kv(B, need_seq, /*exact_b=*/true)) return res;
     const auto t_pf0 = std::chrono::steady_clock::now();
     std::array<std::vector<float>, 3> cur_hiddens;
     std::array<std::vector<float>, 3> cur_logits;

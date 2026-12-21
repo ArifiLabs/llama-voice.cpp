@@ -18,6 +18,7 @@ endif()
 option(LLAMA_VOICE_BUILD_TESTS "Build unit tests" ON)
 option(LLAMA_VOICE_BUILD_BENCH "Build latency/RTF benchmarks" ON)
 option(LLAMA_VOICE_GGML_BUILD_FROM_SOURCE "Build ggml from source via add_subdirectory instead of linking prebuilt libraries" OFF)
+option(LLAMA_VOICE_GGML_AUTO_LATEST "Auto-advance cached staged ArifiLabs ggml library dir when a newer release exists" ON)
 option(LLAMA_VOICE_PORTABLE_RELEASE "Use portable ISA + relative RPATH for redistributable release binaries" OFF)
 
 # Locate ggml source/headers and optional prebuilt ArifiLabs staged libraries
@@ -41,13 +42,32 @@ elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/llama.cpp/releases")
         file(TIMESTAMP "${_CAND_LIB}" _CAND_TS "%s" UTC)
         if(_CAND_TS GREATER _NEWEST_TS)
             set(_NEWEST_TS "${_CAND_TS}")
-            get_filename_component(_DEFAULT_GGML_LIB_DIR "${_CAND_LIB}" DIRECTORY)
+            get_filename_component(_CAND_DIR "${_CAND_LIB}" DIRECTORY)
+            get_filename_component(_DEFAULT_GGML_LIB_DIR "${_CAND_DIR}" REALPATH)
         endif()
     endforeach()
 endif()
 
 set(LLAMA_VOICE_GGML_DIR "${_DEFAULT_GGML_DIR}" CACHE PATH "Path to ggml source tree containing include/ggml.h")
 set(LLAMA_VOICE_GGML_LIB_DIR "${_DEFAULT_GGML_LIB_DIR}" CACHE PATH "Path to prebuilt ggml shared libraries (libggml*.so)")
+
+if(LLAMA_VOICE_GGML_AUTO_LATEST
+   AND NOT DEFINED ENV{LLAMA_VOICE_GGML_LIB_DIR}
+   AND _DEFAULT_GGML_LIB_DIR
+   AND LLAMA_VOICE_GGML_LIB_DIR
+   AND NOT "${LLAMA_VOICE_GGML_LIB_DIR}" STREQUAL "${_DEFAULT_GGML_LIB_DIR}")
+    get_filename_component(_STAGED_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../tools/llama.cpp/releases" REALPATH)
+    get_filename_component(_CACHED_LIB_REAL "${LLAMA_VOICE_GGML_LIB_DIR}" REALPATH)
+    string(FIND "${_CACHED_LIB_REAL}" "${_STAGED_ROOT}" _IN_STAGED_ROOT)
+    if(_IN_STAGED_ROOT EQUAL 0 AND EXISTS "${LLAMA_VOICE_GGML_LIB_DIR}/libggml.so")
+        file(TIMESTAMP "${LLAMA_VOICE_GGML_LIB_DIR}/libggml.so" _CACHED_TS "%s" UTC)
+        file(TIMESTAMP "${_DEFAULT_GGML_LIB_DIR}/libggml.so" _DEFAULT_TS "%s" UTC)
+        if(_DEFAULT_TS GREATER _CACHED_TS OR NOT "${LLAMA_VOICE_GGML_LIB_DIR}" STREQUAL "${_DEFAULT_GGML_LIB_DIR}" AND _DEFAULT_TS EQUAL _CACHED_TS AND "${_CACHED_LIB_REAL}" STREQUAL "${_DEFAULT_GGML_LIB_DIR}")
+            message(STATUS "llama-voice: auto-advancing staged ggml from ${LLAMA_VOICE_GGML_LIB_DIR} -> ${_DEFAULT_GGML_LIB_DIR}")
+            set(LLAMA_VOICE_GGML_LIB_DIR "${_DEFAULT_GGML_LIB_DIR}" CACHE PATH "Path to prebuilt ggml shared libraries (libggml*.so)" FORCE)
+        endif()
+    endif()
+endif()
 
 if(NOT LLAMA_VOICE_GGML_DIR OR NOT EXISTS "${LLAMA_VOICE_GGML_DIR}/include/ggml.h")
     message(FATAL_ERROR "ggml headers not found. Set -DLLAMA_VOICE_GGML_DIR=/path/to/ggml")
@@ -181,6 +201,7 @@ add_library(llama_voice_models STATIC
     src/models/breeze_tts.cpp
     src/models/gguf_quantize.cpp
     src/core/npu_backend.cpp
+    src/utils/arifi_advisor.cpp
 )
 target_include_directories(llama_voice_models PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -594,4 +615,26 @@ if(LLAMA_VOICE_BUILD_TESTS)
         $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
     )
     add_test(NAME test_sava COMMAND test_sava WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+    add_executable(test_arifi_advisor tests/test_arifi_advisor.cpp)
+    target_link_libraries(test_arifi_advisor PRIVATE llama_voice_models)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+        if(LLAMA_VOICE_PORTABLE_RELEASE)
+            target_compile_options(test_arifi_advisor PRIVATE
+                $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3 -march=x86-64-v3>
+                $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+            )
+        else()
+            target_compile_options(test_arifi_advisor PRIVATE
+                $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3 -march=native>
+                $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /arch:AVX2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+            )
+        endif()
+    else()
+        target_compile_options(test_arifi_advisor PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -O3>
+            $<$<CXX_COMPILER_ID:MSVC>:/W3 /O2 /DNOMINMAX /D_CRT_SECURE_NO_WARNINGS>
+        )
+    endif()
+    add_test(NAME test_arifi_advisor COMMAND test_arifi_advisor WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()

@@ -1,3 +1,4 @@
+#include "llama_voice/cpu_vocoder_ops.hpp"
 #include "llama_voice/homographs.hpp"
 #include "llama_voice/kokoro_tts.hpp"
 #include "llama_voice/pronunciation.hpp"
@@ -1376,9 +1377,9 @@ ggml_tensor * adain1d_lc(ggml_context * ctx, ggml_tensor * x_lc, ggml_tensor * g
 }
 
 // Snake1D on x [T, C] with alpha [1, C] and inv_alpha [1, C]
-ggml_tensor * snake1d_lc(ggml_context * ctx, ggml_tensor * x_lc, ggml_tensor * alpha, ggml_tensor * inv_alpha) {
-    ggml_tensor * s = ggml_sin(ctx, ggml_mul(ctx, x_lc, alpha));
-    return ggml_add(ctx, x_lc, ggml_mul(ctx, ggml_sqr(ctx, s), inv_alpha));
+// On GPU: 5-op graph fuses into SNAKE MUL shader. On CPU: single-pass AVX-512/AVX2/NEON custom op.
+ggml_tensor * snake1d_lc(ggml_context * ctx, ggml_tensor * x_lc, ggml_tensor * alpha, ggml_tensor * inv_alpha, bool is_gpu) {
+    return llama_voice::cpu_vocoder::apply_snake_lc_maybe_cpu_fused(ctx, x_lc, alpha, inv_alpha, is_gpu);
 }
 
 // Nearest 2x upsample strictly along ne[0] (T -> 2T), preserving ne[1] (C)
@@ -1648,10 +1649,10 @@ struct KokoroTtsModel::Impl {
             ggml_tensor * xt = (j == 0 && pre_norm0)
                 ? ggml_add(ctx, ggml_mul(ctx, pre_norm0, add_1c(a1.gamma1)), add_1c(a1.beta))
                 : adain1d_lc(ctx, x, add_1c(a1.gamma1), add_1c(a1.beta));
-            xt = snake1d_lc(ctx, xt, blk.al1[j], blk.inv_al1[j]);
+            xt = snake1d_lc(ctx, xt, blk.al1[j], blk.inv_al1[j], is_gpu);
             xt = conv1d_lc(ctx, xt, blk.c1_w[j], fold_biases ? nullptr : blk.c1_b[j], 1, p1, kDil[j], is_gpu);
             xt = adain1d_lc(ctx, xt, add_1c(a2.gamma1), add_1c(a2.beta));
-            xt = snake1d_lc(ctx, xt, blk.al2[j], blk.inv_al2[j]);
+            xt = snake1d_lc(ctx, xt, blk.al2[j], blk.inv_al2[j], is_gpu);
             xt = conv1d_lc(ctx, xt, blk.c2_w[j], fold_biases ? nullptr : blk.c2_b[j], 1, p2, 1, is_gpu);
             x  = ggml_add(ctx, xt, x);
         }

@@ -1295,6 +1295,19 @@ size_t shared_gpu_allocr_bytes(void * allocr) {
     return ggml_gallocr_get_buffer_size(static_cast<ggml_gallocr_t>(allocr), 0);
 }
 
+bool shared_gpu_backend_memory(void * backend, uint64_t * free_bytes, uint64_t * total_bytes) {
+    if (free_bytes) *free_bytes = 0;
+    if (total_bytes) *total_bytes = 0;
+    if (!backend) return false;
+    ggml_backend_dev_t dev = ggml_backend_get_device(static_cast<ggml_backend_t>(backend));
+    if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) return false;
+    size_t f = 0, t = 0;
+    ggml_backend_dev_memory(dev, &f, &t);
+    if (free_bytes) *free_bytes = static_cast<uint64_t>(f);
+    if (total_bytes) *total_bytes = static_cast<uint64_t>(t);
+    return t > 0;
+}
+
 bool pulse_shared_gpu_keepalive(void * backend) {
     if (!backend) return false;
     ggml_backend_t b = static_cast<ggml_backend_t>(backend);
@@ -2572,11 +2585,12 @@ bool ReverbPipeline::load_dac_only(
     std::string *       err) {
     if (dac_.is_loaded()) return true;
     HiggsDacLoadOptions dac_opts;
-    dac_opts.use_vulkan     = opts.use_vulkan;
+    const bool dac_gpu      = opts.use_vulkan && !opts.vocoder_force_cpu;
+    dac_opts.use_vulkan     = dac_gpu;
     dac_opts.gpu_device     = opts.gpu_device;
     dac_opts.cpu_threads    = opts.cpu_threads;
-    dac_opts.shared_backend = opts.shared_backend ? opts.shared_backend : reverb_.raw_backend();
-    dac_opts.shared_allocr  = opts.shared_allocr ? opts.shared_allocr : reverb_.raw_allocr();
+    dac_opts.shared_backend = dac_gpu ? (opts.shared_backend ? opts.shared_backend : reverb_.raw_backend()) : nullptr;
+    dac_opts.shared_allocr  = dac_gpu ? (opts.shared_allocr ? opts.shared_allocr : reverb_.raw_allocr()) : nullptr;
     return dac_.load(dac_gguf, dac_opts, err);
 }
 

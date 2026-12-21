@@ -841,14 +841,14 @@ struct CohereAsrModel::Impl {
         if (t_conv_mask) ggml_set_input(t_conv_mask);
         if (t_attn_mask) ggml_set_input(t_attn_mask);
 
-        // 1. 8x Conv2d Subsampler (exact NeMo channel masking)
+        // 1. 8x Conv2d Subsampler (exact NeMo channel masking; pre-shaped [1,1,C,1] leaf bias unlocks Vulkan CONV_2D_ADD)
         ggml_tensor * s = ggml_conv_2d_direct(ctx, sub_conv0_w, t_mel, 2, 2, 1, 1, 1, 1);
-        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_conv0_b, 1, 1, Csub, 1));
+        s = ggml_add(ctx, s, sub_conv0_b);
         if (t_m1) s = ggml_mul(ctx, s, t_m1);
         s = ggml_silu(ctx, s);
 
         s = ggml_conv_2d_dw_direct(ctx, sub_c1_dw_w, s, 2, 2, 1, 1, 1, 1);
-        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_c1_dw_b, 1, 1, Csub, 1));
+        s = ggml_add(ctx, s, sub_c1_dw_b);
         if (t_m2) s = ggml_mul(ctx, s, t_m2);
         {
             ggml_tensor * cwh = ggml_cont(ctx, ggml_permute(ctx, s, 1, 2, 0, 3));
@@ -859,7 +859,7 @@ struct CohereAsrModel::Impl {
         }
 
         s = ggml_conv_2d_dw_direct(ctx, sub_c2_dw_w, s, 2, 2, 1, 1, 1, 1);
-        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_c2_dw_b, 1, 1, Csub, 1));
+        s = ggml_add(ctx, s, sub_c2_dw_b);
         if (t_m3) s = ggml_mul(ctx, s, t_m3);
         {
             ggml_tensor * cwh = ggml_cont(ctx, ggml_permute(ctx, s, 1, 2, 0, 3));
@@ -1103,14 +1103,14 @@ struct CohereAsrModel::Impl {
         if (t_conv_mask) ggml_set_input(t_conv_mask);
         if (t_attn_mask) ggml_set_input(t_attn_mask);
 
-        // 1. Batched 8x Conv2d Subsampler (per-clip exact NeMo channel masking)
+        // 1. Batched 8x Conv2d Subsampler (per-clip exact NeMo channel masking; pre-shaped [1,1,C,1] leaf bias unlocks Vulkan CONV_2D_ADD)
         ggml_tensor * s = ggml_conv_2d_direct(ctx, sub_conv0_w, t_mel, 2, 2, 1, 1, 1, 1);
-        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_conv0_b, 1, 1, Csub, 1));
+        s = ggml_add(ctx, s, sub_conv0_b);
         if (t_m1) s = ggml_mul(ctx, s, t_m1);
         s = ggml_silu(ctx, s);
 
         s = ggml_conv_2d_dw_direct(ctx, sub_c1_dw_w, s, 2, 2, 1, 1, 1, 1);
-        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_c1_dw_b, 1, 1, Csub, 1));
+        s = ggml_add(ctx, s, sub_c1_dw_b);
         if (t_m2) s = ggml_mul(ctx, s, t_m2);
         {
             ggml_tensor * cwh = ggml_cont(ctx, ggml_permute(ctx, s, 1, 2, 0, 3));
@@ -1121,7 +1121,7 @@ struct CohereAsrModel::Impl {
         }
 
         s = ggml_conv_2d_dw_direct(ctx, sub_c2_dw_w, s, 2, 2, 1, 1, 1, 1);
-        s = ggml_add(ctx, s, ggml_reshape_4d(ctx, sub_c2_dw_b, 1, 1, Csub, 1));
+        s = ggml_add(ctx, s, sub_c2_dw_b);
         if (t_m3) s = ggml_mul(ctx, s, t_m3);
         {
             ggml_tensor * cwh = ggml_cont(ctx, ggml_permute(ctx, s, 1, 2, 0, 3));
@@ -3269,6 +3269,18 @@ bool CohereAsrModel::load(const std::string & gguf_path, CohereAsrLoadOptions op
     impl_->sub_c1_dw_w = req("enc.sub.conv1_dw.w"); impl_->sub_c1_dw_b = req("enc.sub.conv1_dw.b");
     impl_->sub_c1_pw_w = req("enc.sub.conv1_pw.w"); impl_->sub_c1_pw_b = req("enc.sub.conv1_pw.b");
     impl_->sub_c2_dw_w = req("enc.sub.conv2_dw.w"); impl_->sub_c2_dw_b = req("enc.sub.conv2_dw.b");
+    // Re-describe 1D [C] subsampler biases as [1, 1, C, 1] leaf tensors so ggml-vulkan fuses CONV_2D_ADD!
+    auto make_1x1xC_leaf = [](ggml_tensor * t) {
+        if (t && t->ne[0] > 1 && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1) {
+            const int64_t C = t->ne[0];
+            const size_t  es = ggml_type_size(t->type);
+            t->ne[0] = 1; t->ne[1] = 1; t->ne[2] = C; t->ne[3] = 1;
+            t->nb[0] = es; t->nb[1] = es; t->nb[2] = es; t->nb[3] = es * static_cast<size_t>(C);
+        }
+    };
+    make_1x1xC_leaf(impl_->sub_conv0_b);
+    make_1x1xC_leaf(impl_->sub_c1_dw_b);
+    make_1x1xC_leaf(impl_->sub_c2_dw_b);
     impl_->sub_c2_pw_w = req("enc.sub.conv2_pw.w"); impl_->sub_c2_pw_b = req("enc.sub.conv2_pw.b");
     impl_->sub_out_w   = req("enc.sub.out.w");      impl_->sub_out_b   = req("enc.sub.out.b");
     if (!impl_->sub_conv0_w || !impl_->sub_out_w) { impl_->clear(); return false; }
