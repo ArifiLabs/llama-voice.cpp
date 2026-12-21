@@ -6,18 +6,38 @@ Every core model referenced below is **MIT or Apache-2.0 licensed** (optional no
 
 ---
 
-## 1. Which Hardware & Pack Should I Pick?
+## 1. Pick One Preset (`Lite`, `Balanced`, or `Studio`)
 
-`llama-voice.cpp` automatically detects your GPU backend (**Vulkan** on AMD/Intel/NVIDIA Linux & Windows, **Metal** on Apple Silicon macOS, or **CUDA** when built with `-DLLAMA_VOICE_CUDA=ON`), falls back cleanly to **CPU** when no GPU is present, and auto-tunes default CPU threads from your core count (`--threads` overrides it).
+`llama-voice.cpp` auto-detects your GPU backend (**Vulkan** on AMD/Intel/NVIDIA Linux & Windows, **Metal** on Apple Silicon macOS, or **CUDA** when built with `-DLLAMA_VOICE_CUDA=ON`), falls back cleanly to **CPU** when no GPU is present, and auto-tunes default CPU threads from your core count (`--threads` overrides it).
 
-| Your Hardware | Recommended Download Pack | Recommended Server Command | Notes & Honest Verification Status |
+Every preset installs and launches in **2 commands** with zero manual flag tuning:
+
+```bash
+# Replace <preset> with: lite | balanced | studio
+llama-voice-cli --download <preset> --models-dir models
+llama-voice-server --profile <preset> --models-dir models
+```
+
+### Hardware & Footprint Matrix (Fresh `v0.7.3` Receipts)
+
+| Preset | Recommended Machine | Download Size (License) | Measured Boot RSS | Active Boot GPU (VRAM/GTT) | Idle GPU VRAM | Dynamic Vocoder (`--vocoder-backend`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`lite`** | **8 GB RAM, CPU-only** (any laptop, mini-PC, VPS, Docker without GPU) | `~342 MiB` (MIT / Apache-2.0) | `503 MiB` | `0 MiB` (CPU-only) | `0 MiB` | CPU (`0 MiB` GPU touched) |
+| **`balanced`** | **16 GB RAM + GPU / iGPU** (daily smart-home + voice chat alongside local LLMs) | `~867 MiB` (MIT / Apache-2.0 / Boson-Comm) | `303 MiB` | `342 MiB` | `0 MiB` (`--idle-sleep-s 300`) | `auto` (GPU idle; dynamic CPU offload when local LLM `/slots` or `RTF >= 0.65` busy) |
+| **`studio`** | **32 GB+ RAM + GPU / iGPU** (600+ lang cloning, acting, 48 kHz mastering, 8-speaker diarization) | `~2.86 GiB` (Commercial-safe; optional Breeze-TTS-2 NC add-on) | `437 MiB` | `692 MiB` | `0 MiB` (`--idle-sleep-s 300`) | `auto` (GPU idle; dynamic CPU offload under GPU contention) |
+
+### Plain-English Capability Matrix (Included Hot vs Optional / Lazy)
+
+| Capability | `lite` (`--profile lite`) | `balanced` (`--profile balanced`) | `studio` (`--profile studio`) |
 | :--- | :--- | :--- | :--- |
-| **Mini PC / Laptop / Desktop with GPU** (AMD/Intel Vulkan, NVIDIA Vulkan/CUDA, Apple Silicon Mac, `>= 8 GB` RAM) | `smart-home-pack` (`~552 MiB`) or `dictation-pack` (`~1.43 GiB`) | `llama-voice-server --profile smart-home --models-dir models` | Benchmarked end-to-end on SER7 (Ryzen 7 7840HS / Radeon 780M Vulkan + AVX-512 Linux x64). Portable builds verified in CI on Linux x64 Vulkan, Windows x64 Vulkan, and macOS Apple Silicon Metal. |
-| **CPU-Only / No GPU / 4-8 GB RAM** (Intel N100, older laptop, Linux server, Docker without GPU passthrough) | `smart-home-cpu-pack` (`~510 MiB`) | `llama-voice-server --profile smart-home-cpu --models-dir models` | Uses `cohere-nano-q4` (`273 MiB`, `+32%` faster on CPU than `Q5_0`, `7.0%` WER). Measured `38.9x RT` on AVX-512 CPU; expect slower (still real-time) speeds on AVX2/4-core CPUs (not individually timed on every CPU SKU). |
-| **Ultra-Tiny / 2-4 GB RAM / 99-Language Fallback** (minimal Docker or low-RAM single-board PC) | `starter-pack` (`~275 MiB`) | `llama-voice-server --profile smart-home-cpu --models-dir models` | Uses `whisper-tiny-q5_0` (`37 MiB`, 99 languages) + `dpdfnet2` (`2.8 MiB`) + `kokoro-82m` (`216 MiB`). |
-| **Studio Audio Denoising Only** (any PC, `0` GPU VRAM needed) | `dpdfnet8-48khz-hr` (`4.2 MiB`) or `dpdfnet2-48khz-hr` (`3.1 MiB`) | `llama-voice-server --profile studio-denoise --models-dir models` | Pure CPU SIMD (`0` VRAM). Pick `dpdfnet2-48khz-hr` (`35x RT` on SER7) for older CPUs or `dpdfnet8-48khz-hr` (`19x RT`) for maximum quality. |
+| **Speech-to-Text (STT)** | `Cohere 2.0 Nano Q4_K` (CPU) | `Cohere 2.0 Nano Q5_0` (GPU, `64.5x RT`) | `Cohere 2.0 Nano Q5_0` (GPU) + **lazy** `Whisper-large-v3-turbo` (99 langs, `0 MiB` idle) |
+| **Text-to-Speech (TTS)** | `Kale-TTS Nano` (10 EN voices, `90.9x RT` CPU) + optional lazy `Kokoro-82M` | **Lazy** `Kokoro-82M` (54 voices, `22.8x RT`) + **lazy** `OmniVoice` (600+ langs) + `Kale-TTS Nano` | **Hot** `OmniVoice` + shared `HiggsDAC` (`723 ms` first audio) + **lazy** `Kokoro-82M`, `Qwen3-TTS-12Hz`, optional `Breeze-TTS-2` (`0 MiB` idle) |
+| **Zero-Shot Voice Cloning** | Optional (`--omnivoice` + `--dac`) | Included (**lazy** `OmniVoice` + `HiggsDAC`, pass `.voice` or `--voices-dir`) | Full zero-Python cloning (**lazy** `Higgs Codec Encoder` + hot `OmniVoice`) |
+| **Room Cleanup, Wake & AEC** | Included hot: `DPDFNet-8` natural/adaptive, `Silero VAD v5`, `openWakeWord` Stage-2 verified, `WeSpeaker`, BT/loopback AEC + RES | Included hot: everything in `lite` + `SAVA` EOT + `VoxLock` competing-voice isolation (`auto`) + optional `Sidechat` | Included hot: everything in `balanced` |
+| **48 kHz Mastering & Diarization** | Not loaded (0 extra RAM) | `LavaSR v2` 48 kHz mastering (GPU, `15 MiB`) | `LavaSR v2` + **lazy** `AP-BWE` + **lazy** `Overtone` + **CPU** `Nemotron-3-Diarizer` (8 speakers) |
+| **Protocols** | OpenAI HTTP, Wyoming, MCP, Realtime WS, Web Console | OpenAI HTTP, Wyoming, MCP, Realtime WS, Web Console | OpenAI HTTP, Wyoming, MCP, Realtime WS, Web Console |
 
-> **Honest Hardware Note:** All latency numbers in our receipts (`docs/receipts/`) were measured locally on an AMD Ryzen 7 7840HS / Radeon 780M (`SER7`, Linux x64). Portable releases compile with `-march=x86-64-v3` (Linux/Windows) and `arm64` Metal (macOS), and CUDA Docker builds target `sm_75..sm_90`, though individual latency numbers on unbenchmarked GPUs/CPUs (such as Intel Arc, Raspberry Pi, or specific NVIDIA/Apple Silicon models) will scale with your hardware bandwidth.
+> **Hardware Note:** Latency and memory figures above are freshly measured by `tools/release_scorecard.py` and frozen in `docs/facts/scorecard-v0.7.3.json` on an AMD Ryzen 7 7840HS / Radeon 780M (Linux x64, Mesa RADV). Portable releases compile with `-march=x86-64-v3` (Linux/Windows, `0` AVX-512 `%zmm` instructions) and `arm64` Metal (macOS), and CUDA Docker builds target `sm_75..sm_90`. Legacy task profiles (`smart-home`, `smart-home-cpu`, `dictation`, `voice-chat`, `studio-denoise`) remain fully supported below.
 
 ---
 

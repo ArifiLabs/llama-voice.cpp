@@ -19123,7 +19123,7 @@ void print_usage(const char * prog) {
         "  --chatter-drop-below <f>   Chatter gate respond threshold (default: 0.15)\n"
         "  --chatter-open-below <f>   Chatter gate open threshold (default: 0.15)\n"
         "  --wake-events <jsonl>      Optional wake-word events JSONL for strong-wake bypass\n"
-        "  --profile <name>           Turnkey hardware-agnostic preset: smart-home | dictation | voice-chat | studio-denoise\n"
+        "  --profile <name>           Turnkey hardware-agnostic preset: lite | balanced | studio (legacy: smart-home | smart-home-cpu | dictation | voice-chat | studio-denoise)\n"
         "  --models-dir <dir>         Model directory for --profile auto-discovery (default: $LLAMA_VOICE_MODELS_DIR or models)\n"
         "  --stt-no-align             Skip loading 10 ms word-alignment head weights (saves VRAM when timestamps unused)\n"
         "  --realtime-lead-ms <ms>    Audio-paced TTS clause lead buffer for /v1/realtime (default: 1200; 0 = unpaced)\n"
@@ -19423,7 +19423,88 @@ int main(int argc, char ** argv) {
             }
             return {};
         };
-        if (profile_name == "smart-home" || profile_name == "smart-home-cpu") {
+        auto configure_wake_defaults = [&]() {
+            if (!wake_path.empty()) {
+                wake_cfg.threshold               = 0.27f;
+                wake_cfg.filtered_threshold      = 0.40f;
+                wake_cfg.dpdfnet_threshold       = 0.38f;
+                wake_cfg.nearmiss_threshold      = 0.12f;
+                wake_cfg.dpdfnet_mmse_pre        = true;
+                wake_denoise                     = !audio_filter_model.empty();
+                wake_denoise_model               = audio_filter_model;
+                wake_verify                      = true;
+                wake_verify_strong               = true;
+                wake_strong_thresh               = 0.62f;
+                wake_nearmiss_min_logprob        = -0.60f;
+                wake_vad_spotter                 = !vad_path.empty();
+            }
+            wyoming_server_vad = !vad_path.empty();
+            wyoming_smart_eos  = !vad_path.empty();
+        };
+        if (profile_name == "lite") {
+            // Lite preset: 8 GB RAM, CPU-only (0 MiB VRAM), zero GPU contention.
+            lopts.use_vulkan             = false;
+            stt_path                     = pick_first({"cohere-transcribe-2.0-nano-q4_k.gguf", "cohere-transcribe-2.0-nano-q5_0.gguf", "whisper-tiny-q5_0.gguf"});
+            kale_path                    = pick_first({"kale-nano.gguf"});
+            kokoro_path                  = pick_first({"kokoro-82m-f16.gguf"});
+            kokoro_lazy                  = !kokoro_path.empty();
+            vad_path                     = pick_first({"silero-vad-v5.gguf"});
+            sava_path                    = pick_first({"sava-q8_0.gguf", "sava-f16.gguf"});
+            wake_path                    = pick_first({"openwakeword.gguf"});
+            speaker_id_path              = pick_first({"wespeaker-resnet34-f16.gguf"});
+            audio_filter_model           = pick_first({"dpdfnet8-q8_0.gguf", "dpdfnet2-q8_0.gguf", "dpdfnet-baseline-q8_0.gguf"});
+            audio_filter_adaptive        = !audio_filter_model.empty();
+            audio_filter_natural.enabled = !audio_filter_model.empty();
+            aec_enabled                  = true;
+            aec_cfg.post_filter          = true;
+            stt_load_align               = false;
+            configure_wake_defaults();
+        } else if (profile_name == "balanced" || profile_name == "studio") {
+            // Balanced (16 GB + GPU/iGPU, 0 idle VRAM) & Studio (32 GB+ GPU/iGPU, lazy heavy engines):
+            // Both stay 100% hardware-agnostic and default to dynamic --vocoder-backend auto.
+            const bool is_studio = (profile_name == "studio");
+            stt_path                     = pick_first({"cohere-transcribe-2.0-nano-q5_0.gguf", "cohere-transcribe-2.0-nano-q4_k.gguf", "whisper-tiny-q5_0.gguf"});
+            kale_path                    = pick_first({"kale-nano.gguf"});
+            kokoro_path                  = pick_first({"kokoro-82m-f16.gguf"});
+            kokoro_lazy                  = !kokoro_path.empty();
+            dac_path                     = pick_first({"higgs-dac-decoder-f16.gguf", "higgs-dac-decoder-f32.gguf"});
+            omnivoice_path               = dac_path.empty() ? std::string{} : pick_first({"omnivoice-q5_0.gguf", "omnivoice-q8_0.gguf", "omnivoice-f16.gguf"});
+            omnivoice_lazy               = !is_studio && !omnivoice_path.empty();
+            vad_path                     = pick_first({"silero-vad-v5.gguf"});
+            sava_path                    = pick_first({"sava-q8_0.gguf", "sava-f16.gguf"});
+            wake_path                    = pick_first({"openwakeword.gguf"});
+            speaker_id_path              = pick_first({"wespeaker-resnet34-f16.gguf"});
+            speaker_id_force_cpu         = true;
+            audio_filter_model           = pick_first({"dpdfnet8-q8_0.gguf", "dpdfnet2-q8_0.gguf", "dpdfnet-baseline-q8_0.gguf"});
+            audio_filter_adaptive        = !audio_filter_model.empty();
+            audio_filter_natural.enabled = !audio_filter_model.empty();
+            voxlock_path                 = pick_first({"voxlock-q8_0.gguf"});
+            if (!voxlock_path.empty()) wake_voxlock_mode = "auto";
+            chatter_gate_model           = pick_first({"sidechat.gguf"});
+            restorer_path                = pick_first({"lavasr-v2-q8_0.gguf"});
+            tts_restore_enabled          = !restorer_path.empty();
+            aec_enabled                  = true;
+            aec_cfg.post_filter          = true;
+            stt_load_align               = false;
+            idle_sleep_s                 = 300;
+            vocoder_backend_mode         = "auto";
+            if (is_studio) {
+                clone_encoder_path       = dac_path.empty() ? std::string{} : pick_first({"higgs-codec-encoder-f16.gguf"});
+                qwen3_tts_path           = pick_first({"qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf", "qwen3-tts-1b7-customvoice-q8_0.gguf"});
+                qwen3_dec_path           = pick_first({"qwen3-tts-decoder-12hz-q8_0.gguf", "qwen3-tts-decoder-12hz-f16.gguf"});
+                qwen3_tts_lazy           = true;
+                breeze_tts_path          = pick_first({"breeze-tts-2-arifi-q4hq.gguf", "breeze-tts-2-q5_0.gguf"});
+                breeze_dec_path          = qwen3_dec_path;
+                breeze_enc_path          = pick_first({"breeze-tts-2-encoder-12hz-f16.gguf"});
+                breeze_tts_lazy          = true;
+                ap_bwe_path              = pick_first({"ap-bwe-24k-48k-q8_0.gguf", "ap-bwe-16k-48k-q8_0.gguf"});
+                overtone_path            = pick_first({"overtone-base-q8_0.gguf"});
+                diarizer_path            = pick_first({"Nemotron-3-Diarization.q8_0.gguf", "nemotron-3-diarization-q8_0.gguf"});
+                diarizer_force_cpu       = true;
+                lazy_whisper_stt_path    = pick_first({"whisper-large-v3-turbo-q5_0.gguf", "whisper-large-v3-turbo-q8_0.gguf"});
+            }
+            configure_wake_defaults();
+        } else if (profile_name == "smart-home" || profile_name == "smart-home-cpu") {
             if (profile_name == "smart-home-cpu") lopts.use_vulkan = false;
             stt_path = (profile_name == "smart-home-cpu")
                 ? pick_first({"cohere-transcribe-2.0-nano-q4_k.gguf", "cohere-transcribe-2.0-nano-q5_0.gguf", "whisper-tiny-q5_0.gguf"})
@@ -19441,22 +19522,7 @@ int main(int argc, char ** argv) {
             aec_cfg.post_filter          = true;
             stt_load_align = false; // word timestamps rarely needed for HA smart-home; saves GPU VRAM
             if (profile_name == "smart-home") idle_sleep_s = 300;
-            if (!wake_path.empty()) {
-                wake_cfg.threshold               = 0.27f;
-                wake_cfg.filtered_threshold      = 0.40f;
-                wake_cfg.dpdfnet_threshold       = 0.38f;
-                wake_cfg.nearmiss_threshold      = 0.12f;
-                wake_cfg.dpdfnet_mmse_pre        = true;
-                wake_denoise                     = !audio_filter_model.empty();
-                wake_denoise_model               = audio_filter_model;
-                wake_verify                      = true;
-                wake_verify_strong               = true;
-                wake_strong_thresh               = 0.62f;
-                wake_nearmiss_min_logprob        = -0.60f;
-                wake_vad_spotter                 = !vad_path.empty();
-            }
-            wyoming_server_vad = !vad_path.empty();
-            wyoming_smart_eos  = !vad_path.empty();
+            configure_wake_defaults();
         } else if (profile_name == "dictation") {
             stt_path = pick_first({"cohere-transcribe-2.0-q5_0.gguf", "cohere-transcribe-2.0-nano-q5_0.gguf",
                                    "cohere-transcribe-2.0-nano-q4_k.gguf", "whisper-tiny-q5_0.gguf"});
@@ -19482,7 +19548,7 @@ int main(int argc, char ** argv) {
             audio_filter_natural.enabled = true;
             wyoming_port                 = 0;
         } else {
-            std::fprintf(stderr, "Unknown --profile: %s (expected smart-home, smart-home-cpu, dictation, voice-chat, or studio-denoise)\n",
+            std::fprintf(stderr, "Unknown --profile: %s (expected lite, balanced, studio, smart-home, smart-home-cpu, dictation, voice-chat, or studio-denoise)\n",
                          profile_name.c_str());
             return EXIT_FAILURE;
         }
@@ -19801,6 +19867,7 @@ int main(int argc, char ** argv) {
 
     const bool want_reverb = !reverb_path.empty() && !dac_path.empty() &&
                              (!voice_specs.empty() || !voices_dir.empty() || !clone_encoder_path.empty());
+    const bool want_omnivoice = !omnivoice_path.empty() && !dac_path.empty();
     const bool want_kale   = !kale_path.empty();
     const bool want_kokoro = !kokoro_path.empty();
     if (!qwen3_tts_path.empty() && qwen3_dec_path.empty()) {
@@ -19848,7 +19915,7 @@ int main(int argc, char ** argv) {
     const bool want_diar   = !diarizer_path.empty();
     const bool want_vox    = !voxlock_path.empty();
     const bool want_edgein = !edgein_dir.empty();
-    if (!want_reverb && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_over && !want_ap_bwe && !want_sava && !want_srota && !want_diar && !want_vox && !want_edgein && audio_filter_model.empty()) {
+    if (!want_reverb && !want_omnivoice && !want_kale && !want_kokoro && !want_qwen3 && !want_breeze && !want_stt && !want_omni && !want_spkid && !want_wake && !want_rest && !want_over && !want_ap_bwe && !want_sava && !want_srota && !want_diar && !want_vox && !want_edgein && audio_filter_model.empty()) {
         print_usage(argv[0]);
         return EXIT_FAILURE;
     }
@@ -20138,6 +20205,7 @@ int main(int argc, char ** argv) {
     }
     const auto t_load0 = std::chrono::steady_clock::now();
     const bool want_any_gpu = (want_reverb && state.use_gpu_for_tts()) ||
+                              (want_omnivoice && !state.omnivoice_lazy && state.use_gpu_for_tts()) ||
                               (want_kokoro && state.use_gpu_for_vocoder()) ||
                               (want_stt && state.use_gpu_for_stt()) ||
                               (want_omni && lopts.use_vulkan) ||

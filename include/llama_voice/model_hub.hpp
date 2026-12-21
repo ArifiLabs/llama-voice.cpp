@@ -381,7 +381,14 @@ inline void print_presets() {
     for (const auto & p : builtin_presets()) {
         std::printf("  %-19s %-10s %-11s %s\n", p.preset, p.size_str, p.license, p.description);
     }
-    std::printf("\nRecommended 3-tier packs:\n");
+    std::printf("\nRecommended 3 presets (download + matching --profile <name>):\n");
+    std::printf("  %-19s %-10s %-11s %s\n", "lite", "~342 MiB", "MIT/Apache",
+                "Lite (8 GB CPU-only, 0 VRAM): cohere-nano-q4 + kale-nano + dpdfnet8 + silero-vad + openwakeword + wespeaker");
+    std::printf("  %-19s %-10s %-11s %s\n", "balanced", "~867 MiB", "MIT/Ap/Bos",
+                "Balanced (16 GB + GPU/iGPU, 0 idle VRAM): cohere-nano + kokoro-82m + omnivoice + higgs-dac + lavasr-v2 + dpdfnet8 + silero-vad + sava + openwakeword + wespeaker + voxlock");
+    std::printf("  %-19s %-10s %-11s %s\n", "studio", "~2.86 GiB", "Comm-Safe",
+                "Studio (32 GB+ GPU/iGPU, lazy heavy engines): balanced + higgs-encoder + qwen3-tts-1b7 + qwen3-tts-decoder + ap-bwe-24k + overtone-base + nemotron-diarizer + whisper-large-v3-turbo");
+    std::printf("\nLegacy / specialized packs:\n");
     std::printf("  %-19s %-10s %-11s %s\n", "tier1-cpu", "~510 MiB", "MIT/Apache",
                 "Tier 1 Lightweight CPU-only (0 MiB VRAM): cohere-nano-q4 + kokoro-82m + dpdfnet8 + silero-vad + openwakeword + wespeaker");
     std::printf("  %-19s %-10s %-11s %s\n", "tier2-allrounder", "~717 MiB", "MIT/Apache",

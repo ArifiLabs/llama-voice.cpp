@@ -71,9 +71,9 @@ void print_usage(const char * prog) {
         "  Diarizer:   %s --diarizer <nemotron-3-diarization.gguf> --in <meeting.wav> [--diarizer-preset offline|streaming|low_latency] [--out <out.rttm|.srt|.json>] [--speaker-id <wespeaker.gguf> --speaker name=ref.wav]\n"
         "  Isolate:    %s --voxlock <voxlock.gguf> --target-wav <ref.wav> --in <mix.wav> --out <isolated.wav> [--voxlock-chunk 64]\n"
         "  SAVA VAD:   %s --sava <sava.gguf> --in <audio.wav>\n"
-        "  Models Hub: %s --download <preset|tier1-cpu|tier2-allrounder|tier3-studio|tier3-actor|overtone-pack|smart-home-pack> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
+        "  Models Hub: %s --download <lite|balanced|studio|preset> [--models-dir models] | --hf <org/repo:file.gguf> | --list-models\n"
         "Options:\n"
-        "  --download <preset>      Download pre-converted GGUF or pack (tier1-cpu, tier2-allrounder, tier3-studio, tier3-actor, overtone-pack, smart-home-pack, dictation-pack)\n"
+        "  --download <preset>      Download pre-converted GGUF or preset (lite, balanced, studio, or any individual preset via --list-models)\n"
         "  --hf <repo:file.gguf>    Download any GGUF directly from Hugging Face (e.g. ArifiLabs/llama-voice-gguf:silero-vad-v5.gguf)\n"
         "  --models-dir <dir>       Destination directory for --download / --hf (default: models)\n"
         "  --list-models            List built-in pre-converted GGUF presets & licenses\n"
@@ -949,7 +949,17 @@ int main(int argc, char ** argv) {
             return EXIT_SUCCESS;
         }
         std::vector<std::string> targets;
-        if (download_preset == "tier1-cpu" || download_preset == "smart-home-cpu-pack") {
+        if (download_preset == "lite") {
+            targets = {"cohere-nano-q4", "kale-nano", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker"};
+        } else if (download_preset == "balanced") {
+            targets = {"cohere-nano", "kokoro-82m", "omnivoice", "higgs-dac", "lavasr-v2",
+                       "dpdfnet8", "silero-vad", "sava", "openwakeword", "wespeaker", "voxlock"};
+        } else if (download_preset == "studio") {
+            targets = {"cohere-nano", "kokoro-82m", "omnivoice", "higgs-dac", "higgs-encoder",
+                       "lavasr-v2", "dpdfnet8", "silero-vad", "sava", "openwakeword", "wespeaker", "voxlock",
+                       "qwen3-tts-1b7", "qwen3-tts-decoder", "ap-bwe-24k", "overtone-base",
+                       "nemotron-diarizer", "whisper-large-v3-turbo"};
+        } else if (download_preset == "tier1-cpu" || download_preset == "smart-home-cpu-pack") {
             targets = {"cohere-nano-q4", "kokoro-82m", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker"};
         } else if (download_preset == "tier2-allrounder") {
             targets = {"cohere-nano", "kokoro-82m", "lavasr-v2", "dpdfnet8", "silero-vad", "openwakeword", "wespeaker", "voxlock", "srota-turn"};
