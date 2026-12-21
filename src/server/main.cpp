@@ -1156,6 +1156,7 @@ struct ServerState {
     bool                               vocoder_force_cpu    = false;
     std::atomic<uint64_t>              vocoder_cpu_offloads{0};
     std::atomic<uint64_t>              vocoder_gpu_calls{0};
+    std::atomic<int64_t>               tts_contention_until_ms{0};
     mutable std::mutex                 llm_busy_probe_mu;
     int64_t                            llm_busy_cached_until_ms = 0;
     bool                               llm_busy_cached_val      = false;
@@ -4048,10 +4049,29 @@ struct ServerState {
         return probe.busy;
     }
 
+    void record_tts_synth_rtf(double rtf, double audio_s) noexcept {
+        if (audio_s < 0.5 || rtf <= 0.0) return;
+        if (rtf >= llama_voice::WyomingTtsState::kGpuContentionRtf) {
+            tts_contention_until_ms.store(now_ms() + 10000, std::memory_order_relaxed);
+        } else if (rtf < 0.50) {
+            tts_contention_until_ms.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    bool is_gpu_contended_for_tts() {
+        static const bool dynamic_auto_enabled = []() {
+            const char * ev = std::getenv("GGML_ARIFI_VOCODER_AUTO_DYNAMIC");
+            return !(ev && ev[0] == '0' && ev[1] == '\0');
+        }();
+        if (!dynamic_auto_enabled) return false;
+        if (is_co_resident_llm_gpu_busy()) return true;
+        return now_ms() < tts_contention_until_ms.load(std::memory_order_relaxed);
+    }
+
     llama_voice::HiggsDacDecoder & select_higgs_dac_locked(bool * out_offloaded_cpu = nullptr) {
         if (out_offloaded_cpu) *out_offloaded_cpu = false;
         if (vocoder_backend_mode == "auto" && use_gpu_for_vocoder() && !dac_path.empty() &&
-            is_co_resident_llm_gpu_busy()) {
+            is_gpu_contended_for_tts()) {
             if (!cpu_higgs_dac.is_loaded()) {
                 llama_voice::HiggsDacLoadOptions dopts;
                 dopts.use_vulkan  = false;
@@ -4060,7 +4080,7 @@ struct ServerState {
                 const auto t0 = std::chrono::steady_clock::now();
                 if (cpu_higgs_dac.load(dac_path, dopts, &cerr)) {
                     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-                    std::fprintf(stderr, "[Server] Loaded lazy CPU HiggsDAC (43 MiB mmap, 0 MiB VRAM) in %.0f ms (co-resident LLM busy)\n", ms);
+                    std::fprintf(stderr, "[Server] Loaded lazy CPU HiggsDAC (43 MiB mmap, 0 MiB VRAM) in %.0f ms (GPU contention)\n", ms);
                 } else {
                     std::fprintf(stderr, "[Server] Lazy CPU HiggsDAC load failed (%s); staying on GPU vocoder\n", cerr.c_str());
                 }
@@ -4733,10 +4753,12 @@ struct ServerState {
                         sub = llama_voice::ReverbTtsModel::synthesize_with_dac(
                             omnivoice, dac_ref, seg.text, seg_entry.profile, opts);
                         omnivoice_last_used_ms.store(now_ms());
+                        const double seg_audio_s = static_cast<double>(sub.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, sub.sample_rate));
+                        record_tts_synth_rtf((sub.total_ms / 1000.0) / std::max(1e-6, seg_audio_s), seg_audio_s);
                         std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu%s -> %.2fs in %.1f ms\n",
                                      voice_name.c_str(), det_l.c_str(), seg.text.size(),
                                      voc_cpu ? " voc=cpu(llm_busy)" : "",
-                                     static_cast<double>(sub.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, sub.sample_rate)),
+                                     seg_audio_s,
                                      sub.total_ms);
                     } else {
                         std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
@@ -4867,10 +4889,12 @@ struct ServerState {
                 res = llama_voice::ReverbTtsModel::synthesize_with_dac(
                     omnivoice, dac_ref, text, entry.profile, opts);
                 omnivoice_last_used_ms.store(now_ms());
+                const double res_audio_s = static_cast<double>(res.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, res.sample_rate));
+                record_tts_synth_rtf((res.total_ms / 1000.0) / std::max(1e-6, res_audio_s), res_audio_s);
                 std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu%s -> %.2fs in %.1f ms\n",
                              voice_name.c_str(), det_l.c_str(), text.size(),
                              voc_cpu ? " voc=cpu(llm_busy)" : "",
-                             static_cast<double>(res.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, res.sample_rate)),
+                             res_audio_s,
                              res.total_ms);
             } else {
                 std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
@@ -17271,9 +17295,23 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                 const char * e = std::getenv("GGML_ARIFI_CONT_SPEAKER_GATE");
                 return !(e && std::strcmp(e, "0") == 0);
             }();
+            static const bool cont_short_margin_enabled = []() {
+                const char * e = std::getenv("GGML_ARIFI_CONT_SHORT_MARGIN");
+                return !(e && std::strcmp(e, "0") == 0);
+            }();
+            const float cont_min_cos = [&]() {
+                llama_voice::ContFollowupGateInput ci;
+                ci.audio_dur_s          = (asr_rate > 0) ? (static_cast<float>(asr_samples.size()) / static_cast<float>(asr_rate)) : 0.0f;
+                ci.snr_db               = snr_db;
+                ci.has_asr_logprob      = !state.stt_is_whisper && !res.tokens.empty();
+                ci.asr_avg_logprob      = res.avg_logprob;
+                ci.word_count           = llama_voice::count_wake_transcript_words(transcript);
+                ci.short_margin_enabled = cont_short_margin_enabled;
+                return llama_voice::cont_followup_min_wake_cos(ci);
+            }();
             std::string gate_note = vad_no_speech ? "vad:no-speech" : "";
             if (cont_speaker_gate_enabled && !transcript.empty() && has_turn_ref && !utt_owner_match) {
-                if (!asr_has_direct_wake && asr_is_cont_followup && mix_wake_cos >= -0.5f && mix_wake_cos < 0.28f) {
+                if (!asr_has_direct_wake && asr_is_cont_followup && mix_wake_cos >= -0.5f && mix_wake_cos < cont_min_cos) {
                     char gbuf[96];
                     std::snprintf(gbuf, sizeof(gbuf), "cont-followup:non-owner (cos=%.2f)", mix_wake_cos);
                     gate_note = gbuf;
@@ -17307,9 +17345,10 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
                     gctx.has_wake_context    = true;
                     gctx.wake_verified_owner = true;
                 }
+                const float sidechat_mismatch_cos = asr_is_cont_followup ? cont_min_cos : 0.28f;
                 gctx.utt_owner_mismatch = (state.has_speaker_id() && state.has_enrolled_speakers() &&
                                            !utt_owner_match && asr_samples.size() >= 12000u &&
-                                           mix_wake_cos >= -0.5f && mix_wake_cos < 0.28f);
+                                           mix_wake_cos >= -0.5f && mix_wake_cos < sidechat_mismatch_cos);
                 gctx.speaker_blocked    = speaker_blocked;
                 gctx.asr_has_confidence = !state.stt_is_whisper && !res.tokens.empty();
                 gctx.asr_avg_logprob    = res.avg_logprob;
@@ -17609,8 +17648,9 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         }();
         const bool is_first_clause = (ci == 0 && !audio_started);
         const bool tight_runway_guard = wyo_c2_pacing && !is_first_clause &&
-            wyo_tts.play_runway_s() >= 0.0 && wyo_tts.play_runway_s() < 3.2 &&
-            wyo_tts.last_synth_rtf() >= 0.45;
+            (wyo_tts.is_gpu_contended() ||
+             (wyo_tts.play_runway_s() >= 0.0 && wyo_tts.play_runway_s() < 3.2 &&
+              wyo_tts.last_synth_rtf() >= 0.45));
         llama_voice::SynthesisOptions wyo_c1_opts;
         const llama_voice::SynthesisOptions * wyo_override = nullptr;
         if ((is_first_clause || tight_runway_guard) && !llama_voice::BreezeActorRouter::is_fast_preset(voice_name)) {
@@ -17639,6 +17679,7 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
         item.audio_s  = static_cast<double>(res.audio_f32.size()) / res.sample_rate;
         wyo_tts.record_emitted_audio(item.audio_s, res.total_ms / 1000.0);
         const double rtf = (res.total_ms / 1000.0) / (item.audio_s > 1e-6 ? item.audio_s : 1e-6);
+        state.record_tts_synth_rtf(rtf, item.audio_s);
         std::snprintf(lbuf, sizeof(lbuf), "[Wyoming TTS reverb-tts] voice=%s%s%s%s%s%s%s chars=%zu audio=%.2fs in %.1f ms (RTF=%.4f)",
                       voice_name.c_str(),
                       wyo_active_mood.empty() ? "" : " mood=",
@@ -18912,10 +18953,12 @@ void handle_wyoming_client(SocketHandle fd, ServerState & state, uint32_t role_m
             wyo_active_lang = (!norm_lang.empty() && norm_lang != "en") ? norm_lang : std::string{};
             audio_started   = false;
             wyo_tts.on_start();
+            wyo_tts.set_gpu_contended(state.is_gpu_contended_for_tts());
         } else if (ev.type == "synthesize-chunk" && wyo_tts.is_streaming()) {
             std::string chunk;
             if (json_get_string(ev.data_json, "text", chunk)) {
                 bool wyo_ok = true;
+                wyo_tts.set_gpu_contended(state.is_gpu_contended_for_tts());
                 std::string ready = wyo_tts.on_chunk(chunk);
                 while (!ready.empty()) {
                     // Belt-and-suspenders cap: never hand a >max_oneshot_chars clause to OmniVoice/Reverb in one pass

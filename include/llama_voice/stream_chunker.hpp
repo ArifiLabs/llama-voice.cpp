@@ -853,6 +853,8 @@ class WyomingTtsState {
 public:
     explicit WyomingTtsState(StreamChunkerConfig cfg = {}) : cfg_(cfg) {}
 
+    static constexpr double kGpuContentionRtf = 0.65;
+
     void on_start() {
         streaming_           = true;
         audio_started_       = false;
@@ -860,7 +862,20 @@ public:
         last_emitted_spoken_ = 0;
         play_runway_s_       = -1.0;
         last_synth_rtf_      = 0.0;
+        gpu_contended_       = false;
         pending_.clear();
+    }
+
+    // Signal live shared-GPU contention (e.g. co-resident local LLM actively generating on /slots
+    // or recent TTS synthesis RTF >= 0.65). Under shared-GPU contention, per-call GPU queue latency
+    // (~2 s fixed floor) dominates small chunks, so Chunk 1 builds >= 4 s runway and follow-on chunks
+    // batch to 100..155 spoken chars instead of shrinking into tiny 25..51-char fragments.
+    void set_gpu_contended(bool contended) noexcept {
+        gpu_contended_ = contended;
+    }
+
+    bool is_gpu_contended() const noexcept {
+        return gpu_contended_ || (last_synth_rtf_ >= kGpuContentionRtf);
     }
 
     // Feed actual synthesized duration & wall-clock synth time so follow-on chunk sizing adapts
@@ -870,6 +885,9 @@ public:
         const double rtf = (synth_s > 0.0) ? (synth_s / audio_s) : 0.0;
         if (rtf > 0.0) {
             last_synth_rtf_ = (last_synth_rtf_ > 0.0) ? (0.4 * last_synth_rtf_ + 0.6 * rtf) : rtf;
+            if (rtf < 0.50 && last_synth_rtf_ < 0.55) {
+                gpu_contended_ = false;
+            }
         }
         if (play_runway_s_ < 0.0) {
             // Chunk 1 playback begins right as Chunk 1 finishes synthesizing.
@@ -883,19 +901,51 @@ public:
     void reset_runway() noexcept {
         play_runway_s_  = -1.0;
         last_synth_rtf_ = 0.0;
+        gpu_contended_  = false;
     }
 
     double play_runway_s() const noexcept { return play_runway_s_; }
     double last_synth_rtf() const noexcept { return last_synth_rtf_; }
 
-    // Compute runway-aware chunking config for Chunk 2+ so synth latency stays safely inside
-    // the active playback runway (kill-switch: GGML_ARIFI_WYOMING_C2_PACING=0).
+    // Compute Chunk 1 config: snappy default (28 spoken chars) when GPU is idle; under active
+    // shared-GPU contention, hold streaming Chunk 1 to >= 72 spoken chars (~4.0-5.0 s runway)
+    // so Chunk 2 has room to finish without stalling (short replies still flush immediately on on_stop).
+    StreamChunkerConfig effective_first_cfg() const {
+        static const bool pacing_enabled = []() {
+            const char * e = std::getenv("GGML_ARIFI_WYOMING_C2_PACING");
+            return !(e && e[0] == '0');
+        }();
+        if (!pacing_enabled || !gpu_contended_) return cfg_;
+        StreamChunkerConfig wide = cfg_;
+        wide.first_sentence_min_chars = std::min(
+            cfg_.max_oneshot_chars,
+            std::max<size_t>(cfg_.first_sentence_min_chars, 72));
+        return wide;
+    }
+
+    // Compute runway- & contention-aware chunking config for Chunk 2+ (kill-switch: GGML_ARIFI_WYOMING_C2_PACING=0):
+    //  - Shared-GPU contention (gpu_contended_ or observed RTF >= 0.65): NEVER shrink into tiny 25-51 char
+    //    fragments (which multiply the fixed ~2 s GPU queue tax and drive RTF > 1.0). Instead batch clean
+    //    100..155-spoken-char clauses so RTF drops back to ~0.45-0.56 and playback never starves.
+    //  - Uncontended slow voices (RTF < 0.65 with short < 4.8 s Chunk 1 runway): keep linear runway pacing
+    //    (60..155 spoken chars) so Chunk 2 finishes comfortably inside Chunk 1 playback.
     StreamChunkerConfig effective_follow_cfg() const {
         static const bool pacing_enabled = []() {
             const char * e = std::getenv("GGML_ARIFI_WYOMING_C2_PACING");
             return !(e && e[0] == '0');
         }();
         if (!pacing_enabled || !audio_started_) return cfg_;
+
+        if (is_gpu_contended()) {
+            StreamChunkerConfig batched = cfg_;
+            batched.next_sentence_min_chars = std::min(
+                cfg_.max_oneshot_chars,
+                std::max<size_t>(cfg_.next_sentence_min_chars, 100));
+            batched.max_oneshot_chars         = cfg_.max_oneshot_chars;
+            batched.allow_sub120_clause_split = false;
+            return batched;
+        }
+
         double runway_s = play_runway_s_;
         if (runway_s < 0.0) {
             if (emitted_chunks_ == 1 && last_emitted_spoken_ > 0) {
@@ -928,6 +978,7 @@ public:
         if (!streaming_) return {};
         const bool was_empty_first = !audio_started_ && !has_nonspace_outside_brackets(pending_) && !chunk.empty();
         pending_ += chunk;
+        const StreamChunkerConfig first_cfg = effective_first_cfg();
         if (was_empty_first) {
             // If a single incoming chunk already holds a complete short multi-sentence reply
             // (first_sentence_min_chars..max_oneshot_chars, e.g. a 55-char status or 104-char
@@ -935,7 +986,7 @@ public:
             // the first '?'/'.' into two separate takes with an audible seam or mid-joke stall!
             const std::string trimmed = StreamChunker::trim(pending_);
             const size_t sp_n = StreamChunker::spoken_char_count(trimmed);
-            if (sp_n >= cfg_.first_sentence_min_chars && sp_n <= cfg_.max_oneshot_chars &&
+            if (sp_n >= first_cfg.first_sentence_min_chars && sp_n <= first_cfg.max_oneshot_chars &&
                 ends_with_sentence_terminal(trimmed)) {
                 pending_.clear();
                 audio_started_       = true;
@@ -944,7 +995,7 @@ public:
                 return trimmed;
             }
         }
-        const StreamChunkerConfig use_cfg = audio_started_ ? effective_follow_cfg() : cfg_;
+        const StreamChunkerConfig use_cfg = audio_started_ ? effective_follow_cfg() : first_cfg;
         std::string ready = StreamChunker::pop_ready_clause(pending_, !audio_started_, use_cfg);
         if (!ready.empty()) {
             audio_started_       = true;
@@ -1048,6 +1099,7 @@ private:
     size_t              last_emitted_spoken_ = 0;
     double              play_runway_s_       = -1.0;
     double              last_synth_rtf_      = 0.0;
+    bool                gpu_contended_       = false;
     std::string         pending_;
 };
 

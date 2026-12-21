@@ -448,17 +448,17 @@ int main() {
         CHECK(rem_tag.size() == 1 && rem_tag[0] == "Next line starts here",
               "remainder after merged tagged opener must stay intact");
 
-        // (b) Runway-aware Chunk 2 pacing on live streaming deltas (exact 2.95s Chunk 1 / RTF 0.6537 scenario)
+        // (b) Runway-aware Chunk 2 pacing on uncontended slow voices (2.95s Chunk 1 / RTF 0.56 < 0.65)
         WyomingTtsState st_pace;
         st_pace.on_start();
         const std::string c1_joker = st_pace.on_chunk(
             "[expr:expressive] [mood:dark] The shadows never really sleep around here. Next ");
         CHECK(c1_joker == "[expr:expressive] [mood:dark] The shadows never really sleep around here.",
               "43-spoken-char Chunk 1 must emit cleanly with tags intact");
-        st_pace.record_emitted_audio(2.95, 1.928); // RTF = 0.6537, runway = 2.95 s
+        st_pace.record_emitted_audio(2.95, 1.652); // RTF = 0.56 (uncontended slow voice), runway = 2.95 s
         const auto tight_cfg = st_pace.effective_follow_cfg();
         CHECK(tight_cfg.max_oneshot_chars <= 64 && tight_cfg.allow_sub120_clause_split,
-              "short 2.95s Chunk 1 at high RTF must tighten Chunk 2 cap to <= 64 spoken chars");
+              "short 2.95s Chunk 1 on uncontended slow voice must tighten Chunk 2 cap to <= 64 spoken chars");
 
         const std::string chunk2_body =
             "Every single time you try to hide the truth, the shadows in Gotham just laugh a little louder in the dark. ";
@@ -498,7 +498,7 @@ int main() {
         st_stop.on_start();
         CHECK(!st_stop.on_chunk("[expr:expressive] [mood:dark] The shadows never really sleep around here. ").empty(),
               "Chunk 1 emits before on_stop test");
-        st_stop.record_emitted_audio(2.95, 1.928);
+        st_stop.record_emitted_audio(2.95, 1.652);
         // Feed 40-char partial + remaining 67 chars right at stop (total 107 chars in pending_)
         CHECK(st_stop.on_chunk("Every single time you try to hide the ").empty(), "38-char partial stays buffered");
         const auto stop_clauses = st_stop.on_stop();
@@ -508,7 +508,7 @@ int main() {
         st_stop2.on_start();
         CHECK(!st_stop2.on_chunk("[expr:expressive] [mood:dark] The shadows never really sleep around here. ").empty(),
               "Chunk 1 emits before 107-char on_stop test");
-        st_stop2.record_emitted_audio(2.95, 1.928);
+        st_stop2.record_emitted_audio(2.95, 1.652);
         // Suppose on_chunk saw a 72-char complete sentence (slightly above 60, within +18 orphan tolerance)
         const std::string cohesive_72 = "I checked all the downstairs lights and everything looks locked up tight.";
         CHECK(st_stop2.on_chunk(cohesive_72) == cohesive_72,
@@ -520,7 +520,7 @@ int main() {
         st_stop3.on_start();
         CHECK(!st_stop3.on_chunk("[expr:expressive] [mood:dark] The shadows never really sleep around here. ").empty(),
               "Chunk 1 emits before 108-char burst test");
-        st_stop3.record_emitted_audio(2.95, 1.928);
+        st_stop3.record_emitted_audio(2.95, 1.652);
         const std::string burst_108 =
             "Every single time you try to hide the truth, the shadows in Gotham just laugh a little louder in the dark.";
         const std::string c2_head = st_stop3.on_chunk(burst_108);
@@ -529,7 +529,7 @@ int main() {
         const auto c2_tail = st_stop3.on_stop();
         CHECK(c2_tail.size() == 1 && StreamChunker::spoken_char_count(c2_tail[0]) >= 24,
               "remainder after 108-char Chunk 2 split must be a substantial natural clause (>= 24 spoken chars)");
-        CHECK(st_stop3.play_runway_s() > 2.9 && st_stop3.last_synth_rtf() > 0.6,
+        CHECK(st_stop3.play_runway_s() > 2.9 && st_stop3.last_synth_rtf() > 0.5,
               "play_runway_s and last_synth_rtf must remain readable right after on_stop for speak_clauses_pipelined");
         st_stop3.reset_runway();
         CHECK(st_stop3.play_runway_s() < 0.0 && st_stop3.last_synth_rtf() == 0.0,
@@ -544,6 +544,62 @@ int main() {
         const auto sp_tagged = StreamChunker::split_for_synthesis(tagged_135, {}, false);
         CHECK(sp_tagged.size() == 1 && sp_tagged[0] == tagged_135,
               "split_for_synthesis must keep <= 155 spoken chars cohesive even when invisible tags push raw length > 155");
+    }
+
+    // 18. Shared-GPU Contention Anti-Fragmentation (fixed ~2 s GPU queue floor under concurrent LLM load):
+    //     When GPU is contended (set_gpu_contended(true) or observed RTF >= 0.65), NEVER shrink follow-on
+    //     chunks into tiny 25-51 char fragments; instead build >= 72-char Chunk 1 runway and batch follow-on
+    //     clauses to ~100..155 spoken chars at clean boundaries so RTF amortizes back to ~0.45.
+    {
+        // (a) Active LLM contention at start: 41-char opener buffers until >= 72 spoken chars, while short reply still flushes on on_stop
+        WyomingTtsState st_c1_short;
+        st_c1_short.on_start();
+        st_c1_short.set_gpu_contended(true);
+        CHECK(st_c1_short.on_chunk("Well, well, look what crawled out today. ").empty(),
+              "41-char opener must buffer under active GPU contention to avoid tiny 2.2s Chunk 1");
+        const auto short_flush = st_c1_short.on_stop();
+        CHECK(short_flush.size() == 1 && short_flush[0] == "Well, well, look what crawled out today.",
+              "short complete reply under GPU contention must still flush immediately on on_stop");
+
+        WyomingTtsState st_c1_long;
+        st_c1_long.on_start();
+        st_c1_long.set_gpu_contended(true);
+        CHECK(st_c1_long.on_chunk("Well, well, look what crawled out today. ").empty(),
+              "41-char opener buffers while streaming continues");
+        const std::string c1_merged = st_c1_long.on_chunk("Here is the latest forecast for the entire week ahead. More ");
+        CHECK(StreamChunker::spoken_char_count(c1_merged) >= 72,
+              "contended Chunk 1 must build >= 72 spoken chars (~4.5+ s runway) before flushing");
+
+        // (b) Observed RTF >= 0.65 (even without /slots probe): NEVER shrink follow-on chunks!
+        WyomingTtsState st_rtf;
+        st_rtf.on_start();
+        const std::string first_idle = st_rtf.on_chunk("Well, well, look what crawled out today. ");
+        CHECK(!first_idle.empty(), "unflagged Chunk 1 stays snappy (28-char threshold) for low idle TTFA");
+        st_rtf.record_emitted_audio(2.26, 3.0438); // Exact live receipt: RTF = 1.3471
+        CHECK(st_rtf.is_gpu_contended(), "RTF >= 0.65 must automatically engage shared-GPU contention mode");
+        const auto cont_cfg = st_rtf.effective_follow_cfg();
+        CHECK(cont_cfg.max_oneshot_chars == StreamChunkerConfig{}.max_oneshot_chars &&
+              cont_cfg.next_sentence_min_chars >= 100 &&
+              !cont_cfg.allow_sub120_clause_split,
+              "GPU contention (RTF >= 0.65) must batch follow-on chunks to 100..155 chars instead of shrinking");
+
+        // Streaming 51-char + 32-char + 45-char sentences under RTF=1.35 must batch into ONE >= 100-char chunk!
+        CHECK(st_rtf.on_chunk("First short sentence is about fifty one chars long. ").empty(),
+              "51-char follow-on sentence must batch instead of firing alone under GPU contention");
+        CHECK(st_rtf.on_chunk("Second sentence is thirty chars. ").empty(),
+              "83-char accumulated follow-on must keep batching toward >= 100 spoken chars under contention");
+        const std::string batched_c2 = st_rtf.on_chunk("Third sentence pushes the clean batch cleanly past one hundred chars. Next ");
+        CHECK(!batched_c2.empty() &&
+              StreamChunker::spoken_char_count(batched_c2) >= 100 &&
+              StreamChunker::spoken_char_count(batched_c2) <= 155,
+              "contended follow-on must emit a single 100..155-spoken-char batch (zero 25-51 char fragmentation)");
+
+        // (c) Recovery once GPU contention clears (RTF drops < 0.50)
+        st_rtf.set_gpu_contended(false);
+        st_rtf.record_emitted_audio(9.56, 2.569); // RTF = 0.2687 -> EMA drops
+        st_rtf.record_emitted_audio(6.00, 1.600); // RTF = 0.2667 -> EMA < 0.55
+        CHECK(!st_rtf.is_gpu_contended(), "GPU contention flag must clear once observed RTF recovers < 0.50");
+        (void) st_rtf.on_stop();
     }
 
     std::printf("PASS: test_stream_chunker (all Wyoming guard, low-TTFA, sub-clause, abbr, chunk-cap, cohesive short-reply, Smart-EOS & runway-pacing checks passed)\n");

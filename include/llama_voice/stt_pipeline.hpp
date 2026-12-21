@@ -466,6 +466,33 @@ inline bool allow_wake_llr_only_rescue(const WakeLlrRescueGateInput & in) {
     return true;
 }
 
+struct ContFollowupGateInput {
+    float audio_dur_s          = 0.0f;
+    float snr_db               = 0.0f;
+    bool  has_asr_logprob      = false;
+    float asr_avg_logprob      = -10.0f;
+    int   word_count           = 0;
+    bool  short_margin_enabled = true;
+};
+
+// Duration-aware speaker-cosine floor for no-wake conversational follow-ups (cont=1):
+// Standard turns enforce 0.28 (INC-050 TV/recitation wall protection). Ultra-short (<= 1.60 s),
+// clean high-SNR (>= 15 dB), high-confidence (lp >= -0.55), concise (1..4 words, e.g. "Yes.",
+// "The TV.") utterances naturally exhibit slightly higher ResNet34 embedding variance and receive
+// a small margin down to 0.20 (Sidechat-GGUF still verifies contextual relevance afterward).
+inline float cont_followup_min_wake_cos(const ContFollowupGateInput & in) noexcept {
+    constexpr float kDefaultMinCos = 0.28f;
+    constexpr float kShortCleanCos = 0.20f;
+    if (!in.short_margin_enabled) return kDefaultMinCos;
+    if (in.audio_dur_s > 0.0f && in.audio_dur_s <= 1.60f &&
+        in.snr_db >= 15.0f &&
+        in.word_count >= 1 && in.word_count <= 4 &&
+        (!in.has_asr_logprob || in.asr_avg_logprob >= -0.55f)) {
+        return kShortCleanCos;
+    }
+    return kDefaultMinCos;
+}
+
 // Strip a leading wake phrase ("Hey Jarvis, ...", "Jarvis, ...", "Okay Jarvis ...") from a transcript
 // ONLY when actual command words follow it. Returns empty string if the text is ONLY a wake phrase,
 // or returns the original text unchanged if it does not begin with the wake phrase.

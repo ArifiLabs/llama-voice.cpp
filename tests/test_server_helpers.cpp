@@ -1401,6 +1401,46 @@ int main() {
         CHECK(mock.slots_hits.load() == 3);
     }
 
+    // 22. Duration-aware short-utterance margin on cont=1 follow-up speaker gate
+    {
+        // Clean ultra-short 2-word reply ("The TV.", 1.38 s, 26.4 dB SNR, lp=-0.27) -> margin 0.20 (cos=0.24 passes)
+        llama_voice::ContFollowupGateInput short_clean;
+        short_clean.audio_dur_s          = 1.38f;
+        short_clean.snr_db               = 26.4f;
+        short_clean.has_asr_logprob      = true;
+        short_clean.asr_avg_logprob      = -0.27f;
+        short_clean.word_count           = 2;
+        short_clean.short_margin_enabled = true;
+        CHECK(llama_voice::cont_followup_min_wake_cos(short_clean) < 0.21f);
+        CHECK(0.24f >= llama_voice::cont_followup_min_wake_cos(short_clean));
+        CHECK(0.15f < llama_voice::cont_followup_min_wake_cos(short_clean)); // clear non-owner still blocked
+
+        // Longer utterance (> 1.60 s) -> strict 0.28 (INC-050 TV/recitation protection)
+        llama_voice::ContFollowupGateInput longer = short_clean;
+        longer.audio_dur_s = 2.40f;
+        CHECK(llama_voice::cont_followup_min_wake_cos(longer) > 0.27f);
+
+        // Noisy room (< 15 dB SNR) -> strict 0.28
+        llama_voice::ContFollowupGateInput noisy = short_clean;
+        noisy.snr_db = 9.5f;
+        CHECK(llama_voice::cont_followup_min_wake_cos(noisy) > 0.27f);
+
+        // Low-confidence transcript (lp < -0.55) -> strict 0.28
+        llama_voice::ContFollowupGateInput low_lp = short_clean;
+        low_lp.asr_avg_logprob = -0.85f;
+        CHECK(llama_voice::cont_followup_min_wake_cos(low_lp) > 0.27f);
+
+        // Fluent > 4-word utterance -> strict 0.28
+        llama_voice::ContFollowupGateInput fluent = short_clean;
+        fluent.word_count = 6;
+        CHECK(llama_voice::cont_followup_min_wake_cos(fluent) > 0.27f);
+
+        // Kill-switch disabled -> strict 0.28
+        llama_voice::ContFollowupGateInput disabled = short_clean;
+        disabled.short_margin_enabled = false;
+        CHECK(llama_voice::cont_followup_min_wake_cos(disabled) > 0.27f);
+    }
+
     std::printf("test_server_helpers: ALL PASS\n");
     return 0;
 }
