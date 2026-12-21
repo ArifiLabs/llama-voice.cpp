@@ -239,7 +239,7 @@ llama-voice-server --profile smart-home --models-dir models \
   --aec --aec-res --aec-loopback auto \
   --audio-filter-adaptive \
   --sava models/sava-q8_0.gguf \
-  --wake-extra models/hey_raha.gguf \
+  --wake-extra models/hey_nova.gguf \
   --idle-sleep-s 300
 ```
 
