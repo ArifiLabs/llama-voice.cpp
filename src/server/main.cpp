@@ -785,6 +785,7 @@ struct VoiceEntry {
 
 struct ServerState {
     llama_voice::ReverbPipeline        pipeline;
+    llama_voice::HiggsDacDecoder       cpu_higgs_dac; // Lazy 0-VRAM CPU vocoder for --vocoder-backend auto when local LLM GPU is busy
     llama_voice::ReverbTtsModel        omnivoice;
     llama_voice::KaleTtsModel          kale;
     llama_voice::KokoroTtsModel        kokoro;
@@ -1153,6 +1154,11 @@ struct ServerState {
     bool                               tts_force_cpu        = false;
     std::string                        vocoder_backend_mode = "auto";
     bool                               vocoder_force_cpu    = false;
+    std::atomic<uint64_t>              vocoder_cpu_offloads{0};
+    std::atomic<uint64_t>              vocoder_gpu_calls{0};
+    mutable std::mutex                 llm_busy_probe_mu;
+    int64_t                            llm_busy_cached_until_ms = 0;
+    bool                               llm_busy_cached_val      = false;
     llama_voice::ArifiAdvisorReport    advisor_report;
     std::string                        cpu_affinity_spec;
     std::string                        wake_prewarm_url;
@@ -1232,6 +1238,7 @@ struct ServerState {
         cohere_stt.unload();
         kokoro.unload();
         omnivoice.unload();
+        cpu_higgs_dac.unload();
         pipeline.unload();
         if (gpu_allocr) {
             llama_voice::free_shared_gpu_allocr(gpu_allocr);
@@ -4008,6 +4015,67 @@ struct ServerState {
         return true;
     }
 
+    std::string local_llm_probe_url() const {
+        if (llama_voice::is_loopback_http_url(wake_prewarm_url)) return wake_prewarm_url;
+        if (llama_voice::is_loopback_http_url(llm_cfg.base_url)) return llm_cfg.base_url;
+        return {};
+    }
+
+    bool is_co_resident_llm_gpu_busy() {
+        static const bool dynamic_auto_enabled = []() {
+            const char * ev = std::getenv("GGML_ARIFI_VOCODER_AUTO_DYNAMIC");
+            return !(ev && ev[0] == '0' && ev[1] == '\0');
+        }();
+        if (!dynamic_auto_enabled) return false;
+        const std::string url = local_llm_probe_url();
+        if (url.empty()) return false;
+        const int64_t now = now_ms();
+        {
+            std::lock_guard<std::mutex> lk(llm_busy_probe_mu);
+            if (now < llm_busy_cached_until_ms) {
+                return llm_busy_cached_val;
+            }
+        }
+        const auto probe = llama_voice::probe_local_llm_gpu_busy(url, 25);
+        int64_t ttl_ms = 100; // fresh local /slots probe every 100 ms
+        if (!probe.reachable) ttl_ms = 5000;
+        else if (!probe.supported) ttl_ms = 30000;
+        {
+            std::lock_guard<std::mutex> lk(llm_busy_probe_mu);
+            llm_busy_cached_val      = probe.busy;
+            llm_busy_cached_until_ms = now + ttl_ms;
+        }
+        return probe.busy;
+    }
+
+    llama_voice::HiggsDacDecoder & select_higgs_dac_locked(bool * out_offloaded_cpu = nullptr) {
+        if (out_offloaded_cpu) *out_offloaded_cpu = false;
+        if (vocoder_backend_mode == "auto" && use_gpu_for_vocoder() && !dac_path.empty() &&
+            is_co_resident_llm_gpu_busy()) {
+            if (!cpu_higgs_dac.is_loaded()) {
+                llama_voice::HiggsDacLoadOptions dopts;
+                dopts.use_vulkan  = false;
+                dopts.cpu_threads = load_opts.cpu_threads;
+                std::string cerr;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (cpu_higgs_dac.load(dac_path, dopts, &cerr)) {
+                    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    std::fprintf(stderr, "[Server] Loaded lazy CPU HiggsDAC (43 MiB mmap, 0 MiB VRAM) in %.0f ms (co-resident LLM busy)\n", ms);
+                } else {
+                    std::fprintf(stderr, "[Server] Lazy CPU HiggsDAC load failed (%s); staying on GPU vocoder\n", cerr.c_str());
+                }
+            }
+            if (cpu_higgs_dac.is_loaded()) {
+                vocoder_cpu_offloads.fetch_add(1, std::memory_order_relaxed);
+                if (out_offloaded_cpu) *out_offloaded_cpu = true;
+                return cpu_higgs_dac;
+            }
+        }
+        if (use_gpu_for_vocoder()) vocoder_gpu_calls.fetch_add(1, std::memory_order_relaxed);
+        else vocoder_cpu_offloads.fetch_add(1, std::memory_order_relaxed);
+        return pipeline.vocoder_mut();
+    }
+
     bool ensure_reverb_loaded_locked(std::string * err = nullptr) {
         if (!has_reverb()) return true;
         if (!ensure_dac_loaded_locked(err)) return false;
@@ -4660,24 +4728,31 @@ struct ServerState {
                         const std::string det_l = ov_l.empty()
                             ? llama_voice::VoiceDirectives::detect_tts_language(seg.text, "en")
                             : ov_l;
+                        bool voc_cpu = false;
+                        auto & dac_ref = select_higgs_dac_locked(&voc_cpu);
                         sub = llama_voice::ReverbTtsModel::synthesize_with_dac(
-                            omnivoice, pipeline.vocoder_mut(), seg.text, seg_entry.profile, opts);
+                            omnivoice, dac_ref, seg.text, seg_entry.profile, opts);
                         omnivoice_last_used_ms.store(now_ms());
-                        std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu -> %.2fs in %.1f ms\n",
+                        std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu%s -> %.2fs in %.1f ms\n",
                                      voice_name.c_str(), det_l.c_str(), seg.text.size(),
+                                     voc_cpu ? " voc=cpu(llm_busy)" : "",
                                      static_cast<double>(sub.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, sub.sample_rate)),
                                      sub.total_ms);
                     } else {
                         std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
                         std::string rerr;
                         if (!ensure_reverb_loaded_locked(&rerr)) throw std::runtime_error("Reverb-TTS fallback load failed: " + rerr);
-                        sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                        auto & dac_ref = select_higgs_dac_locked();
+                        sub = llama_voice::ReverbTtsModel::synthesize_with_dac(
+                            pipeline.acoustic_model_mut(), dac_ref, seg.text, seg_entry.profile, opts);
                         reverb_last_used_ms.store(now_ms());
                     }
                 } else {
                     std::string rerr;
                     if (!ensure_reverb_loaded_locked(&rerr)) throw std::runtime_error("Reverb-TTS lazy load failed: " + rerr);
-                    sub = pipeline.synthesize(seg.text, seg_entry.profile, opts);
+                    auto & dac_ref = select_higgs_dac_locked();
+                    sub = llama_voice::ReverbTtsModel::synthesize_with_dac(
+                        pipeline.acoustic_model_mut(), dac_ref, seg.text, seg_entry.profile, opts);
                     reverb_last_used_ms.store(now_ms());
                 }
                 res.sample_rate = sub.sample_rate;
@@ -4787,22 +4862,29 @@ struct ServerState {
                 const std::string det_l = ov_l.empty()
                     ? llama_voice::VoiceDirectives::detect_tts_language(text, "en")
                     : ov_l;
+                bool voc_cpu = false;
+                auto & dac_ref = select_higgs_dac_locked(&voc_cpu);
                 res = llama_voice::ReverbTtsModel::synthesize_with_dac(
-                    omnivoice, pipeline.vocoder_mut(), text, entry.profile, opts);
+                    omnivoice, dac_ref, text, entry.profile, opts);
                 omnivoice_last_used_ms.store(now_ms());
-                std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu -> %.2fs in %.1f ms\n",
+                std::fprintf(stderr, "[Server] OmniVoice synth voice=%s lang=%s chars=%zu%s -> %.2fs in %.1f ms\n",
                              voice_name.c_str(), det_l.c_str(), text.size(),
+                             voc_cpu ? " voc=cpu(llm_busy)" : "",
                              static_cast<double>(res.audio_f32.size()) / static_cast<double>(std::max<uint32_t>(1, res.sample_rate)),
                              res.total_ms);
             } else {
                 std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
                 if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
-                res = pipeline.synthesize(text, entry.profile, opts);
+                auto & dac_ref = select_higgs_dac_locked();
+                res = llama_voice::ReverbTtsModel::synthesize_with_dac(
+                    pipeline.acoustic_model_mut(), dac_ref, text, entry.profile, opts);
                 reverb_last_used_ms.store(now_ms());
             }
         } else {
             if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
-            res = pipeline.synthesize(text, entry.profile, opts);
+            auto & dac_ref = select_higgs_dac_locked();
+            res = llama_voice::ReverbTtsModel::synthesize_with_dac(
+                pipeline.acoustic_model_mut(), dac_ref, text, entry.profile, opts);
             reverb_last_used_ms.store(now_ms());
         }
         if (!res.audio_f32.empty()) {
@@ -4862,20 +4944,27 @@ struct ServerState {
                 const std::string det_l = ov_l.empty()
                     ? llama_voice::VoiceDirectives::detect_tts_language(text, "en")
                     : ov_l;
+                bool voc_cpu = false;
+                auto & dac_ref = select_higgs_dac_locked(&voc_cpu);
                 ok = llama_voice::ReverbTtsModel::synthesize_streaming_with_dac(
-                    omnivoice, pipeline.vocoder_mut(), text, entry.profile, opts, on_pcm_chunk, out_stats);
+                    omnivoice, dac_ref, text, entry.profile, opts, on_pcm_chunk, out_stats);
                 omnivoice_last_used_ms.store(now_ms());
-                std::fprintf(stderr, "[Server] OmniVoice stream voice=%s lang=%s chars=%zu ok=%d\n",
-                             voice_name.c_str(), det_l.c_str(), text.size(), ok ? 1 : 0);
+                std::fprintf(stderr, "[Server] OmniVoice stream voice=%s lang=%s chars=%zu%s ok=%d\n",
+                             voice_name.c_str(), det_l.c_str(), text.size(),
+                             voc_cpu ? " voc=cpu(llm_busy)" : "", ok ? 1 : 0);
             } else {
                 std::fprintf(stderr, "[Server] OmniVoice load fallback to Reverb-TTS: %s\n", oerr.c_str());
                 if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
-                ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+                auto & dac_ref = select_higgs_dac_locked();
+                ok = llama_voice::ReverbTtsModel::synthesize_streaming_with_dac(
+                    pipeline.acoustic_model_mut(), dac_ref, text, entry.profile, opts, on_pcm_chunk, out_stats);
                 reverb_last_used_ms.store(now_ms());
             }
         } else {
             if (!ensure_reverb_loaded_locked(&err)) throw std::runtime_error("Failed to load Reverb-TTS: " + err);
-            ok = pipeline.synthesize_streaming(text, entry.profile, opts, on_pcm_chunk, out_stats);
+            auto & dac_ref = select_higgs_dac_locked();
+            ok = llama_voice::ReverbTtsModel::synthesize_streaming_with_dac(
+                pipeline.acoustic_model_mut(), dac_ref, text, entry.profile, opts, on_pcm_chunk, out_stats);
             reverb_last_used_ms.store(now_ms());
         }
         maybe_shrink_gpu_scratch_locked();
@@ -6754,6 +6843,7 @@ struct ServerState {
             if (use_gpu_for_tts()) {
                 kokoro.unload();
                 omnivoice.unload();
+                cpu_higgs_dac.unload();
                 pipeline.unload();
             }
             if (use_gpu_for_qwen3_tts()) {
@@ -11024,6 +11114,8 @@ void handle_http_client(SocketHandle fd, ServerState & state) {
            << ",\"tts_backend\":\"" << (state.has_tts() ? (state.use_gpu_for_tts() ? "gpu" : "cpu") : "none") << "\""
            << ",\"vocoder_backend\":\"" << (state.has_tts() ? (state.use_gpu_for_vocoder() ? "gpu" : "cpu") : "none") << "\""
            << ",\"vocoder_backend_mode\":\"" << json_escape(state.vocoder_backend_mode) << "\""
+           << ",\"vocoder_gpu_calls\":" << state.vocoder_gpu_calls.load(std::memory_order_relaxed)
+           << ",\"vocoder_cpu_offloads\":" << state.vocoder_cpu_offloads.load(std::memory_order_relaxed)
            << ",\"cpu_affinity\":\"" << json_escape(state.cpu_affinity_spec) << "\""
            << ",\"wake_prewarm_enabled\":" << (state.wake_prewarm_url.empty() ? "false" : "true")
            << ",\"wake_prewarm_checks\":" << state.wake_prewarm_checks.load()
@@ -19000,7 +19092,7 @@ void print_usage(const char * prog) {
         "  --speaker-id-cpu           Pin WeSpeaker Speaker ID strictly to CPU (0 MiB VRAM)\n"
         "  --aux-cpu                  Pin all auxiliary neural engines (Srota-Turn, Diarizer, Speaker-ID) strictly to CPU (0 MiB VRAM)\n"
         "  --tts-cpu                  Pin Kokoro / Reverb TTS strictly to CPU (0 MiB VRAM)\n"
-        "  --vocoder-backend <mode>   Vocoder/codec backend: auto|gpu|cpu (or GGML_ARIFI_VOCODER_BACKEND; auto offloads to CPU when co-resident LLM is configured)\n"
+        "  --vocoder-backend <mode>   Vocoder/codec backend: auto|gpu|cpu (or GGML_ARIFI_VOCODER_BACKEND; auto uses GPU when idle and dynamically offloads HiggsDAC to CPU while a local LLM /slots is busy)\n"
         "  --cpu-affinity <spec>      Pin process/worker threads to CPU cores on Linux (e.g. 4-7 or 8-15)\n"
         "  --wake-prewarm-url <url>   Non-blocking llama.cpp URL to pre-warm on wake detection (e.g. http://127.0.0.1:8080)\n"
         "  --wake-prewarm-cooldown-s <int> Minimum seconds between wake pre-warm checks (default: 15)\n"
@@ -19945,9 +20037,10 @@ int main(int argc, char ** argv) {
             state.vocoder_force_cpu    = false;
         } else if (vb_lc == "auto") {
             state.vocoder_backend_mode = "auto";
-            // Auto mode offloads final vocoding (HiggsDAC / BigVGAN / Kokoro) to CPU when a
-            // co-resident local LLM is configured, preventing iGPU contention with zero quality loss.
-            state.vocoder_force_cpu = (!llm_cfg.base_url.empty() || !wake_prewarm_url.empty());
+            // Auto mode keeps vocoders on GPU when idle for lowest TTFA, and dynamically offloads
+            // HiggsDAC onto a lazy 0-VRAM CPU instance only when a loopback local LLM actively reports
+            // is_processing=true on GET /slots (kill-switch: GGML_ARIFI_VOCODER_AUTO_DYNAMIC=0).
+            state.vocoder_force_cpu = false;
         } else {
             std::fprintf(stderr, "Error: invalid --vocoder-backend '%s' (expected auto|gpu|cpu)\n",
                          vocoder_backend_mode.c_str());
@@ -19956,6 +20049,14 @@ int main(int argc, char ** argv) {
         if (state.vocoder_force_cpu && lopts.use_vulkan && !tts_force_cpu) {
             std::fprintf(stderr, "[Server] Vocoder backend: CPU (mode=%s; 0 MiB vocoder VRAM, zero GPU contention)\n",
                          state.vocoder_backend_mode.c_str());
+        } else if (state.vocoder_backend_mode == "auto" && lopts.use_vulkan && !tts_force_cpu) {
+            const std::string probe_u = llama_voice::is_loopback_http_url(wake_prewarm_url)
+                ? wake_prewarm_url
+                : (llama_voice::is_loopback_http_url(llm_cfg.base_url) ? llm_cfg.base_url : std::string{});
+            if (!probe_u.empty()) {
+                std::fprintf(stderr, "[Server] Vocoder backend: auto (GPU default; dynamic CPU HiggsDAC offload when %s /slots is busy)\n",
+                             probe_u.c_str());
+            }
         }
     }
     state.cpu_affinity_spec    = cpu_affinity_spec;

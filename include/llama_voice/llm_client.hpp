@@ -687,6 +687,14 @@ struct LlmPrewarmResult {
     double elapsed_ms   = 0.0;
 };
 
+struct LlmGpuBusyProbeResult {
+    bool   reachable   = false;
+    bool   supported   = false; // true when endpoint implements llama.cpp-style GET /slots
+    bool   busy        = false; // true when at least one slot has is_processing=true
+    int    http_status = 0;
+    double elapsed_ms  = 0.0;
+};
+
 namespace detail {
 
 inline bool parse_raw_http_url(const std::string & url, std::string & host, std::string & port, std::string & path) {
@@ -696,6 +704,17 @@ inline bool parse_raw_http_url(const std::string & url, std::string & host, std:
     const size_t slash = s.find('/');
     const std::string hostport = (slash == std::string::npos) ? s : s.substr(0, slash);
     path = (slash == std::string::npos) ? "" : s.substr(slash);
+    if (!hostport.empty() && hostport.front() == '[') {
+        const size_t rb = hostport.find(']');
+        if (rb == std::string::npos) return false;
+        host = hostport.substr(1, rb - 1);
+        if (rb + 1 < hostport.size() && hostport[rb + 1] == ':') {
+            port = hostport.substr(rb + 2);
+        } else {
+            port = "80";
+        }
+        return !host.empty() && !port.empty();
+    }
     const size_t colon = hostport.rfind(':');
     if (colon != std::string::npos) {
         host = hostport.substr(0, colon);
@@ -807,7 +826,59 @@ inline bool json_field_is_true(const std::string & json, const char * key) {
     return json.compare(p, 4, "true") == 0;
 }
 
+inline bool json_any_field_is_true(const std::string & json, const char * key) {
+    const size_t klen = std::strlen(key);
+    if (klen == 0) return false;
+    size_t pos = 0;
+    while ((pos = json.find(key, pos)) != std::string::npos) {
+        size_t p = json.find(':', pos + klen);
+        if (p == std::string::npos) break;
+        ++p;
+        while (p < json.size() && std::isspace(static_cast<unsigned char>(json[p]))) ++p;
+        if (json.compare(p, 4, "true") == 0) return true;
+        pos += klen;
+    }
+    return false;
+}
+
 } // namespace detail
+
+// Returns true iff raw_url points to a local loopback HTTP server (127.x.x.x, localhost, or ::1).
+// Used so dynamic GPU-contention probes never touch remote cloud or LAN LLM endpoints.
+inline bool is_loopback_http_url(const std::string & raw_url) {
+    if (raw_url.empty()) return false;
+    std::string host, port, path;
+    if (!detail::parse_raw_http_url(raw_url, host, port, path)) return false;
+    std::string h;
+    h.reserve(host.size());
+    for (unsigned char c : host) h.push_back(static_cast<char>(std::tolower(c)));
+    return h == "localhost" || h == "::1" || h == "127.0.0.1" || h.rfind("127.", 0) == 0;
+}
+
+// Fast (< 1 ms) local co-resident LLM GPU-activity probe for --vocoder-backend auto:
+// queries GET /slots on a loopback llama.cpp server and reports busy=true iff any slot
+// currently has "is_processing":true. Non-loopback URLs, unsupported endpoints (404/501),
+// and timeouts fail closed to busy=false so idle TTS stays on the fastest GPU path.
+inline LlmGpuBusyProbeResult probe_local_llm_gpu_busy(const std::string & raw_url, int timeout_ms = 25) {
+    LlmGpuBusyProbeResult r;
+    if (!is_loopback_http_url(raw_url)) return r;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string host, port, path;
+    if (!detail::parse_raw_http_url(raw_url, host, port, path)) return r;
+    std::string resp;
+    const int st = detail::http_oneshot_request(host, port, "GET", "/slots", "", std::max(5, timeout_ms), resp);
+    r.http_status = st;
+    if (st >= 200 && st < 300) {
+        r.reachable = true;
+        r.supported = true;
+        r.busy      = detail::json_any_field_is_true(resp, "\"is_processing\"");
+    } else if (st > 0) {
+        r.reachable = true;
+        r.supported = false;
+    }
+    r.elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return r;
+}
 
 // Smart non-blocking wake pre-warm for llama.cpp servers (--sleep-idle-seconds / --cache-disk-dir):
 //   - If given a base URL (e.g. "http://127.0.0.1:8080"), checks GET /props first (< 1 ms, zero KV touch).

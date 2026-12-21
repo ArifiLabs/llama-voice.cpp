@@ -190,6 +190,7 @@ public:
     bool is_dac_loaded() const noexcept   { return dac_.is_loaded(); }
 
     const ReverbTtsModel & acoustic_model() const noexcept { return reverb_; }
+    ReverbTtsModel & acoustic_model_mut() noexcept { return reverb_; }
     const HiggsDacDecoder & vocoder() const noexcept { return dac_; }
     HiggsDacDecoder & vocoder_mut() noexcept { return dac_; }
     void set_shared_allocr(void * allocr) noexcept {

@@ -43,6 +43,9 @@ struct MockLlmServer {
     std::atomic<bool> reject_zero_tokens{false};
     std::atomic<bool> sse_engaged{true};
     std::atomic<bool> sse_flat_schema{false};
+    std::atomic<bool> slots_busy{false};
+    std::atomic<bool> slots_supported{true};
+    std::atomic<int>  slots_hits{0};
     std::thread       worker;
 
     bool start() {
@@ -75,6 +78,20 @@ struct MockLlmServer {
                     if (req.rfind("GET /props ", 0) == 0) {
                         props_hits.fetch_add(1);
                         body = sleeping.load() ? "{\"is_sleeping\":true}" : "{\"is_sleeping\":false}";
+                    } else if (req.rfind("GET /slots ", 0) == 0) {
+                        slots_hits.fetch_add(1);
+                        if (!slots_supported.load()) {
+                            const std::string nf = "{\"error\":\"not found\"}";
+                            std::string resp =
+                                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: " +
+                                std::to_string(nf.size()) + "\r\nConnection: close\r\n\r\n" + nf;
+                            (void) ::send(cfd, resp.data(), static_cast<int>(resp.size()), llama_voice::platform::kSendFlags);
+                            llama_voice::platform::close_socket(cfd);
+                            continue;
+                        }
+                        body = slots_busy.load()
+                            ? "[{\"id\":0,\"is_processing\":false},{\"id\":1,\"is_processing\":true}]"
+                            : "[{\"id\":0,\"is_processing\":false},{\"id\":1,\"is_processing\":false}]";
                     } else if (req.rfind("POST /completion ", 0) == 0) {
                         completion_hits.fetch_add(1);
                         sleeping.store(false);
@@ -1338,6 +1355,50 @@ int main() {
             no_owner_tv.owner_ok               = false;
             CHECK(!llama_voice::allow_wake_llr_only_rescue(no_owner_tv));
         }
+    }
+
+    // 21. Dynamic --vocoder-backend auto local LLM /slots GPU-busy probe
+    {
+        CHECK(llama_voice::is_loopback_http_url("http://127.0.0.1:8080"));
+        CHECK(llama_voice::is_loopback_http_url("http://127.0.0.1:8080/v1"));
+        CHECK(llama_voice::is_loopback_http_url("http://localhost:8080"));
+        CHECK(llama_voice::is_loopback_http_url("http://[::1]:8080"));
+        CHECK(!llama_voice::is_loopback_http_url("https://127.0.0.1:8080"));
+        CHECK(!llama_voice::is_loopback_http_url("http://192.168.1.50:8080"));
+        CHECK(!llama_voice::is_loopback_http_url("https://api.openai.com/v1"));
+        CHECK(!llama_voice::is_loopback_http_url(""));
+
+        CHECK(llama_voice::detail::json_any_field_is_true(
+            "[{\"id\":0,\"is_processing\":false},{\"id\":1,\"is_processing\": true}]", "\"is_processing\""));
+        CHECK(!llama_voice::detail::json_any_field_is_true(
+            "[{\"id\":0,\"is_processing\":false},{\"id\":1,\"is_processing\":false}]", "\"is_processing\""));
+
+        // Non-loopback URL short-circuits without network I/O
+        {
+            const auto nr = llama_voice::probe_local_llm_gpu_busy("http://192.0.2.1:8080", 25);
+            CHECK(!nr.reachable && !nr.supported && !nr.busy);
+        }
+
+        MockLlmServer mock;
+        CHECK(mock.start());
+        const std::string url = "http://127.0.0.1:" + std::to_string(mock.port);
+
+        // Idle -> GPU stays primary (busy=false)
+        mock.slots_supported.store(true);
+        mock.slots_busy.store(false);
+        const auto idle_r = llama_voice::probe_local_llm_gpu_busy(url, 200);
+        CHECK(idle_r.reachable && idle_r.supported && !idle_r.busy && idle_r.http_status == 200);
+
+        // Active multi-slot generation -> offloads vocoder to CPU (busy=true)
+        mock.slots_busy.store(true);
+        const auto busy_r = llama_voice::probe_local_llm_gpu_busy(url, 200);
+        CHECK(busy_r.reachable && busy_r.supported && busy_r.busy && busy_r.http_status == 200);
+
+        // Non-llama.cpp server returning 404 on /slots -> degrades cleanly to GPU (busy=false, supported=false)
+        mock.slots_supported.store(false);
+        const auto nf_r = llama_voice::probe_local_llm_gpu_busy(url, 200);
+        CHECK(nf_r.reachable && !nf_r.supported && !nf_r.busy && nf_r.http_status == 404);
+        CHECK(mock.slots_hits.load() == 3);
     }
 
     std::printf("test_server_helpers: ALL PASS\n");
