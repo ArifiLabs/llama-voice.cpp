@@ -2,10 +2,10 @@
   "schema_version": 4,
   "product": "llama-voice.cpp",
   "org": "ArifiLabs",
-  "target_release": "v0.7.2",
-  "published_release": "v0.7.2",
-  "status": "released_v0.7.2",
-  "updated_at": "2026-12-20",
+  "target_release": "v0.7.3",
+  "published_release": "v0.7.3",
+  "status": "released_v0.7.3",
+  "updated_at": "2026-12-21",
   "links": {
     "github": "https://github.com/ArifiLabs/llama-voice.cpp",
     "website": "https://arifilabs.com/llama-voice-cpp/",
@@ -47,9 +47,9 @@
   "memory_tiers": [
     {
       "id": "tier1-cpu-8gb",
-      "label": "Tier 1: Lightweight CPU (8 GB Laptop / Mini-PC)",
-      "disk_mib": 198,
-      "voice_cpu_ram_mib": 396,
+      "label": "Lite: CPU-Only Voice (8 GB Laptop / Mini-PC)",
+      "disk_mib": 485,
+      "voice_cpu_ram_mib": 503,
       "voice_gpu_vram_mib": 0,
       "voice_idle_gpu_vram_mib": 0,
       "models": [
@@ -63,10 +63,10 @@
     },
     {
       "id": "tier2-daily-16gb",
-      "label": "Tier 2: Smart Home + Daily Voice (16 GB Machine)",
+      "label": "Balanced: Smart Home + Daily Voice (16 GB Machine)",
       "disk_mib": 834,
-      "voice_cpu_ram_mib": 456,
-      "voice_gpu_vram_mib": 495,
+      "voice_cpu_ram_mib": 303,
+      "voice_gpu_vram_mib": 342,
       "voice_idle_gpu_vram_mib": 0,
       "models": [
         {
@@ -113,10 +113,10 @@
     },
     {
       "id": "tier3-studio-32gb",
-      "label": "Tier 3: 48 kHz Studio, Diarization & Full-Duplex (32 GB+ Machine)",
+      "label": "Studio: 48 kHz Restoration + Diarization (32 GB+ Machine)",
       "disk_mib": 986,
-      "voice_cpu_ram_mib": 620,
-      "voice_gpu_vram_mib": 1680,
+      "voice_cpu_ram_mib": 437,
+      "voice_gpu_vram_mib": 692,
       "voice_idle_gpu_vram_mib": 0,
       "models": [
         {
@@ -161,7 +161,7 @@
       "kv_cache_dtype": "F16",
       "head_or_vocoder_dtype": "Q8_0/F16/F32",
       "hf_reference_dtype": "Q8_0",
-      "measured_gate": "6.4 -> 1.63 GiB, 70.9 ms first audio; 12 Hz decoder RVQ/convs kept F16/F32, output head Q6_K, EOS/read heads F32"
+      "measured_gate": "6.4 -> 1.63 GiB, 4.11x RT GPU, 70.9 ms first audio; 12 Hz decoder RVQ/convs kept F16/F32, output head Q6_K, EOS/read heads F32"
     },
     {
       "model": "k2-fsa OmniVoice",
@@ -171,7 +171,7 @@
       "kv_cache_dtype": "none",
       "head_or_vocoder_dtype": "Q8_0 + HiggsDAC F16",
       "hf_reference_dtype": "F16",
-      "measured_gate": "WeSpeaker similarity 0.827, 4.5x RT GPU, 440 ms Clause-1 TTFA; Q4_K rejected due to timbre drift"
+      "measured_gate": "WeSpeaker similarity 0.827, 3.6x RT streaming / 723 ms idle TTFA, 0.0 ms stall under 6K concurrent LLM load (--vocoder-backend auto); Q4_K rejected due to timbre drift"
     },
     {
       "model": "Qwen3-TTS-12Hz 1.7B",
@@ -181,7 +181,7 @@
       "kv_cache_dtype": "F16",
       "head_or_vocoder_dtype": "Q8_0/F16",
       "hf_reference_dtype": "Q8_0",
-      "measured_gate": "2.18-2.24x RT GPU, 512 ms streaming TTFA, DNSMOS + ear-verified; 12 Hz decoder convs/RVQ kept F16"
+      "measured_gate": "2.02x RT cold CLI / 2.2x RT warm streaming GPU, 12 Hz BigVGAN 17.30x RT (+38% via CONV_2D_DW fusion), CPU BigVGAN -18.9% via fused Snake1D"
     },
     {
       "model": "Breeze-TTS-2",
@@ -191,7 +191,7 @@
       "kv_cache_dtype": "F16",
       "head_or_vocoder_dtype": "Q8_0 BigVGAN + F16 encoder",
       "hf_reference_dtype": "Q8_0",
-      "measured_gate": "WeSpeaker likeness 0.8238 vs F16, 1.14x RT GPU, -763 MiB savings with zero ear-test loss"
+      "measured_gate": "WeSpeaker likeness 0.8238 vs F16, 1.30x RT GPU (+14% via exact B=2 KV + 12 Hz BigVGAN fusion), -763 MiB savings with zero ear-test loss"
     },
     {
       "model": "Cohere Transcribe 2.0 Nano",
@@ -201,7 +201,7 @@
       "kv_cache_dtype": "F16",
       "head_or_vocoder_dtype": "Q8_0",
       "hf_reference_dtype": "Q8_0",
-      "measured_gate": "0.0% WER on clean close-mic, 25.5% WER far-field with adaptive DPDFNet, 56x RT single clip / 177.4x RT batched"
+      "measured_gate": "0.0% WER clean close-mic, 25.5% WER far-field with adaptive DPDFNet, 64.5x RT single clip (+15% via CONV_2D_ADD fusion) / 177.4x RT batched"
     },
     {
       "model": "AP-BWE 24k->48k",
@@ -241,7 +241,7 @@
       "kv_cache_dtype": "none",
       "head_or_vocoder_dtype": "F16",
       "hf_reference_dtype": "F32",
-      "measured_gate": "282x RT shared 24 kHz vocoder, lossless F16 parity"
+      "measured_gate": "53.9x RT cold / 71.6x RT warm GPU, 15.5x RT cold / 18.4x RT warm CPU (f32 CPU -27.4% via fused Snake1D), dynamic auto CPU offload under GPU load"
     },
     {
       "model": "DPDFNet-8 (16 kHz / 48 kHz)",
@@ -348,9 +348,102 @@
   ],
   "release_ledger": [
     {
+      "version": "v0.7.3",
+      "date": "2026-12-21",
+      "tag": "LATEST RELEASE",
+      "note": "Zero-stall shared-GPU streaming with dynamic CPU vocoder offload, Bluetooth/loopback AEC auto-relock up to 400 ms, 0-FP wake gates, Vulkan v1.3.0 auto-fusions, automated release scorecard, and 3 clean presets.",
+      "highlights": [
+        {
+          "kind": "FASTER",
+          "title": "Vulkan v1.3.0 Fusions + Snake1D",
+          "human_one_liner": "Unlocked 3 fused Vulkan shaders plus fused CPU Snake1D on llama.cpp v1.3.0.",
+          "surface_gain": "+69% Kokoro · +15% Cohere",
+          "plain_problem": "Several audio graphs missed ggml-vulkan auto-fusions due to subtle op ordering and ran unfused CPU Snake1D activations during vocoding.",
+          "plain_solution": "Fixed exact B=2 KV slicing in Breeze-TTS-2, leaf CONV_2D_ADD ordering in Cohere 2.0, and depthwise CONV_2D_DW fusion in 12 Hz BigVGAN, plus added fused CPU Snake1D kernels with bit-exact parity.",
+          "before_box": "Kokoro 13.5x RT, Cohere Nano 56x RT, Breeze 1.14x RT, 12 Hz BigVGAN 12.56x RT.",
+          "after_box": "Kokoro 22.8x RT, Cohere Nano 64.5x RT, Breeze 1.30x RT, 12 Hz BigVGAN 17.30x RT (CPU Snake1D -17% to -27%).",
+          "engineering": {
+            "architecture": "ArifiLabs/llama.cpp v1.3.0-b13203 (6ca84b2d40), Breeze B=2 KV, Cohere CONV_2D_ADD (-25.1%), BigVGAN CONV_2D_DW, fused CPU Snake1D.",
+            "footprint": "0 MiB extra RAM/VRAM; bit-exact audio parity.",
+            "flag": "Enabled by default",
+            "tests": "48/48 native + portable ctests + scorecard-v0.7.3.json",
+            "commit": "86b8c5e"
+          }
+        },
+        {
+          "kind": "FIXED",
+          "title": "Zero-Stutter Shared-GPU Streaming",
+          "human_one_liner": "Dynamic CPU vocoder offload + anti-fragmentation pacing under busy LLM load.",
+          "surface_gain": "0.0 ms stall · 723 ms TTFA",
+          "plain_problem": "Under concurrent local LLM generation on a shared GPU, shrinking follow-on TTS chunks paid a ~2 s Vulkan queue floor per fragment, while static CPU vocoding slowed idle start.",
+          "plain_solution": "When GPU contention rises (RTF >= 0.65 or busy local LLM), --vocoder-backend auto dynamically offloads HiggsDAC vocoding to CPU and batches follow-on clauses (100 to 155 spoken chars) instead of shrinking them, while staying GPU-fast when idle.",
+          "before_box": "1.6 s mid-reply hang under 6K concurrent LLM load (RTF 1.06 to 1.61 on tiny fragments).",
+          "after_box": "0.0 ms stall under 6K concurrent LLM load (3.5x RT, 2 CPU offloads) and 723 ms idle TTFA on GPU.",
+          "engineering": {
+            "architecture": "Contention anti-fragmentation in WyomingTtsState + loopback /slots probe + recent-RTF dynamic CPU HiggsDAC offload.",
+            "footprint": "0 MiB extra VRAM; works with any local LLM or standalone server.",
+            "flag": "--vocoder-backend auto (default; gpu|cpu overrides)",
+            "tests": "test_stream_chunker + release_scorecard.py Gate 4",
+            "commit": "65d31dd"
+          }
+        },
+        {
+          "kind": "FIXED",
+          "title": "Bluetooth Loopback AEC Relock",
+          "human_one_liner": "Tracks speaker echo up to 400 ms and auto-relocks if ERLE collapses.",
+          "surface_gain": "19.3 dB @ 280 ms · 41.8 dB",
+          "plain_problem": "Loopback AEC could lock permanently at 0 ms with near-zero echo cancellation on Bluetooth A2DP speakers (~180 to 380 ms delay), letting assistant playback bleed into the mic during barge-in.",
+          "plain_solution": "Upgraded loopback AEC delay estimation to a 3.072 s speech-band GCC-PHAT + envelope NCC tracker supporting up to 400 ms acoustic delay, with linear-ERLE monitoring that automatically unlocks and re-searches if ERLE collapses.",
+          "before_box": "Locked permanently at 0 ms with 0.60 dB ERLE on Bluetooth speakers, breaking barge-in.",
+          "after_box": "19.32 dB ERLE at 280 ms, 18.99 dB at 380 ms, 41.75 dB false-lock recovery, 0.999 double-talk correlation.",
+          "engineering": {
+            "architecture": "3.072 s speech-band GCC-PHAT + envelope NCC + linear-ERLE auto-relock + kCursorAuto pause safety in AEC.",
+            "footprint": "0 MiB GPU VRAM; pure CPU DSP.",
+            "flag": "--aec-loopback auto --aec-res",
+            "tests": "test_aec (BT 280/380 ms, 0->280 ms relock, double-talk)",
+            "commit": "a0f7d81"
+          }
+        },
+        {
+          "kind": "FIXED",
+          "title": "Zero-FP Wake & Short Follow-Ups",
+          "human_one_liner": "Mandatory Stage-2 STT on --wake-extra + phonetic LLR gate + short cont=1.",
+          "surface_gain": "0/10 FP · 100% recall",
+          "plain_problem": "Custom --wake-extra models could bypass Stage-2 STT on strong peaks, LLR-only rescue paths fired on unrelated TV/guest words, and brief 1-to-2 word follow-ups scored low on WeSpeaker.",
+          "plain_solution": "Required Stage-2 STT phrase confirmation for --wake-extra models, blocked empty-room/fluent-speech strong_verified passes, added phonetic/confidence-gap gating on LLR rescue (degrading gracefully without an enrolled owner), and added a tight duration-aware margin for clean short cont=1 follow-ups.",
+          "before_box": "Empty-room and TV false wakes on --wake-extra and LLR rescue; short 2-word follow-ups dropped.",
+          "after_box": "0/10 FP & 9/9 (100%) recall enrolled, 0/5 FP & 3/3 (100%) recall zero-owner, clean short cont=1 pass.",
+          "engineering": {
+            "architecture": "Product-agnostic Stage-2 --wake-extra guard, phonetic/confidence-gap LLR gate, and high-SNR <= 1.6 s cont=1 margin.",
+            "footprint": "0 MiB extra RAM/VRAM; zero hardcoded wordlists or user profiles.",
+            "flag": "Enabled by default (--wake-extra models/my_wake.gguf)",
+            "tests": "test_wake_gates + real-clip enrolled & zero-owner replay",
+            "commit": "a0f7d81"
+          }
+        },
+        {
+          "kind": "NEW",
+          "title": "Release Scorecard & 3 Presets",
+          "human_one_liner": "1-command 7-gate regression receipt, lite/balanced/studio packs, and host advisor.",
+          "surface_gain": "7/7 gates · 48/48 ctests",
+          "plain_problem": "Running scattered benchmark scripts risked stale release claims, while users had to piece together 15+ CLI flags and packs manually.",
+          "plain_solution": "Added tools/release_scorecard.py with frozen baseline regression gating (scorecard-v0.7.3.json), unified lite/balanced/studio presets across CLI and server, and ported read-only [arifi-advisor] host checks at boot.",
+          "before_box": "Manual multi-script checks and fragmented pack/profile flag names.",
+          "after_box": "1-command 7-gate scorecard (48/48 ctests) + 2-command lite / balanced / studio presets + 0 ms host advisor.",
+          "engineering": {
+            "architecture": "tools/release_scorecard.py + docs/facts/scorecard-v0.7.3.json + lite/balanced/studio aliases + read-only [arifi-advisor].",
+            "footprint": "lite 0.49 GiB (0 GPU), balanced 0.63 GiB, studio 1.10 GiB (all 0 MiB GPU idle).",
+            "flag": "llama-voice-cli --download balanced && llama-voice-server --profile balanced",
+            "tests": "48/48 native + portable ctests + 7/7 scorecard gates PASS",
+            "commit": "484ccc5"
+          }
+        }
+      ]
+    },
+    {
       "version": "v0.7.2",
       "date": "2026-12-20",
-      "tag": "LATEST RELEASE",
+      "tag": "RELEASED",
       "note": "Eliminates mid-reply TTS playback cuts, adds 360-degree multi-mic DOA + 18.91 dB LCMV TV nulling + 0 ms DOA ignore-cone gate, and aligns all release builds to ArifiLabs/llama.cpp v1.3.0-b13203.",
       "highlights": [
         {
@@ -648,7 +741,7 @@
           "engineering": {
             "architecture": "Hermitian RLS + openWakeWord custom head + TextNormalizer",
             "footprint": "616 KiB CPU (0 VRAM)",
-            "flag": "--wake-extra models/hey_raha.gguf",
+            "flag": "--wake-extra models/hey_nova.gguf",
             "tests": "47/47 Linux/Win/Mac PASS",
             "commit": "c0deae1"
           },
@@ -1572,8 +1665,8 @@
           "languages": "Language-agnostic audio",
           "hf_repo": "ArifiLabs/llama-voice-gguf",
           "cmd": "llama-voice-server --aec-loopback auto --aec-res --audio-filter-adaptive",
-          "what_we_did": "Built zero-dependency Host Speaker Loopback AEC (PipeWire/Pulse monitor), PBFDAF + RES, M-mic 360-degree broadband SRP-PHAT DOA + auto-steer + deterministic 18.91 dB LCMV fixed TV/fan nulling, HTTP /v1/audio/doa ignore-cone wake gate (0 ms), Hermitian-safe WPE dereverb, MMSE-LSA, and Speech-Gated AGC.",
-          "before_after": "30.2 dB Bluetooth echo removed (-3 dB SNR); fixed 8 s WPE NaN blowup (clean WER 18.7% -> 0.0%).",
+          "what_we_did": "Zero-dep Host Speaker Loopback AEC (PipeWire/Pulse monitor) with 3.072 s speech-band GCC-PHAT + envelope NCC delay search up to 400 ms and linear-ERLE auto-relock, PBFDAF + RES, 360-deg M-mic SRP-PHAT DOA + auto-steer + 18.91 dB LCMV nulling, HTTP /v1/audio/doa ignore-cone gate, Hermitian-safe WPE, MMSE-LSA, and Speech-Gated AGC.",
+          "before_after": "19.32 dB @ 280 ms & 18.99 dB @ 380 ms Bluetooth ERLE, 41.75 dB false-lock recovery, 0-sample delay error on phase-scrambled 240 ms echo, 0.999 double-talk correlation.",
           "ruled_out": "Kept --dereverb opt-in because always-on WPE before DPDFNet amplified broadband fan noise (22.6% -> 52.7% WER)."
         }
       ]
@@ -1610,7 +1703,7 @@
           "hf_repo": "ArifiLabs/openWakeWord-GGUF",
           "cmd": "llama-voice-server --wake-extra models/my_wake.gguf",
           "what_we_did": "Added --wake-extra shared-embedding custom KWS heads, pure-NumPy train_wakeword.py (10.8 s train), and continuous-audio WeSpeaker-gated spotting over TV/YouTube.",
-          "before_after": "Custom wake recall over continuous desk audio jumped from 0% to 100% at +2/0 dB SNR with 0 false wakes across 278 negative clips.",
+          "before_after": "0/10 FP & 9/9 (100%) recall enrolled, 0/5 FP & 3/3 (100%) recall zero-owner, mandatory Stage-2 STT on --wake-extra, and duration-aware short cont=1 follow-up gate.",
           "ruled_out": "Removed the old 2.0 s lockout and +4.1 dB yell jump that starved custom wake words during music playback."
         },
         {
@@ -1633,7 +1726,7 @@
           "license": "BSD-2-Clause",
           "best_for": "Filtering background room/TV conversation so your assistant only replies when addressed",
           "size": "37.3 MiB Q8_0 (0 MiB GPU)",
-          "speed": "17 to 58 ms on CPU",
+          "speed": "12.6 to 15.5 ms on CPU",
           "languages": "English conversational intent",
           "hf_repo": "ArifiLabs/Sidechat-GGUF",
           "cmd": "llama-voice-cli --download sidechat --models-dir models",
@@ -1647,7 +1740,7 @@
           "license": "Apache-2.0",
           "best_for": "Optional stereo acoustic turn detector for legacy /v1/realtime compatibility",
           "size": "123.3 MiB Q4_K / 240 MiB Q8_0 (0 MiB GPU)",
-          "speed": "8.35 ms/tick GPU / ~80 ms CPU",
+          "speed": "8.0 ms/tick GPU / 22.2 ms/tick CPU",
           "languages": "Acoustic prosody",
           "hf_repo": "ArifiLabs/Srota-Turn-GGUF",
           "cmd": "llama-voice-cli --download srota-turn --models-dir models",
@@ -1670,7 +1763,7 @@
           "license": "Apache-2.0",
           "best_for": "Daily real-time smart-home & dictation across 14 languages",
           "size": "315.2 MiB Q5_0 (F16 KV cache)",
-          "speed": "56x RT single clip / 177.4x RT batched GPU (79x RT CPU)",
+          "speed": "64.5x RT single clip / 177.4x RT batched GPU",
           "languages": "14 languages (EN, FR, DE, ES, AR, ZH, JA, KO, etc.)",
           "hf_repo": "ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF",
           "cmd": "llama-voice-cli --download cohere-nano --models-dir models",
@@ -1684,7 +1777,7 @@
           "license": "Apache-2.0",
           "best_for": "Highest accuracy 14-language batch dictation and meetings",
           "size": "1.43 GiB Q5_0 / 2.2 GiB Q8_0 (F16 KV cache)",
-          "speed": "57.7x RT batched GPU",
+          "speed": "57.7x RT batched GPU (v0.7.2 baseline; shares CONV_2D_ADD fusion)",
           "languages": "14 languages",
           "hf_repo": "ArifiLabs/Cohere-Transcribe-2.0-GGUF",
           "cmd": "llama-voice-cli --download cohere-full --models-dir models",
@@ -1712,7 +1805,7 @@
           "license": "MIT",
           "best_for": "Ultra-lean streaming English transcription on modest laptops",
           "size": "283 MiB Q8_0 (F16 KV cache)",
-          "speed": "30 to 36x RT GPU / fast CPU",
+          "speed": "39.3x RT GPU / fast CPU",
           "languages": "English",
           "hf_repo": "ArifiLabs/Moonshine-Streaming-Medium-GGUF",
           "cmd": "llama-voice-cli --download moonshine --models-dir models",
@@ -1786,11 +1879,11 @@
           "license": "Apache-2.0",
           "best_for": "Zero-shot voice cloning & text-described Voice Design across 600+ languages",
           "size": "413.5 MiB Q5_0 (audio heads locked Q8_0) + 42.7 MiB F16 HiggsDAC",
-          "speed": "4.5x RT GPU (440 ms Clause-1 start)",
+          "speed": "3.6x RT stream / 4.5x RT GPU (723 ms stream TTFA, 0 ms busy stall)",
           "languages": "600+ languages",
           "hf_repo": "ArifiLabs/OmniVoice-GGUF",
           "cmd": "llama-voice-cli --download omnivoice-pack --models-dir models",
-          "what_we_did": "Shrank 3x from ~1.3 GB PyTorch, locked audio heads to Q8_0, added Clause-1 streaming + prefix freeze, and fixed speaker timbre drift (cfg_cutoff=1.0).",
+          "what_we_did": "Shrank 3x from ~1.3 GB PyTorch, locked audio heads to Q8_0, added dynamic --vocoder-backend auto CPU HiggsDAC offload + anti-fragmentation chunk pacing under shared-GPU LLM contention.",
           "before_after": "WeSpeaker voice similarity improved 0.626 -> 0.827; starts speaking in 0.44 s; unloads to 0 MiB GPU asleep.",
           "ruled_out": "Tested Q4_K and <12 diffusion steps: both caused audible pronunciation and timbre drift, so we locked lossless Q5_0 + 16 steps."
         },
@@ -1800,7 +1893,7 @@
           "license": "Apache-2.0",
           "best_for": "Fast everyday speech with 54 built-in studio voices and spoken math/code",
           "size": "162 MiB Q8_0 / 216 MiB F16",
-          "speed": "13.5x RT GPU",
+          "speed": "22.8x RT GPU (-17% CPU dec via fused Snake1D)",
           "languages": "9 languages",
           "hf_repo": "ArifiLabs/Kokoro-82M-GGUF",
           "cmd": "llama-voice-cli --download kokoro --models-dir models",
@@ -1828,7 +1921,7 @@
           "license": "Breeze-NC (Non-Commercial)",
           "best_for": "Theatrical English character acting with inline (laugh)/(sigh) cues",
           "size": "1.70 GiB arifi-q4hq (Q4_K backbone + Q8_0 heads + F16 KV)",
-          "speed": "1.14x RT GPU",
+          "speed": "1.30x RT GPU (+14% via B=2 KV + 12 Hz BigVGAN fusion)",
           "languages": "English",
           "hf_repo": "ArifiLabs/Breeze-TTS-2-GGUF",
           "cmd": "llama-voice-cli --download actor-tts-pack --models-dir models",
@@ -1842,7 +1935,7 @@
           "license": "Apache-2.0",
           "best_for": "Ultra-light 100% CPU English speech on tiny laptops or low-power boxes",
           "size": "22.6 MiB (0 MiB GPU)",
-          "speed": "118x RT CPU",
+          "speed": "90.9 to 118x RT CPU",
           "languages": "English (10 US/UK voices)",
           "hf_repo": "ArifiLabs/Kale-TTS-1-Nano-GGUF",
           "cmd": "llama-voice-cli --download kale-nano --models-dir models",
@@ -1930,7 +2023,7 @@
           "license": "CC-BY-NC-SA (Non-Commercial)",
           "best_for": "Live interruptible voice calls with optional hybrid handoff to your larger local LLM + tools",
           "size": "1.63 GiB 4-file pack (Q4_K thinker + Q5_0 audio/duplex + Q8_0/F16 12 Hz decoder, F16 KV)",
-          "speed": "3.95x RT GPU (70.9 ms first audio)",
+          "speed": "4.11x RT GPU (70.9 ms first audio)",
           "languages": "English + Mandarin (plus Auto brain router to any local LLM)",
           "hf_repo": "ArifiLabs/EdgeIn-Omni-2B-GGUF",
           "cmd": "llama-voice-cli --download edgein-pack --models-dir models",

@@ -244,7 +244,7 @@ footer{margin-top:34px;padding-top:16px;border-top:1px solid var(--bdr);color:va
 
   <footer>
     <span>Built by Arifi Labs on consumer AMD Radeon 780M iGPU hardware (SER7). Zero cloud lock-in.</span>
-    <span>MIT Engine | Commercial-safe MIT/Apache-2.0 Packs (Breeze-TTS-2 weights Breeze-NC)</span>
+    <span>MITNC-1.0 Engine | Commercial-safe MIT/Apache-2.0 Packs (Breeze-TTS-2 weights Breeze-NC)</span>
   </footer>
 </div>
 <script>

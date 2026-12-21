@@ -14,11 +14,13 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 FACTS_DIR = ROOT / "docs" / "facts"
+PRODUCT_DIR = ROOT / "docs" / "product"
 
 BANNED_PHRASES = [
     (re.compile(r"\bhonest\s+memory\b", re.I), "AI-slop phrase 'honest memory' (just state the numbers plainly)"),
@@ -229,9 +231,96 @@ def lint_text_file(path: Path, facts: dict, errors: list[str], warnings: list[st
             warnings.append(f"{rel}: does not mention current target_release '{target_ver}' yet")
 
 
+def check_product_catalog(facts: dict, errors: list[str], warnings: list[str], site_dir: Path | None = None, cli_path: Path | None = None) -> None:
+    """Verify docs/product/{catalog.json, releases.json, scorecards/vX.Y.Z.json} code-to-registry coverage & hygiene."""
+    cat_path = PRODUCT_DIR / "catalog.json"
+    rel_path = PRODUCT_DIR / "releases.json"
+    if not cat_path.exists() or not rel_path.exists():
+        warnings.append("docs/product/catalog.json or releases.json missing; skipping v2 product catalog checks")
+        return
+
+    catalog = json.loads(cat_path.read_text(encoding="utf-8"))
+    ver = catalog.get("current_release", "")
+    if facts and ver != facts.get("target_release", ""):
+        errors.append(f"docs/product/catalog.json current_release '{ver}' != docs/facts/latest.json '{facts.get('target_release')}'")
+
+    sc_path = PRODUCT_DIR / "scorecards" / f"{ver}.json"
+    if not sc_path.exists():
+        errors.append(f"Missing docs/product/scorecards/{ver}.json")
+    else:
+        sc = json.loads(sc_path.read_text(encoding="utf-8"))
+        if sc.get("engines_verified_count") != 25 or sc.get("engines_total") != 25:
+            errors.append(f"docs/product/scorecards/{ver}.json engines verified != 25/25")
+
+    # Hygiene on product JSON files (0 em/en dashes, 0 /home/ paths, 0 Claude refs)
+    for jp in [cat_path, rel_path, sc_path]:
+        if not jp.exists():
+            continue
+        raw = jp.read_text(encoding="utf-8")
+        if "\u2014" in raw or "\u2013" in raw:
+            errors.append(f"{jp.relative_to(ROOT)}: contains em/en dash")
+        if re.search(r"/home/[a-z0-9._-]+", raw, re.I):
+            errors.append(f"{jp.relative_to(ROOT)}: contains private /home/ path")
+        if "claude" in raw.lower():
+            errors.append(f"{jp.relative_to(ROOT)}: contains disallowed 'Claude' reference")
+
+    # 100% HTTP/WS/WebRTC/MCP route coverage against src/server/main.cpp
+    srv_path = ROOT / "src" / "server" / "main.cpp"
+    if srv_path.exists():
+        srv_src = srv_path.read_text(encoding="utf-8")
+        code_routes = set(re.findall(r'(?:path\s*==\s*|path\.rfind\()"(/[^"]+)"', srv_src))
+        reg_routes = {r for c in catalog.get("capabilities", []) for r in c.get("routes", [])}
+        missing_routes = sorted(code_routes - reg_routes)
+        if missing_routes:
+            errors.append(f"Unregistered server routes in docs/product/catalog.json ({len(missing_routes)}): {missing_routes}")
+
+    # 100% CLI mode coverage when llama-voice-cli binary is available
+    eff_cli = cli_path or (ROOT / "build" / "llama-voice-cli")
+    if eff_cli.exists():
+        hp = subprocess.run([str(eff_cli), "--help"], capture_output=True, text=True)
+        help_txt = hp.stdout + "\n" + hp.stderr
+        cli_modes = set(re.findall(r"^  ([A-Z][A-Za-z0-9 \-]+?):\s+", help_txt, flags=re.M))
+        reg_modes = {m for c in catalog.get("capabilities", []) for m in c.get("cli_modes", [])}
+        missing_modes = sorted(cli_modes - reg_modes)
+        if missing_modes:
+            errors.append(f"Unregistered CLI modes in docs/product/catalog.json ({len(missing_modes)}): {missing_modes}")
+
+    # Optional 4-room rendered site verification (--site-dir)
+    if site_dir and site_dir.exists():
+        for pg in ["index.html", "get-started.html", "benchmarks.html", "releases.html", "capabilities.html"]:
+            p = site_dir / pg
+            if not p.exists():
+                errors.append(f"{site_dir}: missing rendered page {pg}")
+                continue
+            txt = p.read_text(encoding="utf-8")
+            if "\u2014" in txt or "\u2013" in txt:
+                errors.append(f"{pg}: contains em/en dash")
+            if "claude" in txt.lower():
+                errors.append(f"{pg}: contains disallowed 'Claude' reference")
+            for req in ['rel="canonical"', 'property="og:title"', 'property="og:image"', 'name="twitter:card"', 'application/ld+json']:
+                if req not in txt:
+                    errors.append(f"{pg}: missing SEO tag {req}")
+            if pg != "capabilities.html" and "MITNC-1.0" not in txt:
+                errors.append(f"{pg}: missing MITNC-1.0 license notice")
+            if ver and ver not in txt:
+                errors.append(f"{pg}: missing current release {ver}")
+        for ai_file in ["llms.txt", "capabilities.json"]:
+            p = site_dir / ai_file
+            if not p.exists():
+                errors.append(f"{site_dir}: missing AI export {ai_file}")
+            else:
+                t = p.read_text(encoding="utf-8")
+                if "\u2014" in t or "\u2013" in t:
+                    errors.append(f"{ai_file}: contains em/en dash")
+                if "claude" in t.lower():
+                    errors.append(f"{ai_file}: contains disallowed 'Claude' reference")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Lint product truth, visual taste, code-vs-facts sync, deploy hygiene, and quantization gates.")
     ap.add_argument("--website", type=Path, default=None, help="Optional path to live/staged landing index.html")
+    ap.add_argument("--site-dir", type=Path, default=None, help="Optional path to rendered 4-room llama-voice-cpp/ directory")
+    ap.add_argument("--cli", type=Path, default=None, help="Optional path to llama-voice-cli binary for CLI mode coverage check")
     ap.add_argument("--homepage", type=Path, default=None, help="Optional path to company front page (arifilabs.com/index.html) to verify product version pill sync")
     ap.add_argument("--capabilities", type=Path, default=None, help="Optional path to staged capabilities.html")
     ap.add_argument("--readme", type=Path, default=None, help="Optional path to staged README.md (default: repo README.md)")
@@ -248,6 +337,7 @@ def main() -> int:
     facts = check_facts(errors, warnings)
     if facts:
         check_code_sync(facts, errors, warnings)
+        check_product_catalog(facts, errors, warnings, site_dir=args.site_dir, cli_path=args.cli)
     if args.deploy_dir:
         check_deploy_dir(args.deploy_dir, errors)
     if facts and not args.facts_only and not args.code_sync:

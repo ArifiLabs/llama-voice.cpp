@@ -2,7 +2,12 @@
 
 All notable changes to `ArifiLabs/llama-voice.cpp` are documented here.
 
-## [Unreleased] (Stacking v0.7.3)
+## [v0.7.3] - 2026-12-21
+
+- **Canonical Product Capability Architecture, 4-Room Site Generator & Automated Audio/Truth QA Gates (`docs/product/`, `docs/facts/v0.7.3.json`, `tools/build_site.py`, `tools/qa_audio_gate.py`, `tools/lint_product_truth.py`, `include/llama_voice/web_ui.hpp`, `src/server/main.cpp`, `README.md`):**
+  - **Code-Verified Product Registry (`docs/product/{catalog.json, releases.json, scorecards/v0.7.3.json}`):** Added a single structured product registry mapping **100% of all 53 server HTTP/WS/WebRTC/MCP routes**, **all 20 CLI modes**, **all 25 verified neural models + 5 CPU DSPs**, a 5-setup **Hardware & Microphone Compatibility Matrix**, and machine-readable AI agent exports (`llms.txt` and `capabilities.json`).
+  - **Unified 4-Room Site Builder & Anti-Regression QA Gates (`tools/build_site.py`, `tools/qa_audio_gate.py`, `tools/lint_product_truth.py`):** Added zero-dependency generators and automated gates enforcing route/CLI coverage, `25/25` engine verification, SEO/AEO & `MITNC-1.0` hygiene, zero audio overlap, audio loudness/clip/clean-tail bounds, round-trip Cohere STT stale-text checks, and WeSpeaker `>= 0.78` speaker verification on Voice Cloning showcase clips.
+  - **Runtime Version Alignment:** Bumped embedded Web Voice Console (`include/llama_voice/web_ui.hpp`) and Wyoming `describe` (`src/server/main.cpp`) cleanly to `v0.7.3`.
 
 - **Automated Release Scorecard Gate & Unified `Lite` / `Balanced` / `Studio` Presets (`tools/release_scorecard.py`, `docs/facts/scorecard-v0.7.3.json`, `include/llama_voice/model_hub.hpp`, `src/cli/main.cpp`, `src/server/main.cpp`, `docs/RECIPES.md`):**
   - **Single-Command Automated Release Scorecard & Regression Gate (`tools/release_scorecard.py`):** Zero-dependency Python stdlib harness that freshly measures all published claims on isolated test ports (`agnosticism & 48/48 CTest + 0 %zmm`, Bluetooth/loopback AEC ERLE, `HiggsDAC` GPU vs CPU, idle `Kale`/`Kokoro`/`OmniVoice`/`Breeze-TTS-2` TTFA & RTF, concurrent busy-GPU Wyoming streaming `0.0 ms` stutter + dynamic CPU vocoder offload, `Cohere 2.0 Nano` & `Whisper Turbo` STT speed/WER, wake FP/recall & short `cont=1` margin, and live RSS + GPU VRAM/GTT footprints per preset), writes structured JSON receipts (`docs/facts/scorecard-v0.7.3.json`), and fails non-zero on regression via `--check-baseline`.

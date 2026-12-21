@@ -1,0 +1,3563 @@
+{
+  "schema_version": 2,
+  "product": "llama-voice.cpp",
+  "org": "ArifiLabs",
+  "current_release": "v0.7.3",
+  "updated_at": "2026-12-21",
+  "links": {
+    "github": "https://github.com/ArifiLabs/llama-voice.cpp",
+    "website": "https://arifilabs.com/llama-voice-cpp/",
+    "hf_collection": "https://huggingface.co/collections/ArifiLabs",
+    "hf_space": "https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase"
+  },
+  "downloads": [
+    {
+      "id": "linux",
+      "label": "Linux x64",
+      "sub": "Vulkan · tar.gz",
+      "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/tag/v0.7.3"
+    },
+    {
+      "id": "windows",
+      "label": "Windows x64",
+      "sub": "Vulkan · zip",
+      "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/tag/v0.7.3"
+    },
+    {
+      "id": "macos",
+      "label": "macOS ARM64",
+      "sub": "Metal · tar.gz",
+      "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/tag/v0.7.3"
+    },
+    {
+      "id": "docker",
+      "label": "Docker",
+      "sub": "GHCR · v0.7.3",
+      "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/tag/v0.7.3"
+    }
+  ],
+  "reference_rig": {
+    "label": "Linux x64 consumer iGPU desktop (AMD Ryzen 7 7840HS, Radeon 780M RDNA3 iGPU, Mesa RADV)",
+    "gpu_class": "consumer integrated GPU",
+    "python_in_hot_path": false
+  },
+  "hardware_matrix": [
+    {
+      "id": "laptop-mic",
+      "device": "Built-In Laptop or Webcam Mic",
+      "works_for": "Voice typing, meetings, live chat, basic wake words",
+      "flag": "--profile lite --audio-filter-adaptive",
+      "what_you_get": "Works out of the box with 0 MiB GPU. DPDFNet-8 strips laptop fan and AC hum every 10 ms automatically.",
+      "tip": "Great for daily dictation; move to a close USB mic if recording a studio voice clone."
+    },
+    {
+      "id": "usb-xlr-mic",
+      "device": "USB or XLR Studio Microphone (48 kHz)",
+      "works_for": "Studio voice cloning, narration, podcasts, clean dictation",
+      "flag": "--denoise models/dpdfnet8-48khz-hr-q8_0.gguf --denoise-natural",
+      "what_you_get": "Native 48 kHz close-mic capture with zero room reverb. Produces the cleanest OmniVoice and Breeze-TTS-2 voice clones.",
+      "tip": "Record 8 to 10 seconds about 6 inches away in a quiet room, then save a reusable .voice file."
+    },
+    {
+      "id": "bt-desk-speakers",
+      "device": "Bluetooth, USB, or HDMI Desk Speakers",
+      "works_for": "Hands-free barge-in while music, YouTube, or assistant TTS is playing",
+      "flag": "--aec-loopback auto --aec-res",
+      "what_you_get": "Monitors your host audio output automatically (PipeWire/Pulse) and auto-locks up to 400 ms Bluetooth A2DP acoustic delay with 0 MiB GPU.",
+      "tip": "If speakers change or reconnect, AEC detects low ERLE and re-locks delay automatically."
+    },
+    {
+      "id": "usb-mic-array",
+      "device": "2-to-8 Mic USB Arrays (ReSpeaker USB, Jabra, etc.)",
+      "works_for": "Far-field room pickup with TV or fan noise from a fixed direction",
+      "flag": "--beamform --beamform-auto-steer --beamform-null-angle 90",
+      "what_you_get": "360-degree broadband SRP-PHAT tracks whoever is speaking (0.0 deg error) and carves a permanent 18.9 dB LCMV quiet zone onto your TV or fan.",
+      "tip": "Use --wake-doa-ignore-cone to reject TV dialogue at 0 ms before wake verification even runs."
+    },
+    {
+      "id": "esphome-satellite",
+      "device": "Wi-Fi Smart-Home Satellites (ESPHome / ReSpeaker XVF3800 / HA Voice PE)",
+      "works_for": "Whole-house hands-free Home Assistant control",
+      "flag": "--profile balanced --aec-loopback auto --vocoder-backend auto",
+      "what_you_get": "Drop-in Wyoming Wake (:10400), STT (:10301), and TTS (:10207) plus live /v1/audio/doa direction bridge and 0 ms busy-GPU streaming stalls.",
+      "tip": "Home Assistant satellites stream 16 kHz mono for wake/STT (all STT needs); use a USB/phone mic when recording a 48 kHz voice clone."
+    }
+  ],
+  "capabilities": [
+    {
+      "id": "speech-synthesis",
+      "group": "Speaking & Voices",
+      "name": "Text-to-Speech & Audiobooks (6 Engines)",
+      "human": "Generate fast everyday speech (91x CPU / 23x GPU), expressive character acting with (laugh)/(sigh), spoken math/code, or batch-rendered chapterized audiobooks across 600+ languages.",
+      "how": "llama-voice-cli --kokoro models/kokoro-82m-f16.gguf --text \"Hello locally!\" --out out.wav",
+      "hardware": "Any CPU (Lite) or GPU (Balanced/Studio)",
+      "since": "v0.1.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/speech",
+        "/v1/audio/voices",
+        "/v1/models"
+      ],
+      "cli_modes": [
+        "Reverb TTS",
+        "Kale TTS",
+        "Kokoro TTS",
+        "Qwen3 TTS",
+        "Breeze TTS"
+      ]
+    },
+    {
+      "id": "voice-cloning-direction",
+      "group": "Speaking & Voices",
+      "name": "5-Second Voice Cloning & Voice Direction",
+      "human": "Clone any voice from a 5 to 10s clip into reusable .voice files (preserving your natural accent across 600+ languages), switch to native regional accents (Parisian/Quebecois FR, Mexican/Castilian ES) via Voice Design, or coach tone and pacing with Breeze-TTS-2 --ref-wav + --instruct.",
+      "how": "llama-voice-cli --breeze-tts models/breeze-tts-2-arifi-q4hq.gguf --ref-wav me.wav --instruct \"warm confident podcast host\" --text \"Welcome back!\" --out out.wav",
+      "hardware": "Any 48 kHz close mic for best source clip; Vulkan/Metal GPU",
+      "since": "v0.4.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/voices/clone",
+        "/v1/voice/context"
+      ],
+      "cli_modes": [
+        "Clone"
+      ]
+    },
+    {
+      "id": "pronunciation-lexicon",
+      "group": "Speaking & Voices",
+      "name": "Live Custom Pronunciation Dictionary",
+      "human": "Fix how TTS pronounces brand names, names, or acronyms (e.g., Arifi = Ah-ree-fee, GGUF, Vulkan, VRAM) via file or HTTP API with live reload and zero server restart.",
+      "how": "llama-voice-server --pronunciations-file pronunciations.json  # or POST /v1/pronunciations",
+      "hardware": "0 MiB GPU (CPU lexicon)",
+      "since": "v0.6.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/pronunciations"
+      ],
+      "cli_modes": [
+        "--pronunciations-file"
+      ]
+    },
+    {
+      "id": "speech-to-text",
+      "group": "Listening & Dictation",
+      "name": "Offline Speech-to-Text & 99-Language Translation",
+      "human": "Transcribe speech locally with 0.0% clean WER, 10 ms word timestamps, SRT/VTT/JSON exports, and 99-language translation to English (Cohere Nano/Full, Whisper Turbo/Tiny, Moonshine).",
+      "how": "llama-voice-cli --stt models/cohere-transcribe-2.0-nano-q5_0.gguf --in audio.wav --timestamps --response-format srt",
+      "hardware": "CPU (Lite) or Vulkan/Metal GPU (64.5x RT)",
+      "since": "v0.2.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/transcriptions"
+      ],
+      "cli_modes": [
+        "STT"
+      ]
+    },
+    {
+      "id": "hotwords-clean-dictation",
+      "group": "Listening & Dictation",
+      "name": "Custom Vocabulary Hotwords & Clean Dictation",
+      "human": "Bias STT toward your product names, family names, or tech jargon with shallow-fusion hotwords + phonetic snap, and strip filler words (\"um\", \"uh\") automatically in --clean mode or desktop voice typing.",
+      "how": "llama-voice-cli --stt models/cohere-transcribe-2.0-nano-q5_0.gguf --stt-hotwords-file hotwords.txt --stt-beam-size 3 --clean --in clip.wav",
+      "hardware": "Any laptop or USB mic",
+      "since": "v0.5.0",
+      "verified": "v0.7.3",
+      "routes": [],
+      "cli_modes": [
+        "--stt-hotwords",
+        "--clean",
+        "llama-voice-dictate"
+      ]
+    },
+    {
+      "id": "batch-transcription",
+      "group": "Listening & Dictation",
+      "name": "Batched Multi-File Transcription (Up to 177x RT)",
+      "human": "Feed folders of interviews, lectures, or podcasts in one GPU batch via CLI (--batch-size 4) or HTTP /v1/batches/transcriptions for up to 177.4x real-time throughput.",
+      "how": "llama-voice-cli --stt models/cohere-transcribe-2.0-nano-q5_0.gguf --in f1.wav --in f2.wav --in f3.wav --in f4.wav --batch-size 4",
+      "hardware": "Vulkan/Metal GPU (or CPU)",
+      "since": "v0.5.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/batches/transcriptions"
+      ],
+      "cli_modes": [
+        "--batch-size"
+      ]
+    },
+    {
+      "id": "noise-cleanup",
+      "group": "Room & Hardware",
+      "name": "Adaptive Fan & Room Noise Cleanup (0 MiB GPU)",
+      "human": "Strip kitchen fans, AC roar, and room echo every 10 ms on CPU (DPDFNet-8 16 kHz / 48 kHz HR, MMSE-LSA, optional WPE dereverb) without muffling quiet consonants.",
+      "how": "llama-voice-cli --denoise models/dpdfnet8-48khz-hr-q8_0.gguf --denoise-natural --in noisy.wav --out clean_48k.wav",
+      "hardware": "Any mic · 0 MiB GPU (pure CPU AVX-512/AVX2)",
+      "since": "v0.4.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/denoise",
+        "/v1/audio/dereverb",
+        "/v1/audio/mmse"
+      ],
+      "cli_modes": [
+        "Denoise"
+      ]
+    },
+    {
+      "id": "speaker-echo-cancel",
+      "group": "Room & Hardware",
+      "name": "Speaker & Bluetooth Loopback Echo Cancellation",
+      "human": "Talk over loud Bluetooth, USB, or HDMI speakers playing music, YouTube, or assistant replies. Auto-detects and re-locks acoustic delays up to 400 ms on CPU.",
+      "how": "llama-voice-server --profile balanced --aec-loopback auto --aec-res",
+      "hardware": "Any Bluetooth, USB, or HDMI speaker · 0 MiB GPU",
+      "since": "v0.4.3",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/aec",
+        "/v1/aec/status"
+      ],
+      "cli_modes": [
+        "AEC"
+      ]
+    },
+    {
+      "id": "target-speaker-isolation",
+      "group": "Room & Hardware",
+      "name": "2-Speaker Target Voice Isolation (VoxLock)",
+      "human": "Lock onto one enrolled person on a single microphone when a TV or second person talks directly over them, cutting competing-speech errors from 18.3% down to 1.1% on CPU.",
+      "how": "llama-voice-cli --voxlock models/voxlock-q8_0.gguf --target-wav owner.wav --in overlap.wav --out isolated.wav",
+      "hardware": "Any single mic · 0 MiB GPU (24 ms causal CPU)",
+      "since": "v0.6.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/isolate",
+        "/v1/audio/isolate/enroll"
+      ],
+      "cli_modes": [
+        "Isolate"
+      ]
+    },
+    {
+      "id": "mic-array-beamforming",
+      "group": "Room & Hardware",
+      "name": "Multi-Mic 360-deg DOA & 18.9 dB Fixed TV Nulling",
+      "human": "Track live speakers around 2-to-8 mic arrays with zero front/back ambiguity, carve a deterministic 18.9 dB quiet zone onto a TV/fan, and reject TV wake triggers in 0 ms via /v1/audio/doa.",
+      "how": "llama-voice-server --beamform --beamform-auto-steer --beamform-null-angle 90 --wake-doa-ignore-cone 80:110",
+      "hardware": "2-to-8 mic USB array or DOA-capable satellite (0 MiB GPU)",
+      "since": "v0.7.2",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/beamform",
+        "/v1/audio/doa"
+      ],
+      "cli_modes": [
+        "--beamform"
+      ]
+    },
+    {
+      "id": "wake-word-custom",
+      "group": "Room & Hardware",
+      "name": "Always-On Wake Word + 10-Second Custom Trainer",
+      "human": "Listen 24/7 on ~3% of one CPU core, train any custom 616 KiB wake phrase in 10 seconds with zero PyTorch, and block TV/empty-room false wakes via Stage-2 STT + owner verification.",
+      "how": "python3 tools/train_wakeword.py --phrase \"hey atlas\" --out models/hey_atlas.gguf && llama-voice-server --wake-extra models/hey_atlas.gguf",
+      "hardware": "Any room mic or ESPHome satellite · 0 MiB GPU",
+      "since": "v0.4.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/wake/events",
+        "/v1/wake/recent",
+        "/v1/wake/stats",
+        "/v1/wake/verify"
+      ],
+      "cli_modes": [
+        "Wake Word"
+      ]
+    },
+    {
+      "id": "vad-turn-detection",
+      "group": "Room & Hardware",
+      "name": "Noise-Proof Speech & End-of-Turn Detection",
+      "human": "Know exactly when someone finished speaking (even next to running water or fans) using Inworld SAVA (1-core CPU, 1.36 ms), Silero VAD v5, Sidechat chatter gate, and Srota-Turn.",
+      "how": "llama-voice-cli --sava models/sava-q8_0.gguf --in audio.wav",
+      "hardware": "Any mic · 0 MiB GPU",
+      "since": "v0.5.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/sava",
+        "/v1/audio/vad",
+        "/v1/audio/turn",
+        "/v1/turn/analyze"
+      ],
+      "cli_modes": [
+        "SAVA VAD"
+      ]
+    },
+    {
+      "id": "voice-id-guests",
+      "group": "Listening & Dictation",
+      "name": "Voice ID, Guest Auto-Clustering & Speaker Memory",
+      "human": "Recognize household or team members at 0.00% EER from a 20-second guided enrollment (~5 KB embedding, no raw audio stored), auto-cluster unrecognized guests, bind names later, and store per-speaker cards/memory.",
+      "how": "Open http://localhost:8080/?tab=enroll  # or POST /v1/audio/speakers/enroll-step",
+      "hardware": "Any mic · 0 MiB GPU on CPU or 114x RT GPU",
+      "since": "v0.4.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/speaker",
+        "/v1/audio/speakers",
+        "/v1/audio/speakers/adapt",
+        "/v1/audio/speakers/bind",
+        "/v1/audio/speakers/card",
+        "/v1/audio/speakers/enroll-step",
+        "/v1/audio/speakers/guests",
+        "/v1/audio/speakers/memory",
+        "/v1/audio/speakers/verify"
+      ],
+      "cli_modes": [
+        "Speaker ID"
+      ]
+    },
+    {
+      "id": "meeting-diarization",
+      "group": "Listening & Dictation",
+      "name": "Live & Offline 8-Speaker Meeting Diarization",
+      "human": "Separate up to 8 overlapping speakers at 361x RT GPU (110x CPU), tag enrolled voices automatically, stream live from a mic or WAV file, and export SRT, VTT, RTTM, or JSON.",
+      "how": "llama-voice-cli --diarizer models/Nemotron-3-Diarization.q8_0.gguf --in meeting.wav --out notes.srt",
+      "hardware": "Any room mic or audio file",
+      "since": "v0.6.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/diarize",
+        "/v1/audio/diarize/stream"
+      ],
+      "cli_modes": [
+        "Diarizer"
+      ]
+    },
+    {
+      "id": "studio-48k-restoration",
+      "group": "Speaking & Voices",
+      "name": "48 kHz Studio Bandwidth Extension & Intercom Rescue",
+      "human": "Turn muffled 8 kHz intercoms, 16 kHz room mics, or 24 kHz TTS into crisp 48 kHz studio audio using AP-BWE (zero-hiss deterministic), LavaSR v2 (311x RT), or Overtone Base (+42.9 dB highs).",
+      "how": "llama-voice-cli --ap-bwe models/ap-bwe-16k-48k-q8_0.gguf --denoise models/dpdfnet8-q8_0.gguf --denoise-natural --in clip.wav --out studio_48k.wav",
+      "hardware": "CPU (AP-BWE / LavaSR) or GPU (Overtone)",
+      "since": "v0.5.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/ap-bwe",
+        "/v1/audio/restore",
+        "/v1/audio/overtone"
+      ],
+      "cli_modes": [
+        "Restore",
+        "Overtone",
+        "AP-BWE"
+      ]
+    },
+    {
+      "id": "full-duplex-webrtc",
+      "group": "Agents & Automation",
+      "name": "Full-Duplex Live Calls, WebRTC 48 kHz Opus & Proactive Tasks",
+      "human": "Hold interruptible two-way voice conversations in your browser at 59 to 71 ms first audio (EdgeIn-Omni-2B), stream 48 kHz Opus over WebRTC, tap live mic audio, and trigger proactive background tasks.",
+      "how": "llama-voice-server --profile duplex --port 8080  # open http://localhost:8080/?tab=duplex",
+      "hardware": "Any mic + headphones or desk speakers (Room Echo Guard)",
+      "since": "v0.7.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/realtime",
+        "/v1/realtime/edgein",
+        "/v1/realtime/webrtc",
+        "/v1/realtime/sessions",
+        "/v1/realtime/proactive",
+        "/v1/realtime/tasks",
+        "/v1/realtime/tasks/",
+        "/v1/audio/mic/tap"
+      ],
+      "cli_modes": [
+        "--profile duplex"
+      ]
+    },
+    {
+      "id": "audio-embeddings",
+      "group": "Agents & Automation",
+      "name": "Multimodal Audio Embeddings (LFM3-Omni)",
+      "human": "Extract native multimodal audio embeddings using a selective 117 MiB GGUF loader for downstream local LLM pipelines.",
+      "how": "llama-voice-cli --omni models/mmproj-lfm3.gguf --in audio.wav --out emb.f32",
+      "hardware": "CPU or GPU (117 MiB)",
+      "since": "v0.3.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/v1/audio/embeddings"
+      ],
+      "cli_modes": [
+        "Omni Enc"
+      ]
+    },
+    {
+      "id": "protocols-console-tools",
+      "group": "Agents & Automation",
+      "name": "Web Console, OpenAI API, Wyoming, MCP, Quantizer & Advisor",
+      "human": "Built-in 7-tab browser UI, drop-in OpenAI endpoints, Home Assistant Wyoming ports, native POST /mcp for Antigravity/Cursor/Open-WebUI, C++20 GGUF --quantize, --download presets, and zero-cost startup host diagnostics.",
+      "how": "llama-voice-cli --download balanced && llama-voice-server --profile balanced --idle-sleep-s 300",
+      "hardware": "Linux, Windows, macOS, or Docker",
+      "since": "v0.1.0",
+      "verified": "v0.7.3",
+      "routes": [
+        "/health",
+        "/props",
+        "/ui",
+        "/index.html",
+        "/mcp"
+      ],
+      "cli_modes": [
+        "Quantize",
+        "Models Hub"
+      ]
+    }
+  ],
+  "stages": [
+    {
+      "id": "clean-mic",
+      "title": "Stage 1: Mic Cleanup & Isolation",
+      "subtitle": "0 MiB GPU on CPU · clears fans, speaker echo, and competing voices",
+      "items": [
+        {
+          "id": "dpdfnet",
+          "name": "Ceva-IP DPDFNet (5 models)",
+          "license": "Apache-2.0",
+          "best_for": "Everyday fan, shower, and room noise without mangling quiet speech",
+          "size": "2.4 to 4.2 MiB Q8_0 (0 MiB GPU)",
+          "speed": "83x RT CPU (16 kHz) / 19x RT (48 kHz)",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/DPDFNet-GGUF",
+          "cmd": "llama-voice-cli --download dpdfnet8 --models-dir models",
+          "what_we_did": "Ported to AVX-512/AVX2 Pack16 C++20 and added 10 ms per-frame SNR-adaptive STFT attenuation capping (0 / 3.5 / 6 dB) so clean frames pass untouched.",
+          "before_after": "Far-field WER dropped from 60.8% (old hard-wet streaming) to 25.5% (-35.3%), with 0.0% WER on clean close mic.",
+          "ruled_out": "Tested 9 dB, 12 dB, and 100% wet masking: all erased soft consonants and raised far-field WER up to 60.8%.",
+          "speed_v073": "36.3x cold / 83x warm CPU (16k), 17.9x CPU (48k HR)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "voxlock",
+          "name": "VoxLock TSE",
+          "license": "Apache-2.0",
+          "best_for": "Locking onto one enrolled speaker when TV or a second person talks over them",
+          "size": "27.0 MiB Q8_0 (0 MiB GPU)",
+          "speed": "3.6 to 4.1x RT CPU (24 ms causal)",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/VoxLock-GGUF",
+          "cmd": "llama-voice-cli --download voxlock --models-dir models",
+          "what_we_did": "Pure C++20 causal 24 ms target-speaker extractor gated by WeSpeaker verification and a logprob-collapse guard.",
+          "before_after": "Competing-speech WER dropped from 18.3% raw to 1.1% (+10.8 dB SI-SDR) while never overwriting clean owner turns.",
+          "ruled_out": "Disabled VoxLock on verified single-speaker far-field reverb where it degraded WER; restricted to competing speech.",
+          "speed_v073": "15.5x batch / 20.9x Pack16 CPU (24 ms causal)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "dsp-suite",
+          "name": "5 Built-In Acoustic DSPs",
+          "license": "MITNC-1.0",
+          "best_for": "Desktop YouTube/music echo cancellation, mic-array steering, dereverb, and local SNR",
+          "size": "0 bytes weights (0 MiB GPU)",
+          "speed": "161x to 654x RT CPU",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/llama-voice-gguf",
+          "cmd": "llama-voice-server --aec-loopback auto --aec-res --audio-filter-adaptive",
+          "what_we_did": "Built zero-dependency Host Speaker Loopback AEC (PipeWire/Pulse monitor), PBFDAF + RES, M-mic 360-degree broadband SRP-PHAT DOA + auto-steer + deterministic 18.91 dB LCMV fixed TV/fan nulling, HTTP /v1/audio/doa ignore-cone wake gate (0 ms), Hermitian-safe WPE dereverb, MMSE-LSA, and Speech-Gated AGC.",
+          "before_after": "30.2 dB Bluetooth echo removed (-3 dB SNR); fixed 8 s WPE NaN blowup (clean WER 18.7% -> 0.0%).",
+          "ruled_out": "Kept --dereverb opt-in because always-on WPE before DPDFNet amplified broadband fan noise (22.6% -> 52.7% WER).",
+          "speed_v073": "161x to 654x RT CPU (0 MiB GPU)",
+          "delta_v073": "Auto-relock 400 ms BT AEC",
+          "verified_release": "v0.7.3"
+        }
+      ]
+    },
+    {
+      "id": "wake-turn",
+      "title": "Stage 2: Wake Word & Turn Detection",
+      "subtitle": "0 MiB GPU on CPU · always-on custom wake + noise-proof end-of-turn",
+      "items": [
+        {
+          "id": "sava",
+          "name": "Inworld SAVA",
+          "license": "Apache-2.0",
+          "best_for": "Noise-proof speech detection + instant tone-based end-of-turn across all languages",
+          "size": "26.4 MiB Q8_0 / 48.8 MiB F16 (0 MiB GPU)",
+          "speed": "29.3x RT on 1 CPU core (1.35 ms per 40 ms frame)",
+          "languages": "Multilingual prosody + UTF-8 structural gate",
+          "hf_repo": "ArifiLabs/SAVA-GGUF",
+          "cmd": "llama-voice-cli --download sava --models-dir models",
+          "what_we_did": "Zero-PyTorch C++20 port of Mamba-2 + sliding-window RoPE GQA with F32 KV cache, 4 turn horizons (0/200/400/800 ms), and neural-first EOT (no English word-list veto).",
+          "before_after": "11.4x faster than PyTorch CPU; -770 ms faster turn close in running kitchen water; 88.2% vs 52.0% 0 dB fan speech retention vs Silero.",
+          "ruled_out": "Superseded Srota-Turn Q4_K (123.3 MiB, 70% EOT) and removed hardcoded English word-list hard-veto over SAVA.",
+          "speed_v073": "29.3x RT 1-core CPU (1.36 ms/frame, 27.9 MiB)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "openwakeword",
+          "name": "openWakeWord + Custom 616 KiB KWS",
+          "license": "Apache-2.0",
+          "best_for": "Always-on wake detection + training your own wake word in 10 seconds without PyTorch",
+          "size": "4.7 MiB base + 616 KiB per custom head (0 MiB GPU)",
+          "speed": "~3% of 1 CPU core (+0.03 ms per custom head)",
+          "languages": "Any phrase via --wake-extra + tools/train_wakeword.py",
+          "hf_repo": "ArifiLabs/openWakeWord-GGUF",
+          "cmd": "llama-voice-server --wake-extra models/my_wake.gguf",
+          "what_we_did": "Added --wake-extra shared-embedding custom KWS heads, pure-NumPy train_wakeword.py (10.8 s train), and continuous-audio WeSpeaker-gated spotting over TV/YouTube.",
+          "before_after": "Custom wake recall over continuous desk audio jumped from 0% to 100% at +2/0 dB SNR with 0 false wakes across 278 negative clips.",
+          "ruled_out": "Removed the old 2.0 s lockout and +4.1 dB yell jump that starved custom wake words during music playback.",
+          "speed_v073": "42.5x RT CPU; 0/10 FP, 100% recall",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "silero-vad",
+          "name": "Silero VAD v5",
+          "license": "MIT",
+          "best_for": "Ultra-light 1.2 MiB fallback speech activity detection for minimal CPU devices",
+          "size": "1.2 MiB (0 MiB GPU)",
+          "speed": "1,819x RT CPU",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/Silero-VAD-v5-GGUF",
+          "cmd": "llama-voice-cli --download silero-vad --models-dir models",
+          "what_we_did": "Pure C++20 stateful 32 ms frame runner with SAVA VAD assist in noisy rooms.",
+          "before_after": "Runs in < 0.02 ms per frame with zero ONNX Runtime dependency.",
+          "ruled_out": "Paired with SAVA under 0 dB fan noise where Silero alone dropped to 52% retention.",
+          "speed_v073": "1,813x RT CPU (1.76 ms)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "sidechat",
+          "name": "Pipecat Sidechat",
+          "license": "BSD-2-Clause",
+          "best_for": "Filtering background room/TV conversation so your assistant only replies when addressed",
+          "size": "37.3 MiB Q8_0 (0 MiB GPU)",
+          "speed": "17 to 58 ms on CPU",
+          "languages": "English conversational intent",
+          "hf_repo": "ArifiLabs/Sidechat-GGUF",
+          "cmd": "llama-voice-cli --download sidechat --models-dir models",
+          "what_we_did": "Native Ettin-32M classifier gated cleanly behind Stage-2 literal owner wake confirmation.",
+          "before_after": "Blocks stray TV and background chatter while never dropping confirmed clean owner wakes.",
+          "ruled_out": "Bypassed Sidechat drop on Stage-2 literal-confirmed clean owner wakes so casual addressed sentences never get dropped.",
+          "speed_v073": "12.6 to 15.5 ms CPU",
+          "delta_v073": "Faster vs 17 to 58 ms",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "srota-turn",
+          "name": "Srota-Turn (Optional Legacy)",
+          "license": "Apache-2.0",
+          "best_for": "Optional stereo acoustic turn detector for legacy /v1/realtime compatibility",
+          "size": "123.3 MiB Q4_K / 240 MiB Q8_0 (0 MiB GPU)",
+          "speed": "8.35 ms/tick GPU / ~80 ms CPU",
+          "languages": "Acoustic prosody",
+          "hf_repo": "ArifiLabs/Srota-Turn-GGUF",
+          "cmd": "llama-voice-cli --download srota-turn --models-dir models",
+          "what_we_did": "Ported stereo acoustic turn head to C++20; now superseded by Inworld SAVA Q8_0 for primary Wyoming EOS.",
+          "before_after": "0.894 AUC on TurnBench v2; kept as opt-in legacy fallback.",
+          "ruled_out": "Superseded as primary turn detector by Inworld SAVA Q8_0 (4.7x smaller, 100% vs 70% EOT @ 240 ms).",
+          "speed_v073": "8.0 ms/tick GPU / 22.2 ms/tick CPU",
+          "delta_v073": "3.6x faster CPU",
+          "verified_release": "v0.7.3"
+        }
+      ]
+    },
+    {
+      "id": "stt",
+      "title": "Stage 3: Speech-to-Text (STT)",
+      "subtitle": "99 languages offline · 0.0% clean WER · word timestamps",
+      "items": [
+        {
+          "id": "cohere-nano",
+          "name": "Cohere Transcribe 2.0 Nano",
+          "license": "Apache-2.0",
+          "best_for": "Daily real-time smart-home & dictation across 14 languages",
+          "size": "315.2 MiB Q5_0 (F16 KV cache)",
+          "speed": "56x RT single clip / 177.4x RT batched GPU (79x RT CPU)",
+          "languages": "14 languages (EN, FR, DE, ES, AR, ZH, JA, KO, etc.)",
+          "hf_repo": "ArifiLabs/Cohere-Transcribe-2.0-Nano-GGUF",
+          "cmd": "llama-voice-cli --download cohere-nano --models-dir models",
+          "what_we_did": "Native AlignAtt incremental streaming, forced-prefix wake recovery, hotword correction, and clean-room adaptive attenuation gate.",
+          "before_after": "0.0% WER clean close-mic, 25.5% far-field WER, 40-70 ms live Wyoming peek.",
+          "ruled_out": "Rejected Whisper clean-room OOV escalation after proving Whisper was 8-12x slower and less accurate on clean proper nouns.",
+          "speed_v073": "64.5x RT single (49.3 ms / 3.18 s, 0.0% WER) / 177.4x RT batch",
+          "delta_v073": "+15% single vs v0.7.2",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "cohere-full",
+          "name": "Cohere Transcribe 2.0 Full (2B)",
+          "license": "Apache-2.0",
+          "best_for": "Highest accuracy 14-language batch dictation and meetings",
+          "size": "1.43 GiB Q5_0 / 2.2 GiB Q8_0 (F16 KV cache)",
+          "speed": "57.7x RT batched GPU",
+          "languages": "14 languages",
+          "hf_repo": "ArifiLabs/Cohere-Transcribe-2.0-GGUF",
+          "cmd": "llama-voice-cli --download cohere-full --models-dir models",
+          "what_we_did": "Batched Vulkan encoder + F16 KV decoder with idle VRAM release.",
+          "before_after": "Zero Python runtime, shares exact same hotword + front-end pipeline as Nano.",
+          "ruled_out": "Use Nano for always-hot 24/7 smart-home VRAM budgets; Full for dedicated studio dictation.",
+          "speed_v073": "40.0x RT single (193.6 ms / 7.75 s) / 52.3x RT batch-4 GPU, 0.0% WER",
+          "delta_v073": "Verified 0.0% WER, 176.8 MB RSS",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "whisper-turbo",
+          "name": "Whisper Large-v3-Turbo (Lazy)",
+          "license": "MIT",
+          "best_for": "99-language fallback transcription with 0 MiB idle GPU memory",
+          "size": "581.8 MiB Q5_0 (F16 KV cache)",
+          "speed": "30 to 45x RT GPU",
+          "languages": "99 languages",
+          "hf_repo": "ArifiLabs/Whisper-Large-v3-Turbo-GGUF",
+          "cmd": "llama-voice-cli --download whisper-large-v3-turbo --models-dir models",
+          "what_we_did": "Lazy on-demand loader with automatic VRAM sleep so 99-language support costs 0 MiB when idle.",
+          "before_after": "0.0% WER clean speech, 35.3% far-field WER with optional WPE dereverb.",
+          "ruled_out": "Not used for fast 24/7 English commands where Cohere Nano is 8-12x faster.",
+          "speed_v073": "4.0x RT short 3.18 s HTTP (30 to 45x long), 0.0% WER",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "moonshine",
+          "name": "Moonshine Streaming Medium",
+          "license": "MIT",
+          "best_for": "Ultra-lean streaming English transcription on modest laptops",
+          "size": "283 MiB Q8_0 (F16 KV cache)",
+          "speed": "30 to 36x RT GPU / fast CPU",
+          "languages": "English",
+          "hf_repo": "ArifiLabs/Moonshine-Streaming-Medium-GGUF",
+          "cmd": "llama-voice-cli --download moonshine --models-dir models",
+          "what_we_did": "Zero-Python incremental streaming Conformer encoder + decoder.",
+          "before_after": "0.40% WER delta vs FP32 reference, runs on CPU or Vulkan.",
+          "ruled_out": "Use Cohere Nano when multilingual 14-language accuracy is needed.",
+          "speed_v073": "39.3x RT GPU (110.2 ms / 4.34 s, 0.0% WER)",
+          "delta_v073": "+9% vs v0.7.2",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "whisper-tiny",
+          "name": "Whisper Tiny",
+          "license": "MIT",
+          "best_for": "Starter 99-language STT for 2 to 4 GB RAM edge machines",
+          "size": "36.9 MiB Q5_0 / 42.8 MiB Q8_0",
+          "speed": "70x+ RT CPU",
+          "languages": "99 languages",
+          "hf_repo": "ArifiLabs/Whisper-Tiny-GGUF",
+          "cmd": "llama-voice-cli --download whisper-tiny-q5_0 --models-dir models",
+          "what_we_did": "Drop-in tiny starter bundle for ultra-constrained hardware.",
+          "before_after": "Fits in 37 MiB disk with 0 MiB GPU.",
+          "ruled_out": "Use Cohere Nano or Whisper Turbo for noisy far-field rooms.",
+          "speed_v073": "33.2x RT CPU (130.6 ms / 4.34 s, 0.0% WER)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        }
+      ]
+    },
+    {
+      "id": "speaker-id",
+      "title": "Stage 4: Voice ID & Meeting Diarization",
+      "subtitle": "8 overlapping speakers + enrolled Voice ID · 0.00% EER",
+      "items": [
+        {
+          "id": "wespeaker",
+          "name": "WeSpeaker ResNet34-LM",
+          "license": "Apache-2.0",
+          "best_for": "Owner verification, adaptive VoicePrint learning, and guest clustering",
+          "size": "12.7 MiB F16 (0 MiB GPU)",
+          "speed": "37.8x RT CPU",
+          "languages": "Language-agnostic voiceprint",
+          "hf_repo": "ArifiLabs/WeSpeaker-ResNet34-LM-GGUF",
+          "cmd": "llama-voice-cli --download wespeaker --models-dir models",
+          "what_we_did": "Kept lossless F16 weights, added triple-guarded online adaptation, guest auto-clustering, and speaker-leave EOS.",
+          "before_after": "Ranked #1 out of 7 tested speaker-ID models: 0.00% EER, 1.0000 AUC across 122 real far-field house clips.",
+          "ruled_out": "Tested 6 heavier challengers (CAM++, ERes2NetV2, etc.): none beat WeSpeaker on far-field separation.",
+          "speed_v073": "114.0x RT GPU / 29.1x cold CPU (37.8x warm)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "nemotron-diar",
+          "name": "NVIDIA Nemotron-3-Diarization",
+          "license": "NVIDIA-Open",
+          "best_for": "Real-time meeting speaker labeling with up to 8 overlapping speakers",
+          "size": "102.1 MiB Q8_0",
+          "speed": "360.7x RT GPU / 139.9x RT CPU",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/Nemotron-3-Diarization-GGUF",
+          "cmd": "llama-voice-cli --download nemotron-diarizer --models-dir models",
+          "what_we_did": "Streaming 10 ms frame AOSC diarizer with live WebSocket UI and automatic speaker name matching via WeSpeaker.",
+          "before_after": "Labels 8 overlapping speakers in real time; 0 MiB VRAM when idle.",
+          "ruled_out": "Runs on CPU by default in smart-home setups so LLM VRAM stays untouched.",
+          "speed_v073": "275.4x cold / 360.7x warm GPU, 109.9x cold CPU",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        }
+      ]
+    },
+    {
+      "id": "tts",
+      "title": "Stage 5: Speech Synthesis & Voice Cloning",
+      "subtitle": "600+ languages · 5s clone · inline acting · 0 MiB idle sleep",
+      "items": [
+        {
+          "id": "omnivoice",
+          "name": "k2-fsa OmniVoice",
+          "license": "Apache-2.0",
+          "best_for": "Zero-shot voice cloning & text-described Voice Design across 600+ languages",
+          "size": "413.5 MiB Q5_0 (audio heads locked Q8_0) + 42.7 MiB F16 HiggsDAC",
+          "speed": "4.5x RT GPU (440 ms Clause-1 start)",
+          "languages": "600+ languages",
+          "hf_repo": "ArifiLabs/OmniVoice-GGUF",
+          "cmd": "llama-voice-cli --download omnivoice-pack --models-dir models",
+          "what_we_did": "Shrank 3x from ~1.3 GB PyTorch, locked audio heads to Q8_0, added Clause-1 streaming + prefix freeze, and fixed speaker timbre drift (cfg_cutoff=1.0).",
+          "before_after": "WeSpeaker voice similarity improved 0.626 -> 0.827; starts speaking in 0.44 s; unloads to 0 MiB GPU asleep.",
+          "ruled_out": "Tested Q4_K and <12 diffusion steps: both caused audible pronunciation and timbre drift, so we locked lossless Q5_0 + 16 steps.",
+          "speed_v073": "723 ms idle TTFA (3.6x RT), 0.0 ms busy stall (3.5x RT)",
+          "delta_v073": "0.0 ms stall under 6K LLM",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "kokoro",
+          "name": "Kokoro-82M",
+          "license": "Apache-2.0",
+          "best_for": "Fast everyday speech with 54 built-in studio voices and spoken math/code",
+          "size": "162 MiB Q8_0 / 216 MiB F16",
+          "speed": "13.5x RT GPU",
+          "languages": "9 languages",
+          "hf_repo": "ArifiLabs/Kokoro-82M-GGUF",
+          "cmd": "llama-voice-cli --download kokoro --models-dir models",
+          "what_we_did": "Zero-Python C++20 runtime with shared PronunciationLexicon + TextNormalizer (units g/ml/kcal/kg, code, math, currency).",
+          "before_after": "10 s of speech in 0.74 s; reads technical prose naturally without spelling out units awkwardly.",
+          "ruled_out": "Use OmniVoice or Qwen3-TTS when zero-shot voice cloning is needed.",
+          "speed_v073": "22.8x RT GPU (159.9 ms / 3.65 s)",
+          "delta_v073": "+69% vs v0.7.2",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "qwen3-tts",
+          "name": "Qwen3-TTS-12Hz 1.7B",
+          "license": "Apache-2.0",
+          "best_for": "Commercial-safe streaming emotion control (--instruct) with stateful CodecStream",
+          "size": "1.42 GiB Q5_0+CP:Q4_K + 165 MiB Q8_0 12 Hz decoder (F16 KV)",
+          "speed": "2.2x RT GPU (512 ms streaming start)",
+          "languages": "10 languages",
+          "hf_repo": "ArifiLabs/Qwen3-TTS-12Hz-GGUF",
+          "cmd": "llama-voice-cli --download qwen3-tts-pack --models-dir models",
+          "what_we_did": "Built stateful causal CodecStream ring buffers (3.6x faster GPU / 6.3x faster CPU) while keeping 12 Hz RVQ & convs in F16.",
+          "before_after": "Streaming decode runs 3.6x to 6.3x faster with bit-exact parity; full Q8_0/F16 also published on HF.",
+          "ruled_out": "Kept 12 Hz vocoder at Q8_0/F16; never quantized waveform conv layers below Q8_0.",
+          "speed_v073": "2.02x RT cold CLI (2.2x warm); 12 Hz BigVGAN 17.30x RT",
+          "delta_v073": "+38% BigVGAN GPU",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "breeze-tts",
+          "name": "Breeze-TTS-2",
+          "license": "Breeze-NC (Non-Commercial)",
+          "best_for": "Theatrical English character acting with inline (laugh)/(sigh) cues",
+          "size": "1.70 GiB arifi-q4hq (Q4_K backbone + Q8_0 heads + F16 KV)",
+          "speed": "1.14x RT GPU",
+          "languages": "English",
+          "hf_repo": "ArifiLabs/Breeze-TTS-2-GGUF",
+          "cmd": "llama-voice-cli --download actor-tts-pack --models-dir models",
+          "what_we_did": "Mixed-precision arifi-q4hq cut 763 MiB with zero ear-test loss and kept raw BigVGAN output clean by default.",
+          "before_after": "WeSpeaker likeness 0.8238 vs F16; -763 MiB smaller footprint.",
+          "ruled_out": "Dropped 6 sub-Q4 depth quants and disabled default stacked StudioFx+LavaSR which sounded over-processed.",
+          "speed_v073": "1.30x RT GPU (3198.5 ms / 4.00 s)",
+          "delta_v073": "+14% vs v0.7.2",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "kale-nano",
+          "name": "Kale-TTS-1-Nano",
+          "license": "Apache-2.0",
+          "best_for": "Ultra-light 100% CPU English speech on tiny laptops or low-power boxes",
+          "size": "22.6 MiB (0 MiB GPU)",
+          "speed": "118x RT CPU",
+          "languages": "English (10 US/UK voices)",
+          "hf_repo": "ArifiLabs/Kale-TTS-1-Nano-GGUF",
+          "cmd": "llama-voice-cli --download kale-nano --models-dir models",
+          "what_we_did": "Bundled CMUdict + neural KG2P in pure C++20 with zero Python or ONNX Runtime.",
+          "before_after": "Generates 10 s of clear speech in 85 ms on CPU with 0 MiB GPU.",
+          "ruled_out": "Use OmniVoice or Kokoro for multilingual or studio narrator quality.",
+          "speed_v073": "90.9x RT CPU (35.0 ms / 3.18 s)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "reverb-tts",
+          "name": "Reverb-TTS + Higgs Audio V2 Codec",
+          "license": "CC-BY-NC / Boson-Comm",
+          "best_for": "Fast 12x RT masked-diffusion cloning + shared 282x RT 24 kHz DAC vocoder",
+          "size": "311 MiB Q8_0 + 42.7 MiB F16 HiggsDAC",
+          "speed": "12x RT TTS / 282x RT DAC vocoder",
+          "languages": "7 languages",
+          "hf_repo": "ArifiLabs/Reverb-TTS-GGUF",
+          "cmd": "llama-voice-cli --download reverb-pack --models-dir models",
+          "what_we_did": "Kept shared HiggsDAC vocoder in lossless F16 (shared with OmniVoice to save VRAM).",
+          "before_after": "10 s decoded in 35 ms; 0 MiB idle GPU with --lazy-reverb.",
+          "ruled_out": "Prefer Apache-2.0 OmniVoice for commercial or 600+-language deployments.",
+          "speed_v073": "6.3x RT cold CLI (12x RT warm)",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        }
+      ]
+    },
+    {
+      "id": "studio-48k",
+      "title": "Stage 6: 48 kHz Restoration & Full-Duplex",
+      "subtitle": "Studio 48 kHz recovery + 59 to 71 ms interruptible two-way voice",
+      "items": [
+        {
+          "id": "ap-bwe",
+          "name": "AP-BWE (8k/16k/24k -> 48 kHz)",
+          "license": "MIT",
+          "best_for": "Deterministic zero-hiss 48 kHz speech bandwidth extension",
+          "size": "33.8 MiB Q8_0 (0 MiB GPU on CPU)",
+          "speed": "26 to 34x RT",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/AP-BWE-GGUF",
+          "cmd": "llama-voice-cli --download ap-bwe-24k --models-dir models",
+          "what_we_did": "Ported all 3 bandwidth checkpoints (8k, 16k, 24k -> 48 kHz) at lossless Q8_0 (corr=0.9998 vs F16).",
+          "before_after": "Clean high-band extension without generative hiss; won blind A/B vs FlashSR.",
+          "ruled_out": "Dropped FlashSR and blocked applying 16k->48k weights to 24 kHz TTS (caused -0.5 dB sizzle).",
+          "speed_v073": "30.35x RT GPU / 10.50x RT CPU",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "lavasr",
+          "name": "LavaSR v2 48 kHz",
+          "license": "Apache-2.0",
+          "best_for": "Ultra-fast real-time 48 kHz upscaling paired with DPDFNet or TTS",
+          "size": "14.9 MiB Q8_0",
+          "speed": "310.9x RT GPU / 153.6x RT CPU",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/LavaSR-v2-GGUF",
+          "cmd": "llama-voice-cli --download lavasr-v2 --models-dir models",
+          "what_we_did": "Added 8.5 kHz TTS crossover (--tts-restore-cutoff-hz) to preserve original 24 kHz speaker timbre.",
+          "before_after": "Restores noisy kitchen fan audio from DNSMOS 1.19 to 3.29 at 311x real-time.",
+          "ruled_out": "Fixed old 4 kHz phone-band crossover that dulled 4-12 kHz actor harmonics.",
+          "speed_v073": "159.1x cold / 310.9x warm GPU, 91.8x cold CPU",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "overtone",
+          "name": "Overtone Base 48 kHz",
+          "license": "Apache-2.0",
+          "best_for": "Heavy offline generative restoration of severely muffled intercom/phone clips",
+          "size": "35.2 MiB Q8_0",
+          "speed": "1.9 to 2.7x RT GPU",
+          "languages": "Language-agnostic audio",
+          "hf_repo": "ArifiLabs/Overtone-GGUF",
+          "cmd": "llama-voice-cli --download overtone-base --models-dir models",
+          "what_we_did": "Pure C++20 STFT flow-matching restorer matching PyTorch to corr=1.000000 on Vulkan.",
+          "before_after": "Rebuilds +42.9 dB of >8 kHz studio air from heavily muffled intercom recordings.",
+          "ruled_out": "Use deterministic AP-BWE or LavaSR for real-time live streaming where diffusion overhead is unnecessary.",
+          "speed_v073": "1.83x cold / 1.9 to 2.7x warm GPU",
+          "delta_v073": "",
+          "verified_release": "v0.7.3"
+        },
+        {
+          "id": "edgein-omni",
+          "name": "EdgeIn-Omni-2B",
+          "license": "CC-BY-NC-SA (Non-Commercial)",
+          "best_for": "Live interruptible voice calls with optional hybrid handoff to your larger local LLM + tools",
+          "size": "1.63 GiB 4-file pack (Q4_K thinker + Q5_0 audio/duplex + Q8_0/F16 12 Hz decoder, F16 KV)",
+          "speed": "3.95x RT GPU (70.9 ms first audio)",
+          "languages": "English + Mandarin (plus Auto brain router to any local LLM)",
+          "hf_repo": "ArifiLabs/EdgeIn-Omni-2B-GGUF",
+          "cmd": "llama-voice-cli --download edgein-pack --models-dir models",
+          "what_we_did": "Shrank 6.4 GiB upstream to 1.63 GiB while protecting 12 Hz codec convs/RVQ in F16/F32 and KV cache in F16; wired open-air DPDFNet echo guard + owner barge-in + Auto agent socket router.",
+          "before_after": "70.9 ms native first audio; live web search & smart-home tools via --agent-sock; zero self-echo loops.",
+          "ruled_out": "Blocked slow 3B offline Breeze TTS inside live Duplex Talk proxy; routed live custom voices strictly to fast hot OmniVoice.",
+          "speed_v073": "4.11x RT GPU (70.9 ms first audio)",
+          "delta_v073": "+4% vs v0.7.2",
+          "verified_release": "v0.7.3"
+        }
+      ]
+    }
+  ],
+  "quantization_gates": [
+    {
+      "model": "Inworld SAVA",
+      "role": "vad_eot",
+      "dtype": "Q8_0",
+      "disk_mib": 26.4,
+      "kv_cache_dtype": "F32",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "corr=0.99998 vs F16 (F16 corr=1.000000 vs PyTorch), 29.3x RT 1-core CPU, 0 MiB GPU"
+    },
+    {
+      "model": "EdgeIn-Omni-2B",
+      "role": "full_duplex_s2s",
+      "dtype": "Q4_K (thinker) + Q5_0 (audio/duplex) + Q8_0 (12 Hz decoder)",
+      "disk_mib": 1669.0,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0/F16/F32",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "6.4 -> 1.63 GiB, 70.9 ms first audio; 12 Hz decoder RVQ/convs kept F16/F32, output head Q6_K, EOS/read heads F32"
+    },
+    {
+      "model": "k2-fsa OmniVoice",
+      "role": "tts_clone",
+      "dtype": "Q5_0 (audio heads locked Q8_0)",
+      "disk_mib": 413.5,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0 + HiggsDAC F16",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "WeSpeaker similarity 0.827, 4.5x RT GPU, 440 ms Clause-1 TTFA; Q4_K rejected due to timbre drift"
+    },
+    {
+      "model": "Qwen3-TTS-12Hz 1.7B",
+      "role": "tts_streaming",
+      "dtype": "Q5_0 talker + Q4_K CodePredictor + Q8_0 12 Hz decoder",
+      "disk_mib": 1451.3,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0/F16",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "2.18-2.24x RT GPU, 512 ms streaming TTFA, DNSMOS + ear-verified; 12 Hz decoder convs/RVQ kept F16"
+    },
+    {
+      "model": "Breeze-TTS-2",
+      "role": "tts_acting",
+      "dtype": "arifi-q4hq (Q4_K backbone + Q8_0 heads)",
+      "disk_mib": 1741.0,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0 BigVGAN + F16 encoder",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "WeSpeaker likeness 0.8238 vs F16, 1.14x RT GPU, -763 MiB savings with zero ear-test loss"
+    },
+    {
+      "model": "Cohere Transcribe 2.0 Nano",
+      "role": "stt",
+      "dtype": "Q5_0",
+      "disk_mib": 315.2,
+      "kv_cache_dtype": "F16",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "Q8_0",
+      "measured_gate": "0.0% WER on clean close-mic, 25.5% WER far-field with adaptive DPDFNet, 56x RT single clip / 177.4x RT batched"
+    },
+    {
+      "model": "AP-BWE 24k->48k",
+      "role": "bwe_vocoder",
+      "dtype": "Q8_0",
+      "disk_mib": 33.8,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "corr=0.9998 vs F16, 26-34x RT, zero high-band hiss"
+    },
+    {
+      "model": "Overtone Base 48 kHz",
+      "role": "bwe_vocoder",
+      "dtype": "Q8_0",
+      "disk_mib": 35.2,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "corr=1.000000 vs F16, 1.91-2.73x RT Vulkan"
+    },
+    {
+      "model": "LavaSR v2 48 kHz",
+      "role": "bwe_vocoder",
+      "dtype": "Q8_0",
+      "disk_mib": 14.9,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "310.9x RT Vulkan / 153.6x RT CPU, DNSMOS SIG 3.49 / BAK 4.21 / OVRL 3.29"
+    },
+    {
+      "model": "Higgs Audio V2 DAC",
+      "role": "vocoder_codec",
+      "dtype": "F16",
+      "disk_mib": 42.7,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "F16",
+      "hf_reference_dtype": "F32",
+      "measured_gate": "282x RT shared 24 kHz vocoder, lossless F16 parity"
+    },
+    {
+      "model": "DPDFNet-8 (16 kHz / 48 kHz)",
+      "role": "denoiser",
+      "dtype": "Q8_0",
+      "disk_mib": 3.9,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "83x RT CPU (16 kHz), 0 MiB GPU, far-field WER 60.8% -> 25.5%"
+    },
+    {
+      "model": "VoxLock TSE",
+      "role": "target_speaker_extraction",
+      "dtype": "Q8_0",
+      "disk_mib": 27.0,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "Q8_0",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "24 ms causal, 0 MiB GPU, competing-speech WER 18.3% -> 1.1% (+10.8 dB SI-SDR)"
+    },
+    {
+      "model": "WeSpeaker ResNet34-LM",
+      "role": "speaker_id",
+      "dtype": "F16",
+      "disk_mib": 12.7,
+      "kv_cache_dtype": "none",
+      "head_or_vocoder_dtype": "F16",
+      "hf_reference_dtype": "F16",
+      "measured_gate": "EER 0.00%, AUC 1.0000 across 122 real far-field house clips"
+    }
+  ],
+  "ruled_out": [
+    {
+      "id": "srota-turn-q4k-primary",
+      "dropped": "Srota-Turn Q4_K (123.3 MiB) as primary Wyoming turn detector",
+      "measured": "70% natural end-of-turn @ 240 ms vs 100% SAVA; tighter Q4_K parity vs F16",
+      "why": "4.7x heavier and less accurate than SAVA Q8_0; kept only as optional legacy fallback",
+      "replaced_by": "Inworld SAVA Q8_0 (26.4 MiB, 0 MiB GPU, 29.3x RT CPU, corr=0.99998)"
+    },
+    {
+      "id": "english-eot-hard-veto",
+      "dropped": "Hardcoded English word-list hard-veto over neural SAVA end-of-turn",
+      "measured": "Overruled confident SAVA (p_eot=0.67 at 224 ms) to 1,824 ms; stripped Arabic/Chinese UTF-8 text",
+      "why": "English word lists cannot scale to multilingual speech and cause endless whack-a-mole",
+      "replaced_by": "Neural-first SAVA EOT (p_eot >= 0.65) + language-agnostic UTF-8 structural gate"
+    },
+    {
+      "id": "whisper-clean-oov-escalation",
+      "dropped": "Escalating clean-room OOV proper nouns to Whisper-large-v3-turbo",
+      "measured": "Worse spelling in 770-1,188 ms (8-12x slower than Cohere 61.6 ms)",
+      "why": "10x latency penalty with lower accuracy on clean proper nouns",
+      "replaced_by": "Clean-room adaptive attenuation gate (skips redundant raw rescue below 1.2 dB attenuation)"
+    },
+    {
+      "id": "clip-wide-snr",
+      "dropped": "Clip-wide p90 - p15 SNR estimator",
+      "measured": "Reported 25.5 dB on heavy reverb clip (fooled by one 100 ms dip)",
+      "why": "Single clip number misses mid-sentence fan/TV bursts and misleads adaptive gates",
+      "replaced_by": "1.2 s sliding-window sub-band local SNR (audio_snr.hpp)"
+    },
+    {
+      "id": "always-on-wpe-dereverb",
+      "dropped": "Always-on WPE dereverb before DPDFNet on mixed-noise smart-home mics",
+      "measured": "Harsh fan WER 22.6% -> 52.7%; real far-field WER 25.5% -> 37.3%",
+      "why": "Linear WPE amplifies broadband fan noise before denoising; opt-in only for quiet echo rooms",
+      "replaced_by": "Per-frame adaptive DPDFNet (--audio-filter-adaptive), --dereverb opt-in"
+    },
+    {
+      "id": "dpdfnet-over-6db-asr",
+      "dropped": "DPDFNet STFT attenuation above 6 dB (9/12 dB / 100% wet) for ASR",
+      "measured": "Far-field WER degraded monotonically from 25.5% to 60.8%",
+      "why": "Heavy neural masking erases faint far-field consonants (/f/, /t/, /s/)",
+      "replaced_by": "Per-frame adaptive 0 / 3.5 / 6.0 dB STFT attenuation ceiling"
+    },
+    {
+      "id": "omnivoice-q4k-and-low-steps",
+      "dropped": "OmniVoice Q4_K quantization and < 12 diffusion steps",
+      "measured": "Audible pronunciation and speaker timbre drift across 6-language audit",
+      "why": "Cutting diffusion steps or dropping below Q5_0 hurt zero-shot likeness",
+      "replaced_by": "Q5_0 (audio heads locked Q8_0) + 16-step (12 Clause-1) + cfg_cutoff=1.0"
+    },
+    {
+      "id": "flashsr-bwe",
+      "dropped": "FlashSR 48 kHz speech bandwidth extension",
+      "measured": "Higher artifact floor in blind A/B listening tests",
+      "why": "Outperformed by deterministic AP-BWE and LavaSR v2",
+      "replaced_by": "AP-BWE Q8_0 (corr=0.9998) + LavaSR v2 Q8_0 (310.9x RT)"
+    },
+    {
+      "id": "six-speaker-id-challengers",
+      "dropped": "6 heavier Speaker-ID challengers (CAM++, ERes2NetV2, etc.)",
+      "measured": "WeSpeaker ResNet34-LM F16 ranked #1 (0.00% EER, 1.0000 AUC across 122 clips)",
+      "why": "Heavier models added latency without beating WeSpeaker far-field separation",
+      "replaced_by": "WeSpeaker ResNet34-LM F16 (12.7 MiB) + adaptive VoicePrint & guest clustering"
+    },
+    {
+      "id": "breeze-default-studiofx",
+      "dropped": "Default StudioFx + LavaSR chain on Breeze-TTS-2 & alternate sub-Q4 depth quants",
+      "measured": "Pumped/over-processed audio; weaker actor likeness on alternate quants",
+      "why": "Clean BigVGAN output beat stacked post-FX; Q8_0 heads preserved acting timbre",
+      "replaced_by": "Breeze arifi-q4hq (Q4_K backbone + Q8_0 heads + F16 KV) with clean BigVGAN default"
+    }
+  ],
+  "web_console_tabs": [
+    {
+      "id": "enroll",
+      "name": "Voice ID Training",
+      "url": "?tab=enroll",
+      "img": "assets/locked/real_ui_enroll.png?v14",
+      "desc": "Enroll family or team members in 5 guided prompts (~20 s). Stores only a ~5 KB mathematical embedding, zero raw audio kept on disk."
+    },
+    {
+      "id": "tts",
+      "name": "TTS Studio",
+      "url": "?tab=tts",
+      "img": "assets/locked/real_ui_tts.png?v14",
+      "desc": "Audition all 6 speech engines side by side, upload a 5 to 10s voice clip to clone, or describe a new voice in plain English."
+    },
+    {
+      "id": "diar",
+      "name": "Live Diarize",
+      "url": "?tab=diar",
+      "img": "assets/locked/real_ui_diar.png?v14",
+      "desc": "Stream a live mic or WAV file to separate up to 8 overlapping speakers in real time, tag enrolled voices automatically, and export SRT/VTT."
+    },
+    {
+      "id": "duplex",
+      "name": "Duplex Talk",
+      "url": "?tab=duplex",
+      "img": "assets/locked/real_ui_duplex.png?v14",
+      "desc": "Hold an interruptible two-way voice conversation over open speakers with EdgeIn-Omni-2B (59 to 71 ms start) plus Room Speaker Echo Guard."
+    },
+    {
+      "id": "lab",
+      "name": "Denoise & Echo Lab",
+      "url": "?tab=lab",
+      "img": "assets/locked/real_ui_lab.png?v14",
+      "desc": "Upload noisy recordings to test DPDFNet-8, Loopback AEC, VoxLock target isolation, and 48 kHz bandwidth restoration side by side."
+    }
+  ],
+  "summary": {
+    "engines_total": 25,
+    "engines_verified": 25,
+    "dsp_stages_total": 5,
+    "hf_gguf_repos_total": 26,
+    "hf_gguf_files_total": 70,
+    "ctest_suites_total": 48,
+    "hero_headline": "Local voice AI, in one binary.",
+    "hero_sub": "Transcribe speech, clone voices, clean noisy mics, and run live two-way voice calls offline on Linux, Windows, and macOS with zero Python."
+  },
+  "hero_demo": {
+    "label": "Hear 12s C++20 voice output",
+    "title": "Joker: Python Venv Roast (48 kHz)",
+    "meta": "Breeze-TTS-2 + 48 kHz master · 0 Python",
+    "dur": "0:12",
+    "url": "ab/audio/02_joker_venv_roast_48k.wav",
+    "alt_label": "Atlas Roast",
+    "alt_title": "Atlas: Cloud API Roast (48 kHz)",
+    "alt_dur": "0:14",
+    "alt_url": "ab/audio/01_atlas_cloud_roast_48k.wav"
+  },
+  "workflows": [
+    {
+      "id": "dictation",
+      "name": "Voice Typing",
+      "short": "Dictate into any app",
+      "summary": "Hold a hotkey to transcribe technical English or 14+ languages straight into your active window with zero cloud lag.",
+      "visual": "assets/locked/scene_code.jpg",
+      "visual_kind": "scene",
+      "flow": [
+        "Microphone",
+        "DPDFNet Clean",
+        "Cohere 2.0 STT",
+        "Active App"
+      ],
+      "commands": [
+        "llama-voice-cli --download lite",
+        "llama-voice-dictate --models-dir models"
+      ],
+      "then": "Hold your push-to-talk hotkey in any editor, browser, or chat window on Linux, Windows, or macOS.",
+      "sync_ab": false,
+      "proof_mode": "words",
+      "proof_header": "Live Cohere Nano output (124 ms total, 85x RT, word-aligned)",
+      "proof_words": [
+        {
+          "word": "Hey",
+          "start": 0.05,
+          "end": 0.21
+        },
+        {
+          "word": "team,",
+          "start": 0.21,
+          "end": 0.63
+        },
+        {
+          "word": "please",
+          "start": 0.8,
+          "end": 1.16
+        },
+        {
+          "word": "merge",
+          "start": 1.16,
+          "end": 1.49
+        },
+        {
+          "word": "the",
+          "start": 1.49,
+          "end": 1.57
+        },
+        {
+          "word": "pull",
+          "start": 1.57,
+          "end": 1.81
+        },
+        {
+          "word": "request",
+          "start": 1.82,
+          "end": 2.33
+        },
+        {
+          "word": "before",
+          "start": 2.33,
+          "end": 2.61
+        },
+        {
+          "word": "3",
+          "start": 2.61,
+          "end": 2.95
+        },
+        {
+          "word": "30",
+          "start": 2.95,
+          "end": 3.24
+        },
+        {
+          "word": "p.m.,",
+          "start": 3.24,
+          "end": 3.76
+        },
+        {
+          "word": "ship",
+          "start": 4.09,
+          "end": 4.43
+        },
+        {
+          "word": "the",
+          "start": 4.43,
+          "end": 4.52
+        },
+        {
+          "word": "release",
+          "start": 4.52,
+          "end": 4.93
+        },
+        {
+          "word": "notes",
+          "start": 4.93,
+          "end": 5.23
+        },
+        {
+          "word": "tonight,",
+          "start": 5.23,
+          "end": 5.59
+        },
+        {
+          "word": "and",
+          "start": 5.68,
+          "end": 5.8
+        },
+        {
+          "word": "confirm",
+          "start": 5.8,
+          "end": 6.29
+        },
+        {
+          "word": "memory",
+          "start": 6.29,
+          "end": 6.66
+        },
+        {
+          "word": "stays",
+          "start": 6.66,
+          "end": 7.07
+        },
+        {
+          "word": "under",
+          "start": 7.07,
+          "end": 7.24
+        },
+        {
+          "word": "490",
+          "start": 7.24,
+          "end": 8.22
+        },
+        {
+          "word": "megabytes",
+          "start": 8.22,
+          "end": 8.84
+        },
+        {
+          "word": "with",
+          "start": 9.11,
+          "end": 9.26
+        },
+        {
+          "word": "zero",
+          "start": 9.26,
+          "end": 9.67
+        },
+        {
+          "word": "cloud",
+          "start": 9.67,
+          "end": 10.1
+        },
+        {
+          "word": "lag.",
+          "start": 10.1,
+          "end": 10.47
+        }
+      ],
+      "samples": [
+        {
+          "label": "Play Spoken Dictation (10s)",
+          "url": "demo/demo_dictation_tech.wav?v13",
+          "dur": "0:10"
+        }
+      ]
+    },
+    {
+      "id": "smart-home",
+      "name": "Smart Home",
+      "short": "Hands-free over loud speakers",
+      "summary": "Always-on custom wake words, speaker echo cancellation, and owner voice verification for Home Assistant without starving your local LLM.",
+      "visual": "assets/locked/real_ui_enroll.png?v14",
+      "visual_kind": "ui",
+      "flow": [
+        "Room Mic",
+        "AEC + DPDFNet (0 GPU)",
+        "Wake + Voice ID",
+        "Home Assistant"
+      ],
+      "commands": [
+        "llama-voice-cli --download balanced",
+        "llama-voice-server --profile balanced --idle-sleep-s 300"
+      ],
+      "then": "Open http://localhost:8080/?tab=enroll to train your Voice ID, then point Home Assistant Wyoming to ports 10301, 10207, and 10400.",
+      "sync_ab": true,
+      "proof_mode": "compare",
+      "proof_header": "220 ms Bluetooth speaker echo test (26.26 dB double-talk cancel, 0 MiB GPU)",
+      "samples": [
+        {
+          "label": "Before: Loud Speaker",
+          "badge": "RAW MIC (SPEAKER + VOICE)",
+          "badge_kind": "warn",
+          "hint": "Two voices overlap because the room speaker bleeds into the mic. Click \"After: AEC + DPDFNet\" while playing to erase the speaker.",
+          "transcript_label": "Raw STT heard:",
+          "transcript": "API. Page R just to say dim the living room lights to 20%. Dim the 10 minute kitchen runs offline.",
+          "url": "demo/demo_aec_01_before_echo.wav?v13",
+          "dur": "0:07"
+        },
+        {
+          "label": "After: AEC + DPDFNet",
+          "badge": "CLEANED ON CPU (0 MiB GPU)",
+          "badge_kind": "ok",
+          "hint": "Speaker echo erased completely in real time (auto-locked 204 ms Bluetooth delay). Only the user command remains.",
+          "transcript_label": "Recovered STT:",
+          "transcript": "Hey Jarvis, dim the living room lights to 20% and set a 10 minute kitchen timer.",
+          "url": "demo/demo_aec_02_after_aec.wav?v13",
+          "dur": "0:07"
+        }
+      ]
+    },
+    {
+      "id": "voice-cloning",
+      "name": "Voice Cloning",
+      "short": "Clone from 5s or describe in text",
+      "summary": "Clone any voice from a short clip into brand-new sentences across 600+ languages, act with inline cues, or render chapterized audiobooks.",
+      "visual": "assets/locked/real_ui_tts.png?v14",
+      "visual_kind": "ui",
+      "flow": [
+        "7s Source WAV",
+        "OmniVoice (414 MiB)",
+        "48 kHz Polish",
+        "Studio WAV"
+      ],
+      "commands": [
+        "llama-voice-cli --download studio",
+        "llama-voice-server --profile studio"
+      ],
+      "then": "Open http://localhost:8080/?tab=tts to clone clips, test 6 TTS engines, or run --batch-chapters for audiobooks.",
+      "sync_ab": false,
+      "proof_mode": "compare",
+      "proof_header": "Same 9.8s reference voice cloned & directed offline (all outputs WeSpeaker 0.80 to 0.88 vs source)",
+      "samples": [
+        {
+          "label": "1. Source Clip (9.8s)",
+          "badge": "INPUT REFERENCE CLIP",
+          "badge_kind": "neutral",
+          "hint": "Original 9.8-second English reference voice recording. Buttons 2, 3, and 4 are all the exact same speaker cloned offline.",
+          "transcript_label": "Source spoken text:",
+          "transcript": "Good afternoon. Every local voice model runs completely offline on one integrated GPU, with zero cloud lag and zero Python.",
+          "url": "demo/demo_clone_01_source.wav?v13",
+          "dur": "0:10"
+        },
+        {
+          "label": "2. Clone: EN (0.88)",
+          "badge": "SAME VOICE · WESPEAKER 0.88",
+          "badge_kind": "ok",
+          "hint": "Brand-new English sentence rendered offline in OmniVoice from the 9.8s clip (WeSpeaker likeness 0.8757).",
+          "transcript_label": "Cloned English:",
+          "transcript": "This voice was cloned locally in pure C++20 from an eight second clip, with zero cloud servers and zero Python.",
+          "url": "demo/demo_clone_02_en.wav?v13",
+          "dur": "0:09"
+        },
+        {
+          "label": "3. Clone: FR Keeps Accent (0.80)",
+          "badge": "SAME VOICE CROSS-LINGUAL · WESPEAKER 0.80",
+          "badge_kind": "ok",
+          "hint": "Exact same voice speaking French offline with --lang fr (WeSpeaker 0.7990), preserving his natural English accent.",
+          "transcript_label": "Cloned French (keeps English accent):",
+          "transcript": "Et maintenant, exactement la même voix parle français hors ligne, directement sur votre ordinateur.",
+          "url": "demo/demo_clone_03_fr.wav?v13",
+          "dur": "0:07"
+        },
+        {
+          "label": "4. Clone: Keynote (0.88)",
+          "badge": "SAME VOICE DIRECTED · WESPEAKER 0.88",
+          "badge_kind": "ok",
+          "hint": "Exact same cloned voice (WeSpeaker 0.8754), coached by plain-English --instruct into an excited keynote host via Breeze-TTS-2.",
+          "transcript_label": "Directed energetic delivery:",
+          "transcript": "Hold everything! Twenty-five local audio models in one tiny C++20 binary, running right on your desk with zero cloud fees!",
+          "url": "demo/demo_dir_hype_48k.wav?v13",
+          "dur": "0:09"
+        }
+      ]
+    },
+    {
+      "id": "meeting-notes",
+      "name": "Meeting Notes",
+      "short": "Real 8-speaker transcripts",
+      "summary": "Separate up to 8 overlapping speakers in real time, identify enrolled voices or auto-label guests, and export SRT, VTT, or JSON.",
+      "visual": "assets/locked/real_ui_diar.png?v14",
+      "visual_kind": "ui",
+      "flow": [
+        "Meeting Audio",
+        "Nemotron (69.0 ms)",
+        "Cohere (344.5 ms)",
+        "SRT / VTT"
+      ],
+      "commands": [
+        "llama-voice-cli --download studio",
+        "llama-voice-server --profile studio"
+      ],
+      "then": "Open http://localhost:8080/?tab=diar, click Start Mic Stream or Stream WAV File, and export speaker notes.",
+      "sync_ab": false,
+      "proof_mode": "turns",
+      "proof_header": "Real 3-person meeting (AMI Corpus, CC-BY) · 3 speakers found in 69.0 ms, transcribed in 344.5 ms",
+      "proof_turns": [
+        {
+          "id": 1,
+          "label": "Speaker 1",
+          "start": 0.18,
+          "end": 5.89,
+          "text": "We'll keep in touch by email if we need anything. I guess we'll see you on Thursday"
+        },
+        {
+          "id": 1,
+          "label": "Speaker 1",
+          "start": 8.26,
+          "end": 10.58,
+          "text": "and Monday. Mm-hmm."
+        },
+        {
+          "id": 2,
+          "label": "Speaker 2",
+          "start": 11.41,
+          "end": 13.77,
+          "text": "Yeah, we do. Do we need another meeting this week?"
+        },
+        {
+          "id": 3,
+          "label": "Speaker 3",
+          "start": 14.09,
+          "end": 20.18,
+          "text": "Mm, probably not. I mean, just get work done. I think that's what I've got to do."
+        }
+      ],
+      "samples": [
+        {
+          "label": "Play 3-Speaker Meeting (20s)",
+          "url": "demo/demo_meeting_ami_19s.wav?v13",
+          "dur": "0:20"
+        }
+      ]
+    },
+    {
+      "id": "voice-chat",
+      "name": "Interruptible Chat",
+      "short": "Talk & interrupt mid-sentence",
+      "summary": "Hold a live back-and-forth voice conversation in your browser with 75 ms first audio, mid-sentence barge-in, and handoff to your local LLM.",
+      "visual": "assets/locked/real_ui_duplex.png?v14",
+      "visual_kind": "ui",
+      "flow": [
+        "Browser Mic",
+        "EdgeIn-Omni-2B",
+        "75 ms Reply",
+        "Mid-Word Interrupt"
+      ],
+      "commands": [
+        "llama-voice-cli --download duplex-edgein",
+        "llama-voice-server --profile duplex"
+      ],
+      "then": "Open http://localhost:8080/?tab=duplex and click Start Call with Room Speaker Echo Guard enabled.",
+      "sync_ab": false,
+      "proof_mode": "turns",
+      "proof_header": "Real EdgeIn-Omni-2B speech-to-speech call (59.2 ms start, 1.63 GiB 4-file pack)",
+      "proof_turns": [
+        {
+          "id": 1,
+          "label": "Caller (Audio In)",
+          "start": 0.0,
+          "end": 4.38,
+          "text": "In one short sentence, how does offline voice software protect my privacy?"
+        },
+        {
+          "id": 2,
+          "label": "EdgeIn-2B (59.2 ms)",
+          "start": 4.6,
+          "end": 16.52,
+          "text": "Offline voice software protects your privacy by processing and storing all your voice data locally on your device, ensuring that no voice recordings are ever transmitted to or stored on any external server or cloud service."
+        }
+      ],
+      "samples": [
+        {
+          "label": "Play Live Voice Exchange (17s)",
+          "url": "demo/demo_edgein_duplex.wav?v13",
+          "dur": "0:17"
+        }
+      ]
+    },
+    {
+      "id": "api-mcp",
+      "name": "Local API & Lab",
+      "short": "OpenAI drop-in, MCP & voice isolation",
+      "summary": "Point Open-WebUI, Python/JS apps, or coding agents (Antigravity, Cursor) at localhost:8080 for speech, transcription, denoising, and target-speaker isolation.",
+      "visual": "assets/locked/real_ui_lab.png?v14",
+      "visual_kind": "ui",
+      "flow": [
+        "Your App / Agent",
+        "HTTP / WS / MCP",
+        "llama-voice-server",
+        "Audio / Text"
+      ],
+      "commands": [
+        "llama-voice-cli --download balanced",
+        "llama-voice-server --profile balanced --port 8080"
+      ],
+      "then": "Point any OpenAI base URL to http://127.0.0.1:8080/v1, register /mcp, or open http://localhost:8080/?tab=lab.",
+      "sync_ab": true,
+      "proof_mode": "compare",
+      "proof_header": "VoxLock 2-speaker isolation demo (24 ms causal CPU, 0 MiB GPU, 13.5x RT)",
+      "samples": [
+        {
+          "label": "Before: 2 Voices Talking",
+          "badge": "RAW MIX (2 OVERLAPPING VOICES)",
+          "badge_kind": "warn",
+          "hint": "Two different people speak on top of each other on one mic. Click \"After: VoxLock Target\" while playing to mute the background man.",
+          "transcript_label": "Competing voices in raw mic:",
+          "transcript": "Man: \"Actually, I think the quarterly report needs another round...\" + Woman: \"Jarvis, please turn off the living room lights...\"",
+          "url": "demo/demo_voxlock_01_before_mix.wav?v13",
+          "dur": "0:05"
+        },
+        {
+          "label": "After: VoxLock Target",
+          "badge": "TARGET ISOLATED ON CPU (0 MiB GPU)",
+          "badge_kind": "ok",
+          "hint": "Background speaker stripped in 359 ms on CPU AVX-512; only the enrolled target voice comes through.",
+          "transcript_label": "Isolated target voice:",
+          "transcript": "Jarvis, please turn off the living room lights and set the thermostat to 70 degrees.",
+          "url": "demo/demo_voxlock_02_after_voxlock.wav?v13",
+          "dur": "0:05"
+        }
+      ]
+    }
+  ],
+  "audio_categories": [
+    {
+      "id": "before-after-noise",
+      "name": "Fan Noise Cleanup (Live A/B)",
+      "sync_ab": true,
+      "clips": [
+        {
+          "art": "assets/locked/scene_fan.jpg",
+          "ab_tag": "Before (Fan)",
+          "title": "Raw Mic Next to Roaring Kitchen Fan (v0.7.3)",
+          "short": "1. Raw Noisy (+4.5 dB Fan)",
+          "sub": "Unprocessed 48 kHz mic input",
+          "dur": "0:11",
+          "hook": "Press play, then click DPDFNet 48k mid-sentence to hear the roaring exhaust fan vanish at the exact same second.",
+          "quote": "\"Raw microphone input beside a loud kitchen exhaust fan.\"",
+          "url": "demo/demo_fan_01_before_5db.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_fan.jpg",
+          "ab_tag": "DPDFNet 48k CPU",
+          "title": "DPDFNet-8 48 kHz HR Cleanup (18x RT CPU, 0 VRAM)",
+          "short": "2. DPDFNet-8 48k CPU",
+          "sub": "Native 48 kHz · 617 ms · 0 MiB GPU",
+          "dur": "0:11",
+          "hook": "Native 48 kHz 8-block DPDFNet strips the roaring fan on CPU in 617 ms while preserving full 48 kHz speech clarity.",
+          "quote": "\"Exhaust fan erased on CPU at native 48 kHz with zero GPU memory.\"",
+          "url": "demo/demo_fan_02_dpdfnet8_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_fan.jpg",
+          "ab_tag": "16k + LavaSR 48k",
+          "title": "DPDFNet-8 16k + LavaSR v2 48 kHz",
+          "short": "3. + LavaSR v2 48 kHz",
+          "sub": "15 MiB · 311x RT GPU",
+          "dur": "0:11",
+          "hook": "Fast 16 kHz denoise plus generative 48 kHz upper-band recovery at 311x real-time.",
+          "quote": "\"Fast 16k cleanup upscaled to crisp 48 kHz studio clarity.\"",
+          "url": "demo/demo_fan_03_dpdfnet_lavasr_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_fan.jpg",
+          "ab_tag": "16k + AP-BWE 48k",
+          "title": "DPDFNet-8 16k + AP-BWE 48 kHz (Zero-Hiss)",
+          "short": "4. + AP-BWE 48 kHz",
+          "sub": "Deterministic 48 kHz · 0 hiss",
+          "dur": "0:11",
+          "hook": "Extends 16 kHz denoised speech deterministically to 48 kHz with zero generative hiss.",
+          "quote": "\"Deterministic 48 kHz upper band with zero artificial hiss.\"",
+          "url": "demo/demo_fan_04_dpdfnet_apbwe_48k.wav?v13"
+        }
+      ]
+    },
+    {
+      "id": "before-after-rescue",
+      "name": "48 kHz Intercom Rescue (Live A/B)",
+      "sync_ab": true,
+      "clips": [
+        {
+          "art": "assets/locked/scene_intercom.jpg",
+          "ab_tag": "Before (8 kHz)",
+          "title": "Muffled 8 kHz Intercom Source",
+          "short": "1. Before (Muffled 8 kHz)",
+          "sub": "Dead above 4 kHz",
+          "dur": "0:11",
+          "hook": "Toggle live between the muffled 8 kHz intercom source and the 48 kHz restored versions mid-playback.",
+          "quote": "\"99.9% of energy trapped below 4 kHz.\"",
+          "url": "ab/audio/05a_overtone_before_muffled_48k.wav"
+        },
+        {
+          "art": "assets/locked/scene_intercom.jpg",
+          "ab_tag": "After: Overtone",
+          "title": "Restored with Overtone Base 48 kHz",
+          "short": "2. After Overtone 48 kHz",
+          "sub": "35 MiB Q8_0 · +42.9 dB highs",
+          "dur": "0:11",
+          "hook": "Rebuilds missing studio air offline in pure C++20 with exact PyTorch parity.",
+          "quote": "\"Rebuilt studio presence offline (corr=1.000000).\"",
+          "url": "ab/audio/05b_overtone_after_restored_48k.wav"
+        },
+        {
+          "art": "assets/locked/scene_intercom.jpg",
+          "ab_tag": "After: AP-BWE",
+          "title": "Restored with MIT AP-BWE 48 kHz",
+          "short": "3. After AP-BWE 48 kHz",
+          "sub": "10.5x RT CPU · 0 MiB GPU",
+          "dur": "0:11",
+          "hook": "Restores 4 to 24 kHz bandwidth deterministically on CPU in 1.07 s.",
+          "quote": "\"Full 4 to 24 kHz highs restored on CPU.\"",
+          "url": "ab/audio/05c_apbwe_after_restored_48k.wav"
+        }
+      ]
+    },
+    {
+      "id": "regional-accents",
+      "name": "Regional Accents (Voice Design)",
+      "sync_ab": false,
+      "clips": [
+        {
+          "art": "assets/locked/scene_world.jpg",
+          "title": "Parisian French (Voice Design, 48 kHz)",
+          "short": "1. French (Paris)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:08",
+          "hook": "Text-prompted native Parisian French voice (no reference clip) synthesized offline in OmniVoice + AP-BWE 48 kHz.",
+          "quote": "\"Bonjour à tous. Cette voix tourne cent pour cent hors ligne en français parisien, directement sur votre ordinateur.\"",
+          "url": "demo/demo_accent_fr_parisian_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_world.jpg",
+          "title": "Quebecois French (Voice Design, 48 kHz)",
+          "short": "2. French (Quebec)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:07",
+          "hook": "Text-prompted Quebecois Canadian French voice (no reference clip) from the same 414 MiB offline model.",
+          "quote": "\"Salut la gang ! Ici ça roule cent pour cent hors ligne en français québécois, direct sur votre ordi.\"",
+          "url": "demo/demo_accent_fr_quebec_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_world.jpg",
+          "title": "Mexican Spanish (Voice Design, 48 kHz)",
+          "short": "3. Spanish (Mexico)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:07",
+          "hook": "Text-prompted Mexican Spanish broadcast voice (no reference clip), upscaled deterministically to 48 kHz.",
+          "quote": "\"Hola a todos. Esta voz funciona completamente sin conexión en español mexicano, rápido y local.\"",
+          "url": "demo/demo_accent_es_mexico_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_world.jpg",
+          "title": "Castilian Spanish (Voice Design, 48 kHz)",
+          "short": "4. Spanish (Spain)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:07",
+          "hook": "Text-prompted Castilian European Spanish voice (no reference clip) from Madrid.",
+          "quote": "\"Hola a todos. Esta voz funciona completamente sin conexión en español de España, directamente en tu ordenador.\"",
+          "url": "demo/demo_accent_es_spain_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_world.jpg",
+          "title": "Bosnian Offline (Voice Design, 600+ Langs)",
+          "short": "5. Bosnian (600+ Langs)",
+          "sub": "OmniVoice Q5_0 · 414 MiB",
+          "dur": "0:06",
+          "hook": "Rolled-R Bosnian speech synthesized offline from one 414 MiB GGUF (DNSMOS 3.40).",
+          "quote": "\"Clean multilingual articulation across 600+ languages without internet.\"",
+          "url": "ab/audio/05b_omni_bs.wav"
+        }
+      ]
+    },
+    {
+      "id": "voice-direction-acting",
+      "name": "Character Acting & Direction",
+      "sync_ab": false,
+      "clips": [
+        {
+          "art": "assets/locked/real_ui_tts.png?v14",
+          "title": "Same Voice Directed: Calm Documentary (0.88 match)",
+          "short": "1. Directed: Calm Doc",
+          "sub": "Breeze-TTS-2 --instruct · 48k",
+          "dur": "0:10",
+          "hook": "Same cloned reference voice directed with --instruct into a slow, calm late-night documentary narrator (WeSpeaker 0.88).",
+          "quote": "\"In a quiet room, your voice stays on your own machine. No distant server, no hidden logs.\"",
+          "url": "demo/demo_dir_calm_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_whisper_male.jpg",
+          "title": "Text-Described Close-Mic Whisper (0 Ref Clip)",
+          "short": "4. Text-Prompt Whisper",
+          "sub": "OmniVoice Voice Design",
+          "dur": "0:06",
+          "hook": "Prompted solely from text: 'male, low pitch, British accent, whisper' with zero reference clip.",
+          "quote": "\"Close-mic breathy whisper generated purely from text.\"",
+          "url": "ab/audio/04a_omni_vd_whisper.wav"
+        },
+        {
+          "art": "assets/locked/scene_elderly.jpg",
+          "title": "Text-Described Elderly + [sigh]",
+          "short": "5. Elderly + [sigh]",
+          "sub": "OmniVoice Expressive",
+          "dur": "0:07",
+          "hook": "Expressive storyteller voice cast from text with natural inline sigh cues.",
+          "quote": "\"Aged storyteller voice with inline [sigh] delivery.\"",
+          "url": "demo/demo_elderly_sigh_leveled.wav?v13"
+        }
+      ]
+    },
+    {
+      "id": "podcast-code-franglish",
+      "name": "Studio Podcast & Spoken Code",
+      "sync_ab": false,
+      "clips": [
+        {
+          "art": "assets/locked/scene_warm_female.jpg",
+          "title": "2-Person Studio Podcast Banter (48 kHz)",
+          "short": "1. 2-Person Podcast (24s)",
+          "sub": "OmniVoice + AP-BWE · 48 kHz",
+          "dur": "0:24",
+          "hook": "Natural 4-turn studio conversation between two offline AI hosts rendered locally in one C++20 binary.",
+          "quote": "\"Wait, so you replaced Whisper, Piper, openWakeWord, and a denoiser with just one executable?\" \"On a mini PC, right beside your monitor.\"",
+          "url": "demo/demo_podcast_duo_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_dimitri_fr.jpg",
+          "title": "Dimitri: Franglish Datacenter",
+          "short": "2. Dimitri: Franglish",
+          "sub": "OmniVoice · Code-Switch",
+          "dur": "0:12",
+          "hook": "Intentional French-English code-switching in one cloned offline voice.",
+          "quote": "\"C'est un datacenter dans un petit mini-PC.\"",
+          "url": "ab/audio/03_dimitri_franglish_datacenter_48k.wav"
+        },
+        {
+          "art": "assets/locked/scene_code.jpg",
+          "title": "Spoken Math, Code & Units (Kokoro)",
+          "short": "3. Spoken Math & Code",
+          "sub": "Kokoro-82M · 22.8x RT",
+          "dur": "0:12",
+          "hook": "Reads C++20, GGUF, equations, and nutrition units (241.3g, 500ml) natively.",
+          "quote": "\"No spelling out C-plus-plus or choking on 500ml.\"",
+          "url": "ab/audio/06_kokoro_spoken_math_code.wav"
+        }
+      ]
+    }
+  ],
+  "pillar_comparisons": {
+    "speed": {
+      "title": "Speed: Original Base vs. v0.7.3",
+      "subtitle": "Measured on consumer Linux x64 (Ryzen 7 7840HS / Radeon 780M iGPU). Longer orange bar = faster.",
+      "items": [
+        {
+          "label": "Inworld SAVA (Turn Detect)",
+          "base": "1.0x (PyTorch 4-thread CPU)",
+          "now": "11.4x faster (1.36 ms, 1 core)",
+          "base_pct": 9,
+          "now_pct": 100,
+          "delta": "11.4x"
+        },
+        {
+          "label": "Cohere 2.0 Word Align",
+          "base": "125.3 ms full-vocab",
+          "now": "18.9 ms sparse Vulkan",
+          "base_pct": 15,
+          "now_pct": 100,
+          "delta": "6.6x"
+        },
+        {
+          "label": "Qwen3 12 Hz CPU Decode",
+          "base": "1.0x uncached window",
+          "now": "6.3x stateful + fused Snake1D",
+          "base_pct": 16,
+          "now_pct": 100,
+          "delta": "6.3x"
+        },
+        {
+          "label": "VoxLock Voice Isolation",
+          "base": "~4.0x RT initial C++",
+          "now": "20.9x RT Pack16 CPU",
+          "base_pct": 19,
+          "now_pct": 100,
+          "delta": "5.2x"
+        },
+        {
+          "label": "Kokoro-82M Speech",
+          "base": "10.1x RT (v0.3.0 port)",
+          "now": "22.8x RT (v0.7.3 Vulkan)",
+          "base_pct": 44,
+          "now_pct": 100,
+          "delta": "2.25x"
+        }
+      ]
+    },
+    "footprint": {
+      "title": "Footprint: Original Base vs. v0.7.3 (Voice Layer Only)",
+      "subtitle": "Smaller disk weights and GPU idle sleep (unloads GPU weights; always-on CPU server still holds ~0.3 to 0.5 GiB RAM). Shorter orange bar = smaller.",
+      "items": [
+        {
+          "label": "Idle GPU VRAM (Voice Asleep)",
+          "base": "2.40 GiB locked on GPU (v0.1)",
+          "now": "GPU weights unloaded (~0.3 GiB CPU RAM stays on)",
+          "base_pct": 100,
+          "now_pct": 14,
+          "delta": "GPU freed"
+        },
+        {
+          "label": "EdgeIn-Omni-2B Full-Duplex",
+          "base": "6.40 GiB upstream PyTorch",
+          "now": "1.63 GiB disk (~2.2 GiB active)",
+          "base_pct": 100,
+          "now_pct": 34,
+          "delta": "3.9x smaller"
+        },
+        {
+          "label": "OmniVoice (600+ Langs)",
+          "base": "1.30 GiB + Python venv",
+          "now": "0.40 GiB disk (414 MiB Q5_0)",
+          "base_pct": 100,
+          "now_pct": 31,
+          "delta": "3.2x smaller"
+        },
+        {
+          "label": "Balanced Smart-Home Voice",
+          "base": "4 to 6 Python services (~4+ GiB)",
+          "now": "~0.6 GiB idle to ~1.5 GiB active (voice only)",
+          "base_pct": 100,
+          "now_pct": 32,
+          "delta": "~3x leaner"
+        },
+        {
+          "label": "Breeze-TTS-2 GPU VRAM",
+          "base": "2.20 GiB initial Vulkan",
+          "now": "1.44 GiB active (arifi-q4hq + mmap)",
+          "base_pct": 100,
+          "now_pct": 65,
+          "delta": "-763 MiB"
+        }
+      ]
+    },
+    "reliability": {
+      "title": "Real-World Room Reliability",
+      "subtitle": "Measured on real noisy rooms, Bluetooth speakers, and concurrent 35B LLM load. Lower errors / zero stalls.",
+      "items": [
+        {
+          "label": "Busy-GPU Streaming Stall",
+          "base": "3,230 ms cut (concurrent 35B LLM)",
+          "now": "0.0 ms stall (dynamic CPU vocoder)",
+          "base_pct": 100,
+          "now_pct": 3,
+          "delta": "0 ms stall"
+        },
+        {
+          "label": "Far-Field Noisy Room WER",
+          "base": "60.8% (hard-wet denoiser)",
+          "now": "25.5% (10 ms adaptive DPDFNet)",
+          "base_pct": 100,
+          "now_pct": 42,
+          "delta": "-35.3 pts"
+        },
+        {
+          "label": "Competing Speech WER",
+          "base": "18.3% raw room mic",
+          "now": "1.1% (24 ms VoxLock isolation)",
+          "base_pct": 100,
+          "now_pct": 6,
+          "delta": "-17.2 pts"
+        },
+        {
+          "label": "Bluetooth 280 ms Echo Cancel",
+          "base": "0.6 dB ERLE (locked at 0 ms)",
+          "now": "19.3 dB ERLE (auto-relock 400 ms)",
+          "base_pct": 3,
+          "now_pct": 100,
+          "delta": "+18.7 dB"
+        },
+        {
+          "label": "Empty-Room & TV False Wakes",
+          "base": "147 false peaks (bypassed Stage-2)",
+          "now": "0/10 FP, 100% recall (enrolled)",
+          "base_pct": 100,
+          "now_pct": 3,
+          "delta": "0 false wakes"
+        }
+      ]
+    },
+    "capabilities": {
+      "title": "Stack Growth: v0.1.0 -> v0.7.3",
+      "subtitle": "All 25 neural models and 5 CPU DSP stages compiled into one MITNC-1.0 C++20 binary, 25/25 verified on v0.7.3.",
+      "items": [
+        {
+          "label": "Neural Voice & Audio Models",
+          "base": "5 models (v0.1.0)",
+          "now": "25 models (25/25 verified v0.7.3)",
+          "base_pct": 20,
+          "now_pct": 100,
+          "delta": "+20 models"
+        },
+        {
+          "label": "Zero-VRAM CPU Acoustic DSPs",
+          "base": "0 DSP filters (v0.1.0)",
+          "now": "5 DSPs (AEC, DOA/LCMV, WPE, AGC)",
+          "base_pct": 4,
+          "now_pct": 100,
+          "delta": "0 MiB GPU"
+        },
+        {
+          "label": "Offline TTS Languages",
+          "base": "1 language (English only)",
+          "now": "600+ languages (OmniVoice)",
+          "base_pct": 5,
+          "now_pct": 100,
+          "delta": "600+ langs"
+        },
+        {
+          "label": "Offline STT Languages",
+          "base": "1 language (Moonshine EN)",
+          "now": "99 languages (Whisper + Cohere)",
+          "base_pct": 5,
+          "now_pct": 100,
+          "delta": "99 langs"
+        },
+        {
+          "label": "Built-In Protocols & UI",
+          "base": "CLI only (v0.1.0)",
+          "now": "OpenAI, Wyoming, WebRTC, MCP, Web UI",
+          "base_pct": 15,
+          "now_pct": 100,
+          "delta": "6 interfaces"
+        }
+      ]
+    }
+  },
+  "presets": [
+    {
+      "id": "lite",
+      "name": "Lite",
+      "role": "CPU-Only",
+      "sub": "Fast CPU voice typing, wake word, and voice ID with zero GPU usage.",
+      "disk": "485 MiB",
+      "mem_gb": 0.49,
+      "mem_range": "~0.5 GiB (0 GPU)",
+      "system_rec": "8 GB+ PC",
+      "rss_mib": 503,
+      "vram_mib": 0,
+      "dl": "lite",
+      "profile": "lite",
+      "ggufs": [
+        [
+          "DPDFNet-8",
+          "4 MiB"
+        ],
+        [
+          "SAVA",
+          "26 MiB"
+        ],
+        [
+          "Wake",
+          "5 MiB"
+        ],
+        [
+          "WeSpeaker",
+          "13 MiB"
+        ],
+        [
+          "Cohere Nano",
+          "315 MiB"
+        ],
+        [
+          "Kale Nano",
+          "23 MiB"
+        ]
+      ],
+      "tradeoff": "Runs purely on CPU (~0.5 GiB RAM, never touches GPU). Ideal for 8 GB laptops or keeping 100% of GPU memory reserved for a local LLM.",
+      "next_step": "Open http://localhost:8080/ for browser testing, or run llama-voice-dictate for desktop voice typing."
+    },
+    {
+      "id": "balanced",
+      "name": "Balanced",
+      "role": "Smart Home + Clone",
+      "sub": "600+ lang cloning, noisy-room wake, Bluetooth AEC, and 48 kHz voice.",
+      "disk": "834 MiB",
+      "mem_gb": 0.63,
+      "mem_range": "~0.6 to 1.5 GiB",
+      "system_rec": "16 to 32 GB+",
+      "rss_mib": 303,
+      "vram_mib": 342,
+      "dl": "balanced",
+      "profile": "balanced",
+      "ggufs": [
+        [
+          "DPDFNet-8",
+          "4 MiB"
+        ],
+        [
+          "SAVA",
+          "26 MiB"
+        ],
+        [
+          "Wake",
+          "5 MiB"
+        ],
+        [
+          "WeSpeaker",
+          "13 MiB"
+        ],
+        [
+          "Cohere Nano",
+          "315 MiB"
+        ],
+        [
+          "OmniVoice",
+          "414 MiB"
+        ],
+        [
+          "HiggsDAC",
+          "43 MiB"
+        ],
+        [
+          "LavaSR v2",
+          "15 MiB"
+        ]
+      ],
+      "tradeoff": "Voice layer uses ~0.6 GiB idle up to ~1.5 GiB when speaking/cloning. Idle sleep unloads GPU weights while keeping ~0.3 GiB CPU RAM for always-on wake.",
+      "next_step": "Open http://localhost:8080/ or connect Home Assistant Wyoming / any OpenAI client."
+    },
+    {
+      "id": "duplex",
+      "name": "Live Call",
+      "role": "Full-Duplex",
+      "sub": "Interruptible two-way voice chat (EdgeIn-Omni-2B, 59 to 71 ms start).",
+      "disk": "1.65 GiB",
+      "mem_gb": 2.2,
+      "mem_range": "~2.2 GiB active",
+      "system_rec": "16 GB+ PC",
+      "rss_mib": 520,
+      "vram_mib": 1630,
+      "dl": "duplex-edgein",
+      "profile": "duplex",
+      "ggufs": [
+        [
+          "EdgeIn-Omni-2B",
+          "1.63 GiB"
+        ],
+        [
+          "DPDFNet-8",
+          "4 MiB"
+        ],
+        [
+          "Loopback AEC",
+          "0 B"
+        ]
+      ],
+      "tradeoff": "Unified 2B speech-to-speech model (~2.2 GiB active RAM + GPU) with optional handoff to a larger local LLM.",
+      "next_step": "Open http://localhost:8080/?tab=duplex and click Start Call."
+    },
+    {
+      "id": "studio",
+      "name": "Studio",
+      "role": "8-Speaker + 48 kHz",
+      "sub": "Live 8-speaker meetings, target voice isolation, cloning, and 48 kHz restore.",
+      "disk": "986 MiB",
+      "mem_gb": 1.1,
+      "mem_range": "~1.1 to 2.5 GiB",
+      "system_rec": "16 to 32 GB+",
+      "rss_mib": 437,
+      "vram_mib": 692,
+      "dl": "studio",
+      "profile": "studio",
+      "ggufs": [
+        [
+          "Nemotron Diarize",
+          "102 MiB"
+        ],
+        [
+          "VoxLock TSE",
+          "27 MiB"
+        ],
+        [
+          "WeSpeaker",
+          "13 MiB"
+        ],
+        [
+          "Cohere Nano",
+          "315 MiB"
+        ],
+        [
+          "OmniVoice",
+          "414 MiB"
+        ],
+        [
+          "HiggsDAC",
+          "43 MiB"
+        ],
+        [
+          "LavaSR v2",
+          "15 MiB"
+        ]
+      ],
+      "tradeoff": "Voice layer uses ~1.1 GiB at boot up to ~2.5 GiB peak when diarization, cloning, and restoration run together. Idle sleep releases GPU weights (~0.4 GiB CPU RAM stays on).",
+      "next_step": "Open http://localhost:8080/?tab=diar for live meetings or ?tab=tts for Voice Studio."
+    }
+  ],
+  "model_compare": {
+    "method_note": "Radar scores normalize measured v0.7.3 speed, disk size, language count, hardware independence, and verified capabilities so trade-offs are easy to spot. Exact measured values appear in the table below.",
+    "stages": [
+      {
+        "id": "tts",
+        "label": "Speech & Cloning (6)",
+        "same_prompt_quote": "Local voice synthesis should be fast, private, and indistinguishable from studio audio. Running every neural layer natively in C++ eliminates Python overhead and keeps latency low.",
+        "axes": [
+          {
+            "id": "speed",
+            "label": "Speed (x RT)"
+          },
+          {
+            "id": "footprint",
+            "label": "Small Size"
+          },
+          {
+            "id": "languages",
+            "label": "Languages"
+          },
+          {
+            "id": "cloning",
+            "label": "Cloning"
+          },
+          {
+            "id": "acting",
+            "label": "Acting & Style"
+          },
+          {
+            "id": "cpu_ease",
+            "label": "Low GPU Need"
+          }
+        ],
+        "presets": [
+          {
+            "id": "top3",
+            "label": "Top 3 Picks",
+            "models": [
+              "k2-fsa OmniVoice",
+              "Kokoro-82M",
+              "Kale-TTS-1-Nano"
+            ]
+          },
+          {
+            "id": "clone_act",
+            "label": "Cloning & Acting",
+            "models": [
+              "k2-fsa OmniVoice",
+              "Qwen3-TTS-12Hz 1.7B",
+              "Breeze-TTS-2",
+              "Reverb-TTS + Higgs Audio V2 Codec"
+            ]
+          },
+          {
+            "id": "fast_light",
+            "label": "Fast & Compact",
+            "models": [
+              "Kale-TTS-1-Nano",
+              "Kokoro-82M",
+              "Reverb-TTS + Higgs Audio V2 Codec"
+            ]
+          },
+          {
+            "id": "all",
+            "label": "All 6 Engines",
+            "models": [
+              "k2-fsa OmniVoice",
+              "Kokoro-82M",
+              "Qwen3-TTS-12Hz 1.7B",
+              "Breeze-TTS-2",
+              "Kale-TTS-1-Nano",
+              "Reverb-TTS + Higgs Audio V2 Codec"
+            ]
+          }
+        ],
+        "default_models": [
+          "k2-fsa OmniVoice",
+          "Kokoro-82M",
+          "Kale-TTS-1-Nano"
+        ],
+        "models": {
+          "k2-fsa OmniVoice": {
+            "short": "OmniVoice",
+            "disk_mib": 456.2,
+            "disk_display": "456 MiB",
+            "speed_xrt": 3.6,
+            "speed_display": "3.6x RT (723 ms TTFA)",
+            "langs_num": 600,
+            "langs_display": "600+ languages",
+            "gpu_display": "GPU + Busy-GPU CPU offload",
+            "key_skill": "Zero-shot cloning + Voice Design (600+ langs)",
+            "scores": {
+              "speed": 48,
+              "footprint": 58,
+              "languages": 100,
+              "cloning": 100,
+              "acting": 85,
+              "cpu_ease": 72
+            },
+            "strengths": [
+              "Zero-shot voice cloning across 600+ languages from 5 to 10 s",
+              "Text-described Voice Design with zero reference audio",
+              "0.0 ms stall under active 6K LLM GPU load via CPU offload"
+            ],
+            "tradeoffs": [
+              "Slower than Kokoro or Kale for quick English alerts (3.6x RT)",
+              "456 MiB total pack (Q5_0 talker + F16 HiggsDAC)"
+            ],
+            "sample": {
+              "url": "demo/cmp_tts_omnivoice.wav",
+              "dur": "0:12",
+              "label": "OmniVoice (Voice Design, 4.1x RT, 2.83 s)",
+              "same_prompt": true
+            }
+          },
+          "Kokoro-82M": {
+            "short": "Kokoro-82M",
+            "disk_mib": 162.0,
+            "disk_display": "162 MiB",
+            "speed_xrt": 22.8,
+            "speed_display": "22.8x RT GPU (160 ms)",
+            "langs_num": 9,
+            "langs_display": "9 languages (54 voices)",
+            "gpu_display": "GPU or CPU (162 MiB)",
+            "key_skill": "54 studio voices + IPA + spoken math/code",
+            "scores": {
+              "speed": 84,
+              "footprint": 78,
+              "languages": 58,
+              "cloning": 30,
+              "acting": 55,
+              "cpu_ease": 82
+            },
+            "strengths": [
+              "22.8x RT GPU (+69% in v0.7.3) with 54 clean built-in voices",
+              "Direct IPA phoneme input and clean spoken math, code, and units",
+              "Compact 162 MiB Q8_0 footprint, Apache-2.0 commercial-safe"
+            ],
+            "tradeoffs": [
+              "No zero-shot voice cloning from custom audio clips",
+              "No freeform --instruct emotion direction"
+            ],
+            "sample": {
+              "url": "demo/cmp_tts_kokoro.wav",
+              "dur": "0:12",
+              "label": "Kokoro-82M (af_heart, 12.7x RT, 0.96 s)",
+              "same_prompt": true
+            }
+          },
+          "Qwen3-TTS-12Hz 1.7B": {
+            "short": "Qwen3-TTS 1.7B",
+            "disk_mib": 1585.0,
+            "disk_display": "1.58 GiB",
+            "speed_xrt": 2.2,
+            "speed_display": "2.2x RT warm (17.3x BigVGAN)",
+            "langs_num": 10,
+            "langs_display": "10 languages",
+            "gpu_display": "GPU recommended",
+            "key_skill": "Commercial-safe --instruct emotion + 12 Hz stream",
+            "scores": {
+              "speed": 36,
+              "footprint": 28,
+              "languages": 62,
+              "cloning": 78,
+              "acting": 92,
+              "cpu_ease": 42
+            },
+            "strengths": [
+              "Apache-2.0 commercial-safe --instruct emotion and prosody control",
+              "Zero-recompute stateful 12 Hz CodecStream + 17.3x RT BigVGAN",
+              "Strong long-form voice stability across 10 major languages"
+            ],
+            "tradeoffs": [
+              "Heavy 1.58 GiB total pack (Talker + 12 Hz decoder)",
+              "Slower generation (1.7x to 2.2x RT) than OmniVoice or Kokoro"
+            ],
+            "sample": {
+              "url": "demo/cmp_tts_qwen3.wav?v14",
+              "dur": "0:14",
+              "label": "Qwen3-TTS 1.7B (ryan, 48 kHz Overtone, 2.03x RT)",
+              "same_prompt": true
+            }
+          },
+          "Breeze-TTS-2": {
+            "short": "Breeze-TTS-2",
+            "disk_mib": 1700.0,
+            "disk_display": "1.70 GiB",
+            "speed_xrt": 1.3,
+            "speed_display": "1.30x RT GPU",
+            "langs_num": 1,
+            "langs_display": "English",
+            "gpu_display": "GPU required",
+            "key_skill": "Theatrical acting + inline (laugh)/(sigh) + Dual-CFG",
+            "scores": {
+              "speed": 26,
+              "footprint": 22,
+              "languages": 20,
+              "cloning": 90,
+              "acting": 100,
+              "cpu_ease": 32
+            },
+            "strengths": [
+              "Highest theatrical English acting with inline (laugh)/(sigh)/(whisper) cues",
+              "Dual-CFG Voice Direction keeps speaker likeness while changing tone",
+              "Zero-Python voice cloning + acting in one 1.70 GiB arifi-q4hq pack"
+            ],
+            "tradeoffs": [
+              "English-only and Breeze-NC (Non-Commercial) license",
+              "Slowest TTS engine (1.03x to 1.30x RT) and largest footprint"
+            ],
+            "sample": {
+              "url": "demo/cmp_tts_breeze.wav?v14",
+              "dur": "0:13",
+              "label": "Breeze-TTS-2 (48 kHz Overtone, Broadcast Baritone)",
+              "same_prompt": true
+            }
+          },
+          "Kale-TTS-1-Nano": {
+            "short": "Kale Nano",
+            "disk_mib": 22.6,
+            "disk_display": "22.6 MiB",
+            "speed_xrt": 90.9,
+            "speed_display": "90.9x RT CPU (35 ms)",
+            "langs_num": 1,
+            "langs_display": "English (10 US/UK voices)",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "Ultra-light 22.6 MiB CPU speech (0 VRAM)",
+            "scores": {
+              "speed": 100,
+              "footprint": 100,
+              "languages": 20,
+              "cloning": 15,
+              "acting": 25,
+              "cpu_ease": 100
+            },
+            "strengths": [
+              "90.9x RT on plain CPU with strictly 0 MiB GPU usage",
+              "Tiny 22.6 MiB single GGUF with CMUdict + neural KG2P",
+              "Instant 35 ms turnaround for smart-home alerts and tiny laptops"
+            ],
+            "tradeoffs": [
+              "English-only (10 US/UK voices), no voice cloning",
+              "Lighter voice richness than larger studio neural codecs"
+            ],
+            "sample": {
+              "url": "ab/audio/kale_kenzie_medium_native.wav",
+              "dur": "0:11",
+              "label": "Kale Nano (kenzie, 90.9x RT CPU, 0 VRAM)",
+              "same_prompt": true
+            }
+          },
+          "Reverb-TTS + Higgs Audio V2 Codec": {
+            "short": "Reverb-TTS",
+            "disk_mib": 353.7,
+            "disk_display": "354 MiB",
+            "speed_xrt": 12.0,
+            "speed_display": "12.0x RT warm (6.3x cold)",
+            "langs_num": 7,
+            "langs_display": "7 languages",
+            "gpu_display": "GPU + shared 282x DAC",
+            "key_skill": "Fast 12x RT masked-diffusion voice cloning",
+            "scores": {
+              "speed": 72,
+              "footprint": 64,
+              "languages": 52,
+              "cloning": 84,
+              "acting": 45,
+              "cpu_ease": 58
+            },
+            "strengths": [
+              "Fast 12x RT warm masked-diffusion voice cloning",
+              "Shares the 42.7 MiB 282x RT HiggsDAC vocoder with OmniVoice",
+              "Clean 354 MiB total pack for fast cloned English/European speech"
+            ],
+            "tradeoffs": [
+              "Non-commercial CC-BY-NC weights (prefer Apache-2.0 OmniVoice for commercial)",
+              "7 languages vs OmniVoice 600+"
+            ],
+            "sample": {
+              "url": "ab/audio/reverb_8step_medium_native.wav",
+              "dur": "0:13",
+              "label": "Reverb-TTS (8-step native C++, 12x RT warm)",
+              "same_prompt": true
+            }
+          }
+        },
+        "explainer": "Turns text into speech or clones a voice from 5 to 10 seconds. Pick 2 to 4 engines and play the exact same 12-second sentence to hear speed vs. quality.",
+        "proof_type": "same_prompt_tts"
+      },
+      {
+        "id": "stt",
+        "label": "Speech-to-Text (5)",
+        "same_prompt_quote": "",
+        "axes": [
+          {
+            "id": "speed",
+            "label": "Speed (x RT)"
+          },
+          {
+            "id": "footprint",
+            "label": "Small Size"
+          },
+          {
+            "id": "languages",
+            "label": "Languages"
+          },
+          {
+            "id": "accuracy",
+            "label": "Accuracy Depth"
+          },
+          {
+            "id": "cpu_ease",
+            "label": "Low GPU Need"
+          }
+        ],
+        "presets": [
+          {
+            "id": "daily",
+            "label": "Daily vs. 99-Lang",
+            "models": [
+              "Cohere Transcribe 2.0 Nano",
+              "Whisper Large-v3-Turbo (Lazy)",
+              "Moonshine Streaming Medium"
+            ]
+          },
+          {
+            "id": "acc",
+            "label": "Max Accuracy",
+            "models": [
+              "Cohere Transcribe 2.0 Nano",
+              "Cohere Transcribe 2.0 Full (2B)",
+              "Whisper Large-v3-Turbo (Lazy)"
+            ]
+          },
+          {
+            "id": "edge",
+            "label": "Tiny Edge",
+            "models": [
+              "Whisper Tiny",
+              "Moonshine Streaming Medium",
+              "Cohere Transcribe 2.0 Nano"
+            ]
+          },
+          {
+            "id": "all",
+            "label": "All 5 Engines",
+            "models": [
+              "Cohere Transcribe 2.0 Nano",
+              "Cohere Transcribe 2.0 Full (2B)",
+              "Whisper Large-v3-Turbo (Lazy)",
+              "Moonshine Streaming Medium",
+              "Whisper Tiny"
+            ]
+          }
+        ],
+        "default_models": [
+          "Cohere Transcribe 2.0 Nano",
+          "Whisper Large-v3-Turbo (Lazy)",
+          "Moonshine Streaming Medium"
+        ],
+        "models": {
+          "Cohere Transcribe 2.0 Nano": {
+            "short": "Cohere Nano",
+            "disk_mib": 315.2,
+            "disk_display": "315 MiB",
+            "speed_xrt": 64.5,
+            "speed_display": "64.5x RT single (49 ms)",
+            "langs_num": 14,
+            "langs_display": "14 languages",
+            "gpu_display": "GPU or fast CPU",
+            "key_skill": "Default daily dictation & smart-home STT (177x batch)",
+            "scores": {
+              "speed": 100,
+              "footprint": 72,
+              "languages": 62,
+              "accuracy": 90,
+              "cpu_ease": 82
+            },
+            "strengths": [
+              "Fastest single-stream STT (64.5x RT, 49.3 ms, 0.0% clean WER)",
+              "177.4x RT batched throughput across 14 major languages",
+              "AlignAtt streaming mode with punctuation and clean proper nouns"
+            ],
+            "tradeoffs": [
+              "14 languages (use Whisper Turbo for rare languages)",
+              "Slightly lower ceiling on heavy accents than 2B Full"
+            ],
+            "sample": {
+              "url": "demo/demo_dictation_tech.wav",
+              "dur": "0:10",
+              "label": "Live Dictation Input (124 ms word-aligned)",
+              "same_prompt": false
+            }
+          },
+          "Cohere Transcribe 2.0 Full (2B)": {
+            "short": "Cohere 2B Full",
+            "disk_mib": 1464.0,
+            "disk_display": "1.43 GiB",
+            "speed_xrt": 40.0,
+            "speed_display": "40.0x RT single (52x batch-4)",
+            "langs_num": 14,
+            "langs_display": "14 languages",
+            "gpu_display": "GPU recommended",
+            "key_skill": "Maximum accuracy 14-language meeting transcription",
+            "scores": {
+              "speed": 80,
+              "footprint": 28,
+              "languages": 62,
+              "accuracy": 100,
+              "cpu_ease": 42
+            },
+            "strengths": [
+              "Highest transcription accuracy across 14 languages (0.0% clean WER)",
+              "Strong 40.0x RT single / 52.3x RT batch-4 GPU throughput",
+              "Handles tough technical jargon and accented meetings cleanly"
+            ],
+            "tradeoffs": [
+              "Largest STT weight pack (1.43 GiB Q5_0 / 2.2 GiB Q8_0)",
+              "Overkill for quick smart-home wake commands"
+            ]
+          },
+          "Whisper Large-v3-Turbo (Lazy)": {
+            "short": "Whisper Turbo",
+            "disk_mib": 581.8,
+            "disk_display": "582 MiB",
+            "speed_xrt": 30.0,
+            "speed_display": "30 to 45x long (4x short HTTP)",
+            "langs_num": 99,
+            "langs_display": "99 languages",
+            "gpu_display": "Lazy GPU (0 MiB idle)",
+            "key_skill": "99-language fallback with 0 MiB idle GPU",
+            "scores": {
+              "speed": 64,
+              "footprint": 56,
+              "languages": 100,
+              "accuracy": 92,
+              "cpu_ease": 74
+            },
+            "strengths": [
+              "Broadest 99-language coverage with zero idle VRAM in lazy mode",
+              "30 to 45x RT on long-form podcasts and lectures (0.0% clean WER)",
+              "Auto-unloads cleanly after request completion"
+            ],
+            "tradeoffs": [
+              "8 to 12x slower than Cohere Nano on short 3 s voice commands",
+              "582 MiB Q5_0 footprint"
+            ]
+          },
+          "Moonshine Streaming Medium": {
+            "short": "Moonshine Med",
+            "disk_mib": 283.0,
+            "disk_display": "283 MiB",
+            "speed_xrt": 39.3,
+            "speed_display": "39.3x RT GPU (110 ms)",
+            "langs_num": 1,
+            "langs_display": "English",
+            "gpu_display": "GPU or laptop CPU",
+            "key_skill": "Compact streaming English STT (283 MiB)",
+            "scores": {
+              "speed": 78,
+              "footprint": 76,
+              "languages": 22,
+              "accuracy": 86,
+              "cpu_ease": 80
+            },
+            "strengths": [
+              "Native streaming architecture built for variable-length utterances",
+              "Lean 283 MiB Q8_0 pack with 0.0% clean WER at 39.3x RT",
+              "Zero fixed 30-second padding waste on short voice turns"
+            ],
+            "tradeoffs": [
+              "English-only",
+              "Cohere Nano is faster (64.5x vs 39.3x RT) and supports 14 languages"
+            ]
+          },
+          "Whisper Tiny": {
+            "short": "Whisper Tiny",
+            "disk_mib": 36.9,
+            "disk_display": "36.9 MiB",
+            "speed_xrt": 33.2,
+            "speed_display": "33.2x RT CPU (131 ms)",
+            "langs_num": 99,
+            "langs_display": "99 languages",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "36.9 MiB 99-language starter for 2 to 4 GB RAM edge",
+            "scores": {
+              "speed": 70,
+              "footprint": 100,
+              "languages": 100,
+              "accuracy": 66,
+              "cpu_ease": 100
+            },
+            "strengths": [
+              "Tiny 36.9 MiB Q5_0 runs 33.2x RT on plain CPU (0 MiB GPU)",
+              "Still covers 99 languages on ultra-constrained 2 to 4 GB boxes",
+              "0.0% clean short-phrase WER"
+            ],
+            "tradeoffs": [
+              "Weaker on noisy far-field speech and dense technical jargon",
+              "Step up to Cohere Nano or Whisper Turbo whenever RAM allows"
+            ]
+          }
+        },
+        "explainer": "Turns spoken audio into text. Play the 10.5 s test clip once, then compare the exact transcript, latency, and accuracy each selected engine produced on this clip.",
+        "proof_type": "same_clip_stt",
+        "stt_bench": {
+          "audio_url": "demo/demo_dictation_tech.wav",
+          "dur": "0:10",
+          "title": "10.5 s Technical Dictation Test Clip (Spoken Input)",
+          "reference_text": "Hey team, please merge the pull request before 3:30 p.m., ship the release notes tonight, and confirm memory stays under 490 megabytes with zero cloud lag.",
+          "outputs": {
+            "Cohere Transcribe 2.0 Nano": {
+              "ms": "204 ms",
+              "xrt": "51.4x RT",
+              "verdict": "Exact match · 5x faster than Whisper Turbo",
+              "ok": true,
+              "text": "Hey team, please merge the pull request before 3 30 p.m., ship the release notes tonight, and confirm memory stays under 490 megabytes with zero cloud lag."
+            },
+            "Cohere Transcribe 2.0 Full (2B)": {
+              "ms": "350 ms",
+              "xrt": "30.0x RT",
+              "verdict": "Exact match · highest acoustic confidence",
+              "ok": true,
+              "text": "Hey team, please merge the pull request before 3 30 p.m., ship the release notes tonight, and confirm memory stays under 490 megabytes with zero cloud lag."
+            },
+            "Whisper Large-v3-Turbo (Lazy)": {
+              "ms": "1,025 ms",
+              "xrt": "10.2x RT",
+              "verdict": "Exact match · 99 languages, 5x slower here",
+              "ok": true,
+              "text": "Hey team, please merge the pull request before 3.30 p.m., ship the release notes tonight, and confirm memory stays under 490 megabytes with zero cloud lag."
+            },
+            "Moonshine Streaming Medium": {
+              "ms": "110 ms (4.3 s ref)",
+              "xrt": "39.3x RT",
+              "verdict": "0.0% clean WER · variable-length streaming English",
+              "ok": true,
+              "text": "Streaming English encoder (no 30-second padding waste on short voice commands; verified 0.0% WER in v0.7.3 scorecard)."
+            },
+            "Whisper Tiny": {
+              "ms": "85 ms",
+              "xrt": "123x RT",
+              "verdict": "Fastest CPU · 2 real errors (\"poll request\", \"330 p.m.\")",
+              "ok": false,
+              "text": "Hey team, please merge the [poll request] before [330 p.m.] ship the release notes tonight and confirm memory stays under 490 megabytes with zero cloud lag."
+            }
+          }
+        }
+      },
+      {
+        "id": "studio-48k",
+        "label": "48 kHz & Duplex (4)",
+        "same_prompt_quote": "",
+        "axes": [
+          {
+            "id": "speed",
+            "label": "Speed (x RT)"
+          },
+          {
+            "id": "footprint",
+            "label": "Small Size"
+          },
+          {
+            "id": "cpu_ease",
+            "label": "Low GPU Need"
+          },
+          {
+            "id": "realtime",
+            "label": "Live Stream Fit"
+          },
+          {
+            "id": "depth",
+            "label": "Rescue / Duplex Depth"
+          }
+        ],
+        "presets": [
+          {
+            "id": "upscalers",
+            "label": "48 kHz Upscalers (3)",
+            "models": [
+              "AP-BWE (8k/16k/24k -> 48 kHz)",
+              "LavaSR v2 48 kHz",
+              "Overtone Base 48 kHz"
+            ]
+          },
+          {
+            "id": "all4",
+            "label": "All 4 Studio Engines",
+            "models": [
+              "AP-BWE (8k/16k/24k -> 48 kHz)",
+              "LavaSR v2 48 kHz",
+              "Overtone Base 48 kHz",
+              "EdgeIn-Omni-2B"
+            ]
+          }
+        ],
+        "default_models": [
+          "AP-BWE (8k/16k/24k -> 48 kHz)",
+          "LavaSR v2 48 kHz",
+          "Overtone Base 48 kHz"
+        ],
+        "models": {
+          "AP-BWE (8k/16k/24k -> 48 kHz)": {
+            "short": "AP-BWE 48k",
+            "disk_mib": 33.8,
+            "disk_display": "33.8 MiB",
+            "speed_xrt": 30.35,
+            "speed_display": "30.4x GPU / 10.5x CPU",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "GPU or CPU (0 VRAM on CPU)",
+            "key_skill": "Deterministic zero-hiss 48 kHz bandwidth extension",
+            "scores": {
+              "speed": 76,
+              "footprint": 84,
+              "cpu_ease": 92,
+              "realtime": 92,
+              "depth": 88
+            },
+            "strengths": [
+              "Deterministic zero-hiss 48 kHz speech highs without generative hallucination",
+              "MIT license, 33.8 MiB Q8_0, runs 10.5x RT on CPU or 30.4x RT on GPU",
+              "Dedicated 8k, 16k, and 24k checkpoints match exact source cutoff"
+            ],
+            "tradeoffs": [
+              "Slower than LavaSR v2 (30x vs 311x warm GPU)",
+              "Does not invent missing syllables on severely corrupted phone lines"
+            ],
+            "sample": {
+              "url": "ab/audio/05c_apbwe_after_restored_48k.wav",
+              "dur": "0:06",
+              "label": "AP-BWE: 8 kHz Intercom -> 48 kHz",
+              "same_prompt": false
+            }
+          },
+          "LavaSR v2 48 kHz": {
+            "short": "LavaSR v2",
+            "disk_mib": 14.9,
+            "disk_display": "14.9 MiB",
+            "speed_xrt": 310.9,
+            "speed_display": "311x warm GPU / 92x CPU",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "GPU or 92x RT CPU",
+            "key_skill": "Ultra-fast 14.9 MiB real-time 48 kHz upscaling",
+            "scores": {
+              "speed": 100,
+              "footprint": 100,
+              "cpu_ease": 100,
+              "realtime": 100,
+              "depth": 72
+            },
+            "strengths": [
+              "Blistering 310.9x warm GPU and 91.8x cold CPU throughput",
+              "Smallest 48 kHz model (14.9 MiB Q8_0, Apache-2.0)",
+              "Ideal live finisher right after DPDFNet-8 or 24 kHz TTS"
+            ],
+            "tradeoffs": [
+              "Lighter high-frequency naturalness than AP-BWE on broadcast voices",
+              "Not intended for heavily muffled 8 kHz rescue"
+            ],
+            "sample": {
+              "url": "demo/cmp_48k_lavasr_intercom.wav",
+              "dur": "0:11",
+              "label": "LavaSR v2: 8 kHz Intercom -> 48 kHz (50 ms)",
+              "same_prompt": false
+            }
+          },
+          "Overtone Base 48 kHz": {
+            "short": "Overtone 48k",
+            "disk_mib": 35.2,
+            "disk_display": "35.2 MiB",
+            "speed_xrt": 2.3,
+            "speed_display": "1.9 to 2.7x warm GPU",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "GPU recommended",
+            "key_skill": "Heavy offline generative rescue of muffled clips",
+            "scores": {
+              "speed": 34,
+              "footprint": 82,
+              "cpu_ease": 42,
+              "realtime": 40,
+              "depth": 96
+            },
+            "strengths": [
+              "Generative 48 kHz flow restoration rescues severely muffled intercoms",
+              "Tiny 35.2 MiB Q8_0 model (Apache-2.0)",
+              "Cleanest choice for offline mastering of damaged archival recordings"
+            ],
+            "tradeoffs": [
+              "Diffusion overhead makes it slower (1.9 to 2.7x RT)",
+              "Use AP-BWE or LavaSR for live real-time streaming"
+            ],
+            "sample": {
+              "url": "ab/audio/05b_overtone_after_restored_48k.wav",
+              "dur": "0:06",
+              "label": "Overtone: 8 kHz Intercom -> 48 kHz",
+              "same_prompt": false
+            }
+          },
+          "EdgeIn-Omni-2B": {
+            "short": "EdgeIn-Omni-2B",
+            "disk_mib": 1669.0,
+            "disk_display": "1.63 GiB",
+            "speed_xrt": 4.11,
+            "speed_display": "4.11x RT (70.9 ms TTFA)",
+            "langs_num": 2,
+            "langs_display": "EN + ZH (+ any LLM)",
+            "gpu_display": "GPU required (1.63 GiB)",
+            "key_skill": "Live interruptible speech-to-speech calls (59 to 71 ms)",
+            "scores": {
+              "speed": 48,
+              "footprint": 24,
+              "cpu_ease": 32,
+              "realtime": 96,
+              "depth": 100
+            },
+            "strengths": [
+              "Live interruptible full-duplex speech-to-speech in 59 to 71 ms",
+              "Optional Auto brain router hands complex questions to your local LLM + MCP tools",
+              "Runs full duplex in 1.63 GiB on Vulkan (3.2x leaner than Python stacks)"
+            ],
+            "tradeoffs": [
+              "CC-BY-NC-SA (Non-Commercial) weights and 1.63 GiB 4-file pack",
+              "Native speech weights cover English + Mandarin"
+            ],
+            "sample": {
+              "url": "demo/demo_edgein_duplex.wav",
+              "dur": "0:12",
+              "label": "EdgeIn-Omni-2B: 59.2 ms Live Call",
+              "same_prompt": false
+            }
+          }
+        },
+        "explainer": "Restores muffled 8 kHz/24 kHz audio to crisp 48 kHz studio highs (AP-BWE, LavaSR v2, Overtone), or runs a live interruptible two-way voice call (EdgeIn-Omni-2B).",
+        "proof_type": "synced_48k_plus_duplex",
+        "synced_ab": {
+          "title": "Live Before -> After 48 kHz Restoration (Exact Same 11.2 s Muffled Intercom)",
+          "hint": "Press Play, then click between Before and any selected 48 kHz engine mid-sentence to hear the exact restoration at the same second.",
+          "dur": "0:11",
+          "before": {
+            "label": "Before: Muffled 8 kHz Source",
+            "url": "ab/audio/05a_overtone_before_muffled_48k.wav"
+          },
+          "engines": {
+            "AP-BWE (8k/16k/24k -> 48 kHz)": {
+              "label": "After: AP-BWE 48 kHz (Zero-Hiss)",
+              "url": "ab/audio/05c_apbwe_after_restored_48k.wav"
+            },
+            "LavaSR v2 48 kHz": {
+              "label": "After: LavaSR v2 48 kHz (50 ms / 224x RT)",
+              "url": "demo/cmp_48k_lavasr_intercom.wav"
+            },
+            "Overtone Base 48 kHz": {
+              "label": "After: Overtone Base 48 kHz (Generative)",
+              "url": "ab/audio/05b_overtone_after_restored_48k.wav"
+            }
+          }
+        },
+        "duplex_card": {
+          "model": "EdgeIn-Omni-2B",
+          "title": "Live Interruptible Two-Way Voice Call (EdgeIn-Omni-2B)",
+          "hint": "Different job from 48 kHz upscalers: listens to your mic and starts speaking back in 59 ms while letting you cut in mid-sentence.",
+          "url": "demo/demo_edgein_duplex.wav",
+          "dur": "0:17",
+          "turns": [
+            {
+              "who": "Caller (Audio In)",
+              "start": 0.0,
+              "end": 4.38,
+              "text": "In one short sentence, how does offline voice software protect my privacy?"
+            },
+            {
+              "who": "EdgeIn-2B (59.2 ms)",
+              "start": 4.6,
+              "end": 16.52,
+              "text": "Offline voice software protects your privacy by processing and storing all your voice data locally on your device, ensuring that no voice recordings are ever transmitted to or stored on any external server or cloud service."
+            }
+          ]
+        }
+      },
+      {
+        "id": "clean-mic",
+        "label": "Clean Mic (3)",
+        "same_prompt_quote": "",
+        "axes": [
+          {
+            "id": "speed",
+            "label": "Speed (x RT)"
+          },
+          {
+            "id": "footprint",
+            "label": "Small Size"
+          },
+          {
+            "id": "cpu_ease",
+            "label": "0-VRAM CPU"
+          },
+          {
+            "id": "noise_cut",
+            "label": "Noise Removal"
+          },
+          {
+            "id": "voice_sep",
+            "label": "Echo / Isolation"
+          }
+        ],
+        "presets": [
+          {
+            "id": "all3",
+            "label": "All 3 Cleaners",
+            "models": [
+              "Ceva-IP DPDFNet (5 models)",
+              "VoxLock TSE",
+              "5 Built-In Acoustic DSPs"
+            ]
+          }
+        ],
+        "default_models": [
+          "Ceva-IP DPDFNet (5 models)",
+          "VoxLock TSE",
+          "5 Built-In Acoustic DSPs"
+        ],
+        "models": {
+          "Ceva-IP DPDFNet (5 models)": {
+            "short": "DPDFNet (5x)",
+            "disk_mib": 4.2,
+            "disk_display": "2.4 to 4.2 MiB",
+            "speed_xrt": 83.0,
+            "speed_display": "83x warm CPU (16k) / 18x (48k)",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "Neural fan, shower & room noise cleanup",
+            "scores": {
+              "speed": 80,
+              "footprint": 88,
+              "cpu_ease": 100,
+              "noise_cut": 100,
+              "voice_sep": 45
+            },
+            "strengths": [
+              "Removes roaring fan, shower, and HVAC noise with 0 MiB GPU",
+              "5 sizes including 48 kHz HR (17.9x CPU) and natural soft-consonant blend",
+              "Tiny 2.4 to 4.2 MiB Q8_0 Apache-2.0 weights"
+            ],
+            "tradeoffs": [
+              "Does not separate a second human voice talking over you (use VoxLock)",
+              "Does not cancel loudspeaker music echo without AEC reference"
+            ],
+            "sample": {
+              "url": "demo/demo_fan_02_dpdfnet8_48k.wav",
+              "dur": "0:09",
+              "label": "DPDFNet-8 48 kHz: Fan Removed",
+              "same_prompt": false
+            }
+          },
+          "VoxLock TSE": {
+            "short": "VoxLock TSE",
+            "disk_mib": 27.0,
+            "disk_display": "27.0 MiB",
+            "speed_xrt": 20.9,
+            "speed_display": "20.9x Pack16 CPU (24 ms)",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "Isolate one enrolled voice over TV or 2nd speaker",
+            "scores": {
+              "speed": 58,
+              "footprint": 68,
+              "cpu_ease": 100,
+              "noise_cut": 78,
+              "voice_sep": 100
+            },
+            "strengths": [
+              "24 ms causal target-speaker isolation on plain CPU (0 MiB GPU)",
+              "Locks onto your enrolled VoicePrint even when TV or a roommate talks over you",
+              "Compact 27.0 MiB Q8_0 Apache-2.0 model"
+            ],
+            "tradeoffs": [
+              "Requires an enrolled speaker voiceprint reference",
+              "Restricted to competing speech (disabled on clean single-speaker reverb)"
+            ],
+            "sample": {
+              "url": "demo/demo_voxlock_02_after_voxlock.wav",
+              "dur": "0:08",
+              "label": "VoxLock: Isolated Target Voice",
+              "same_prompt": false
+            }
+          },
+          "5 Built-In Acoustic DSPs": {
+            "short": "5 Built-In DSPs",
+            "disk_mib": 0.0,
+            "disk_display": "0 bytes",
+            "speed_xrt": 654.0,
+            "speed_display": "161x to 654x RT CPU",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "26.26 dB BT/Loopback AEC + MVDR beamforming + dereverb",
+            "scores": {
+              "speed": 100,
+              "footprint": 100,
+              "cpu_ease": 100,
+              "noise_cut": 55,
+              "voice_sep": 92
+            },
+            "strengths": [
+              "0 bytes external weights, built directly into the C++20 binary",
+              "Auto-relocking 400 ms Bluetooth/desktop Loopback AEC (26.26 dB ERLE)",
+              "Includes multi-mic MVDR beamforming, WPE dereverb, and local SNR gating"
+            ],
+            "tradeoffs": [
+              "Pair with DPDFNet for non-stationary broadband fan/kitchen noise",
+              "Keep WPE dereverb opt-in unless your room has heavy reverb"
+            ],
+            "sample": {
+              "url": "demo/demo_aec_02_after_aec.wav",
+              "dur": "0:09",
+              "label": "Loopback AEC: 26.26 dB Echo Cancelled",
+              "same_prompt": false
+            }
+          }
+        },
+        "explainer": "Each cleaner solves a different real-room mic problem on plain CPU (0 MiB GPU). Click Before and After while playing to hear the exact problem disappear.",
+        "proof_type": "paired_clean_ab",
+        "paired_ab": {
+          "Ceva-IP DPDFNet (5 models)": {
+            "problem": "Roaring kitchen fan / HVAC noise next to your mic",
+            "result": "Strips broadband fan noise cleanly on CPU (0 MiB GPU) while keeping soft consonants intact.",
+            "dur": "0:09",
+            "before_label": "Before: Raw Mic + Roaring Fan",
+            "before_url": "demo/demo_fan_01_before_5db.wav?v13",
+            "after_label": "After: DPDFNet-8 48 kHz Clean",
+            "after_url": "demo/demo_fan_02_dpdfnet8_48k.wav?v13"
+          },
+          "VoxLock TSE": {
+            "problem": "A second person or TV talking directly over you",
+            "result": "Locks onto your enrolled voiceprint in 24 ms on CPU and mutes the competing speaker.",
+            "dur": "0:08",
+            "before_label": "Before: 2 People Talking At Once",
+            "before_url": "demo/demo_voxlock_01_before_mix.wav?v13",
+            "after_label": "After: VoxLock Target Voice Only",
+            "after_url": "demo/demo_voxlock_02_after_voxlock.wav?v13"
+          },
+          "5 Built-In Acoustic DSPs": {
+            "problem": "Loud music or assistant speech blasting from your speakers",
+            "result": "Cancels 26.26 dB of desktop/Bluetooth loudspeaker echo with 0 bytes of external model weights.",
+            "dur": "0:09",
+            "before_label": "Before: Loud Speaker Echo",
+            "before_url": "demo/demo_aec_01_before_echo.wav?v13",
+            "after_label": "After: Loopback AEC (26.3 dB)",
+            "after_url": "demo/demo_aec_02_after_aec.wav?v13"
+          }
+        }
+      },
+      {
+        "id": "wake-turn",
+        "label": "Wake & Turn (5)",
+        "same_prompt_quote": "",
+        "axes": [
+          {
+            "id": "speed",
+            "label": "Speed"
+          },
+          {
+            "id": "footprint",
+            "label": "Small Size"
+          },
+          {
+            "id": "cpu_ease",
+            "label": "0-VRAM CPU"
+          },
+          {
+            "id": "noise_robust",
+            "label": "Noise Immunity"
+          },
+          {
+            "id": "turn_smart",
+            "label": "Turn / Intent"
+          }
+        ],
+        "presets": [
+          {
+            "id": "rec3",
+            "label": "Recommended Trio",
+            "models": [
+              "Inworld SAVA",
+              "openWakeWord + Custom 616 KiB KWS",
+              "Pipecat Sidechat"
+            ]
+          },
+          {
+            "id": "vad_cmp",
+            "label": "VAD & Turn vs. Legacy",
+            "models": [
+              "Inworld SAVA",
+              "Silero VAD v5",
+              "Srota-Turn (Optional Legacy)"
+            ]
+          },
+          {
+            "id": "all",
+            "label": "All 5 Engines",
+            "models": [
+              "Inworld SAVA",
+              "openWakeWord + Custom 616 KiB KWS",
+              "Silero VAD v5",
+              "Pipecat Sidechat",
+              "Srota-Turn (Optional Legacy)"
+            ]
+          }
+        ],
+        "default_models": [
+          "Inworld SAVA",
+          "openWakeWord + Custom 616 KiB KWS",
+          "Pipecat Sidechat"
+        ],
+        "models": {
+          "Inworld SAVA": {
+            "short": "Inworld SAVA",
+            "disk_mib": 26.4,
+            "disk_display": "26.4 MiB",
+            "speed_xrt": 29.3,
+            "speed_display": "29.3x RT 1-core (1.36 ms)",
+            "langs_num": 999,
+            "langs_display": "Multilingual prosody",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "Noise-proof VAD + instant prosodic end-of-turn",
+            "scores": {
+              "speed": 80,
+              "footprint": 76,
+              "cpu_ease": 100,
+              "noise_robust": 100,
+              "turn_smart": 100
+            },
+            "strengths": [
+              "100% EOT accuracy at 240 ms across languages on 1 CPU core (1.36 ms/frame)",
+              "Holds rock-solid speech detection under 0 dB roaring fan noise",
+              "4.7x smaller than legacy Srota-Turn, Apache-2.0"
+            ],
+            "tradeoffs": [
+              "Larger than 1.2 MiB Silero VAD v5 on ultra-tiny micro-boxes",
+              "Pair with openWakeWord for custom wake phrase triggering"
+            ]
+          },
+          "openWakeWord + Custom 616 KiB KWS": {
+            "short": "openWakeWord",
+            "disk_mib": 5.3,
+            "disk_display": "4.7 MiB + 616 KiB",
+            "speed_xrt": 42.5,
+            "speed_display": "42.5x RT CPU (0/10 FP)",
+            "langs_num": 999,
+            "langs_display": "Any custom phrase",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "Always-on wake detection + 10 s custom trainer",
+            "scores": {
+              "speed": 86,
+              "footprint": 94,
+              "cpu_ease": 100,
+              "noise_robust": 90,
+              "turn_smart": 65
+            },
+            "strengths": [
+              "Train any custom wake phrase in 10 seconds to a 616 KiB GGUF (zero PyTorch)",
+              "0/10 false positives and 100% recall at 42.5x RT on CPU",
+              "Works smoothly during loud music playback without old lockout bugs"
+            ],
+            "tradeoffs": [
+              "Dedicated to wake-word spotting (pair with SAVA for end-of-turn)",
+              "Custom phrase benefits from 2 to 3 clean reference recordings"
+            ]
+          },
+          "Silero VAD v5": {
+            "short": "Silero VAD v5",
+            "disk_mib": 1.2,
+            "disk_display": "1.2 MiB",
+            "speed_xrt": 1813.0,
+            "speed_display": "1,813x RT CPU (1.76 ms)",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "1.2 MiB ultra-light fallback speech detector",
+            "scores": {
+              "speed": 100,
+              "footprint": 100,
+              "cpu_ease": 100,
+              "noise_robust": 62,
+              "turn_smart": 30
+            },
+            "strengths": [
+              "Tiny 1.2 MiB MIT model running at 1,813x RT on CPU",
+              "Zero noticeable memory or CPU load on minimal hardware",
+              "Great baseline VAD for clean desk microphones"
+            ],
+            "tradeoffs": [
+              "Drops to 52% retention under 0 dB fan noise (use SAVA for noisy rooms)",
+              "Silence-timer only (no prosodic end-of-turn prediction)"
+            ]
+          },
+          "Pipecat Sidechat": {
+            "short": "Sidechat",
+            "disk_mib": 37.3,
+            "disk_display": "37.3 MiB",
+            "speed_xrt": 65.0,
+            "speed_display": "12.6 to 15.5 ms CPU",
+            "langs_num": 1,
+            "langs_display": "English intent",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "Filters TV & bystander chatter vs addressed requests",
+            "scores": {
+              "speed": 84,
+              "footprint": 70,
+              "cpu_ease": 100,
+              "noise_robust": 82,
+              "turn_smart": 96
+            },
+            "strengths": [
+              "Distinguishes room/TV side-chatter from real assistant commands in 13 ms CPU",
+              "BSD-2-Clause, 37.3 MiB Q8_0, strictly 0 MiB GPU",
+              "Bypassed automatically on literal-confirmed clean owner wakes"
+            ],
+            "tradeoffs": [
+              "English conversational intent only",
+              "Add-on intent filter rather than a standalone VAD"
+            ]
+          },
+          "Srota-Turn (Optional Legacy)": {
+            "short": "Srota-Turn",
+            "disk_mib": 123.3,
+            "disk_display": "123 MiB",
+            "speed_xrt": 45.0,
+            "speed_display": "8.0 ms GPU / 22.2 ms CPU",
+            "langs_num": 999,
+            "langs_display": "Acoustic prosody",
+            "gpu_display": "CPU or GPU (123 MiB)",
+            "key_skill": "Legacy stereo acoustic turn detector",
+            "scores": {
+              "speed": 64,
+              "footprint": 42,
+              "cpu_ease": 78,
+              "noise_robust": 70,
+              "turn_smart": 72
+            },
+            "strengths": [
+              "3.6x faster CPU path in v0.7.3 for legacy /v1/realtime setups",
+              "Stereo acoustic turn analysis on Apache-2.0 weights"
+            ],
+            "tradeoffs": [
+              "Superseded by Inworld SAVA (4.7x smaller, 100% vs 70% EOT at 240 ms)",
+              "Heaviest model in the Wake & Turn stage (123 MiB)"
+            ]
+          }
+        },
+        "explainer": "Always-on CPU listeners (0 MiB GPU) that decide WHEN you started speaking, WHETHER you said the wake word, WHETHER the TV is just chattering, and WHEN you finished your sentence.",
+        "proof_type": "room_scenarios",
+        "scenarios": {
+          "Inworld SAVA": {
+            "job": "Detects real speech in noise + exact end-of-turn",
+            "what_breaks": "Without prosodic end-of-turn, assistants either cut you off mid-pause or sit waiting 2 seconds.",
+            "metrics": [
+              {
+                "k": "0 dB Roaring Fan",
+                "v": "100% speech kept",
+                "good": true
+              },
+              {
+                "k": "End-of-Turn @ 240 ms",
+                "v": "100% accurate (1.36 ms CPU)",
+                "good": true
+              }
+            ]
+          },
+          "openWakeWord + Custom 616 KiB KWS": {
+            "job": "Listens 24/7 for your wake phrase (built-in or custom)",
+            "what_breaks": "Train your own wake word in 10 seconds to a 616 KiB file instead of being stuck with cloud wake phrases.",
+            "metrics": [
+              {
+                "k": "Music / Room Test",
+                "v": "100% recall, 0/10 false triggers",
+                "good": true
+              },
+              {
+                "k": "Custom Phrase Size",
+                "v": "616 KiB GGUF (42.5x RT CPU)",
+                "good": true
+              }
+            ]
+          },
+          "Silero VAD v5": {
+            "job": "Ultra-light 1.2 MiB speech activity trigger",
+            "what_breaks": "Great for quiet desks on tiny hardware, but misses speech under loud fan noise without SAVA.",
+            "metrics": [
+              {
+                "k": "Quiet Desk Speed",
+                "v": "1,813x RT CPU (1.2 MiB)",
+                "good": true
+              },
+              {
+                "k": "0 dB Roaring Fan",
+                "v": "Drops to 52% retention",
+                "good": false
+              }
+            ]
+          },
+          "Pipecat Sidechat": {
+            "job": "Ignores TV shows & bystander conversation",
+            "what_breaks": "Stops your smart-home assistant from replying when you are talking to a friend or watching TV.",
+            "metrics": [
+              {
+                "k": "Bystander / TV Chatter",
+                "v": "Blocked in 13 ms CPU (0 VRAM)",
+                "good": true
+              },
+              {
+                "k": "Direct Owner Wake",
+                "v": "Zero false drops (auto-bypass)",
+                "good": true
+              }
+            ]
+          },
+          "Srota-Turn (Optional Legacy)": {
+            "job": "Legacy stereo acoustic turn detector",
+            "what_breaks": "Kept only for backward compatibility; Inworld SAVA is 4.7x smaller and far more accurate.",
+            "metrics": [
+              {
+                "k": "End-of-Turn @ 240 ms",
+                "v": "70% (vs 100% on SAVA)",
+                "good": false
+              },
+              {
+                "k": "Weight Size",
+                "v": "123 MiB (4.7x larger than SAVA)",
+                "good": false
+              }
+            ]
+          }
+        }
+      },
+      {
+        "id": "speaker-id",
+        "label": "Voice ID & Diarize (2)",
+        "same_prompt_quote": "",
+        "axes": [
+          {
+            "id": "speed",
+            "label": "Speed (x RT)"
+          },
+          {
+            "id": "footprint",
+            "label": "Small Size"
+          },
+          {
+            "id": "cpu_ease",
+            "label": "0-VRAM CPU"
+          },
+          {
+            "id": "identity",
+            "label": "Owner Voice ID"
+          },
+          {
+            "id": "multi_spk",
+            "label": "8-Speaker Meet"
+          }
+        ],
+        "presets": [
+          {
+            "id": "pair",
+            "label": "Voice ID vs. Diarizer",
+            "models": [
+              "WeSpeaker ResNet34-LM",
+              "NVIDIA Nemotron-3-Diarization"
+            ]
+          }
+        ],
+        "default_models": [
+          "WeSpeaker ResNet34-LM",
+          "NVIDIA Nemotron-3-Diarization"
+        ],
+        "models": {
+          "WeSpeaker ResNet34-LM": {
+            "short": "WeSpeaker ID",
+            "disk_mib": 12.7,
+            "disk_display": "12.7 MiB",
+            "speed_xrt": 114.0,
+            "speed_display": "114x GPU / 38x warm CPU",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "100% CPU (0 MiB GPU)",
+            "key_skill": "Owner enrollment, adaptive VoicePrint & clone likeness gate",
+            "scores": {
+              "speed": 84,
+              "footprint": 100,
+              "cpu_ease": 100,
+              "identity": 100,
+              "multi_spk": 35
+            },
+            "strengths": [
+              "0.00% EER owner verification on 12.7 MiB F16 (0 MiB GPU on CPU)",
+              "5-step Guided Enrollment + adaptive VoicePrint learning in Web Console",
+              "Powers our automated >= 0.78 voice-cloning speaker truth gate"
+            ],
+            "tradeoffs": [
+              "Identifies known speakers rather than segmenting overlapping meeting turns",
+              "Pair with Nemotron Diarization to attach real names to live meetings"
+            ]
+          },
+          "NVIDIA Nemotron-3-Diarization": {
+            "short": "Nemotron Diarize",
+            "disk_mib": 102.1,
+            "disk_display": "102 MiB",
+            "speed_xrt": 360.7,
+            "speed_display": "361x warm GPU / 110x CPU",
+            "langs_num": 999,
+            "langs_display": "Any language",
+            "gpu_display": "GPU or 110x RT CPU",
+            "key_skill": "Real-time up to 8-speaker overlapping meeting labeling",
+            "scores": {
+              "speed": 100,
+              "footprint": 68,
+              "cpu_ease": 90,
+              "identity": 50,
+              "multi_spk": 100
+            },
+            "strengths": [
+              "Labels up to 8 overlapping speakers in real time (361x GPU / 110x CPU)",
+              "20 s meeting diarized in 69 ms on AMD 780M iGPU",
+              "Combines with WeSpeaker to replace Speaker 1/2 with real enrolled names"
+            ],
+            "tradeoffs": [
+              "Outputs anonymous speaker IDs unless paired with WeSpeaker enrollment",
+              "102 MiB Q8_0 vs 12.7 MiB for pure owner verification"
+            ],
+            "sample": {
+              "url": "demo/demo_meeting_ami_19s.wav",
+              "dur": "0:21",
+              "label": "AMI 3-Speaker Meeting (69 ms diarization)",
+              "same_prompt": false
+            }
+          }
+        },
+        "explainer": "Two different jobs that pair together: WeSpeaker verifies WHO is speaking against your enrolled voiceprint, while Nemotron splits multi-person meetings into timestamped speaker turns.",
+        "proof_type": "voice_id_and_diarize",
+        "identity_demo": {
+          "model": "WeSpeaker ResNet34-LM",
+          "job": "Owner Voice Verification (\"Is this you, or a guest/TV?\")",
+          "note": "Enrolled from 5 short prompts (~20 s total) in the Web Console. Stores only a 5 KB voiceprint vector, never raw audio.",
+          "bars": [
+            {
+              "label": "Enrolled Owner (English)",
+              "score": 0.88,
+              "tag": "0.88 PASS",
+              "pass": true
+            },
+            {
+              "label": "Same Owner (French)",
+              "score": 0.8,
+              "tag": "0.80 PASS",
+              "pass": true
+            },
+            {
+              "label": "Unenrolled Guest / TV",
+              "score": 0.14,
+              "tag": "0.14 REJECT",
+              "pass": false
+            }
+          ]
+        },
+        "diarize_demo": {
+          "model": "NVIDIA Nemotron-3-Diarization",
+          "job": "Real-Time Meeting Speaker Splitting (\"Who spoke when?\")",
+          "note": "Labels up to 8 overlapping speakers in 69 ms on a 20.5 s AMI meeting. Pair with WeSpeaker to replace Speaker 1/2/3 with real names.",
+          "url": "demo/demo_meeting_ami_19s.wav?v14",
+          "dur": "0:21",
+          "turns": [
+            {
+              "spk": "Speaker 1",
+              "col": "#ff7a1a",
+              "start": 0.18,
+              "end": 5.89,
+              "text": "We'll keep in touch by email if we need anything. I guess we'll see you on Thursday"
+            },
+            {
+              "spk": "Speaker 1",
+              "col": "#ff7a1a",
+              "start": 8.26,
+              "end": 10.58,
+              "text": "and Monday. Mm-hmm."
+            },
+            {
+              "spk": "Speaker 2",
+              "col": "#38bdf8",
+              "start": 11.41,
+              "end": 13.77,
+              "text": "Yeah, we do. Do we need another meeting this week?"
+            },
+            {
+              "spk": "Speaker 3",
+              "col": "#34d399",
+              "start": 14.09,
+              "end": 20.18,
+              "text": "Mm, probably not. I mean, just get work done. I think that's what I've got to do."
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

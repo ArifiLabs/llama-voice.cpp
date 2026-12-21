@@ -1,0 +1,332 @@
+{
+  "schema_version": 1,
+  "release": "v0.7.3",
+  "git_commit": "65d31dd",
+  "measured_at": "2026-12-21T17:14:05Z",
+  "host_arch": "linux-x86_64",
+  "agnosticism_and_tests": {
+    "private_or_device_hardcodes": 0,
+    "ctest_total": 48,
+    "ctest_failed": 0,
+    "ctest_pass": true,
+    "portable_zmm_instructions": 0,
+    "product_truth_lint_pass": true
+  },
+  "aec": {
+    "passed": true,
+    "bt_280ms_erle_db": 19.32,
+    "bt_380ms_erle_db": 18.99,
+    "false_lock_0_to_280ms_res_erle_db": 41.75,
+    "double_talk_barge_erle_db": 27.46,
+    "double_talk_near_corr": 0.999,
+    "nonlinear_bt_res_erle_db": 40.0,
+    "phase_scrambled_240ms_diff_samples": 0,
+    "phase_scrambled_240ms_conf": 0.94
+  },
+  "higgs_dac": {
+    "gpu": {
+      "total_ms": 80.83,
+      "rtf": 0.0185,
+      "realtime_x": 53.9
+    },
+    "cpu": {
+      "total_ms": 282.14,
+      "rtf": 0.0647,
+      "realtime_x": 15.5
+    }
+  },
+  "tts_idle": {
+    "kale_nano_cpu": {
+      "latency_ms": 35.0,
+      "audio_s": 3.18,
+      "rtf": 0.011,
+      "realtime_x": 90.9
+    },
+    "kokoro_82m_gpu": {
+      "latency_ms": 159.9,
+      "audio_s": 3.65,
+      "rtf": 0.0438,
+      "realtime_x": 22.8
+    },
+    "omnivoice_auto_idle": {
+      "first_audio_ms": 723.1,
+      "total_ms": 3345.8,
+      "audio_s": 12.2,
+      "rtf": 0.2744,
+      "realtime_x": 3.6,
+      "max_stall_ms": 0.0,
+      "total_stall_ms": 0.0,
+      "gpu_vocoder_calls": 3,
+      "cpu_vocoder_offloads": 0
+    },
+    "breeze_tts2_q4hq_gpu": {
+      "latency_ms": 3198.5,
+      "audio_s": 4.0,
+      "rtf": 0.7996,
+      "realtime_x": 1.3
+    }
+  },
+  "concurrent_gpu_streaming": {
+    "busy_stream": {
+      "first_audio_ms": 1674.6,
+      "total_ms": 3449.6,
+      "audio_s": 12.07,
+      "rtf": 0.2858,
+      "realtime_x": 3.5,
+      "max_stall_ms": 0.0,
+      "total_stall_ms": 0.0,
+      "gpu_vocoder_calls": 0,
+      "cpu_vocoder_offloads": 2
+    },
+    "idle_vs_busy_zero_stall": true,
+    "dynamic_cpu_offload_verified": true,
+    "busy_chunk_chars": [
+      99,
+      103
+    ],
+    "busy_chunks_anti_fragmented": true
+  },
+  "stt": {
+    "ref_audio_s": 3.18,
+    "cohere_2_0_nano_q5_gpu": {
+      "latency_ms": 49.3,
+      "rtf": 0.0155,
+      "realtime_x": 64.5,
+      "wer_pct": 0.0
+    },
+    "whisper_large_v3_turbo_q5_gpu": {
+      "latency_ms": 805.4,
+      "rtf": 0.253,
+      "realtime_x": 4.0,
+      "wer_pct": 0.0
+    }
+  },
+  "wake_and_cont": {
+    "unit_gates_pass": true,
+    "short_cont_followup_unit_pass": true,
+    "real_clip_enrolled": {
+      "fp": 0,
+      "neg_total": 10,
+      "tp": 9,
+      "pos_total": 9,
+      "recall_pct": 100.0
+    },
+    "real_clip_no_owner": {
+      "fp": 0,
+      "neg_total": 5,
+      "tp": 3,
+      "pos_total": 3,
+      "recall_pct": 100.0
+    }
+  },
+  "presets_footprint": {
+    "lite": {
+      "rss_mib": 503.09,
+      "boot_vram_delta_mib": 0.0,
+      "idle_vram_mib": 0,
+      "stt_backend": "cpu",
+      "tts_backend": "cpu",
+      "vocoder_backend_mode": "auto",
+      "loaded_engines": [
+        "kale",
+        "cohere_asr_v2",
+        "dpdfnet",
+        "aec",
+        "speaker_id",
+        "wake",
+        "silero_vad",
+        "sava"
+      ]
+    },
+    "balanced": {
+      "rss_mib": 302.64,
+      "boot_vram_delta_mib": 342.1,
+      "idle_vram_mib": 0,
+      "stt_backend": "gpu",
+      "tts_backend": "gpu",
+      "vocoder_backend_mode": "auto",
+      "loaded_engines": [
+        "kale",
+        "cohere_asr_v2",
+        "dpdfnet",
+        "aec",
+        "wake",
+        "silero_vad",
+        "restorer",
+        "sava",
+        "voxlock"
+      ]
+    },
+    "studio": {
+      "rss_mib": 436.79,
+      "boot_vram_delta_mib": 691.5,
+      "idle_vram_mib": 0,
+      "stt_backend": "gpu",
+      "tts_backend": "gpu",
+      "vocoder_backend_mode": "auto",
+      "loaded_engines": [
+        "higgs_dac",
+        "omnivoice",
+        "kale",
+        "cohere_asr_v2",
+        "dpdfnet",
+        "aec",
+        "wake",
+        "silero_vad",
+        "restorer",
+        "sava",
+        "nemotron_diarizer",
+        "voxlock"
+      ]
+    }
+  },
+  "engines_verified_count": 25,
+  "engines_total": 25,
+  "dsp_stages_total": 5,
+  "all_engines": {
+    "kale-nano": {
+      "verified_release": "v0.7.3",
+      "speed": "90.9x RT CPU (35.0 ms / 3.18 s)",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "kokoro": {
+      "verified_release": "v0.7.3",
+      "speed": "22.8x RT GPU (159.9 ms / 3.65 s)",
+      "delta_vs_prev": "+69% vs v0.7.2",
+      "status": "pass"
+    },
+    "omnivoice": {
+      "verified_release": "v0.7.3",
+      "speed": "723 ms idle TTFA (3.6x RT), 0.0 ms busy stall (3.5x RT)",
+      "delta_vs_prev": "0.0 ms stall under 6K LLM",
+      "status": "pass"
+    },
+    "breeze-tts": {
+      "verified_release": "v0.7.3",
+      "speed": "1.30x RT GPU (3198.5 ms / 4.00 s)",
+      "delta_vs_prev": "+14% vs v0.7.2",
+      "status": "pass"
+    },
+    "higgs-dac": {
+      "verified_release": "v0.7.3",
+      "speed": "53.9x cold / 71.6x warm GPU, 15.5x cold / 18.4x warm CPU",
+      "delta_vs_prev": "-27.4% CPU f32",
+      "status": "pass"
+    },
+    "reverb-tts": {
+      "verified_release": "v0.7.3",
+      "speed": "6.3x RT cold CLI (12x RT warm)",
+      "status": "pass"
+    },
+    "qwen3-tts": {
+      "verified_release": "v0.7.3",
+      "speed": "2.02x RT cold CLI (2.2x warm); 12 Hz BigVGAN 17.30x RT",
+      "delta_vs_prev": "+38% BigVGAN GPU",
+      "status": "pass"
+    },
+    "edgein-omni": {
+      "verified_release": "v0.7.3",
+      "speed": "4.11x RT GPU (70.9 ms first audio)",
+      "delta_vs_prev": "+4% vs v0.7.2",
+      "status": "pass"
+    },
+    "cohere-nano": {
+      "verified_release": "v0.7.3",
+      "speed": "64.5x RT single (49.3 ms / 3.18 s, 0.0% WER) / 177.4x RT batch",
+      "delta_vs_prev": "+15% single vs v0.7.2",
+      "status": "pass"
+    },
+    "cohere-full": {
+      "verified_release": "v0.7.3",
+      "speed": "40.0x RT single (193.6 ms / 7.75 s) / 52.3x RT batch-4 GPU, 0.0% WER",
+      "delta_vs_prev": "Verified 0.0% WER, 176.8 MB RSS",
+      "status": "pass"
+    },
+    "whisper-turbo": {
+      "verified_release": "v0.7.3",
+      "speed": "4.0x RT short 3.18 s HTTP (30 to 45x long), 0.0% WER",
+      "status": "pass"
+    },
+    "whisper-tiny": {
+      "verified_release": "v0.7.3",
+      "speed": "33.2x RT CPU (130.6 ms / 4.34 s, 0.0% WER)",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "moonshine": {
+      "verified_release": "v0.7.3",
+      "speed": "39.3x RT GPU (110.2 ms / 4.34 s, 0.0% WER)",
+      "delta_vs_prev": "+9% vs v0.7.2",
+      "status": "pass"
+    },
+    "dpdfnet": {
+      "verified_release": "v0.7.3",
+      "speed": "36.3x cold / 83x warm CPU (16k), 17.9x CPU (48k HR)",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "voxlock": {
+      "verified_release": "v0.7.3",
+      "speed": "15.5x batch / 20.9x Pack16 CPU (24 ms causal)",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "sava": {
+      "verified_release": "v0.7.3",
+      "speed": "29.3x RT 1-core CPU (1.36 ms/frame, 27.9 MiB)",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "silero-vad": {
+      "verified_release": "v0.7.3",
+      "speed": "1,813x RT CPU (1.76 ms)",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "openwakeword": {
+      "verified_release": "v0.7.3",
+      "speed": "42.5x RT CPU; 0/10 FP, 100% recall",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "sidechat": {
+      "verified_release": "v0.7.3",
+      "speed": "12.6 to 15.5 ms CPU",
+      "delta_vs_prev": "Faster vs 17 to 58 ms",
+      "vram_mib": 0,
+      "status": "pass"
+    },
+    "srota-turn": {
+      "verified_release": "v0.7.3",
+      "speed": "8.0 ms/tick GPU / 22.2 ms/tick CPU",
+      "delta_vs_prev": "3.6x faster CPU",
+      "status": "pass"
+    },
+    "wespeaker": {
+      "verified_release": "v0.7.3",
+      "speed": "114.0x RT GPU / 29.1x cold CPU (37.8x warm)",
+      "status": "pass"
+    },
+    "nemotron-diar": {
+      "verified_release": "v0.7.3",
+      "speed": "275.4x cold / 360.7x warm GPU, 109.9x cold CPU",
+      "status": "pass"
+    },
+    "lavasr": {
+      "verified_release": "v0.7.3",
+      "speed": "159.1x cold / 310.9x warm GPU, 91.8x cold CPU",
+      "status": "pass"
+    },
+    "ap-bwe": {
+      "verified_release": "v0.7.3",
+      "speed": "30.35x RT GPU / 10.50x RT CPU",
+      "status": "pass"
+    },
+    "overtone": {
+      "verified_release": "v0.7.3",
+      "speed": "1.83x cold / 1.9 to 2.7x warm GPU",
+      "status": "pass"
+    }
+  }
+}

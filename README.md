@@ -1,12 +1,13 @@
-# llama-voice.cpp (v0.7.2)
+# llama-voice.cpp (v0.7.3)
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-f07d22.svg)](./LICENSE)
 
-**One C++20 binary with 6 swappable voice pipeline stages (25 neural models + 5 CPU DSP filters). Swap any stage independently without rewriting your pipeline, from an 8 GB CPU laptop up to a 32 GB studio home server.**
+**Local voice AI, in one C++20 binary.** Sister project to [`ArifiLabs/llama.cpp`](https://github.com/ArifiLabs/llama.cpp): transcribe speech, clone voices, clean noisy mics, separate 8-speaker meetings, and run interruptible two-way voice calls offline on Linux, Windows, and macOS with zero Python.
 
-- **Interactive Website & Live 48 kHz Audio Library:** https://arifilabs.com/llama-voice-cpp/
-- **Interactive Hugging Face Space (Full Web Showcase):** https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase
+- **Product Site & Live 48 kHz Audio Library:** https://arifilabs.com/llama-voice-cpp/
+- **AI Agent Docs (Machine-Readable):** [`llms.txt`](https://arifilabs.com/llama-voice-cpp/llms.txt) · [`capabilities.json`](https://arifilabs.com/llama-voice-cpp/capabilities.json)
 - **Hugging Face GGUF Collections (26 repos, 70 verified GGUFs):** https://huggingface.co/collections/ArifiLabs
+- **Interactive Hugging Face Showcase Space:** https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase
 
 ![llama-voice.cpp 6-Stage Architecture](docs/assets/v070/01-v070-architecture-overview.png)
 
@@ -14,89 +15,88 @@
 
 ## Why One Unified Binary?
 
-Typical local voice stacks glue together 4 to 6 separate Python/PyTorch/ONNX services (4 to 8 GiB RAM overhead, fragile venvs, competing GPU memory). `llama-voice.cpp` compiles **all 25 neural models + 5 CPU acoustic DSPs** into one C++20 binary (`ggml-vulkan`, CUDA, Apple Metal, AVX-512 / AVX2 / NEON) with **zero Python in the hot path** and automatic GPU idle sleep (`0 MiB` VRAM asleep).
+Typical local voice stacks glue together 4 to 6 separate Python/PyTorch/ONNX services (fragile venvs, duplicated weights, competing GPU memory). `llama-voice.cpp` compiles **all 25 neural models + 5 CPU acoustic DSPs** into one standalone C++20 binary sharing our hand-tuned `ggml` Vulkan GPU and AVX2/AVX-512 CPU backends (plus upstream `ggml-metal` for macOS Apple Silicon and optional CUDA). Always-on mic cleanup, echo cancellation, and wake words run on CPU, and idle sleep unloads GPU weights back to your local LLM.
 
-## What's New in v0.7.2
+## What's New in v0.7.3
 
-- **FIXED | Eliminated Mid-Reply Streaming TTS Cuts** (`0 ms stall (was 0.8 to 3.2 s cut)`): Replies no longer drop to silence after sentence 1 while sentence 2 renders.
-- **NEW | 360-Degree Multi-Mic Direction & Auto-Steer** (`0.0 deg error · 0.51 -> 0.88 speech corr`): Tracks speakers anywhere around a circular mic array without front/back confusion.
-- **NEW | Deterministic LCMV Fixed TV / Fan Nulling** (`18.91 dB instant null · corr 0.9981`): Carves a permanent quiet zone aimed straight at your TV or fan from frame zero.
-- **NEW | Live HTTP DOA Bridge & Physical TV Ignore Cone** (`0 ms TV wake drop · 0 MiB GPU`): Drops false wake words coming from the TV direction in 0 ms, even on Wi-Fi satellites.
-- **FIXED | Pinned Release Builds to llama.cpp v1.3.0-b13203 & Fixed Runtime Version Reporting** (`Win / Linux / macOS / Docker aligned`): GitHub downloads, Docker images, Wyoming info, and Web UI now all ship aligned on v0.7.2 + llama.cpp v1.3.0.
-
-## 6 Swappable Pipeline Stages
-
-Swap any engine inside any stage without rewriting your server, Home Assistant Wyoming bridge, OpenAI client, or MCP agent:
-
-| Stage | Technical Role | Included Engines |
-| :--- | :--- | :--- |
-| **Stage 1: Clean Mic** | Denoise + Isolate + 5 DSPs | Ceva-IP DPDFNet (5 models), VoxLock TSE, 5 Built-In Acoustic DSPs |
-| **Stage 2: Wake & Turn** | VAD + EOT + Wake + Gate | Inworld SAVA, openWakeWord + Custom 616 KiB KWS, Silero VAD v5, Pipecat Sidechat, Srota-Turn (Optional Legacy) |
-| **Stage 3: Speech to Text** | Swappable STT / ASR | Cohere Transcribe 2.0 Nano, Cohere Transcribe 2.0 Full (2B), Whisper Large-v3-Turbo (Lazy), Moonshine Streaming Medium, Whisper Tiny |
-| **Stage 4: Who Spoke** | Voiceprint + Diarization | WeSpeaker ResNet34-LM, NVIDIA Nemotron-3-Diarization |
-| **Stage 5: Speak & Clone** | Swappable TTS + Normalizer | k2-fsa OmniVoice, Kokoro-82M, Qwen3-TTS-12Hz 1.7B, Breeze-TTS-2, Kale-TTS-1-Nano, Reverb-TTS + Higgs Audio V2 Codec |
-| **Stage 6: 48 kHz Polish** | Studio Upscale & Restore | AP-BWE (8k/16k/24k -> 48 kHz), LavaSR v2 48 kHz, Overtone Base 48 kHz |
-| **Direct Full-Duplex** | 1-Model Listen + Think + Speak | EdgeIn-Omni-2B |
+- **FASTER | `ArifiLabs/llama.cpp v1.3.0-b13203` Vulkan Fusions + Fused CPU `Snake1D`:** Fixed 3 real Vulkan graph fusion misses (`Breeze-TTS-2` 28/28 `RMS_NORM_MUL_ROPE_VIEW_SET_ROWS` `-15.4%`, `Cohere` leaf `CONV_2D_ADD`, `BigVGAN` `CONV_2D_DW` `12.56x -> 17.30x RT`) plus single-pass AVX-512/AVX2/NEON CPU `Snake1D` (`HiggsDAC` CPU `-27.4%`, `Kokoro-82M` `22.8x RT` GPU).
+- **FIXED | Zero-Stutter Shared-GPU Streaming (`--vocoder-backend auto`):** Keeps GPU vocoding when idle (`723 ms` OmniVoice TTFA) and dynamically offloads `HiggsDAC` to CPU (`0.0 ms` stall) with anti-fragmentation chunk batching when a co-resident LLM is actively generating on the same GPU.
+- **FIXED | Bluetooth / High-Latency Loopback AEC Auto-Relock:** Speech-band GCC-PHAT + phase-invariant envelope NCC handles `180 to 400+ ms` Bluetooth A2DP delays (`19.3 dB` ERLE at `280 ms`) and auto-unlocks broken `0 ms` locks cleanly.
+- **FIXED | Zero-FP Wake Hardening & Short `cont=1` Follow-Ups:** Mandatory Stage-2 STT confirmation for `--wake-extra` heads, owner- & phonetic-gated LLR rescue (`0/10` FP, `100%` recall enrolled; graceful zero-owner fallback), and duration-aware short `<= 1.6 s` `cont=1` follow-up margin.
+- **NEW | Release Scorecard, 3 Unified Presets (`lite` / `balanced` / `studio`), `[arifi-advisor]` & Code-Verified Product Registry:** Single-command `tools/release_scorecard.py`, `0.26 ms` read-only host advisor, and `docs/product/` + `tools/lint_product_truth.py` mapping `53/53` server routes and `20/20` CLI modes.
 
 ## Quick Start (2 Commands, Zero Python)
 
-```bash
-# 1. Pull a verified SHA-256 pack (tier1-cpu, tier2-allrounder, or tier3-studio)
-llama-voice-cli --download tier2-allrounder --models-dir models
+Grab a prebuilt `v0.7.3` archive from [GitHub Releases](https://github.com/ArifiLabs/llama-voice.cpp/releases/tag/v0.7.3) (Linux x64 Vulkan, Windows x64 Vulkan, macOS ARM64 Metal, or Docker `ghcr.io/arifilabs/llama-voice.cpp:v0.7.3`), then:
 
-# 2. Launch unified OpenAI HTTP (:10206), Wyoming (:10207/:10301/:10400), MCP (/mcp), and Web Console
-llama-voice-server --profile smart-home --models-dir models --sava models/sava-q8_0.gguf --idle-sleep-s 300
+```bash
+# 1. Pull a verified preset pack (lite, balanced, studio, or duplex-edgein)
+llama-voice-cli --download balanced
+
+# 2. Launch unified OpenAI HTTP + Web Console (:8080), Wyoming (:10207/:10301/:10400), and MCP (/mcp)
+llama-voice-server --profile balanced --idle-sleep-s 300
 ```
 
-## Real Machine Memory Tiers
+## Presets & Real Memory Footprint
 
-Always plan for your **OS + optional Docker/VM + Local LLM + llama-voice.cpp** together:
+The voice memory figures below are **only `llama-voice.cpp`** and vary with which models are actively loaded. Idle sleep (`--idle-sleep-s`) unloads GPU weights when quiet while the always-on CPU server still holds ~0.3 to 0.5 GiB RAM. If you also run OS + Home Assistant + a local 8B to 35B LLM on the same machine, **total system memory is typically 12 to 28+ GB**.
 
-| Tier | Disk Pack | Live Voice Memory |
+| Preset | Disk Pack | Voice Layer Memory | Recommended Machine RAM | Best For |
+| :--- | :--- | :--- | :--- | :--- |
+| **`lite`** | `485 MiB` | `~0.5 GiB RAM` (0 GPU) | `8 GB+` PC | CPU-only voice typing, wake word, Voice ID |
+| **`balanced`** | `834 MiB` | `~0.6 to 1.5 GiB` (varies) | `16 GB+` (`32 GB+` w/ 35B LLM) | Smart home (Home Assistant), 600+ lang cloning, Bluetooth AEC |
+| **`studio`** | `986 MiB` | `~1.1 to 2.5 GiB` (varies) | `16 GB+` (`32 GB+` w/ large LLM) | Live 8-speaker meetings, VoxLock target isolation, 48 kHz restore |
+| **`duplex`** | `1.65 GiB` | `~2.2 GiB` active | `16 GB+` PC | Interruptible full-duplex voice calls (`EdgeIn-Omni-2B`, 59 to 71 ms start) |
+
+## Works With Your Microphone & Speakers
+
+| Hardware Setup | Recommended Flags | What Works Out of the Box |
 | :--- | :--- | :--- |
-| **Tier 1: Lightweight CPU (8 GB Laptop / Mini-PC)** | `198 MiB` | `396 MiB` CPU + `0 MiB` GPU (`0 MiB` GPU asleep) |
-| **Tier 2: Smart Home + Daily Voice (16 GB Machine)** | `834 MiB` | `456 MiB` CPU + `495 MiB` GPU (`0 MiB` GPU asleep) |
-| **Tier 3: 48 kHz Studio, Diarization & Full-Duplex (32 GB+ Machine)** | `986 MiB` | `620 MiB` CPU + `1680 MiB` GPU (`0 MiB` GPU asleep) |
+| **Built-In Laptop / Webcam Mic** | `--profile lite --audio-filter-adaptive` | CPU DPDFNet-8 strips laptop fan and AC hum every 10 ms with 0 GPU usage |
+| **USB / XLR Studio Mic (48 kHz)** | `--denoise models/dpdfnet8-48khz-hr-q8_0.gguf --denoise-natural` | Native 48 kHz close-mic capture for cleanest voice clones and narration |
+| **Bluetooth / USB / HDMI Speakers** | `--aec-loopback auto --aec-res` | Monitors host speaker output and auto-locks up to 400 ms Bluetooth A2DP delay on CPU |
+| **2-to-8 Mic USB Arrays** | `--beamform --beamform-auto-steer --beamform-null-angle 90` | 360-deg broadband SRP-PHAT tracking + 18.9 dB fixed TV/fan LCMV quiet zone |
+| **ESPHome / ReSpeaker Satellites** | `--profile balanced --aec-loopback auto --vocoder-backend auto` | Drop-in Wyoming Wake/STT/TTS + `/v1/audio/doa` TV ignore-cone bridge |
 
-## Built-In Web Console (Served Directly From the Binary)
+## 6 Swappable Pipeline Stages (25/25 Verified on v0.7.3)
 
-Open `http://127.0.0.1:10206/` for Voice ID Training, TTS Studio, Denoise & Echo Lab, Live 8-Speaker Diarization, and Full-Duplex Talk with zero extra frontend setup:
+| Stage | Role | Included Engines |
+| :--- | :--- | :--- |
+| **Stage 1: Clean Mic** | Denoise + Isolate + 5 DSPs | Ceva-IP DPDFNet (8/16/48 kHz), VoxLock TSE, 5 Built-In CPU DSPs (AEC, DOA/LCMV, WPE, MMSE, AGC) |
+| **Stage 2: Wake & Turn** | VAD + EOT + Wake + Gate | Inworld SAVA, openWakeWord + 10s Custom KWS (`train_wakeword.py`), Silero VAD v5, Sidechat, Srota-Turn |
+| **Stage 3: Speech to Text** | Swappable STT (99 langs) | Cohere Transcribe 2.0 Nano (`64.5x` single / `177.4x` batch), Cohere Full (2B), Whisper Large-v3-Turbo, Whisper Tiny, Moonshine |
+| **Stage 4: Who Spoke** | Voice ID + 8-Spk Diarize | WeSpeaker ResNet34-LM (`0.00%` EER + guest auto-clustering), NVIDIA Nemotron-3-Diarization (`361x` RT GPU) |
+| **Stage 5: Speak & Clone** | Swappable TTS (600+ langs) | OmniVoice (`414 MiB` Q5_0), Kokoro-82M (`22.8x` RT), Breeze-TTS-2 (`--instruct` direction), Qwen3-TTS-12Hz, Kale-Nano (`91x` CPU), Reverb-TTS + HiggsDAC |
+| **Stage 6: 48 kHz & Duplex** | Restore + Live Two-Way | AP-BWE (`16k/24k -> 48k`, zero hiss), LavaSR v2 (`311x` RT), Overtone Base, EdgeIn-Omni-2B (`59 to 71 ms` full-duplex) |
+
+## Built-In Web Voice Console
+
+Launch `llama-voice-server` and open `http://localhost:8080/` for Voice ID Training, TTS Studio, Denoise & Echo Lab, Live 8-Speaker Diarization, and Full-Duplex Talk with zero external frontend dependencies:
 
 ![Built-In Web Console: Live Diarize & Duplex Talk](tools/site_templates/assets/real_ui_diar.png)
 
-## Hugging Face Model Collections (26 Repos)
-
-Every quantized GGUF carries a measured `F16` parity receipt (`corr`, `WER`, or `DNSMOS`), keeps vocoders/codecs/acoustic heads `>= Q8_0`, keeps tiny KV caches lossless (`F16`/`F32`), and ships alongside its `F16` or `Q8_0` reference:
-
-| # | Collection | Scope | Size |
-| :--- | :--- | :--- | :--- |
-| **1** | **Voice: Clean Mic & Turn-Taking** | Stages 1-2: Per-frame denoisers, target-speaker isolation, neural VAD/EOT, wake word, and ambient chatter gate (all 0 MiB GPU). | 7 items |
-| **2** | **Voice: Speech-to-Text (STT)** | Stage 3: Fast multilingual offline transcription (Cohere Transcribe 2.0 Nano & Full, Whisper Large-v3-Turbo & Tiny, Moonshine). | 5 items |
-| **3** | **Voice: Speaker ID & Diarization** | Stage 4: Far-field owner VoicePrint verification and 8-speaker overlapping meeting diarization. | 2 items |
-| **4** | **Voice: Text-to-Speech & Cloning** | Stage 5: Swappable TTS and voice-cloning engines sharing one pronunciation/unit normalizer (600+ langs, acting, fast CPU/GPU). | 7 items |
-| **5** | **Voice: 48 kHz Studio Restoration** | Stage 6: Deterministic and generative 48 kHz speech upscaling and studio bandwidth restoration. | 3 items |
-| **6** | **Voice: Full-Duplex & Starter Packs** | Direct full-duplex listen-think-speak model, 1-command GGUF pack hub, and live interactive showcase. | 3 items |
-
-## Build From Source (Linux, Windows, macOS)
+## Build From Source & Automated Verification
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure -j1
+python3 tools/lint_product_truth.py
 ```
 
-Verified across **47 automated test suites** (native + portable `-march=x86-64-v3`, `0` warnings, `0` `%zmm` in portable builds).
+Verified across **48 automated test suites** (native + portable `-march=x86-64-v3`, `0` warnings, `0` `%zmm` in portable builds) plus `tools/release_scorecard.py` and `tools/qa_audio_gate.py`.
 
-## Documentation & Engineering Receipts
+## Documentation & Receipts
 
-- [Engineering Ledger (As-Is State, Incidents, Tested & Ruled Out Log & Radar)](docs/ENGINEERING-LEDGER.md)
+- [Engineering Ledger (As-Is State, Post-Mortems, Rejected Log & v0.7.4 Radar)](docs/ENGINEERING-LEDGER.md)
 - [Changelog](CHANGELOG.md)
-- [Integrations Guide](docs/INTEGRATIONS.md)
+- [Presets & Hardware Recipes](docs/RECIPES.md)
+- [Integrations Guide (OpenAI, Home Assistant Wyoming, MCP, WebRTC)](docs/INTEGRATIONS.md)
 - [Voice Production Playbook](docs/VOICE-PRODUCTION-PLAYBOOK.md)
-- [Single Source of Truth (`docs/facts/latest.json`)](docs/facts/latest.json)
+- [Canonical Product Catalog (`docs/product/catalog.json`)](docs/product/catalog.json) · [Release Scorecard (`docs/facts/scorecard-v0.7.3.json`)](docs/facts/scorecard-v0.7.3.json)
 
 ## License
 
 **MITNC-1.0 License** (`SPDX: LicenseRef-MITNC-1.0`) · See [`LICENSE`](./LICENSE).
 
-> Licensed under the **MITNC-1.0 License** (MIT + No Claude). It is standard MIT for everyone else (free to use, modify, and ship commercially), with a single exclusion preventing Anthropic / Claude from scraping, training on, or using our work due to Anthropic's practices. Corporate or enterprise teams whose compliance scanners flag `LicenseRef-MITNC-1.0` are welcome to reach out to Arifi Labs (`angelo.arifi@arifilabs.com`) for written confirmation or permission.
+> Standard MIT for everyone except Anthropic (free to use, modify, and ship commercially). Corporate or enterprise teams whose compliance scanners flag `LicenseRef-MITNC-1.0` are welcome to contact Arifi Labs (`angelo.arifi@arifilabs.com`) for written confirmation.
