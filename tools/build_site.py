@@ -4983,6 +4983,50 @@ def build_capabilities_redirect(catalog: dict, scorecard: dict) -> str:
 """
 
 
+def build_ab_redirect(catalog: dict, scorecard: dict) -> str:
+    ver = catalog["current_release"]
+    ver_slug = ver.lstrip("v").replace(".", "")
+    eng_total = scorecard["engines_total"]
+    dsp_total = scorecard["dsp_stages_total"]
+    desc = f"Live 48 kHz voice demos and synced Before/After audio comparisons for llama-voice.cpp {ver} ({eng_total} neural models + {dsp_total} CPU filters)."
+    ld_json = json.dumps(
+        {
+            "@context": "https://schema.org",
+            "@type": "WebPage",
+            "name": f"llama-voice.cpp {ver} Live 48 kHz Audio Demos",
+            "url": "https://arifilabs.com/llama-voice-cpp/#listen",
+            "license": "https://arifilabs.com/LICENSE-MITNC.txt",
+            "description": desc,
+        },
+        ensure_ascii=False,
+    )
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>llama-voice.cpp {ver} Live 48 kHz Audio Demos | Arifi Labs</title>
+<meta name="description" content="{desc}">
+<link rel="canonical" href="https://arifilabs.com/llama-voice-cpp/#listen">
+<meta property="og:site_name" content="Arifi Labs">
+<meta property="og:type" content="website">
+<meta property="og:title" content="llama-voice.cpp {ver} Live 48 kHz Audio Demos">
+<meta property="og:description" content="{desc}">
+<meta property="og:url" content="https://arifilabs.com/llama-voice-cpp/#listen">
+<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v={ver_slug}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@ArifiLabs">
+<meta http-equiv="refresh" content="0;url=../#listen">
+<script type="application/ld+json">{ld_json}</script>
+</head>
+<body style="background:#0a0b0f;color:#f4f6fa;font-family:system-ui,sans-serif;padding:40px">
+<p>The live 48 kHz audio showcase and synced Before/After A/B lab now live on the main llama-voice.cpp {ver} hub.</p>
+<p><a href="../#listen" style="color:#f07d22">Open Live 48 kHz Audio Demos &rarr;</a> &nbsp;&middot;&nbsp; <a href="../benchmarks.html#compare" style="color:#f07d22">Compare All {eng_total} Models &rarr;</a></p>
+</body>
+</html>
+"""
+
+
 def build_llms_txt(catalog: dict, scorecard: dict) -> str:
     ver = catalog["current_release"]
     lines = [
@@ -5057,6 +5101,7 @@ def main() -> int:
         ("benchmarks.html", build_benchmarks(catalog, scorecard)),
         ("releases.html", build_releases(catalog, scorecard, releases)),
         ("capabilities.html", build_capabilities_redirect(catalog, scorecard)),
+        ("ab/index.html", build_ab_redirect(catalog, scorecard)),
         ("llms.txt", build_llms_txt(catalog, scorecard)),
         ("capabilities.json", json.dumps(catalog, indent=2, ensure_ascii=False) + "\n"),
     ]
@@ -5066,6 +5111,7 @@ def main() -> int:
         if "claude" in content.lower():
             raise AssertionError(f"Disallowed 'Claude' reference detected in generated {name}!")
         out_p = args.out_dir / name
+        out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(content, encoding="utf-8")
         print(f"Wrote {out_p} ({len(content.encode('utf-8'))} B)")
     return 0
