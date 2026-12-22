@@ -47,7 +47,7 @@
       "device": "Built-In Laptop or Webcam Mic",
       "works_for": "Voice typing, meetings, live chat, basic wake words",
       "flag": "--profile lite --audio-filter-adaptive",
-      "what_you_get": "Works out of the box with 0 MiB GPU. DPDFNet-8 strips laptop fan and AC hum every 10 ms automatically.",
+      "what_you_get": "Strips out laptop fan noise and AC hum automatically while you talk, without touching your graphics card (runs DPDFNet-8 on CPU).",
       "tip": "Great for daily dictation; move to a close USB mic if recording a studio voice clone."
     },
     {
@@ -55,7 +55,7 @@
       "device": "USB or XLR Studio Microphone (48 kHz)",
       "works_for": "Studio voice cloning, narration, podcasts, clean dictation",
       "flag": "--denoise models/dpdfnet8-48khz-hr-q8_0.gguf --denoise-natural",
-      "what_you_get": "Native 48 kHz close-mic capture with zero room reverb. Produces the cleanest OmniVoice and Breeze-TTS-2 voice clones.",
+      "what_you_get": "Captures crisp studio audio with minimal room echo, giving you the most realistic voice clones and narration (native 48 kHz).",
       "tip": "Record 8 to 10 seconds about 6 inches away in a quiet room, then save a reusable .voice file."
     },
     {
@@ -63,7 +63,7 @@
       "device": "Bluetooth, USB, or HDMI Desk Speakers",
       "works_for": "Hands-free barge-in while music, YouTube, or assistant TTS is playing",
       "flag": "--aec-loopback auto --aec-res",
-      "what_you_get": "Monitors your host audio output automatically (PipeWire/Pulse) and auto-locks up to 400 ms Bluetooth A2DP acoustic delay with 0 MiB GPU.",
+      "what_you_get": "Lets you talk over music, YouTube, or your assistant's own voice without it hearing itself, even on high-delay Bluetooth speakers (auto-locks up to 400 ms on CPU).",
       "tip": "If speakers change or reconnect, AEC detects low ERLE and re-locks delay automatically."
     },
     {
@@ -71,7 +71,7 @@
       "device": "2-to-8 Mic USB Arrays (ReSpeaker USB, Jabra, etc.)",
       "works_for": "Far-field room pickup with TV or fan noise from a fixed direction",
       "flag": "--beamform --beamform-auto-steer --beamform-null-angle 90",
-      "what_you_get": "360-degree broadband SRP-PHAT tracks whoever is speaking (0.0 deg error) and carves a permanent 18.9 dB LCMV quiet zone onto your TV or fan.",
+      "what_you_get": "Finds where you are sitting in the room and tunes out a loud TV or fan coming from another wall (360-deg tracking + 18.9 dB directional null).",
       "tip": "Use --wake-doa-ignore-cone to reject TV dialogue at 0 ms before wake verification even runs."
     },
     {
@@ -79,7 +79,7 @@
       "device": "Wi-Fi Smart-Home Satellites (ESPHome / ReSpeaker XVF3800 / HA Voice PE)",
       "works_for": "Whole-house hands-free Home Assistant control",
       "flag": "--profile balanced --aec-loopback auto --vocoder-backend auto",
-      "what_you_get": "Drop-in Wyoming Wake (:10400), STT (:10301), and TTS (:10207) plus live /v1/audio/doa direction bridge and 0 ms busy-GPU streaming stalls.",
+      "what_you_get": "Drop-in replacement for Home Assistant's built-in wake word, speech-to-text, and voice output, without choppy replies when your local AI is busy (Wyoming ports :10400/:10301/:10207).",
       "tip": "Home Assistant satellites stream 16 kHz mono for wake/STT (all STT needs); use a USB/phone mic when recording a 48 kHz voice clone."
     }
   ],
@@ -1133,8 +1133,8 @@
     "hf_gguf_repos_total": 26,
     "hf_gguf_files_total": 70,
     "ctest_suites_total": 48,
-    "hero_headline": "Local voice AI, in one binary.",
-    "hero_sub": "Power Home Assistant voice, offline dictation, voice cloning, noisy-mic cleanup, and live two-way voice calls right on your own machine. No cloud fees, no Python setup."
+    "hero_headline": "Private voice on your own computer.",
+    "hero_sub": "Control your smart home, dictate into any app, clone voices, clean noisy mics, and hold natural two-way calls completely offline. Powered by one standalone C++20 engine with zero cloud fees or Python setup."
   },
   "hero_demo": {
     "label": "Hear 12s C++20 voice output",
@@ -1152,7 +1152,7 @@
       "id": "dictation",
       "name": "Voice Typing",
       "short": "Dictate into any app",
-      "summary": "Hold a hotkey to transcribe technical English or 14+ languages straight into your active window with zero cloud lag.",
+      "summary": "Press one key, talk normally, and watch clean text appear in whatever app you are typing in, with no internet delay.",
       "visual": "assets/locked/scene_code.jpg",
       "visual_kind": "scene",
       "flow": [
@@ -1318,7 +1318,7 @@
       "id": "smart-home",
       "name": "Smart Home",
       "short": "Hands-free over loud speakers",
-      "summary": "Always-on custom wake words, speaker echo cancellation, and owner voice verification for Home Assistant without starving your local LLM.",
+      "summary": "Talk to Home Assistant from across the room even while music or TV is playing, with custom wake words, echo cancellation, and voice ID that keep your GPU free for your local AI.",
       "visual": "assets/locked/real_ui_enroll.png?v14",
       "visual_kind": "ui",
       "flow": [
@@ -1362,7 +1362,7 @@
       "id": "voice-cloning",
       "name": "Voice Cloning",
       "short": "Clone from 5s or describe in text",
-      "summary": "Clone any voice from a short clip into brand-new sentences across 600+ languages, act with inline cues, or render chapterized audiobooks.",
+      "summary": "Record 5 seconds of any voice and have it read new lines naturally in over 600 languages, act with emotion, or narrate full audiobooks.",
       "visual": "assets/locked/real_ui_tts.png?v14",
       "visual_kind": "ui",
       "flow": [
@@ -1426,7 +1426,7 @@
       "id": "meeting-notes",
       "name": "Meeting Notes",
       "short": "Real 8-speaker transcripts",
-      "summary": "Separate up to 8 overlapping speakers in real time, identify enrolled voices or auto-label guests, and export SRT, VTT, or JSON.",
+      "summary": "Drop in a recording or turn on a room mic to see who said what across up to 8 people, even when they talk over each other, then export subtitles or notes.",
       "visual": "assets/locked/real_ui_diar.png?v14",
       "visual_kind": "ui",
       "flow": [
@@ -1485,7 +1485,7 @@
       "id": "voice-chat",
       "name": "Interruptible Chat",
       "short": "Talk & interrupt mid-sentence",
-      "summary": "Hold a live back-and-forth voice conversation in your browser with 75 ms first audio, mid-sentence barge-in, and handoff to your local LLM.",
+      "summary": "Have a natural back-and-forth voice call right in your browser where you can jump in and interrupt mid-sentence (under 75 ms response), with optional handoff to your local LLM.",
       "visual": "assets/locked/real_ui_duplex.png?v14",
       "visual_kind": "ui",
       "flow": [
@@ -1530,7 +1530,7 @@
       "id": "api-mcp",
       "name": "Local API & Lab",
       "short": "OpenAI drop-in, MCP & voice isolation",
-      "summary": "Point Open-WebUI, Python/JS apps, or coding agents (Antigravity, Cursor) at localhost:8080 for speech, transcription, denoising, and target-speaker isolation.",
+      "summary": "Plug local speech, transcription, and noise cleanup straight into Open-WebUI, your own apps, or coding agents using standard OpenAI and MCP endpoints on localhost:8080.",
       "visual": "assets/locked/real_ui_lab.png?v14",
       "visual_kind": "ui",
       "flow": [
@@ -1986,7 +1986,7 @@
       "id": "lite",
       "name": "Lite",
       "role": "CPU-Only",
-      "sub": "Fast CPU voice typing, wake word, and voice ID with zero GPU usage.",
+      "sub": "Type with your voice, listen for wake words, and recognize family voices on any regular laptop without a GPU.",
       "disk": "485 MiB",
       "mem_gb": 0.49,
       "mem_range": "~0.5 GiB (0 GPU)",
@@ -2028,7 +2028,7 @@
       "id": "balanced",
       "name": "Balanced",
       "role": "Smart Home + Clone",
-      "sub": "600+ lang cloning, noisy-room wake, Bluetooth AEC, and 48 kHz voice.",
+      "sub": "Run your smart home over playing music, clone voices in any language, and hear crisp studio-grade speech.",
       "disk": "834 MiB",
       "mem_gb": 0.63,
       "mem_range": "~0.6 to 1.5 GiB",
@@ -2078,7 +2078,7 @@
       "id": "duplex",
       "name": "Live Call",
       "role": "Full-Duplex",
-      "sub": "Interruptible two-way voice chat (EdgeIn-Omni-2B, 59 to 71 ms start).",
+      "sub": "Hold a natural back-and-forth voice call you can interrupt mid-sentence (EdgeIn-Omni-2B, 59 to 71 ms response).",
       "disk": "1.65 GiB",
       "mem_gb": 2.2,
       "mem_range": "~2.2 GiB active",
@@ -2108,7 +2108,7 @@
       "id": "studio",
       "name": "Studio",
       "role": "8-Speaker + 48 kHz",
-      "sub": "Live 8-speaker meetings, target voice isolation, cloning, and 48 kHz restore.",
+      "sub": "Label up to 8 people in live meetings, pull one voice out of a crowd, clone voices, and restore muffled audio.",
       "disk": "986 MiB",
       "mem_gb": 1.1,
       "mem_range": "~1.1 to 2.5 GiB",
@@ -2437,7 +2437,7 @@
             }
           }
         },
-        "explainer": "Turns text into speech or clones a voice from 5 to 10 seconds. Pick 2 to 4 engines and play the exact same 12-second sentence to hear speed vs. quality.",
+        "explainer": "Makes your computer speak or clone a voice from a 5-second clip. Pick any models below and play the exact same 12-second sentence to hear the trade-off between speed and realism.",
         "proof_type": "same_prompt_tts"
       },
       {
@@ -2654,7 +2654,7 @@
             ]
           }
         },
-        "explainer": "Turns spoken audio into text. Play the 10.5 s test clip once, then compare the exact transcript, latency, and accuracy each selected engine produced on this clip.",
+        "explainer": "Turns speech into typed text. Play the 10.5-second recording once, then compare the exact words, mistakes, and speed of each model.",
         "proof_type": "same_clip_stt",
         "stt_bench": {
           "audio_url": "demo/demo_dictation_tech.wav",
@@ -2886,7 +2886,7 @@
             }
           }
         },
-        "explainer": "Restores muffled 8 kHz/24 kHz audio to crisp 48 kHz studio highs (AP-BWE, LavaSR v2, Overtone), or runs a live interruptible two-way voice call (EdgeIn-Omni-2B).",
+        "explainer": "Brings muffled phone calls and low-fi speech up to crisp studio clarity (48 kHz), or runs a live back-and-forth call you can interrupt mid-sentence.",
         "proof_type": "synced_48k_plus_duplex",
         "synced_ab": {
           "title": "Live Before -> After 48 kHz Restoration (Exact Same 11.2 s Muffled Intercom)",
@@ -3076,7 +3076,7 @@
             }
           }
         },
-        "explainer": "Each cleaner solves a different real-room mic problem on plain CPU (0 MiB GPU). Click Before and After while playing to hear the exact problem disappear.",
+        "explainer": "Each tool fixes a different real-room mic headache (loud fans, overlapping talkers, Bluetooth speaker echo) on plain CPU. Switch Before and After while playing to hear the problem disappear.",
         "proof_type": "paired_clean_ab",
         "paired_ab": {
           "Ceva-IP DPDFNet (5 models)": {
@@ -3306,7 +3306,7 @@
             ]
           }
         },
-        "explainer": "Always-on CPU listeners (0 MiB GPU) that decide WHEN you started speaking, WHETHER you said the wake word, WHETHER the TV is just chattering, and WHEN you finished your sentence.",
+        "explainer": "Always-on background listeners that know when you say the wake word, ignore TV chatter in the room, and tell when you finish speaking, all without using your GPU.",
         "proof_type": "room_scenarios",
         "scenarios": {
           "Inworld SAVA": {
@@ -3493,7 +3493,7 @@
             }
           }
         },
-        "explainer": "Two different jobs that pair together: WeSpeaker verifies WHO is speaking against your enrolled voiceprint, while Nemotron splits multi-person meetings into timestamped speaker turns.",
+        "explainer": "Two tools that work together: one checks if the person talking is you instead of a guest or TV (WeSpeaker), and the other splits a multi-person meeting into labeled turns (Nemotron).",
         "proof_type": "voice_id_and_diarize",
         "identity_demo": {
           "model": "WeSpeaker ResNet34-LM",

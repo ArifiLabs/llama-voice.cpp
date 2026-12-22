@@ -1403,7 +1403,7 @@ h2 {{
       <div class="hero-grid">
         <div>
           <div class="hero-meta-row">
-            <span class="hero-spec"><a href="{catalog['links']['github']}/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px" title="MITNC-1.0 License: standard MIT for everyone except Anthropic; corporate teams can contact Arifi Labs.">MITNC-1.0 License</a> &middot; Single C++20 binary &middot; Linux, Windows, macOS</span>
+            <span class="hero-spec"><a href="{catalog['links']['github']}/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px" title="MITNC-1.0 License: standard MIT for everyone except Anthropic; corporate teams can contact Arifi Labs.">MITNC-1.0 License</a> &middot; Linux, Windows, macOS &middot; Free &amp; offline</span>
           </div>
           <h1 id="hero-h1">{s['hero_headline']}</h1>
           <p class="lead" id="hero-sub">{s['hero_sub']}</p>
@@ -1566,8 +1566,8 @@ h2 {{
   <!-- DOWNLOAD & HONEST PRESETS -->
   <section class="band" id="download">
     <div class="wrap">
-      <h2>Download {ver} and start locally.</h2>
-      <p class="sec-sub">Grab the binary for your OS, pick a starter pack, and run.</p>
+      <h2>Download {ver} and try it in minutes.</h2>
+      <p class="sec-sub">Pick your operating system, choose a starter pack for what you want to do, and run.</p>
 
       <div class="dl-grid" id="dl-grid"></div>
       <div class="preset-grid" id="preset-grid"></div>
@@ -3423,8 +3423,8 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
     <div class="wrap">
       <div class="ph-row">
         <div class="ph-main">
-          <h1>25 models &amp; 5 audio filters.</h1>
-          <p class="lead">Compare any engine side by side, hear real audio samples, and inspect {ver} benchmarks ({scorecard['agnosticism_and_tests']['ctest_total']}/{scorecard['agnosticism_and_tests']['ctest_total']} tests, 0 regressions).</p>
+          <h1>Hear and compare every voice model.</h1>
+          <p class="lead">Pick a job below to hear real audio samples, compare speed vs. file size side by side, and inspect full {ver} benchmarks (25 models + 5 filters, {scorecard['agnosticism_and_tests']['ctest_total']}/{scorecard['agnosticism_and_tests']['ctest_total']} tests).</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
           <a class="jump-chip" href="#compare">Compare Engines</a>
@@ -3481,8 +3481,8 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
 
   <section class="band" id="measured">
     <div class="wrap">
-      <h2>Measured vs. where each model started</h2>
-      <p class="sec-sub">Upstream Python/PyTorch or initial C++ port compared directly against {ver} on consumer hardware.</p>
+      <h2>How much faster and smaller each model got</h2>
+      <p class="sec-sub">Where each model started in Python or our first port, compared directly against {ver} on everyday hardware.</p>
       <div class="pillar-panel">
         <div class="pillar-top">
           <div class="pill-bar" id="bm-pillar-tabs" role="tablist">
@@ -3504,8 +3504,8 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
 
   <section class="band" id="explorer">
     <div class="wrap">
-      <h2>All 25 models &amp; HuggingFace links</h2>
-      <p class="sec-sub">Measured on {catalog['reference_rig']['label']}. Filter by stage or search any model to open notes, CLI commands, and HuggingFace downloads.</p>
+      <h2>Browse all 25 models &amp; downloads</h2>
+      <p class="sec-sub">Filter by job or search any model to open engineering notes, exact commands, and HuggingFace links (measured on {catalog['reference_rig']['label']}).</p>
       <div class="filter-row">
         <div class="pill-bar" id="stage-pills"></div>
         <input type="search" class="search-in" id="m-search" placeholder="Search model, language, or role..." aria-label="Search models">
@@ -4496,8 +4496,8 @@ def build_releases(catalog: dict, releases: dict) -> str:
     <div class="wrap">
       <div class="ph-row">
         <div class="ph-main">
-          <h1>Release history &amp; measurable progress.</h1>
-          <p class="lead">{len(releases['releases'])} releases from v0.1.0 to {ver}. See what changed, what got faster, and compare any two versions.</p>
+          <h1>What got better from v0.1 to {ver}.</h1>
+          <p class="lead">See how voice speed, noisy-room reliability, and language support improved across {len(releases['releases'])} releases, or click any update for full engineering details and commits.</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
           <a class="jump-chip" href="#trends">10-Release Growth</a>
