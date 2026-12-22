@@ -356,6 +356,32 @@
       ]
     },
     {
+      "id": "studio-mastering-agc",
+      "group": "Speaking & Voices",
+      "name": "Built-In Studio Mastering FX & Speech-Gated AGC",
+      "human": "Pure C++20 broadcast mastering chain (75 Hz high-pass, warmth, de-mud, presence EQ, 2:1 dynamics compressor, soft-knee peak limiter, smooth utterance tail fades, and speech-gated AGC) keeps voices and room mics leveled with 0 MiB GPU and zero external plugins.",
+      "how": "Enabled automatically in llama-voice-server and llama-voice-cli (0 MiB GPU, zero VST/EasyEffects plugins)",
+      "hardware": "0 MiB GPU (pure C++20 float32 DSP)",
+      "since": "v0.6.0",
+      "verified": "v0.7.3",
+      "routes": [],
+      "cli_modes": []
+    },
+    {
+      "id": "native-audio-codecs",
+      "group": "Agents & Automation",
+      "name": "Zero-FFmpeg Multi-Format Audio Codecs (WAV, FLAC, MP3, Opus)",
+      "human": "Read and write WAV (16-bit, 24-bit studio, 32-bit float), lossless RFC 9639 FLAC, MP3, Ogg-Opus, and raw PCM directly inside the C++20 binary via CLI or /v1/audio/speech with zero ffmpeg dependency.",
+      "how": "llama-voice-cli --kokoro models/kokoro-82m-f16.gguf --wav-format pcm24 --text \"Studio export.\" --out out.flac",
+      "hardware": "0 MiB GPU (pure C++20 native codecs)",
+      "since": "v0.5.0",
+      "verified": "v0.7.3",
+      "routes": [],
+      "cli_modes": [
+        "--wav-format"
+      ]
+    },
+    {
       "id": "full-duplex-webrtc",
       "group": "Agents & Automation",
       "name": "Full-Duplex Live Calls, WebRTC 48 kHz Opus & Proactive Tasks",
