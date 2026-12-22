@@ -63,7 +63,7 @@ license: other
 license_name: mitnc-1.0
 license_link: https://github.com/ArifiLabs/llama-voice.cpp/blob/main/LICENSE
 pinned: true
-short_description: {short_desc}
+short_description: "{short_desc}"
 models:
   - ArifiLabs/OmniVoice-GGUF
   - ArifiLabs/Breeze-TTS-2-GGUF
