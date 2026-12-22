@@ -1627,7 +1627,7 @@ window.__LV_DATA__ = {payload_json};
       btn.dataset.orig = prev;
       btn.textContent = "Copied";
       clearTimeout(btn._t);
-      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1200);
+      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1800);
     }};
     const fallback = () => {{
       try {{
@@ -1636,10 +1636,13 @@ window.__LV_DATA__ = {payload_json};
         document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
       }} catch (_) {{}}
     }};
-    if (navigator.clipboard && navigator.clipboard.writeText) {{
-      navigator.clipboard.writeText(txt).catch(fallback);
-    }} else {{ fallback(); }}
     flash();
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        const pr = navigator.clipboard.writeText(txt);
+        if (pr && pr.catch) pr.catch(fallback);
+      }} else {{ fallback(); }}
+    }} catch (_) {{ fallback(); }}
   }}
   (function initBackToTop() {{
     const btt = document.getElementById("btt-btn");
@@ -2033,6 +2036,13 @@ window.__LV_DATA__ = {payload_json};
         audClipIdx = 0;
         if (!audio.paused && activeSlot === "deck") audio.pause();
         renderAudioAll(false);
+  // Preload remaining tab thumbnails so switching audio categories never flashes blank
+  try {{
+    const seenArt = new Set();
+    (CAT.audio_categories || []).forEach(c => (c.clips || []).forEach(cl => {{
+      if (cl.art && !seenArt.has(cl.art)) {{ seenArt.add(cl.art); const im = new Image(); im.src = cl.art; }}
+    }}));
+  }} catch (_) {{}}
       }});
     }});
   }}
@@ -2130,6 +2140,13 @@ window.__LV_DATA__ = {payload_json};
     }}
   }}
   renderAudioAll(false);
+  // Preload remaining tab thumbnails so switching audio categories never flashes blank
+  try {{
+    const seenArt = new Set();
+    (CAT.audio_categories || []).forEach(c => (c.clips || []).forEach(cl => {{
+      if (cl.art && !seenArt.has(cl.art)) {{ seenArt.add(cl.art); const im = new Image(); im.src = cl.art; }}
+    }}));
+  }} catch (_) {{}}
 
   // === 4 & 5. DIRECT DOWNLOADS + CLEAN PRESET CARDS ===
   const SVG_DL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>';
@@ -2807,7 +2824,7 @@ window.__GS_DATA__ = {pjson};
       btn.dataset.orig = p;
       btn.textContent = "Copied";
       clearTimeout(btn._t);
-      btn._t = setTimeout(() => {{ btn.textContent = p; }}, 1200);
+      btn._t = setTimeout(() => {{ btn.textContent = p; }}, 1800);
     }};
     const fallback = () => {{
       try {{
@@ -2816,9 +2833,13 @@ window.__GS_DATA__ = {pjson};
         document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
       }} catch (_) {{}}
     }};
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(fallback);
-    else fallback();
     flash();
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        const pr = navigator.clipboard.writeText(txt);
+        if (pr && pr.catch) pr.catch(fallback);
+      }} else {{ fallback(); }}
+    }} catch (_) {{ fallback(); }}
   }}
 
   let curOs = "linux", curPreset = 1;
@@ -3544,7 +3565,7 @@ window.__BM_DATA__ = {pjson};
       btn.dataset.orig = prev;
       btn.textContent = "Copied";
       clearTimeout(btn._t);
-      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1400);
+      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1800);
     }};
     const fallback = () => {{
       try {{
@@ -3553,10 +3574,13 @@ window.__BM_DATA__ = {pjson};
         document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
       }} catch (_) {{}}
     }};
-    if (navigator.clipboard && navigator.clipboard.writeText) {{
-      navigator.clipboard.writeText(txt).catch(fallback);
-    }} else {{ fallback(); }}
     flash();
+    try {{
+      if (navigator.clipboard && navigator.clipboard.writeText) {{
+        const pr = navigator.clipboard.writeText(txt);
+        if (pr && pr.catch) pr.catch(fallback);
+      }} else {{ fallback(); }}
+    }} catch (_) {{ fallback(); }}
   }}
   function fmtTime(sec) {{
     if (!isFinite(sec) || sec < 0) return "0:00";
