@@ -679,7 +679,7 @@ h2 {{
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   flex-wrap: wrap;
 }}
 .wf-ab-pills {{
@@ -688,14 +688,22 @@ h2 {{
   gap: 6px;
   flex-wrap: wrap;
 }}
+.wf-deck-meta {{
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  margin-left: auto;
+}}
 .wf-ab-p {{
-  padding: 5px 10px;
+  padding: 5px 9px;
   border-radius: 7px;
   background: var(--surface-2);
   border: 1px solid var(--line-strong);
   font-size: 12px;
   font-weight: 700;
   color: var(--muted);
+  white-space: nowrap;
   transition: all 140ms ease;
 }}
 .wf-ab-p:hover {{ color: var(--ink); border-color: var(--accent); }}
@@ -1599,7 +1607,7 @@ h2 {{
             <div class="wf-deck-mid">
               <div class="wf-deck-top">
                 <div class="wf-ab-pills" id="wf-ab-pills"></div>
-                <span class="wf-time" id="wf-time">0:00</span>
+                <span class="wf-deck-meta"><span class="sync-hint" id="wf-sync-hint" style="display:none"><span class="rel-dot"></span>Live sync</span><span class="wf-time" id="wf-time">0:00</span></span>
               </div>
               <div class="wf-prog-track" id="wf-prog-track" aria-label="Seek workflow audio">
                 <div class="wf-prog-fill" id="wf-prog-fill"></div>
@@ -1797,14 +1805,24 @@ window.__LV_DATA__ = {payload_json};
     const s = Math.floor(sec % 60);
     return m + ":" + (s < 10 ? "0" : "") + s;
   }}
+  function fmtDur(sec) {{
+    if (!isFinite(sec) || sec <= 0) return "0:00";
+    const total = Math.round(sec);
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return m + ":" + (s < 10 ? "0" : "") + s;
+  }}
 
-  // === SHARED AUDIO ENGINE (supports synchronized live Before/After switching) ===
+  // === SHARED AUDIO ENGINE (HTML5 single-track + Sample-Locked Parallel Web Audio A/B Mixer) ===
   const audio = new Audio();
   audio.preload = "metadata";
   let activeUrl = "";
   let activeSlot = ""; // "hero" | "wf" | "deck"
   let audioCtx = null, analyser = null, freqBins = null, rafId = 0;
   let pendingSeekHandler = null;
+  const abBufCache = new Map();
+  let abState = null; // {{ slot, key, urls, activeIdx, playing, duration, startCtxTime, offset, nodes, gen }}
+  let abGen = 0;
 
   function ensureAnalyser() {{
     if (audioCtx) return;
@@ -1821,6 +1839,137 @@ window.__LV_DATA__ = {payload_json};
     }} catch (_) {{}}
   }}
 
+  function loadAbBuf(url) {{
+    ensureAnalyser();
+    if (!audioCtx) return Promise.reject(new Error("no-webaudio"));
+    if (abBufCache.has(url)) return abBufCache.get(url);
+    const p = fetch(url)
+      .then(r => {{ if (!r.ok) throw new Error("http-" + r.status); return r.arrayBuffer(); }})
+      .then(buf => audioCtx.decodeAudioData(buf))
+      .catch(err => {{ abBufCache.delete(url); throw err; }});
+    abBufCache.set(url, p);
+    return p;
+  }}
+  function preloadAbGroup(urls) {{
+    if (!urls || urls.length < 2) return;
+    try {{ urls.forEach(u => loadAbBuf(u).catch(() => {{}})); }} catch (_) {{}}
+  }}
+  function getAbTime() {{
+    if (!abState) return 0;
+    if (!abState.playing || !audioCtx) return abState.offset || 0;
+    const elapsed = Math.max(0, audioCtx.currentTime - abState.startCtxTime);
+    return Math.min(abState.duration || 0, (abState.offset || 0) + elapsed);
+  }}
+  function stopAbNodes() {{
+    if (!abState || !abState.nodes) return;
+    abState.nodes.forEach(n => {{
+      try {{ n.src.onended = null; n.src.stop(); }} catch (_) {{}}
+      try {{ n.src.disconnect(); n.gain.disconnect(); }} catch (_) {{}}
+    }});
+    abState.nodes = [];
+  }}
+  function pauseAb(resetOffset) {{
+    if (!abState) return;
+    const cur = resetOffset ? 0 : getAbTime();
+    stopAbNodes();
+    abState.playing = false;
+    abState.offset = cur;
+    abGen++;
+    syncAudioUi();
+  }}
+  function clearAb() {{
+    if (!abState) return;
+    stopAbNodes();
+    abState = null;
+    abGen++;
+  }}
+  function switchAbStem(newIdx) {{
+    if (!abState || !abState.playing || !audioCtx || !abState.nodes.length) return false;
+    const now = audioCtx.currentTime;
+    abState.nodes.forEach((n, i) => {{
+      const g = n.gain.gain;
+      g.cancelScheduledValues(now);
+      g.setValueAtTime(g.value, now);
+      g.linearRampToValueAtTime(i === newIdx ? 1.0 : 0.0, now + 0.015);
+    }});
+    abState.activeIdx = newIdx;
+    activeUrl = abState.urls[newIdx];
+    syncAudioUi();
+    return true;
+  }}
+  function playAbGroup(urls, activeIdx, slot, startOffset, seekRatio) {{
+    ensureAnalyser();
+    if (!audioCtx) {{
+      playTrack(urls[activeIdx], slot, false, typeof startOffset === "number" ? startOffset : null, seekRatio);
+      return;
+    }}
+    if (!audio.paused) audio.pause();
+    const key = urls.join("|");
+    const sameGroup = abState && abState.slot === slot && abState.key === key;
+    const hasExplicitSeek = typeof startOffset === "number" && isFinite(startOffset);
+    const hasRatioSeek = typeof seekRatio === "number" && isFinite(seekRatio);
+    // Toggle pause when clicking main play button on the already-playing group & stem
+    if (sameGroup && abState.playing && abState.activeIdx === activeIdx && !hasExplicitSeek && !hasRatioSeek) {{
+      pauseAb(false);
+      return;
+    }}
+    // Instant zero-gap 15 ms crossfade if already playing this synced group!
+    if (sameGroup && abState.playing && !hasExplicitSeek && !hasRatioSeek && switchAbStem(activeIdx)) {{
+      return;
+    }}
+    const resumeOff = hasExplicitSeek ? startOffset : (sameGroup && !hasRatioSeek ? getAbTime() : 0);
+    stopAbNodes();
+    const myGen = ++abGen;
+    activeSlot = slot;
+    activeUrl = urls[activeIdx];
+    abState = {{
+      slot, key, urls: urls.slice(), activeIdx,
+      playing: true, duration: (sameGroup && abState ? abState.duration : 0),
+      startCtxTime: audioCtx.currentTime, offset: resumeOff, nodes: [], gen: myGen
+    }};
+    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {{}});
+    syncAudioUi();
+    Promise.all(urls.map(u => loadAbBuf(u))).then(bufs => {{
+      if (!abState || abState.gen !== myGen) return;
+      const dur = Math.max(...bufs.map(b => b.duration || 0));
+      let off = hasRatioSeek ? (seekRatio * dur) : resumeOff;
+      if (!isFinite(off) || off < 0 || off >= dur - 0.06) off = 0;
+      const t0 = audioCtx.currentTime + 0.008;
+      const dest = analyser || audioCtx.destination;
+      const nodes = bufs.map((buf, i) => {{
+        const src = audioCtx.createBufferSource();
+        src.buffer = buf;
+        const gain = audioCtx.createGain();
+        gain.gain.setValueAtTime(i === abState.activeIdx ? 1.0 : 0.0, t0);
+        src.connect(gain);
+        gain.connect(dest);
+        src.start(t0, Math.min(off, Math.max(0, buf.duration - 0.02)));
+        return {{ src, gain }};
+      }});
+      abState.duration = dur;
+      abState.offset = off;
+      abState.startCtxTime = t0;
+      abState.nodes = nodes;
+      if (nodes[0]) {{
+        nodes[0].src.onended = () => {{
+          if (!abState || abState.gen !== myGen || !abState.playing) return;
+          if (getAbTime() >= dur - 0.12) {{
+            stopAbNodes();
+            abState.playing = false;
+            abState.offset = 0;
+            syncAudioUi();
+          }}
+        }};
+      }}
+      syncAudioUi();
+    }}).catch(() => {{
+      if (abState && abState.gen === myGen) {{
+        clearAb();
+        playTrack(urls[activeIdx], slot, false, hasExplicitSeek ? startOffset : null, seekRatio);
+      }}
+    }});
+  }}
+
   function makeBars(container, count, getUrl, slotName) {{
     container.innerHTML = Array.from({{ length: count }}, (_, i) =>
       '<span class="wf-b" style="height:' + REST[i % REST.length] + '%"></span>'
@@ -1828,6 +1977,13 @@ window.__LV_DATA__ = {payload_json};
     const seekFromEvent = (e) => {{
       const r = container.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+      if (slotName === "deck") {{
+        const cat = CAT.audio_categories[audCatIdx];
+        if (cat && cat.sync_ab && cat.clips.length > 1) {{
+          playAbGroup(cat.clips.map(c => c.url), audClipIdx, "deck", null, ratio);
+          return;
+        }}
+      }}
       const url = getUrl ? getUrl() : activeUrl;
       if (!url) return;
       if (activeSlot === slotName && activeUrl === url && audio.duration && isFinite(audio.duration)) {{
@@ -1849,6 +2005,8 @@ window.__LV_DATA__ = {payload_json};
   }}
 
   function playTrack(url, slot, keepTime, seekSec, seekRatio) {{
+    if (abState && abState.playing) pauseAb(true);
+    clearAb();
     ensureAnalyser();
     if (audioCtx && audioCtx.state === "suspended") audioCtx.resume().catch(() => {{}});
     const same = activeUrl === url;
@@ -1907,11 +2065,16 @@ window.__LV_DATA__ = {payload_json};
   }}
 
   function animateWave() {{
-    if (audio.paused || !activeUrl) {{ rafId = 0; return; }}
-    const strip = activeSlot === "hero" ? document.getElementById("hp-wf") : (activeSlot === "deck" ? document.getElementById("aud-wf") : null);
+    const isAb = !!(abState && abState.playing);
+    const isEl = !audio.paused && !!activeUrl;
+    if (!isAb && !isEl) {{ rafId = 0; return; }}
+    const curT = isAb ? getAbTime() : (audio.currentTime || 0);
+    const curD = isAb ? (abState.duration || 0) : (isFinite(audio.duration) ? audio.duration : 0);
+    const slot = isAb ? abState.slot : activeSlot;
+    const strip = slot === "hero" ? document.getElementById("hp-wf") : (slot === "deck" ? document.getElementById("aud-wf") : null);
     if (strip) {{
       const bars = strip.querySelectorAll(".wf-b");
-      const progress = audio.duration ? (audio.currentTime / audio.duration) : 0;
+      const progress = curD ? (curT / curD) : 0;
       const litIdx = Math.floor(progress * bars.length);
       if (analyser && freqBins) {{
         analyser.getByteFrequencyData(freqBins);
@@ -1930,19 +2093,18 @@ window.__LV_DATA__ = {payload_json};
         }});
       }}
     }}
-    if (activeSlot === "hero") {{
+    if (slot === "hero") {{
       const el = document.getElementById("hp-time");
-      if (el && audio.duration) el.textContent = fmtTime(audio.currentTime) + " / " + fmtTime(audio.duration);
-    }} else if (activeSlot === "deck") {{
+      if (el && curD) el.textContent = fmtTime(curT) + " / " + fmtDur(curD);
+    }} else if (slot === "deck") {{
       const el = document.getElementById("aud-time");
-      if (el && audio.duration) el.textContent = fmtTime(audio.currentTime) + " / " + fmtTime(audio.duration);
-    }} else if (activeSlot === "wf") {{
+      if (el && curD) el.textContent = fmtTime(curT) + " / " + fmtDur(curD);
+    }} else if (slot === "wf") {{
       const fill = document.getElementById("wf-prog-fill");
       const tm = document.getElementById("wf-time");
-      const t = audio.currentTime || 0;
-      if (fill && audio.duration) fill.style.width = Math.min(100, (t / audio.duration) * 100).toFixed(1) + "%";
-      if (tm && audio.duration) tm.textContent = fmtTime(t) + " / " + fmtTime(audio.duration);
-      syncWfTranscript(t);
+      if (fill && curD) fill.style.width = Math.min(100, (curT / curD) * 100).toFixed(1) + "%";
+      if (tm && curD) tm.textContent = fmtTime(curT) + " / " + fmtDur(curD);
+      syncWfTranscript(curT);
     }}
     rafId = requestAnimationFrame(animateWave);
   }}
@@ -2019,6 +2181,7 @@ window.__LV_DATA__ = {payload_json};
       wfIdx = parseInt(btn.getAttribute("data-i"), 10) || 0;
       wfSampleIdx = 0;
       if (!audio.paused && activeSlot === "wf") audio.pause();
+      if (abState && abState.slot === "wf") clearAb();
       wfProgFill.style.width = "0%";
       renderWorkflow();
     }});
@@ -2026,14 +2189,19 @@ window.__LV_DATA__ = {payload_json};
 
   let wfScrubbing = false;
   const scrubWfFromEvent = (e) => {{
+    const w = CAT.workflows[wfIdx];
     const sp = currentWfSample();
     if (!sp) return;
     const r = wfProgTrack.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
     wfProgFill.style.width = (ratio * 100).toFixed(1) + "%";
+    if (w && w.sync_ab && (w.samples || []).length > 1) {{
+      playAbGroup(w.samples.map(s => s.url), wfSampleIdx, "wf", null, ratio);
+      return;
+    }}
     if (activeSlot === "wf" && activeUrl === sp.url && audio.duration && isFinite(audio.duration)) {{
       audio.currentTime = Math.min(ratio * audio.duration, Math.max(0, audio.duration - 0.05));
-      wfTimeEl.textContent = fmtTime(audio.currentTime) + " / " + fmtTime(audio.duration);
+      wfTimeEl.textContent = fmtTime(audio.currentTime) + " / " + fmtDur(audio.duration);
       syncWfTranscript(audio.currentTime);
     }} else {{
       playTrack(sp.url, "wf", false, null, ratio);
@@ -2128,20 +2296,41 @@ window.__LV_DATA__ = {payload_json};
     wfDesc.textContent = w.summary;
     wfCmds.innerHTML = w.commands.map(c => '<span class="prmt">$ </span>' + esc(c)).join("\\n");
     wfThen.innerHTML = '<strong>Then:</strong> ' + esc(w.then);
-    wfTimeEl.textContent = (sp && sp.dur) ? ("0:00 / " + sp.dur) : "0:00";
+    const wfSyncHint = document.getElementById("wf-sync-hint");
+    const sameAbWf = abState && abState.slot === "wf" && w.sync_ab && abState.key === arr.map(s => s.url).join("|");
+    if (sameAbWf && abState.duration > 0) {{
+      const ct = getAbTime();
+      wfTimeEl.textContent = fmtTime(ct) + " / " + fmtDur(abState.duration);
+      wfProgFill.style.width = Math.min(100, (ct / abState.duration) * 100).toFixed(1) + "%";
+    }} else {{
+      wfTimeEl.textContent = (sp && sp.dur) ? ("0:00 / " + sp.dur) : "0:00";
+    }}
+    if (wfSyncHint) wfSyncHint.style.display = (arr.length > 1 && w.sync_ab) ? "inline-flex" : "none";
+    if (arr.length > 1 && w.sync_ab) preloadAbGroup(arr.map(s => s.url));
 
     if (arr.length > 1) {{
       wfAbPills.innerHTML = arr.map((item, i) =>
         '<button type="button" class="wf-ab-p' + (i === wfSampleIdx ? ' active' : '') + '" data-si="' + i + '">' + esc(item.label) + '</button>'
-      ).join("") + (w.sync_ab ? '<span class="sync-hint">Live switch</span>' : '');
+      ).join("");
       wfAbPills.querySelectorAll(".wf-ab-p").forEach(btn => {{
         btn.addEventListener("click", () => {{
           wfSampleIdx = parseInt(btn.getAttribute("data-si"), 10) || 0;
           const next = currentWfSample();
-          const wasPlaying = activeSlot === "wf" && !audio.paused;
-          renderWorkflow();
-          // Always play immediately when user clicks a toggle pill (and keep exact timestamp when switching live!)
-          playTrack(next.url, "wf", wasPlaying && !!w.sync_ab);
+          if (w.sync_ab) {{
+            const urls = arr.map(s => s.url);
+            const isSameAb = abState && abState.slot === "wf" && abState.key === urls.join("|");
+            if (isSameAb && abState.playing) {{
+              switchAbStem(wfSampleIdx);
+              renderWorkflow();
+            }} else {{
+              const keepOff = isSameAb ? getAbTime() : 0;
+              renderWorkflow();
+              playAbGroup(urls, wfSampleIdx, "wf", keepOff > 0.05 ? keepOff : null);
+            }}
+          }} else {{
+            renderWorkflow();
+            playTrack(next.url, "wf", false);
+          }}
         }});
       }});
     }} else if (sp) {{
@@ -2154,8 +2343,14 @@ window.__LV_DATA__ = {payload_json};
     copyText(CAT.workflows[wfIdx].commands.join("\\n"), e.currentTarget);
   }});
   wfSample.addEventListener("click", () => {{
+    const w = CAT.workflows[wfIdx];
     const sp = currentWfSample();
-    if (sp) playTrack(sp.url, "wf", false);
+    if (!sp) return;
+    if (w && w.sync_ab && (w.samples || []).length > 1) {{
+      playAbGroup(w.samples.map(s => s.url), wfSampleIdx, "wf");
+    }} else {{
+      playTrack(sp.url, "wf", false);
+    }}
   }});
   renderWorkflow();
 
@@ -2176,6 +2371,7 @@ window.__LV_DATA__ = {payload_json};
         audCatIdx = parseInt(btn.getAttribute("data-ci"), 10) || 0;
         audClipIdx = 0;
         if (!audio.paused && activeSlot === "deck") audio.pause();
+        if (abState && abState.slot === "deck") clearAb();
         renderAudioAll(false);
   // Preload remaining tab thumbnails so switching audio categories never flashes blank
   try {{
@@ -2201,9 +2397,11 @@ window.__LV_DATA__ = {payload_json};
     document.getElementById("aud-quote").textContent = clip.quote;
 
     if (cat.sync_ab) {{
+      const deckUrls = cat.clips.map(c => c.url);
+      preloadAbGroup(deckUrls);
       audSyncEl.style.display = "flex";
       audSyncEl.innerHTML =
-        '<div class="sync-head"><span class="sync-lbl">Compare stages</span><span class="sync-hint"><span class="rel-dot"></span>Live sync (keeps timestamp)</span></div>' +
+        '<div class="sync-head"><span class="sync-lbl">Compare stages</span><span class="sync-hint"><span class="rel-dot"></span>Sample-locked live A/B</span></div>' +
         '<div class="sync-pills">' + cat.clips.map((c, i) =>
           '<button type="button" class="sync-pill' + (i === audClipIdx ? ' active' : '') + '" data-si="' + i + '">' +
             esc(c.ab_tag || c.short) +
@@ -2212,10 +2410,15 @@ window.__LV_DATA__ = {payload_json};
       audSyncEl.querySelectorAll(".sync-pill").forEach(btn => {{
         btn.addEventListener("click", () => {{
           audClipIdx = parseInt(btn.getAttribute("data-si"), 10) || 0;
-          const nextClip = cat.clips[audClipIdx];
-          const wasDeckPlaying = activeSlot === "deck" && !audio.paused;
-          renderAudioAll(wasDeckPlaying);
-          playTrack(nextClip.url, "deck", wasDeckPlaying);
+          const isSame = abState && abState.slot === "deck" && abState.key === deckUrls.join("|");
+          if (isSame && abState.playing) {{
+            switchAbStem(audClipIdx);
+            renderAudioAll(true);
+          }} else {{
+            const keepOff = isSame ? getAbTime() : 0;
+            renderAudioAll(true);
+            playAbGroup(deckUrls, audClipIdx, "deck", keepOff > 0.05 ? keepOff : null);
+          }}
         }});
       }});
     }} else {{
@@ -2243,33 +2446,53 @@ window.__LV_DATA__ = {payload_json};
       btn.addEventListener("click", () => {{
         audClipIdx = parseInt(btn.getAttribute("data-ki"), 10) || 0;
         const nextClip = cat.clips[audClipIdx];
-        const useSync = cat.sync_ab && activeSlot === "deck" && !audio.paused;
-        renderAudioAll(useSync);
-        playTrack(nextClip.url, "deck", useSync);
+        if (cat.sync_ab && cat.clips.length > 1) {{
+          const deckUrls = cat.clips.map(c => c.url);
+          const isSame = abState && abState.slot === "deck" && abState.key === deckUrls.join("|");
+          if (isSame && abState.playing) {{
+            switchAbStem(audClipIdx);
+            renderAudioAll(true);
+          }} else {{
+            const keepOff = isSame ? getAbTime() : 0;
+            renderAudioAll(true);
+            playAbGroup(deckUrls, audClipIdx, "deck", keepOff > 0.05 ? keepOff : null);
+          }}
+        }} else {{
+          renderAudioAll(false);
+          playTrack(nextClip.url, "deck", false);
+        }}
       }});
     }});
     syncAudioUi();
   }}
 
   document.getElementById("aud-play").addEventListener("click", () => {{
-    const clip = CAT.audio_categories[audCatIdx].clips[audClipIdx];
-    playTrack(clip.url, "deck", false);
+    const cat = CAT.audio_categories[audCatIdx];
+    const clip = cat.clips[audClipIdx];
+    if (cat && cat.sync_ab && cat.clips.length > 1) {{
+      playAbGroup(cat.clips.map(c => c.url), audClipIdx, "deck");
+    }} else {{
+      playTrack(clip.url, "deck", false);
+    }}
   }});
 
   function syncAudioUi() {{
-    const playing = !audio.paused && !!activeUrl;
-    const heroOn = playing && activeSlot === "hero" && activeUrl === currentHeroUrl();
+    const isAbPlaying = !!(abState && abState.playing);
+    const playing = isAbPlaying || (!audio.paused && !!activeUrl);
+    const slot = isAbPlaying ? abState.slot : activeSlot;
+    const curUrl = isAbPlaying ? abState.urls[abState.activeIdx] : activeUrl;
+    const heroOn = !isAbPlaying && playing && slot === "hero" && curUrl === currentHeroUrl();
     hpPlay.innerHTML = heroOn ? SVG_PAUSE : SVG_PLAY;
     hpPlay.setAttribute("aria-label", heroOn ? "Pause hero demo" : "Play hero demo");
 
     const sp = currentWfSample();
-    const wfOn = playing && activeSlot === "wf" && sp && activeUrl === sp.url;
+    const wfOn = playing && slot === "wf" && sp && curUrl === sp.url;
     wfSample.classList.toggle("playing", wfOn);
     wfSample.innerHTML = wfOn ? SVG_PAUSE : SVG_PLAY;
     wfSample.setAttribute("aria-label", wfOn ? "Pause workflow sample" : "Play workflow sample");
 
     const deckClip = CAT.audio_categories[audCatIdx].clips[audClipIdx];
-    const deckOn = playing && activeSlot === "deck" && activeUrl === deckClip.url;
+    const deckOn = playing && slot === "deck" && curUrl === deckClip.url;
     const audPlay = document.getElementById("aud-play");
     audPlay.innerHTML = deckOn ? SVG_PAUSE : SVG_PLAY;
     audPlay.setAttribute("aria-label", deckOn ? "Pause clip" : "Play clip");
@@ -2280,7 +2503,7 @@ window.__LV_DATA__ = {payload_json};
       if (rafId) {{ cancelAnimationFrame(rafId); rafId = 0; }}
       resetStrip("hp-wf");
       resetStrip("aud-wf");
-      if (activeSlot === "wf" && audio.ended) {{
+      if (slot === "wf" && ((!isAbPlaying && audio.ended) || (abState && abState.slot === "wf" && abState.offset === 0))) {{
         wfProgFill.style.width = "0%";
         syncWfTranscript(-1);
       }}
@@ -3797,9 +4020,33 @@ window.__BM_DATA__ = {pjson};
   let cmpStageIdx = 0;
   let cmpSelected = CMP ? [...CMP.stages[0].default_models] : [];
 
+  let cmpAbCtx = null;
+  const cmpAbBufCache = new Map();
+  let cmpActiveMixers = new Set();
+  function ensureCmpAbCtx() {{
+    if (!cmpAbCtx) {{
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC) try {{ cmpAbCtx = new AC(); }} catch (_) {{}}
+    }}
+    return cmpAbCtx;
+  }}
+  function loadCmpAbBuf(url) {{
+    const ctx = ensureCmpAbCtx();
+    if (!ctx) return Promise.reject(new Error("no-webaudio"));
+    if (cmpAbBufCache.has(url)) return cmpAbBufCache.get(url);
+    const p = fetch(url)
+      .then(r => {{ if (!r.ok) throw new Error("http-" + r.status); return r.arrayBuffer(); }})
+      .then(b => ctx.decodeAudioData(b))
+      .catch(e => {{ cmpAbBufCache.delete(url); throw e; }});
+    cmpAbBufCache.set(url, p);
+    return p;
+  }}
   function stopAllCmpAudio(exceptEl) {{
     document.querySelectorAll("#cmp-audio-box audio").forEach(el => {{
       if (el !== exceptEl && !el.paused) el.pause();
+    }});
+    cmpActiveMixers.forEach(m => {{
+      if (m !== exceptEl && m.playing) m.pause(false);
     }});
   }}
 
@@ -3853,6 +4100,7 @@ window.__BM_DATA__ = {pjson};
   function renderCompare() {{
     if (!CMP) return;
     stopAllCmpAudio();
+    cmpActiveMixers.clear();
     const stage = CMP.stages[cmpStageIdx];
     const allNames = Object.keys(stage.models);
     const colorOf = (name) => PALETTE[Math.max(0, allNames.indexOf(name)) % PALETTE.length];
@@ -4016,32 +4264,155 @@ window.__BM_DATA__ = {pjson};
       return {{ el, syncRow }};
     }}
 
-    // Helper: wire live synchronized A/B track switcher (keeps exact timestamp when switching Before <-> After)
+    // Helper: wire sample-locked parallel Web Audio A/B switcher (0-gap 15 ms crossfade across Before <-> After)
     function wireSyncedAB(cardEl, rowEl, btnSelector) {{
-      const {{ el, syncRow }} = wireAudRow(rowEl);
+      const btnPlay = rowEl.querySelector(".cmp-play-btn");
       const titleEl = rowEl.querySelector(".cmp-aud-title");
-      const btns = cardEl.querySelectorAll(btnSelector);
-      btns.forEach(b => b.addEventListener("click", () => {{
-        const nextUrl = b.dataset.url;
+      const fill = rowEl.querySelector(".cmp-scrub-fill");
+      const tm = rowEl.querySelector(".cmp-aud-time");
+      const scrub = rowEl.querySelector(".cmp-scrub");
+      const fallbackDur = rowEl.dataset.dur || "0:12";
+      const btns = Array.from(cardEl.querySelectorAll(btnSelector));
+      const urls = btns.map(b => b.dataset.url);
+      let activeIdx = Math.max(0, btns.findIndex(b => b.classList.contains("on") || b.classList.contains("on-before")));
+      const fmtD = (sec) => {{
+        if (!isFinite(sec) || sec <= 0) return fallbackDur;
+        const s = Math.round(sec);
+        return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+      }};
+      // Preload all stems immediately so first A/B switch has 0 ms network lag
+      urls.forEach(u => loadCmpAbBuf(u).catch(() => {{}}));
+
+      const mixer = {{ playing: false, offset: 0, duration: 0, startCtx: 0, nodes: [], gen: 0, raf: 0 }};
+      cmpActiveMixers.add(mixer);
+
+      const curTime = () => {{
+        if (!mixer.playing || !cmpAbCtx) return mixer.offset;
+        return Math.min(mixer.duration || 0, mixer.offset + Math.max(0, cmpAbCtx.currentTime - mixer.startCtx));
+      }};
+      const paint = () => {{
+        rowEl.classList.toggle("playing", mixer.playing);
+        btnPlay.innerHTML = mixer.playing ? PAUSE_SVG : PLAY_SVG;
+        const t = curTime();
+        const d = mixer.duration || 0;
+        if (d > 0) {{
+          fill.style.width = Math.max(0, Math.min(100, (t / d) * 100)).toFixed(2) + "%";
+          tm.textContent = fmtTime(t) + " / " + fmtD(d);
+        }} else {{
+          fill.style.width = "0%";
+          tm.textContent = "0:00 / " + fallbackDur;
+        }}
+      }};
+      const tick = () => {{
+        if (!mixer.playing) {{ mixer.raf = 0; return; }}
+        paint();
+        mixer.raf = requestAnimationFrame(tick);
+      }};
+      const stopNodes = () => {{
+        mixer.nodes.forEach(n => {{
+          try {{ n.src.onended = null; n.src.stop(); }} catch (_) {{}}
+          try {{ n.src.disconnect(); n.gain.disconnect(); }} catch (_) {{}}
+        }});
+        mixer.nodes = [];
+      }};
+      mixer.pause = (reset) => {{
+        const t = reset ? 0 : curTime();
+        stopNodes();
+        mixer.playing = false;
+        mixer.offset = t;
+        mixer.gen++;
+        if (mixer.raf) {{ cancelAnimationFrame(mixer.raf); mixer.raf = 0; }}
+        paint();
+      }};
+      const startAt = (off) => {{
+        const ctx = ensureCmpAbCtx();
+        if (!ctx) return;
+        stopAllCmpAudio(mixer);
+        stopNodes();
+        const myGen = ++mixer.gen;
+        mixer.playing = true;
+        mixer.offset = off;
+        mixer.startCtx = ctx.currentTime;
+        if (ctx.state === "suspended") ctx.resume().catch(() => {{}});
+        paint();
+        Promise.all(urls.map(u => loadCmpAbBuf(u))).then(bufs => {{
+          if (mixer.gen !== myGen || !mixer.playing) return;
+          const dur = Math.max(...bufs.map(b => b.duration || 0));
+          let clamped = off;
+          if (!isFinite(clamped) || clamped < 0 || clamped >= dur - 0.06) clamped = 0;
+          const t0 = ctx.currentTime + 0.008;
+          mixer.nodes = bufs.map((buf, i) => {{
+            const src = ctx.createBufferSource();
+            src.buffer = buf;
+            const gain = ctx.createGain();
+            gain.gain.setValueAtTime(i === activeIdx ? 1.0 : 0.0, t0);
+            src.connect(gain);
+            gain.connect(ctx.destination);
+            src.start(t0, Math.min(clamped, Math.max(0, buf.duration - 0.02)));
+            return {{ src, gain }};
+          }});
+          mixer.duration = dur;
+          mixer.offset = clamped;
+          mixer.startCtx = t0;
+          if (mixer.nodes[0]) {{
+            mixer.nodes[0].src.onended = () => {{
+              if (mixer.gen !== myGen || !mixer.playing) return;
+              if (curTime() >= dur - 0.12) mixer.pause(true);
+            }};
+          }}
+          if (!mixer.raf) mixer.raf = requestAnimationFrame(tick);
+        }}).catch(() => {{
+          mixer.pause(true);
+          tm.textContent = "Audio error";
+        }});
+      }};
+      const togglePlay = () => {{
+        if (mixer.playing) mixer.pause(false);
+        else startAt(mixer.offset);
+      }};
+      btnPlay.addEventListener("click", togglePlay);
+      if (titleEl) titleEl.addEventListener("click", togglePlay);
+
+      btns.forEach((b, idx) => b.addEventListener("click", () => {{
         const nextLbl = b.dataset.label;
         const isBefore = b.dataset.before === "1";
         btns.forEach(x => x.classList.remove("on", "on-before"));
         b.classList.add(isBefore ? "on-before" : "on");
         if (titleEl && nextLbl) titleEl.textContent = nextLbl;
-        const t = el.currentTime || 0;
-        const wasPlaying = !el.paused && !el.ended;
-        stopAllCmpAudio(el);
-        el.src = nextUrl;
-        const restore = () => {{
-          if (isFinite(el.duration) && el.duration > 0 && t > 0) {{
-            el.currentTime = Math.min(t, Math.max(0, el.duration - 0.05));
-          }}
-          el.play().catch(() => {{}});
-          syncRow();
-        }};
-        el.addEventListener("loadedmetadata", restore, {{ once: true }});
-        el.load();
+        activeIdx = idx;
+        if (mixer.playing && cmpAbCtx && mixer.nodes.length) {{
+          const now = cmpAbCtx.currentTime;
+          mixer.nodes.forEach((n, i) => {{
+            const g = n.gain.gain;
+            g.cancelScheduledValues(now);
+            g.setValueAtTime(g.value, now);
+            g.linearRampToValueAtTime(i === activeIdx ? 1.0 : 0.0, now + 0.015);
+          }});
+        }} else {{
+          startAt(mixer.offset);
+        }}
       }}));
+
+      let dragging = false;
+      const seekAt = (clientX) => {{
+        const rect = scrub.getBoundingClientRect();
+        if (!rect.width) return;
+        const pct = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+        if (mixer.duration > 0) {{
+          startAt(pct * mixer.duration);
+        }} else {{
+          Promise.all(urls.map(u => loadCmpAbBuf(u))).then(bufs => {{
+            const dur = Math.max(...bufs.map(b => b.duration || 0));
+            mixer.duration = dur;
+            startAt(pct * dur);
+          }}).catch(() => {{}});
+        }}
+      }};
+      scrub.addEventListener("pointerdown", e => {{ dragging = true; try {{ scrub.setPointerCapture(e.pointerId); }} catch (_) {{}} seekAt(e.clientX); }});
+      scrub.addEventListener("pointermove", e => {{ if (dragging) seekAt(e.clientX); }});
+      scrub.addEventListener("pointerup", () => {{ dragging = false; }});
+      scrub.addEventListener("pointercancel", () => {{ dragging = false; }});
+      paint();
     }}
 
     // ===== STAGE-APPROPRIATE HUMAN PROOF BOX =====
