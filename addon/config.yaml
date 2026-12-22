@@ -1,7 +1,7 @@
 name: llama-voice.cpp Unified Voice AI
-version: "0.7.0"
+version: "0.7.3"
 slug: llama_voice_cpp
-description: Local-first pure C++20 Wyoming & OpenAI voice AI (22 neural engines + 5 DSP stages, zero Python)
+description: Local-first pure C++20 Wyoming & OpenAI voice AI (25 neural models + 5 CPU audio filters, zero Python)
 url: https://github.com/ArifiLabs/llama-voice.cpp
 arch:
   - amd64

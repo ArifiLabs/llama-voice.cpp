@@ -358,6 +358,21 @@ def check_product_catalog(facts: dict, errors: list[str], warnings: list[str], s
             errors.append(f"packaging/aur/PKGBUILD missing pkgver={ver_num}")
         if "LicenseRef-MITNC-1.0" not in at:
             errors.append("packaging/aur/PKGBUILD missing LicenseRef-MITNC-1.0 declaration")
+    addon_cfg = ROOT / "addon" / "config.yaml"
+    if addon_cfg.exists():
+        ac = addon_cfg.read_text(encoding="utf-8")
+        if f'version: "{ver_num}"' not in ac:
+            errors.append(f'addon/config.yaml missing version: "{ver_num}"')
+    addon_df = ROOT / "addon" / "Dockerfile"
+    if addon_df.exists():
+        ad = addon_df.read_text(encoding="utf-8")
+        if f"ARG LLAMA_VOICE_VERSION={ver}" not in ad:
+            errors.append(f"addon/Dockerfile missing ARG LLAMA_VOICE_VERSION={ver}")
+    srv_ver_p = ROOT / "src" / "server" / "main.cpp"
+    if srv_ver_p.exists():
+        sv = srv_ver_p.read_text(encoding="utf-8")
+        if f'\\"version\\":\\"{ver_num}\\"' not in sv:
+            errors.append(f'src/server/main.cpp Wyoming describe missing "version":"{ver_num}"')
 
     # HF Space deploy script must stay single-source-of-truth & MITNC-1.0
     hf_script = ROOT / "tools" / "deploy-hf-space.py"

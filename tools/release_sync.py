@@ -31,6 +31,8 @@ FACTS_PATH = ROOT / "docs" / "facts" / "latest.json"
 SCOOP_PATH = ROOT / "packaging" / "scoop" / "llama-voice.json"
 BREW_PATH = ROOT / "packaging" / "homebrew" / "llama-voice.rb"
 AUR_PATH = ROOT / "packaging" / "aur" / "PKGBUILD"
+ADDON_CFG_PATH = ROOT / "addon" / "config.yaml"
+ADDON_DOCKER_PATH = ROOT / "addon" / "Dockerfile"
 
 
 def parse_sha256sums(path: Path) -> dict[str, str]:
@@ -136,6 +138,29 @@ def sync_packaging(catalog: dict, scorecard: dict, hashes: dict[str, str] | None
         if txt != orig:
             AUR_PATH.write_text(txt, encoding="utf-8")
             changed.append(str(AUR_PATH.relative_to(ROOT)))
+
+    if ADDON_CFG_PATH.exists():
+        txt = ADDON_CFG_PATH.read_text(encoding="utf-8")
+        orig = txt
+        txt = re.sub(r'^version:\s*"[^"]+"$', f'version: "{ver_num}"', txt, count=1, flags=re.M)
+        txt = re.sub(
+            r'^description:\s*Local-first pure C\+\+20 Wyoming & OpenAI voice AI \([^)]+\)$',
+            f"description: Local-first pure C++20 Wyoming & OpenAI voice AI ({eng_total} neural models + {dsp_total} CPU audio filters, zero Python)",
+            txt,
+            count=1,
+            flags=re.M,
+        )
+        if txt != orig:
+            ADDON_CFG_PATH.write_text(txt, encoding="utf-8")
+            changed.append(str(ADDON_CFG_PATH.relative_to(ROOT)))
+
+    if ADDON_DOCKER_PATH.exists():
+        txt = ADDON_DOCKER_PATH.read_text(encoding="utf-8")
+        orig = txt
+        txt = re.sub(r"^ARG LLAMA_VOICE_VERSION=v[0-9]+\.[0-9]+\.[0-9]+$", f"ARG LLAMA_VOICE_VERSION={ver_tag}", txt, count=1, flags=re.M)
+        if txt != orig:
+            ADDON_DOCKER_PATH.write_text(txt, encoding="utf-8")
+            changed.append(str(ADDON_DOCKER_PATH.relative_to(ROOT)))
 
     return changed
 
