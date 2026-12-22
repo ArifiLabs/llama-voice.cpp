@@ -3,8 +3,32 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '00-lanes/**'
+      - 'tools/build_site.py'
+      - 'tools/site_templates/**'
+      - 'tools/generate_product_surfaces.py'
+      - 'tools/gen-v073-visuals.py'
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'REUSE.toml'
+      - 'LICENSES/**'
+      - 'packaging/**'
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '00-lanes/**'
+      - 'tools/build_site.py'
+      - 'tools/site_templates/**'
+      - 'tools/generate_product_surfaces.py'
+      - 'tools/gen-v073-visuals.py'
+      - 'README.md'
+      - 'AGENTS.md'
+      - 'REUSE.toml'
+      - 'LICENSES/**'
+      - 'packaging/**'
   workflow_dispatch:
     inputs:
       test_cuda:
