@@ -9,7 +9,7 @@
 - **Hugging Face GGUF Collections (26 repos, 70 verified GGUFs):** https://huggingface.co/collections/ArifiLabs
 - **Interactive Hugging Face Showcase Space:** https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase
 
-![llama-voice.cpp 6-Stage Architecture](docs/assets/v070/01-v070-architecture-overview.png)
+![llama-voice.cpp 6-Stage Architecture](docs/assets/v073/01-v073-architecture-overview.png)
 
 ---
 
@@ -86,7 +86,7 @@ python3 tools/lint_product_truth.py
 
 Verified across **48 automated test suites** (native + portable `-march=x86-64-v3`, `0` warnings, `0` `%zmm` in portable builds) plus `tools/release_scorecard.py` and `tools/qa_audio_gate.py`.
 
-## Documentation & Receipts
+## Documentation & Benchmarks
 
 - [Engineering Ledger (As-Is State, Post-Mortems, Rejected Log & v0.7.4 Radar)](docs/ENGINEERING-LEDGER.md)
 - [Changelog](CHANGELOG.md)

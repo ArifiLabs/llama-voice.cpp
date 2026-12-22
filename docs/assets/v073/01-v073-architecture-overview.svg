@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 900" width="1600" height="900">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a12"/>
+      <stop offset="100%" stop-color="#101828"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#ff7a00"/>
+      <stop offset="100%" stop-color="#ffb347"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#ff9e44"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <filter id="cardShadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.40"/>
+    </filter>
+  </defs>
+  <rect width="1600" height="900" fill="url(#bgGrad)"/>
+  <rect x="0" y="0" width="1600" height="6" fill="url(#accentGrad)"/>
+
+  <rect x="56" y="34" width="381" height="32" rx="16" fill="#ff7a00" fill-opacity="0.16" stroke="#ff7a00" stroke-opacity="0.5"/>
+  <text x="246.5" y="55" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="14" font-weight="700" fill="#ffb347">ARIFILABS · LLAMA-VOICE.CPP V0.7.3</text>
+  <text x="56" y="112" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="35" font-weight="700" fill="#f8fafc">25 Local Neural Audio Models + 5 CPU Filters Across 6 Swappable Stages</text>
+  <text x="56" y="146" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="18.5" fill="#94a3b8">Load only the starter pack you need. Swap any model per stage without changing your app, Home Assistant, or MCP agent.</text>
+
+  <rect x="56" y="178" width="1488" height="74" rx="16" fill="#111a2d" stroke="#2a3a58" stroke-width="1.5" filter="url(#cardShadow)"/>
+  <circle cx="102" cy="215" r="20" fill="#ff7a00" fill-opacity="0.2" stroke="#ff7a00" stroke-width="2"/>
+  <text x="102" y="220" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="13" font-weight="700" fill="#ffb347">IN</text>
+  <text x="140" y="209" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19.5" font-weight="700" fill="#f8fafc">OpenAI HTTP/WS, Home Assistant Wyoming, WebRTC, Native POST /mcp, Web Console &amp; CLI</text>
+  <text x="140" y="235" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15" fill="#94a3b8">One standalone C++20 binary on ArifiLabs/llama.cpp v1.3.0-b13203 (Linux Vulkan, Windows Vulkan, macOS Metal, Docker)</text>
+  <line x1="176" y1="252" x2="176" y2="288" stroke="#ff9e44" stroke-width="3" marker-end="url(#arrowAmber)"/>
+  <rect x="56" y="296" width="234" height="396" rx="15" fill="#101726" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="56" y="296" width="234" height="7" rx="3" fill="#38bdf8"/>
+  <circle cx="84" cy="336" r="15" fill="#38bdf8" fill-opacity="0.18" stroke="#38bdf8"/>
+  <text x="84" y="341" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#38bdf8">1</text>
+  <text x="108" y="341" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="17" font-weight="700" fill="#f8fafc">Clean Mic</text>
+  <text x="72" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#38bdf8">DPDFNet + VoxLock + AEC</text>
+  <line x1="72" y1="394" x2="274" y2="394" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="72" y="432" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">Strip fan &amp; room noise,</text>
+  <text x="72" y="466" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">isolate one voice in</text>
+  <text x="72" y="500" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">overlap, and cancel</text>
+  <text x="72" y="534" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">BT speaker echo (0 GPU).</text>
+  <rect x="68" y="640" width="210" height="32" rx="16" fill="#38bdf8" fill-opacity="0.14" stroke="#38bdf8" stroke-opacity="0.48"/>
+  <text x="173.0" y="661" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#38bdf8">400 ms AEC · 0 MiB GPU</text>
+
+  <line x1="291" y1="494.0" x2="303" y2="494.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
+  <rect x="306" y="296" width="234" height="396" rx="15" fill="#101726" stroke="#c084fc" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="306" y="296" width="234" height="7" rx="3" fill="#c084fc"/>
+  <circle cx="334" cy="336" r="15" fill="#c084fc" fill-opacity="0.18" stroke="#c084fc"/>
+  <text x="334" y="341" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#c084fc">2</text>
+  <text x="358" y="341" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="17" font-weight="700" fill="#f8fafc">Wake &amp; Turn</text>
+  <text x="322" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#c084fc">SAVA + Wake + Sidechat</text>
+  <line x1="322" y1="394" x2="524" y2="394" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="322" y="432" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">Always-on wake word,</text>
+  <text x="322" y="466" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">end-of-turn detection,</text>
+  <text x="322" y="500" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">and bystander chatter</text>
+  <text x="322" y="534" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">rejection on CPU.</text>
+  <rect x="318" y="640" width="210" height="32" rx="16" fill="#c084fc" fill-opacity="0.14" stroke="#c084fc" stroke-opacity="0.48"/>
+  <text x="423.0" y="661" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#c084fc">0/10 FP · 100% @ 0 dB</text>
+
+  <line x1="541" y1="494.0" x2="553" y2="494.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
+  <rect x="556" y="296" width="234" height="396" rx="15" fill="#101726" stroke="#ff9e44" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="556" y="296" width="234" height="7" rx="3" fill="#ff9e44"/>
+  <circle cx="584" cy="336" r="15" fill="#ff9e44" fill-opacity="0.18" stroke="#ff9e44"/>
+  <text x="584" y="341" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#ff9e44">3</text>
+  <text x="608" y="341" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="17" font-weight="700" fill="#f8fafc">Speech-to-Text</text>
+  <text x="572" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#ff9e44">Cohere + Whisper + Moon</text>
+  <line x1="572" y1="394" x2="774" y2="394" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="572" y="432" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">Fast offline dictation,</text>
+  <text x="572" y="466" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">timestamps, hotwords,</text>
+  <text x="572" y="500" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">and 177x batched file</text>
+  <text x="572" y="534" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">transcription.</text>
+  <rect x="568" y="640" width="210" height="32" rx="16" fill="#ff9e44" fill-opacity="0.14" stroke="#ff9e44" stroke-opacity="0.48"/>
+  <text x="673.0" y="661" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#ff9e44">64.5x RT · 0.0% WER</text>
+
+  <line x1="791" y1="494.0" x2="803" y2="494.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
+  <rect x="806" y="296" width="234" height="396" rx="15" fill="#101726" stroke="#60a5fa" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="806" y="296" width="234" height="7" rx="3" fill="#60a5fa"/>
+  <circle cx="834" cy="336" r="15" fill="#60a5fa" fill-opacity="0.18" stroke="#60a5fa"/>
+  <text x="834" y="341" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#60a5fa">4</text>
+  <text x="858" y="341" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="17" font-weight="700" fill="#f8fafc">Voice ID &amp; Meet</text>
+  <text x="822" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#60a5fa">WeSpeaker + Nemotron-3</text>
+  <line x1="822" y1="394" x2="1024" y2="394" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="822" y="432" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">Owner VoicePrint check</text>
+  <text x="822" y="466" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">plus live 8-speaker</text>
+  <text x="822" y="500" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">overlapping meeting</text>
+  <text x="822" y="534" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">diarization.</text>
+  <rect x="818" y="640" width="210" height="32" rx="16" fill="#60a5fa" fill-opacity="0.14" stroke="#60a5fa" stroke-opacity="0.48"/>
+  <text x="923.0" y="661" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#60a5fa">361x GPU · 0.00% EER</text>
+
+  <line x1="1041" y1="494.0" x2="1053" y2="494.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
+  <rect x="1056" y="296" width="234" height="396" rx="15" fill="#101726" stroke="#4ade80" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="1056" y="296" width="234" height="7" rx="3" fill="#4ade80"/>
+  <circle cx="1084" cy="336" r="15" fill="#4ade80" fill-opacity="0.18" stroke="#4ade80"/>
+  <text x="1084" y="341" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#4ade80">5</text>
+  <text x="1108" y="341" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="17" font-weight="700" fill="#f8fafc">Speech &amp; Clone</text>
+  <text x="1072" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#4ade80">Omni + Breeze + Qwen3</text>
+  <line x1="1072" y1="394" x2="1274" y2="394" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="1072" y="432" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">5-sec cloning across</text>
+  <text x="1072" y="466" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">600+ langs, acting cues,</text>
+  <text x="1072" y="500" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">and 22.8x Kokoro or</text>
+  <text x="1072" y="534" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">91x CPU Kale.</text>
+  <rect x="1068" y="640" width="210" height="32" rx="16" fill="#4ade80" fill-opacity="0.14" stroke="#4ade80" stroke-opacity="0.48"/>
+  <text x="1173.0" y="661" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#4ade80">22.8x Kokoro · 0 ms stall</text>
+
+  <line x1="1291" y1="494.0" x2="1303" y2="494.0" stroke="#ff9e44" stroke-width="2.4" marker-end="url(#arrowAmber)"/>
+  <rect x="1306" y="296" width="234" height="396" rx="15" fill="#101726" stroke="#f472b6" stroke-opacity="0.55" stroke-width="1.8" filter="url(#cardShadow)"/>
+  <rect x="1306" y="296" width="234" height="7" rx="3" fill="#f472b6"/>
+  <circle cx="1334" cy="336" r="15" fill="#f472b6" fill-opacity="0.18" stroke="#f472b6"/>
+  <text x="1334" y="341" text-anchor="middle" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14" font-weight="700" fill="#f472b6">6</text>
+  <text x="1358" y="341" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="17" font-weight="700" fill="#f8fafc">48 kHz &amp; Duplex</text>
+  <text x="1322" y="378" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#f472b6">AP-BWE + Overtone + EdgeIn</text>
+  <line x1="1322" y1="394" x2="1524" y2="394" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="1322" y="432" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">Deterministic or studio</text>
+  <text x="1322" y="466" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">48 kHz restoration plus</text>
+  <text x="1322" y="500" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">interruptible live</text>
+  <text x="1322" y="534" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="15.5" fill="#cbd5e1">two-way voice calls.</text>
+  <rect x="1318" y="640" width="210" height="32" rx="16" fill="#f472b6" fill-opacity="0.14" stroke="#f472b6" stroke-opacity="0.48"/>
+  <text x="1423.0" y="661" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="11.0" font-weight="700" fill="#f472b6">59 ms Duplex · 48 kHz</text>
+
+  <line x1="1420" y1="692" x2="1420" y2="726" stroke="#4ade80" stroke-width="3" marker-end="url(#arrowGreen)"/>
+  <rect x="56" y="734" width="1488" height="74" rx="16" fill="#0d221b" stroke="#22c55e" stroke-opacity="0.55" stroke-width="1.5"/>
+  <circle cx="102" cy="771" r="20" fill="#22c55e" fill-opacity="0.2" stroke="#4ade80" stroke-width="2"/>
+  <text x="102" y="776" text-anchor="middle" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#4ade80">OUT</text>
+  <text x="140" y="765" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="19" font-weight="700" fill="#f8fafc">Three Clean Starter Packs: Lite (~0.5 GiB CPU) · Balanced (0.6-1.5 GiB) · Studio (1.1-2.5 GiB)</text>
+  <text x="140" y="791" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#86efac">48/48 native &amp; portable tests pass | 26 HF GGUF repos (70 files) | Auto CPU vocoder offload under busy GPU | MITNC-1.0</text>
+
+  <line x1="56" y1="836" x2="1544" y2="836" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="56" y="870" font-family="DejaVu Sans, Inter, system-ui, sans-serif" font-size="14.5" fill="#94a3b8">Measured on consumer AMD Ryzen 7 7840HS / Radeon 780M iGPU (Vulkan + AVX-512) | Facts: docs/facts/v0.7.3.json</text>
+  <text x="1544" y="870" text-anchor="end" font-family="DejaVu Sans Mono, monospace" font-size="13.5" fill="#64748b">arifilabs.com/llama-voice-cpp | MITNC-1.0 | Zero Python</text>
+</svg>

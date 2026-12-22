@@ -39,8 +39,18 @@ MAIL_LINK = extract_between(TPL_TEXT, '<a href="mailto:angelo.arifi@arifilabs.co
 def build_overview_html(catalog: dict, scorecard: dict, releases: dict) -> str:
     ver = catalog["current_release"]
     s = catalog["summary"]
+    overview_cat = {
+        "current_release": catalog["current_release"],
+        "links": catalog["links"],
+        "downloads": catalog["downloads"],
+        "summary": catalog["summary"],
+        "hero_demo": catalog["hero_demo"],
+        "workflows": catalog["workflows"],
+        "audio_categories": catalog["audio_categories"],
+        "presets": catalog["presets"],
+    }
     payload = {
-        "catalog": catalog,
+        "catalog": overview_cat,
         "scorecard": {
             "release": scorecard["release"],
             "ctest_total": scorecard["agnosticism_and_tests"]["ctest_total"],
@@ -84,7 +94,7 @@ def build_overview_html(catalog: dict, scorecard: dict, releases: dict) -> str:
 <meta property="og:title" content="llama-voice.cpp {ver} | Local C++20 Voice AI Engine">
 <meta property="og:description" content="{s['hero_sub']}">
 <meta property="og:url" content="{catalog['links']['website']}">
-<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg">
+<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v=073">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@ArifiLabs">
 <script type="application/ld+json">{ld_json}</script>
@@ -460,16 +470,17 @@ h2 {{
   margin-top: 32px;
   padding-top: 22px;
   border-top: 1px solid var(--line);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 18px;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px 20px;
 }}
 .hf-item {{
   display: flex;
-  align-items: baseline;
-  gap: 9px;
+  flex-direction: column;
+  gap: 4px;
+}}
+@media (max-width: 860px) {{
+  .hero-foot-strip {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
 }}
 .hf-val {{
   font: 700 16px/1 var(--mono);
@@ -1297,12 +1308,53 @@ h2 {{
   .room-link {{ padding: 5px 7px; font-size: 11.5px; }}
   .subnav-meta {{ display: none; }}
   .hero-player {{ flex-wrap: wrap; }}
+  .hp-title {{ white-space: normal; line-height: 1.25; }}
   .hp-switch {{ width: 100%; text-align: center; }}
   .wf-tabs {{ gap: 16px; }}
   .aud-body {{ padding: 16px; }}
   .clip-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
   .dl-grid {{ grid-template-columns: 1fr; }}
 }}
+
+.clip-card.compact {{
+  padding: 11px 13px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}}
+.clip-card.compact .cc-txt {{ padding: 0; }}
+.clip-card.compact .cc-dur-inline {{
+  font: 600 11.5px/1 var(--mono);
+  color: var(--muted);
+  flex-shrink: 0;
+}}
+.btt-btn {{
+  position: fixed;
+  right: 22px;
+  bottom: 24px;
+  z-index: 90;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 14px;
+  border-radius: 999px;
+  background: rgba(17, 19, 26, 0.92);
+  border: 1px solid var(--line-strong);
+  color: var(--ink);
+  font: 700 12.5px/1 var(--sans);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(10px);
+  transition: opacity 180ms ease, transform 180ms ease, border-color 140ms ease, color 140ms ease;
+}}
+.btt-btn.show {{ opacity: 1; pointer-events: auto; transform: translateY(0); }}
+.btt-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
+.btt-btn svg {{ width: 14px; height: 14px; flex-shrink: 0; }}
+@media (max-width: 680px) {{ .btt-btn {{ right: 14px; bottom: 16px; padding: 8px 12px; }} }}
 
 @media (prefers-reduced-motion: reduce) {{
   *, *::before, *::after {{
@@ -1351,7 +1403,7 @@ h2 {{
       <div class="hero-grid">
         <div>
           <div class="hero-meta-row">
-            <span class="hero-spec"><a href="{catalog['links']['github']}/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px" title="MITNC-1.0 License: standard MIT for everyone except Anthropic; corporate teams can contact Arifi Labs.">MITNC-1.0 License</a> &middot; C++20 &middot; Linux, Windows, macOS &middot; Zero Python</span>
+            <span class="hero-spec"><a href="{catalog['links']['github']}/blob/main/LICENSE" target="_blank" rel="noopener" style="text-decoration:underline;text-underline-offset:3px" title="MITNC-1.0 License: standard MIT for everyone except Anthropic; corporate teams can contact Arifi Labs.">MITNC-1.0 License</a> &middot; Single C++20 binary &middot; Linux, Windows, macOS</span>
           </div>
           <h1 id="hero-h1">{s['hero_headline']}</h1>
           <p class="lead" id="hero-sub">{s['hero_sub']}</p>
@@ -1392,8 +1444,8 @@ h2 {{
   <!-- SIX REAL WORKFLOWS -->
   <section class="band" id="workflows">
     <div class="wrap">
-      <h2>Six everyday voice workflows, one download.</h2>
-      <p class="sec-sub">Pick what you want to do. See how it runs, copy two commands, and know exactly what to open next.</p>
+      <h2>Six everyday ways to use it.</h2>
+      <p class="sec-sub">Pick a task below to hear what it does and grab the launch command.</p>
 
       <div class="wf-tabs" id="wf-tabs" role="tablist"></div>
 
@@ -1444,8 +1496,8 @@ h2 {{
   <!-- HEAR REAL C++20 OUTPUT -->
   <section class="band" id="listen">
     <div class="wrap">
-      <h2>More live C++20 studio demos.</h2>
-      <p class="sec-sub">Fan noise removal, 48 kHz intercom rescue, native regional accents, voice direction, and a 2-person studio podcast. On Live A/B tracks, click mid-playback to compare at the exact same second.</p>
+      <h2>Hear what it actually sounds like.</h2>
+      <p class="sec-sub">Noisy fan cleanup, muffled intercom rescue, regional accents, voice direction, and studio banter. On Live A/B tracks, click mid-playback to switch at the exact same second.</p>
 
       <div class="audio-shell">
         <div class="cat-rail" id="aud-cats" role="tablist"></div>
@@ -1478,30 +1530,30 @@ h2 {{
   <!-- BUILT ON ARIFILABS/LLAMA.CPP (VULKAN + CPU TUNED) -->
   <section class="band" id="engine">
     <div class="wrap">
-      <h2>Built on ArifiLabs/llama.cpp, tuned for Vulkan &amp; CPU.</h2>
-      <p class="sec-sub">llama-voice.cpp is the sister project to our custom-tuned llama.cpp fork. We optimize the low-level Vulkan GPU shaders and CPU kernels directly so everyday hardware runs voice AI fast without Python or CUDA lock-in.</p>
+      <h2>Why it runs fast on everyday hardware.</h2>
+      <p class="sec-sub">Sister project to our custom-tuned <a class="text-link" href="../llama-cpp/">ArifiLabs/llama.cpp</a> fork, sharing the same low-level GPU and CPU optimizations without CUDA lock-in.</p>
 
       <div class="eng-grid">
         <div class="eng-card">
-          <span class="eng-k">Shared ggml Engine</span>
+          <span class="eng-k">Shared Engine</span>
           <h3>Every llama.cpp speedup boosts voice too</h3>
-          <p>Both projects share our hand-tuned ggml Vulkan GPU and CPU backends (plus upstream ggml-metal for macOS Apple Silicon). When we fuse a Vulkan shader or tighten quantization for text LLMs on AMD, NVIDIA, or Intel, speech models pick up the same win.</p>
+          <p>Both projects share our tuned Vulkan GPU and CPU backends (plus Apple Metal on macOS). When we speed up text models on AMD, NVIDIA, or Intel, speech models get faster automatically.</p>
           <div class="eng-links">
             <a class="text-link" href="../llama-cpp/">See ArifiLabs/llama.cpp &rarr;</a>
           </div>
         </div>
         <div class="eng-card">
-          <span class="eng-k">CPU-First Room Audio</span>
-          <h3>Saves your GPU for your local LLM</h3>
-          <p>Always-on mic cleanup, fan removal, Bluetooth echo cancellation, and wake words run on hand-tuned AVX2/AVX-512 CPU paths. Heavy synthesis offloads to CPU automatically if your GPU is busy generating LLM tokens.</p>
+          <span class="eng-k">Smart Hardware Sharing</span>
+          <h3>Keeps your GPU free for your local LLM</h3>
+          <p>Always-on mic cleanup, echo cancellation, and wake words stay on CPU. Heavy speech synthesis shifts to CPU automatically whenever your GPU is busy generating LLM tokens.</p>
           <div class="eng-links">
             <a class="text-link" href="get-started.html#hardware">Hardware &amp; Mic Guide &rarr;</a>
           </div>
         </div>
         <div class="eng-card">
-          <span class="eng-k">Verified Every Release</span>
-          <h3>Real numbers, zero marketing fluff</h3>
-          <p>All 25 neural models and 5 CPU filters are re-verified on {ver} with automated audio parity, zero busy-GPU streaming stalls, and side-by-side comparisons against where each model started.</p>
+          <span class="eng-k">Measured, Not Hyped</span>
+          <h3>Real audio and real numbers</h3>
+          <p>All 25 models and 5 audio filters are tested on {ver} with automated audio quality checks, zero busy-GPU streaming stalls, and side-by-side comparisons.</p>
           <div class="eng-links">
             <a class="text-link" href="benchmarks.html">Models &amp; Benchmarks &rarr;</a>
             <a class="text-link" href="releases.html">Release History &rarr;</a>
@@ -1514,8 +1566,8 @@ h2 {{
   <!-- DOWNLOAD & HONEST PRESETS -->
   <section class="band" id="download">
     <div class="wrap">
-      <h2>Download {ver} and launch in two commands.</h2>
-      <p class="sec-sub">Grab the standalone binary for your OS, pull a preset pack of verified GGUF models, and run locally.</p>
+      <h2>Download {ver} and start locally.</h2>
+      <p class="sec-sub">Grab the binary for your OS, pick a starter pack, and run.</p>
 
       <div class="dl-grid" id="dl-grid"></div>
       <div class="preset-grid" id="preset-grid"></div>
@@ -1553,6 +1605,7 @@ h2 {{
   </div>
 </footer>
 
+<button type="button" class="btt-btn" id="btt-btn" aria-label="Back to top"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg><span>Top</span></button>
 <script>
 window.__LV_DATA__ = {payload_json};
 (function() {{
@@ -1568,15 +1621,34 @@ window.__LV_DATA__ = {payload_json};
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
   function copyText(txt, btn) {{
-    if (navigator.clipboard && navigator.clipboard.writeText) {{
-      navigator.clipboard.writeText(txt).catch(() => {{}});
-    }}
-    if (btn) {{
-      const prev = btn.textContent;
+    const flash = () => {{
+      if (!btn) return;
+      const prev = btn.dataset.orig || btn.textContent;
+      btn.dataset.orig = prev;
       btn.textContent = "Copied";
-      setTimeout(() => {{ btn.textContent = prev; }}, 1200);
-    }}
+      clearTimeout(btn._t);
+      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1200);
+    }};
+    const fallback = () => {{
+      try {{
+        const ta = document.createElement("textarea");
+        ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
+      }} catch (_) {{}}
+    }};
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(txt).catch(fallback);
+    }} else {{ fallback(); }}
+    flash();
   }}
+  (function initBackToTop() {{
+    const btt = document.getElementById("btt-btn");
+    if (!btt) return;
+    const onScroll = () => btt.classList.toggle("show", window.scrollY > 420);
+    window.addEventListener("scroll", onScroll, {{ passive: true }});
+    onScroll();
+    btt.addEventListener("click", () => window.scrollTo({{ top: 0, behavior: "smooth" }}));
+  }})();
 
   function fmtTime(sec) {{
     if (!isFinite(sec) || sec < 0) return "0:00";
@@ -1777,9 +1849,9 @@ window.__LV_DATA__ = {payload_json};
   }});
 
   document.getElementById("hero-strip").innerHTML = [
-    [SC.engines_verified_count + " Models", "Verified offline in C++20"],
-    ["Vulkan + CPU", "Shared engine with ArifiLabs/llama.cpp"],
-    ["~0.5 to 2.5 GiB", "Voice layer (varies by active models)"],
+    [SC.engines_verified_count + " Models", "Offline speech, STT & cleanup"],
+    ["Vulkan + CPU", "Shared llama.cpp engine"],
+    ["~0.5 to 2.5 GiB", "Voice layer (varies by preset)"],
     [SC.ctest_total + "/" + SC.ctest_total, "Automated tests passing"]
   ].map(([v, l], i) => '<div class="hf-item"><span class="hf-val' + (i === 0 || i === 1 ? ' hi' : '') + '">' + esc(v) + '</span><span class="hf-lbl">' + esc(l) + '</span></div>').join("");
 
@@ -1998,11 +2070,17 @@ window.__LV_DATA__ = {payload_json};
       audSyncEl.innerHTML = "";
     }}
 
+    const sameArt = new Set(cat.clips.map(c => c.art)).size <= 1;
     audClipsEl.innerHTML = cat.clips.map((c, i) =>
-      '<button type="button" class="clip-card' + (i === audClipIdx ? ' active' : '') + '" data-ki="' + i + '">' +
-        '<div class="cc-thumb"><img src="' + esc(c.art) + '" alt="' + esc(c.short) + '" loading="lazy"><span class="cc-dur">' + esc(c.dur) + '</span></div>' +
-        '<div class="cc-txt"><strong>' + esc(c.short) + '</strong><span>' + esc(c.sub) + '</span></div>' +
-      '</button>'
+      sameArt
+        ? ('<button type="button" class="clip-card compact' + (i === audClipIdx ? ' active' : '') + '" data-ki="' + i + '">' +
+            '<div class="cc-txt"><strong>' + esc(c.short) + '</strong><span>' + esc(c.sub) + '</span></div>' +
+            '<span class="cc-dur-inline">' + esc(c.dur) + '</span>' +
+          '</button>')
+        : ('<button type="button" class="clip-card' + (i === audClipIdx ? ' active' : '') + '" data-ki="' + i + '">' +
+            '<div class="cc-thumb"><img src="' + esc(c.art) + '" alt="' + esc(c.short) + '" decoding="async"><span class="cc-dur">' + esc(c.dur) + '</span></div>' +
+            '<div class="cc-txt"><strong>' + esc(c.short) + '</strong><span>' + esc(c.sub) + '</span></div>' +
+          '</button>')
     ).join("");
     audClipsEl.querySelectorAll(".clip-card").forEach(btn => {{
       btn.addEventListener("click", () => {{
@@ -2337,6 +2415,19 @@ h3 { margin: 0 0 8px; font-size: 19px; font-weight: 800; color: var(--ink); lett
   .room-link { padding: 5px 7px; font-size: 11.5px; }
   .subnav-meta { display: none; }
 }
+.btt-btn {
+  position: fixed; right: 22px; bottom: 24px; z-index: 90;
+  display: inline-flex; align-items: center; gap: 6px; padding: 9px 14px; border-radius: 999px;
+  background: rgba(17, 19, 26, 0.92); border: 1px solid var(--line-strong); color: var(--ink);
+  font: 700 12.5px/1 var(--sans); box-shadow: 0 10px 26px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  opacity: 0; pointer-events: none; transform: translateY(10px);
+  transition: opacity 180ms ease, transform 180ms ease, border-color 140ms ease, color 140ms ease;
+}
+.btt-btn.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
+.btt-btn:hover { border-color: var(--accent); color: var(--accent); }
+.btt-btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+@media (max-width: 680px) { .btt-btn { right: 14px; bottom: 16px; padding: 8px 12px; } }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important;
@@ -2393,7 +2484,7 @@ def render_shell(
 <meta property="og:title" content="{title}">
 <meta property="og:description" content="{description}">
 <meta property="og:url" content="{canon_url}">
-<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg">
+<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v=073">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@ArifiLabs">
 <script type="application/ld+json">{ld_json}</script>
@@ -2453,7 +2544,16 @@ def render_shell(
     {MAIL_LINK}
   </div>
 </footer>
+<button type="button" class="btt-btn" id="btt-btn" aria-label="Back to top"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg><span>Top</span></button>
 <script>
+(function(){{
+  const btt = document.getElementById("btt-btn");
+  if (!btt) return;
+  const onScroll = () => btt.classList.toggle("show", window.scrollY > 420);
+  window.addEventListener("scroll", onScroll, {{ passive: true }});
+  onScroll();
+  btt.addEventListener("click", () => window.scrollTo({{ top: 0, behavior: "smooth" }}));
+}})();
 {script_js}
 </script>
 </body>
@@ -2470,19 +2570,6 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
         "presets": catalog["presets"],
         "tabs": catalog["web_console_tabs"],
         "hardware": catalog["hardware_matrix"],
-        "pro_features": [
-            c for c in catalog["capabilities"]
-            if c["id"] in {
-                "hotwords-clean-dictation",
-                "pronunciation-lexicon",
-                "voice-cloning-direction",
-                "voice-id-guests",
-                "batch-transcription",
-                "mic-array-beamforming",
-                "full-duplex-webrtc",
-                "audio-embeddings",
-            }
-        ],
     }
     pjson = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
 
@@ -2579,15 +2666,15 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
     <div class="wrap">
       <div class="ph-row">
         <div class="ph-main">
-          <h1>Get started in two commands.</h1>
-          <p class="lead">One standalone C++20 binary built on ArifiLabs/llama.cpp for Linux, Windows, macOS, or Docker. Zero Python, custom Vulkan and CPU tuning (plus upstream Metal on macOS).</p>
+          <h1>Up and running in minutes.</h1>
+          <p class="lead">Download one archive for Linux, Windows, macOS, or Docker, pull a starter pack, and start talking locally.</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
           <a class="jump-chip" href="#quick-install">Install</a>
           <a class="jump-chip" href="#hardware">Mic &amp; Speakers</a>
-          <a class="jump-chip" href="#playbooks">Playbooks</a>
+          <a class="jump-chip" href="#playbooks">Setup Guides</a>
           <a class="jump-chip" href="#console-tour">Web Console</a>
-          <a class="jump-chip" href="#pro-features">Tools &amp; Pro Flags</a>
+          <a class="jump-chip" href="#pro-features">Built-In Tools</a>
         </nav>
       </div>
     </div>
@@ -2595,8 +2682,8 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 
   <section class="band" id="quick-install">
     <div class="wrap">
-      <h2>1. Pick your OS and preset.</h2>
-      <p class="sec-sub">Every preset pulls verified GGUF weights directly from HuggingFace and configures sensible defaults automatically. <a class="text-link" href="{gh}/releases/tag/{ver}" target="_blank" rel="noopener">Download {ver} binaries &rarr;</a></p>
+      <h2>Pick your OS and starter pack</h2>
+      <p class="sec-sub">Each pack downloads verified GGUF models from HuggingFace and configures sensible defaults automatically. <a class="text-link" href="{gh}/releases/tag/{ver}" target="_blank" rel="noopener">Download {ver} binaries &rarr;</a></p>
       <div class="qs-grid">
         <div class="qs-controls">
           <div>
@@ -2630,16 +2717,16 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 
   <section class="band" id="hardware">
     <div class="wrap">
-      <h2>2. Works with your microphone &amp; speakers.</h2>
-      <p class="sec-sub">You do not need special hardware to start. Pick the setup closest to your desk to see what works automatically and which flag unlocks its full capability.</p>
+      <h2>Works with the mic you already have</h2>
+      <p class="sec-sub">No special hardware required. Pick the setup closest to your desk to see what works out of the box and which flag unlocks the rest.</p>
       <div class="hw-list" id="hw-list"></div>
     </div>
   </section>
 
   <section class="band" id="playbooks">
     <div class="wrap">
-      <h2>3. Workflow setup playbooks.</h2>
-      <p class="sec-sub">Choose what you are setting up. Each tab shows exact commands, ports, and what to open next.</p>
+      <h2>Step-by-step setup guides</h2>
+      <p class="sec-sub">Pick your workflow for exact commands, ports, and what to open next.</p>
       <div class="u-tabs" id="pb-tabs" role="tablist"></div>
       <div class="play-grid">
         <div>
@@ -2661,8 +2748,8 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 
   <section class="band" id="console-tour">
     <div class="wrap">
-      <h2>4. Built-in Web Voice Console.</h2>
-      <p class="sec-sub">Launching <code class="mono">llama-voice-server</code> serves a complete local browser studio on <code class="mono">http://localhost:8080/</code> with zero external frontend dependencies.</p>
+      <h2>Built-in Web Voice Console</h2>
+      <p class="sec-sub">Running <code class="mono">llama-voice-server</code> opens a full local browser studio on <code class="mono">http://localhost:8080/</code> with no extra frontend to install.</p>
       <div class="ui-tour">
         <div class="ui-nav" id="ui-nav" role="tablist"></div>
         <div class="ui-stage">
@@ -2675,13 +2762,13 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 
   <section class="band" id="pro-features">
     <div class="wrap">
-      <h2>5. Built-in tools &amp; pro flags.</h2>
-      <p class="sec-sub">Everything below ships inside the binary and repo today. For AI agents configuring llama-voice.cpp automatically, point them to <a class="text-link" href="llms.txt">llms.txt</a> or <a class="text-link" href="capabilities.json">capabilities.json</a>.</p>
-      <div class="tools-grid" id="power-tools" style="margin-bottom:24px">
+      <h2>Built-in tools &amp; agent docs</h2>
+      <p class="sec-sub">Three extra utilities included in the box. Need all 18 capabilities, 42 routes, and exact flags? Browse the <a class="text-link" href="benchmarks.html#capabilities">full capability reference &rarr;</a> (or point AI agents to <a class="text-link" href="llms.txt">llms.txt</a> and <a class="text-link" href="capabilities.json">capabilities.json</a>).</p>
+      <div class="tools-grid" id="power-tools">
         <div class="tool-col">
           <span class="tag tag-acc" style="align-self:flex-start">616 KiB custom head</span>
           <h3>10-Second Wake Word Trainer</h3>
-          <p>Train any personal wake phrase in pure NumPy (zero PyTorch), then load it alongside built-in wake words with Stage-2 STT confirmation.</p>
+          <p>Train any personal wake phrase in pure NumPy (no PyTorch), then load it alongside built-in wake words with speech confirmation.</p>
           <pre>python3 tools/train_wakeword.py \\
   --phrase "hey atlas" \\
   --out models/hey_atlas.gguf
@@ -2689,8 +2776,8 @@ llama-voice-server --wake-extra models/hey_atlas.gguf</pre>
         </div>
         <div class="tool-col">
           <span class="tag tag-blue" style="align-self:flex-start">Audio-safe quants</span>
-          <h3>Native C++20 GGUF Quantizer</h3>
-          <p>Shrink F16 audio models to Q8_0, Q5_0, or Q4_K while automatically locking sensitive vocoder convs and audio output heads to lossless precision.</p>
+          <h3>Built-in GGUF Quantizer</h3>
+          <p>Shrink F16 audio models to Q8_0, Q5_0, or Q4_K while automatically protecting sensitive vocoders and audio output heads from degradation.</p>
           <pre>llama-voice-cli --quantize \\
   models/omnivoice-f16.gguf \\
   models/omnivoice-q5_0.gguf q5_0</pre>
@@ -2698,13 +2785,12 @@ llama-voice-server --wake-extra models/hey_atlas.gguf</pre>
         <div class="tool-col">
           <span class="tag tag-ok" style="align-self:flex-start">0 ms startup check</span>
           <h3>Smart GPU Sharing &amp; Advisor</h3>
-          <p>Unloads idle GPU weights back to your GPU (keeping ~0.3 to 0.5 GiB CPU RAM for always-on wake), offloads vocoding to CPU when your LLM is busy, and checks host bottlenecks read-only.</p>
+          <p>Unloads idle GPU weights when quiet (keeping ~0.3 to 0.5 GiB CPU RAM for always-on wake), shifts vocoding to CPU if your LLM is busy, and checks host limits read-only.</p>
           <pre>llama-voice-server --profile balanced \\
   --vocoder-backend auto \\
   --idle-sleep-s 300</pre>
         </div>
       </div>
-      <div class="pro-list" id="pro-list"></div>
     </div>
   </section>
 """
@@ -2715,8 +2801,24 @@ window.__GS_DATA__ = {pjson};
   const D = window.__GS_DATA__;
   const esc = (s) => String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
   function copyText(txt, btn) {{
-    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(() => {{}});
-    if (btn) {{ const p = btn.textContent; btn.textContent = "Copied"; setTimeout(() => btn.textContent = p, 1200); }}
+    const flash = () => {{
+      if (!btn) return;
+      const p = btn.dataset.orig || btn.textContent;
+      btn.dataset.orig = p;
+      btn.textContent = "Copied";
+      clearTimeout(btn._t);
+      btn._t = setTimeout(() => {{ btn.textContent = p; }}, 1200);
+    }};
+    const fallback = () => {{
+      try {{
+        const ta = document.createElement("textarea");
+        ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
+      }} catch (_) {{}}
+    }};
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).catch(fallback);
+    else fallback();
+    flash();
   }}
 
   let curOs = "linux", curPreset = 1;
@@ -2762,7 +2864,10 @@ window.__GS_DATA__ = {pjson};
     document.getElementById("gs-cmds").innerHTML = lines.map(l => '<span class="com">' + esc(l[0]) + '</span>\\n<span class="prmt">$ </span>' + esc(l[1])).join("\\n\\n");
     document.getElementById("gs-cmds").dataset.raw = lines.map(l => l[1]).join("\\n");
     document.getElementById("gs-next").innerHTML = '<strong style="color:var(--ink)">Next:</strong> ' + esc(pr.next_step);
-    document.getElementById("gs-ggufs").textContent = "Includes: " + pr.ggufs.map(g => g[0] + " (" + g[1] + ")").join(", ") + ". Recommended machine RAM: " + (pr.system_rec || "16 GB+") + " (voice is ~0.5 to 2.5 GiB; OS + Home Assistant + a local 8B to 35B LLM add 12 to 28+ GB on top).";
+    const memNote = pr.id === "lite"
+      ? "Voice layer uses ~0.5 GiB CPU RAM (0 GPU); runs comfortably on any 8 GB+ machine."
+      : "Recommended machine RAM: " + (pr.system_rec || "16 GB+") + " (voice layer uses " + (pr.mem_range || "~0.6 to 2.5 GiB") + "; OS + Home Assistant + an 8B to 35B local LLM typically bring whole-PC usage to 12 to 28+ GB).";
+    document.getElementById("gs-ggufs").textContent = "Includes: " + pr.ggufs.map(g => g[0] + " (" + g[1] + ")").join(", ") + ". " + memNote;
   }}
   document.querySelectorAll("#gs-os .pill").forEach(b => b.addEventListener("click", () => {{ curOs = b.dataset.os; renderQs(); }}));
   document.getElementById("gs-copy").addEventListener("click", e => copyText(document.getElementById("gs-cmds").dataset.raw || "", e.currentTarget));
@@ -2856,7 +2961,10 @@ window.__GS_DATA__ = {pjson};
   pbTabs.querySelectorAll(".u-tab").forEach(b => b.addEventListener("click", () => {{ pbIdx = +b.dataset.i; renderPb(); }}));
   function renderPb() {{
     const p = PLAYBOOKS[pbIdx];
-    pbTabs.querySelectorAll(".u-tab").forEach((b, i) => b.classList.toggle("active", i === pbIdx));
+    pbTabs.querySelectorAll(".u-tab").forEach((b, i) => {{
+      b.classList.toggle("active", i === pbIdx);
+      b.setAttribute("aria-selected", i === pbIdx ? "true" : "false");
+    }});
     document.getElementById("pb-title").textContent = p.title;
     document.getElementById("pb-summary").textContent = p.summary;
     document.getElementById("pb-steps").innerHTML = p.steps.map((s, i) =>
@@ -2876,7 +2984,7 @@ window.__GS_DATA__ = {pjson};
   const uiNav = document.getElementById("ui-nav");
   function renderUi() {{
     uiNav.innerHTML = D.tabs.map((t, i) =>
-      '<button type="button" class="ui-btn' + (i===uiIdx?' active':'') + '" data-i="' + i + '" role="tab"><strong>' + esc(t.name) + '</strong><code>localhost:8080/' + esc(t.url) + '</code></button>'
+      '<button type="button" class="ui-btn' + (i===uiIdx?' active':'') + '" data-i="' + i + '" role="tab" aria-selected="' + (i===uiIdx?'true':'false') + '"><strong>' + esc(t.name) + '</strong><code>localhost:8080/' + esc(t.url) + '</code></button>'
     ).join("");
     uiNav.querySelectorAll(".ui-btn").forEach(b => b.addEventListener("click", () => {{ uiIdx = +b.dataset.i; renderUi(); }}));
     const t = D.tabs[uiIdx];
@@ -2892,16 +3000,6 @@ window.__GS_DATA__ = {pjson};
       '<div><div class="hw-dev">' + esc(h.device) + '</div><div class="hw-for">Best for: ' + esc(h.works_for) + '</div></div>' +
       '<div><div class="hw-get">' + esc(h.what_you_get) + '</div><div class="hw-tip">Tip: ' + esc(h.tip) + '</div></div>' +
       '<div class="hw-cmd">' + esc(h.flag) + '</div>' +
-    '</div>'
-  ).join("");
-
-  // Pro Features People Miss
-  document.getElementById("pro-list").innerHTML = D.pro_features.map(f =>
-    '<div class="pro-item">' +
-      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="tag tag-dim">' + esc(f.group) + '</span><span class="tag tag-ok">' + esc(f.verified) + '</span></div>' +
-      '<h3>' + esc(f.name) + '</h3>' +
-      '<p>' + esc(f.human) + '</p>' +
-      '<pre>' + esc(f.how) + '</pre>' +
     '</div>'
   ).join("");
 }})();
@@ -3304,13 +3402,13 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
     <div class="wrap">
       <div class="ph-row">
         <div class="ph-main">
-          <h1>25 neural models &amp; 5 CPU DSPs.</h1>
-          <p class="lead">Compare engines side by side, hear same-prompt audio, and inspect verified {ver} receipts ({scorecard['agnosticism_and_tests']['ctest_total']}/{scorecard['agnosticism_and_tests']['ctest_total']} tests, 0 regressions).</p>
+          <h1>25 models &amp; 5 audio filters.</h1>
+          <p class="lead">Compare any engine side by side, hear real audio samples, and inspect {ver} benchmarks ({scorecard['agnosticism_and_tests']['ctest_total']}/{scorecard['agnosticism_and_tests']['ctest_total']} tests, 0 regressions).</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
           <a class="jump-chip" href="#compare">Compare Engines</a>
-          <a class="jump-chip" href="#measured">Base vs. Now</a>
-          <a class="jump-chip" href="#explorer">All 25 Receipts</a>
+          <a class="jump-chip" href="#measured">Before vs. Now</a>
+          <a class="jump-chip" href="#explorer">All 25 Models</a>
           <a class="jump-chip" href="#reference">Engineering Reference</a>
         </nav>
       </div>
@@ -3385,8 +3483,8 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
 
   <section class="band" id="explorer">
     <div class="wrap">
-      <h2>All 25 engines &amp; HuggingFace receipts</h2>
-      <p class="sec-sub">Reference rig: {catalog['reference_rig']['label']}. Filter by stage or search any model to open engineering notes, exact CLI commands, and HuggingFace links.</p>
+      <h2>All 25 models &amp; HuggingFace links</h2>
+      <p class="sec-sub">Measured on {catalog['reference_rig']['label']}. Filter by stage or search any model to open notes, CLI commands, and HuggingFace downloads.</p>
       <div class="filter-row">
         <div class="pill-bar" id="stage-pills"></div>
         <input type="search" class="search-in" id="m-search" placeholder="Search model, language, or role..." aria-label="Search models">
@@ -3440,12 +3538,25 @@ window.__BM_DATA__ = {pjson};
   const PAUSE_SVG = '<svg viewBox="0 0 16 16"><path d="M3.5 2.8h3v10.4h-3zM9.5 2.8h3v10.4h-3z"/></svg>';
 
   function copyText(txt, btn) {{
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(txt).then(() => {{
-      const prev = btn.textContent;
+    const flash = () => {{
+      if (!btn) return;
+      const prev = btn.dataset.orig || btn.textContent;
+      btn.dataset.orig = prev;
       btn.textContent = "Copied";
-      setTimeout(() => {{ btn.textContent = prev; }}, 1400);
-    }});
+      clearTimeout(btn._t);
+      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1400);
+    }};
+    const fallback = () => {{
+      try {{
+        const ta = document.createElement("textarea");
+        ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select(); document.execCommand("copy"); document.body.removeChild(ta);
+      }} catch (_) {{}}
+    }};
+    if (navigator.clipboard && navigator.clipboard.writeText) {{
+      navigator.clipboard.writeText(txt).catch(fallback);
+    }} else {{ fallback(); }}
+    flash();
   }}
   function fmtTime(sec) {{
     if (!isFinite(sec) || sec < 0) return "0:00";
@@ -4155,7 +4266,7 @@ window.__BM_DATA__ = {pjson};
       '<div class="m-row">' +
         '<button type="button" class="m-head" aria-expanded="false">' +
           '<div>' +
-            '<div class="m-name">' + esc(c.name) + ' <span class="tag tag-ok">' + esc(c.verified) + '</span> <span class="tag tag-dim">since ' + esc(c.since) + '</span></div>' +
+            '<div class="m-name"><span>' + esc(c.name) + '</span><span style="display:inline-flex;gap:6px;flex-shrink:0"><span class="tag tag-ok">' + esc(c.verified) + '</span><span class="tag tag-dim">since ' + esc(c.since) + '</span></span></div>' +
             '<div class="m-best">' + esc(c.human) + '</div>' +
           '</div>' +
           '<div class="m-size">' + esc(c.group) + '</div>' +
@@ -4362,10 +4473,10 @@ def build_releases(catalog: dict, releases: dict) -> str:
       <div class="ph-row">
         <div class="ph-main">
           <h1>Release history &amp; measurable progress.</h1>
-          <p class="lead">{len(releases['releases'])} documented releases from v0.1.0 to {ver}. Track platform growth across every release or filter commit receipts between any two versions.</p>
+          <p class="lead">{len(releases['releases'])} releases from v0.1.0 to {ver}. See what changed, what got faster, and compare any two versions.</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
-          <a class="jump-chip" href="#trends">10-Release Trajectory</a>
+          <a class="jump-chip" href="#trends">10-Release Growth</a>
           <a class="jump-chip" href="#changelog">Version Comparator</a>
         </nav>
       </div>
@@ -4375,13 +4486,13 @@ def build_releases(catalog: dict, releases: dict) -> str:
   <section class="band" id="trends">
     <div class="wrap">
       <h2>How llama-voice.cpp evolved (v0.1.0 to {ver})</h2>
-      <p class="sec-sub">Cumulative platform growth across all 10 releases, plus multi-release speed, memory, and real-room reliability milestones on identical AMD Radeon 780M hardware.</p>
+      <p class="sec-sub">Cumulative growth across all {len(releases['releases'])} releases on identical AMD Radeon 780M hardware.</p>
 
       <div class="tr-kpis">
         <div class="tr-kpi">
-          <small>Shipped Engines</small>
-          <strong>2 -&gt; <span>25 + 5 DSP</span></strong>
-          <p>Grew from 2 starter models in v0.1.0 to 25 neural models + 5 zero-VRAM CPU DSPs.</p>
+          <small>Shipped Models</small>
+          <strong>5 -&gt; <span>25 + 5 DSP</span></strong>
+          <p>Grew from 5 initial engines in v0.1.0 to 25 neural models + 5 zero-VRAM CPU filters.</p>
         </div>
         <div class="tr-kpi">
           <small>Languages Reached</small>
@@ -4394,9 +4505,9 @@ def build_releases(catalog: dict, releases: dict) -> str:
           <p>Native + portable x86-64-v3 ctests, 7-gate scorecard, and {total_clips}-clip audio QA.</p>
         </div>
         <div class="tr-kpi">
-          <small>Documented Receipts</small>
-          <strong><span>{total_wins}</span> shipped wins</strong>
-          <p>{p_cnt['speed']} faster, {p_cnt['footprint']} smaller, {p_cnt['reliability']} reliability fixes, and {p_cnt['capability']} new capabilities in {len(releases['releases'])} releases.</p>
+          <small>Shipped Improvements</small>
+          <strong><span>{total_wins}</span> tracked changes</strong>
+          <p>{p_cnt['speed']} faster, {p_cnt['footprint']} smaller, {p_cnt['reliability']} fixes, and {p_cnt['capability']} new features across {len(releases['releases'])} releases.</p>
         </div>
       </div>
 
@@ -4404,7 +4515,7 @@ def build_releases(catalog: dict, releases: dict) -> str:
         <div class="chart-top">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <strong style="font-size:14px;color:var(--ink)">All {len(releases['releases'])} Releases (v0.1.0 -&gt; {ver})</strong>
-            <span style="font-size:12.5px;color:var(--muted)">Click any release row to jump to its receipts below.</span>
+            <span style="font-size:12.5px;color:var(--muted)">Click any release row to jump to its details below.</span>
           </div>
           <a class="text-link" href="benchmarks.html#measured" style="font-size:13px">Per-model Before vs. Now bars &rarr;</a>
         </div>
@@ -4415,8 +4526,8 @@ def build_releases(catalog: dict, releases: dict) -> str:
 
   <section class="band" id="changelog">
     <div class="wrap">
-      <h2>Compare versions &amp; browse receipts</h2>
-      <p class="sec-sub">Pick any starting and ending release, or filter by Speed, Footprint, Reliability, and New Capabilities. Click any item to expand its commit and test receipt.</p>
+      <h2>Compare versions &amp; changelog</h2>
+      <p class="sec-sub">Pick any starting and ending release, or filter by Speed, Footprint, Fixes, and New Features. Click any item for technical details and commits.</p>
       <div class="cmp-bar">
         <label for="cmp-from">From</label>
         <select class="cmp-sel" id="cmp-from"></select>
@@ -4459,7 +4570,7 @@ window.__REL_DATA__ = {pjson};
         '<div class="tl-ver">' + esc(x.rel.version) + '<small>' + esc(x.rel.date) + '</small></div>' +
         '<div class="tl-bar-wrap"><div class="ch-bg"><div class="ch-fill' + (isLast ? ' latest' : '') + '" data-w="' + pct + '"></div></div><span class="tl-cnt">' + x.cum + ' (+' + x.added + ')</span></div>' +
         '<div class="tl-hl">' + esc(hl) + '</div>' +
-        '<span class="tl-jump">Receipts &darr;</span>' +
+        '<span class="tl-jump">Details &darr;</span>' +
       '</button>';
     }}).join("");
     wrap.querySelectorAll(".tl-row").forEach(btn => btn.addEventListener("click", () => {{
@@ -4483,11 +4594,23 @@ window.__REL_DATA__ = {pjson};
   let curPillar = "all";
   const kindTag = {{ FASTER: "tag-acc", SMALLER: "tag-blue", FIXED: "tag-ok", NEW: "tag-dim" }};
 
-  function renderLedger() {{
-    const idxTo = rels.findIndex(r => r.version === toSel.value);
-    const idxFrom = rels.findIndex(r => r.version === fromSel.value);
-    const lo = Math.min(idxTo < 0 ? 0 : idxTo, idxFrom < 0 ? rels.length - 1 : idxFrom);
-    const hi = Math.max(idxTo < 0 ? 0 : idxTo, idxFrom < 0 ? rels.length - 1 : idxFrom);
+  function renderLedger(changed) {{
+    let idxTo = rels.findIndex(r => r.version === toSel.value);
+    let idxFrom = rels.findIndex(r => r.version === fromSel.value);
+    if (idxTo < 0) idxTo = 0;
+    if (idxFrom < 0) idxFrom = rels.length - 1;
+    // rels is newest-first (0 = latest, N-1 = v0.1.0), so valid range has idxFrom >= idxTo
+    if (idxFrom < idxTo) {{
+      if (changed === "from") {{
+        idxTo = idxFrom;
+        toSel.value = rels[idxTo].version;
+      }} else {{
+        idxFrom = idxTo;
+        fromSel.value = rels[idxFrom].version;
+      }}
+    }}
+    const lo = idxTo;
+    const hi = idxFrom;
     const slice = rels.slice(lo, hi + 1);
 
     let counts = {{ speed: 0, footprint: 0, reliability: 0, capability: 0 }};
@@ -4512,7 +4635,7 @@ window.__REL_DATA__ = {pjson};
               '<span class="tag ' + (kindTag[it.kind] || 'tag-dim') + '">' + esc(it.kind) + '</span>' +
               '<div><div class="hl-title">' + esc(it.title) + '</div><div class="hl-sub">' + esc(it.summary) + '</div></div>' +
               '<span class="hl-gain">' + esc(it.gain) + '</span>' +
-              '<span class="hl-tog">Receipt</span>' +
+              '<span class="hl-tog">Details</span>' +
             '</button>' +
             '<div class="hl-detail">' +
               ((it.before || it.after) ?
@@ -4544,7 +4667,7 @@ window.__REL_DATA__ = {pjson};
         const row = btn.closest(".hl-row");
         const open = row.classList.toggle("open");
         btn.setAttribute("aria-expanded", open ? "true" : "false");
-        btn.querySelector(".hl-tog").textContent = open ? "Hide" : "Receipt";
+        btn.querySelector(".hl-tog").textContent = open ? "Hide" : "Details";
       }});
     }});
   }}
@@ -4554,8 +4677,8 @@ window.__REL_DATA__ = {pjson};
     document.querySelectorAll("#pil-filter .pill").forEach(x => x.classList.toggle("active", x.dataset.p === curPillar));
     renderLedger();
   }}));
-  fromSel.addEventListener("change", renderLedger);
-  toSel.addEventListener("change", renderLedger);
+  fromSel.addEventListener("change", () => renderLedger("from"));
+  toSel.addEventListener("change", () => renderLedger("to"));
   renderLedger();
 }})();
 """
@@ -4599,7 +4722,7 @@ def build_capabilities_redirect(catalog: dict) -> str:
 <meta property="og:title" content="llama-voice.cpp {ver} Models &amp; Benchmarks">
 <meta property="og:description" content="{desc}">
 <meta property="og:url" content="https://arifilabs.com/llama-voice-cpp/benchmarks.html">
-<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg">
+<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v=073">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@ArifiLabs">
 <meta http-equiv="refresh" content="0;url=benchmarks.html">

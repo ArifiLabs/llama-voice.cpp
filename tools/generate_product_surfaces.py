@@ -268,7 +268,7 @@ def build_readme_md(facts: dict) -> str:
 - **Interactive Hugging Face Space (Full Web Showcase):** {facts['links']['hf_space']}
 - **Hugging Face GGUF Collections ({s['hf_gguf_repos_total']} repos, {s['hf_gguf_files_total']} verified GGUFs):** {facts['links']['hf_collection']}
 
-![llama-voice.cpp 6-Stage Architecture](docs/assets/v070/01-v070-architecture-overview.png)
+![llama-voice.cpp 6-Stage Architecture](docs/assets/v073/01-v073-architecture-overview.png)
 
 ---
 
@@ -355,7 +355,7 @@ def build_hf_space_readme(facts: dict) -> str:
         "colorFrom: yellow",
         "colorTo: gray",
         "sdk: static",
-        "license: mit",
+        "license: other",
         "pinned: true",
         f"short_description: {s['engines_total']} C++20/ggml voice AI engines, 48 kHz demos & 3 tiers",
         "models:",

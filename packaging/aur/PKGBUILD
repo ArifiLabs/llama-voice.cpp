@@ -1,8 +1,8 @@
 # Maintainer: Arifi Labs <hello@arifilabs.com>
 pkgname=llama-voice-cpp-bin
-pkgver=0.7.0
+pkgver=0.7.3
 pkgrel=1
-pkgdesc="Local-first pure C++20 + ggml-vulkan unified voice AI engine (22 neural engines + 5 DSP stages)"
+pkgdesc="Local-first pure C++20 + ggml-vulkan unified voice AI engine (25 neural models + 5 CPU audio filters)"
 arch=('x86_64')
 url="https://arifilabs.com/llama-voice-cpp/"
 license=('LicenseRef-MITNC-1.0')
@@ -16,7 +16,7 @@ optdepends=(
 provides=('llama-voice-cpp')
 conflicts=('llama-voice-cpp')
 source=("https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v${pkgver}/llama-voice-v${pkgver}-linux-x64-vulkan.tar.gz")
-sha256sums=('SKIP')
+sha256sums=('0db0db276b7def88720c5c17da2493b8074a230ec5ba2f547945ffe9fe135d0c')
 
 package() {
   cd "${srcdir}/llama-voice-v${pkgver}-linux-x64-vulkan"

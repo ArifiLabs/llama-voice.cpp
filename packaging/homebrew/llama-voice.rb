@@ -1,20 +1,20 @@
 class LlamaVoice < Formula
-  desc "Local-first pure C++20 + ggml unified voice AI engine (22 neural engines + 5 DSP stages)"
+  desc "Local-first pure C++20 + ggml unified voice AI engine (25 neural models + 5 CPU audio filters)"
   homepage "https://arifilabs.com/llama-voice-cpp/"
-  version "0.7.0"
-  license :cannot_represent # LicenseRef-MITNC-1.0 (MIT + No Claude, see LICENSE)
+  version "0.7.3"
+  license :cannot_represent # LicenseRef-MITNC-1.0 (see LICENSE)
 
   on_macos do
     on_arm do
       url "https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v#{version}/llama-voice-v#{version}-macos-arm64-metal.tar.gz"
-      sha256 :no_check
+      sha256 "47a8685765e9f9c7dae87125ed4b997263c79a2f571c7d51120d33cf29c3dce6"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v#{version}/llama-voice-v#{version}-linux-x64-vulkan.tar.gz"
-      sha256 :no_check
+      sha256 "0db0db276b7def88720c5c17da2493b8074a230ec5ba2f547945ffe9fe135d0c"
     end
   end
 

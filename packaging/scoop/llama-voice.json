@@ -1,6 +1,6 @@
 {
-    "version": "0.7.0",
-    "description": "Local-first pure C++20 + ggml unified voice AI engine (22 neural engines + 5 DSP stages) with Vulkan GPU & XDNA 2 NPU sidecar support",
+    "version": "0.7.3",
+    "description": "Local-first pure C++20 + ggml unified voice AI engine (25 neural models + 5 CPU audio filters) with Vulkan GPU & CPU fast paths",
     "homepage": "https://arifilabs.com/llama-voice-cpp/",
     "license": {
         "identifier": "LicenseRef-MITNC-1.0",
@@ -8,8 +8,9 @@
     },
     "architecture": {
         "64bit": {
-            "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v0.7.0/llama-voice-v0.7.0-windows-x64-vulkan.zip",
-            "extract_dir": "llama-voice-v0.7.0-windows-x64-vulkan"
+            "url": "https://github.com/ArifiLabs/llama-voice.cpp/releases/download/v0.7.3/llama-voice-v0.7.3-windows-x64-vulkan.zip",
+            "hash": "aee3cbc35d33231c80c848cb15f656253cd9193f5fc1102307c2fda8033707af",
+            "extract_dir": "llama-voice-v0.7.3-windows-x64-vulkan"
         }
     },
     "bin": [

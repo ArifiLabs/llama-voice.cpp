@@ -1134,7 +1134,7 @@
     "hf_gguf_files_total": 70,
     "ctest_suites_total": 48,
     "hero_headline": "Local voice AI, in one binary.",
-    "hero_sub": "Transcribe speech, clone voices, clean noisy mics, and run live two-way voice calls offline on Linux, Windows, and macOS with zero Python."
+    "hero_sub": "Transcribe speech, clone voices, clean noisy mics, and hold live two-way voice calls right on your own machine. No cloud fees, no Python setup."
   },
   "hero_demo": {
     "label": "Hear 12s C++20 voice output",
@@ -1581,7 +1581,7 @@
           "art": "assets/locked/scene_fan.jpg",
           "ab_tag": "Before (Fan)",
           "title": "Raw Mic Next to Roaring Kitchen Fan (v0.7.3)",
-          "short": "1. Raw Noisy (+4.5 dB Fan)",
+          "short": "Before (+4.5 dB Fan)",
           "sub": "Unprocessed 48 kHz mic input",
           "dur": "0:11",
           "hook": "Press play, then click DPDFNet 48k mid-sentence to hear the roaring exhaust fan vanish at the exact same second.",
@@ -1592,7 +1592,7 @@
           "art": "assets/locked/scene_fan.jpg",
           "ab_tag": "DPDFNet 48k CPU",
           "title": "DPDFNet-8 48 kHz HR Cleanup (18x RT CPU, 0 VRAM)",
-          "short": "2. DPDFNet-8 48k CPU",
+          "short": "DPDFNet-8 48k CPU",
           "sub": "Native 48 kHz · 617 ms · 0 MiB GPU",
           "dur": "0:11",
           "hook": "Native 48 kHz 8-block DPDFNet strips the roaring fan on CPU in 617 ms while preserving full 48 kHz speech clarity.",
@@ -1603,7 +1603,7 @@
           "art": "assets/locked/scene_fan.jpg",
           "ab_tag": "16k + LavaSR 48k",
           "title": "DPDFNet-8 16k + LavaSR v2 48 kHz",
-          "short": "3. + LavaSR v2 48 kHz",
+          "short": "+ LavaSR v2 48 kHz",
           "sub": "15 MiB · 311x RT GPU",
           "dur": "0:11",
           "hook": "Fast 16 kHz denoise plus generative 48 kHz upper-band recovery at 311x real-time.",
@@ -1614,7 +1614,7 @@
           "art": "assets/locked/scene_fan.jpg",
           "ab_tag": "16k + AP-BWE 48k",
           "title": "DPDFNet-8 16k + AP-BWE 48 kHz (Zero-Hiss)",
-          "short": "4. + AP-BWE 48 kHz",
+          "short": "+ AP-BWE 48 kHz",
           "sub": "Deterministic 48 kHz · 0 hiss",
           "dur": "0:11",
           "hook": "Extends 16 kHz denoised speech deterministically to 48 kHz with zero generative hiss.",
@@ -1632,7 +1632,7 @@
           "art": "assets/locked/scene_intercom.jpg",
           "ab_tag": "Before (8 kHz)",
           "title": "Muffled 8 kHz Intercom Source",
-          "short": "1. Before (Muffled 8 kHz)",
+          "short": "Before (Muffled 8 kHz)",
           "sub": "Dead above 4 kHz",
           "dur": "0:11",
           "hook": "Toggle live between the muffled 8 kHz intercom source and the 48 kHz restored versions mid-playback.",
@@ -1643,7 +1643,7 @@
           "art": "assets/locked/scene_intercom.jpg",
           "ab_tag": "After: Overtone",
           "title": "Restored with Overtone Base 48 kHz",
-          "short": "2. After Overtone 48 kHz",
+          "short": "After Overtone 48 kHz",
           "sub": "35 MiB Q8_0 · +42.9 dB highs",
           "dur": "0:11",
           "hook": "Rebuilds missing studio air offline in pure C++20 with exact PyTorch parity.",
@@ -1654,7 +1654,7 @@
           "art": "assets/locked/scene_intercom.jpg",
           "ab_tag": "After: AP-BWE",
           "title": "Restored with MIT AP-BWE 48 kHz",
-          "short": "3. After AP-BWE 48 kHz",
+          "short": "After AP-BWE 48 kHz",
           "sub": "10.5x RT CPU · 0 MiB GPU",
           "dur": "0:11",
           "hook": "Restores 4 to 24 kHz bandwidth deterministically on CPU in 1.07 s.",
@@ -1671,7 +1671,7 @@
         {
           "art": "assets/locked/scene_world.jpg",
           "title": "Parisian French (Voice Design, 48 kHz)",
-          "short": "1. French (Paris)",
+          "short": "French (Paris)",
           "sub": "Text-prompted Voice Design · 48k",
           "dur": "0:08",
           "hook": "Text-prompted native Parisian French voice (no reference clip) synthesized offline in OmniVoice + AP-BWE 48 kHz.",
@@ -1681,7 +1681,7 @@
         {
           "art": "assets/locked/scene_world.jpg",
           "title": "Quebecois French (Voice Design, 48 kHz)",
-          "short": "2. French (Quebec)",
+          "short": "French (Quebec)",
           "sub": "Text-prompted Voice Design · 48k",
           "dur": "0:07",
           "hook": "Text-prompted Quebecois Canadian French voice (no reference clip) from the same 414 MiB offline model.",
@@ -1691,7 +1691,7 @@
         {
           "art": "assets/locked/scene_world.jpg",
           "title": "Mexican Spanish (Voice Design, 48 kHz)",
-          "short": "3. Spanish (Mexico)",
+          "short": "Spanish (Mexico)",
           "sub": "Text-prompted Voice Design · 48k",
           "dur": "0:07",
           "hook": "Text-prompted Mexican Spanish broadcast voice (no reference clip), upscaled deterministically to 48 kHz.",
@@ -1701,7 +1701,7 @@
         {
           "art": "assets/locked/scene_world.jpg",
           "title": "Castilian Spanish (Voice Design, 48 kHz)",
-          "short": "4. Spanish (Spain)",
+          "short": "Spanish (Spain)",
           "sub": "Text-prompted Voice Design · 48k",
           "dur": "0:07",
           "hook": "Text-prompted Castilian European Spanish voice (no reference clip) from Madrid.",
@@ -1711,7 +1711,7 @@
         {
           "art": "assets/locked/scene_world.jpg",
           "title": "Bosnian Offline (Voice Design, 600+ Langs)",
-          "short": "5. Bosnian (600+ Langs)",
+          "short": "Bosnian (600+ Langs)",
           "sub": "OmniVoice Q5_0 · 414 MiB",
           "dur": "0:06",
           "hook": "Rolled-R Bosnian speech synthesized offline from one 414 MiB GGUF (DNSMOS 3.40).",
@@ -1728,7 +1728,7 @@
         {
           "art": "assets/locked/real_ui_tts.png?v14",
           "title": "Same Voice Directed: Calm Documentary (0.88 match)",
-          "short": "1. Directed: Calm Doc",
+          "short": "Directed: Calm Doc",
           "sub": "Breeze-TTS-2 --instruct · 48k",
           "dur": "0:10",
           "hook": "Same cloned reference voice directed with --instruct into a slow, calm late-night documentary narrator (WeSpeaker 0.88).",
@@ -1738,7 +1738,7 @@
         {
           "art": "assets/locked/scene_whisper_male.jpg",
           "title": "Text-Described Close-Mic Whisper (0 Ref Clip)",
-          "short": "4. Text-Prompt Whisper",
+          "short": "Text-Prompt Whisper",
           "sub": "OmniVoice Voice Design",
           "dur": "0:06",
           "hook": "Prompted solely from text: 'male, low pitch, British accent, whisper' with zero reference clip.",
@@ -1748,7 +1748,7 @@
         {
           "art": "assets/locked/scene_elderly.jpg",
           "title": "Text-Described Elderly + [sigh]",
-          "short": "5. Elderly + [sigh]",
+          "short": "Elderly + [sigh]",
           "sub": "OmniVoice Expressive",
           "dur": "0:07",
           "hook": "Expressive storyteller voice cast from text with natural inline sigh cues.",
@@ -1765,7 +1765,7 @@
         {
           "art": "assets/locked/scene_warm_female.jpg",
           "title": "2-Person Studio Podcast Banter (48 kHz)",
-          "short": "1. 2-Person Podcast (24s)",
+          "short": "2-Person Podcast (24s)",
           "sub": "OmniVoice + AP-BWE · 48 kHz",
           "dur": "0:24",
           "hook": "Natural 4-turn studio conversation between two offline AI hosts rendered locally in one C++20 binary.",
@@ -1775,7 +1775,7 @@
         {
           "art": "assets/locked/scene_dimitri_fr.jpg",
           "title": "Dimitri: Franglish Datacenter",
-          "short": "2. Dimitri: Franglish",
+          "short": "Dimitri: Franglish",
           "sub": "OmniVoice · Code-Switch",
           "dur": "0:12",
           "hook": "Intentional French-English code-switching in one cloned offline voice.",
@@ -1785,7 +1785,7 @@
         {
           "art": "assets/locked/scene_code.jpg",
           "title": "Spoken Math, Code & Units (Kokoro)",
-          "short": "3. Spoken Math & Code",
+          "short": "Spoken Math & Code",
           "sub": "Kokoro-82M · 22.8x RT",
           "dur": "0:12",
           "hook": "Reads C++20, GGUF, equations, and nutrition units (241.3g, 500ml) natively.",
@@ -2262,7 +2262,7 @@
             "sample": {
               "url": "demo/cmp_tts_omnivoice.wav",
               "dur": "0:12",
-              "label": "OmniVoice (Voice Design, 4.1x RT, 2.83 s)",
+              "label": "OmniVoice (Voice Design, 2.83 s for 12 s clip)",
               "same_prompt": true
             }
           },
@@ -2296,7 +2296,7 @@
             "sample": {
               "url": "demo/cmp_tts_kokoro.wav",
               "dur": "0:12",
-              "label": "Kokoro-82M (af_heart, 12.7x RT, 0.96 s)",
+              "label": "Kokoro-82M (af_heart, 0.96 s cold CLI · 22.8x RT warm)",
               "same_prompt": true
             }
           },
@@ -2432,7 +2432,7 @@
             "sample": {
               "url": "ab/audio/reverb_8step_medium_native.wav",
               "dur": "0:13",
-              "label": "Reverb-TTS (8-step native C++, 12x RT warm)",
+              "label": "Reverb-TTS (8-step diffusion, 12x RT warm)",
               "same_prompt": true
             }
           }
@@ -2857,11 +2857,11 @@
             "disk_mib": 1669.0,
             "disk_display": "1.63 GiB",
             "speed_xrt": 4.11,
-            "speed_display": "4.11x RT (70.9 ms TTFA)",
+            "speed_display": "4.1x RT · 59 to 71 ms start",
             "langs_num": 2,
             "langs_display": "EN + ZH (+ any LLM)",
             "gpu_display": "GPU required (1.63 GiB)",
-            "key_skill": "Live interruptible speech-to-speech calls (59 to 71 ms)",
+            "key_skill": "Live interruptible speech-to-speech calls",
             "scores": {
               "speed": 48,
               "footprint": 24,
