@@ -1573,6 +1573,147 @@
   ],
   "audio_categories": [
     {
+      "id": "regional-accents",
+      "name": "Languages & Regional Accents",
+      "sync_ab": false,
+      "clips": [
+        {
+          "art": "assets/locked/scene_lang_fr_paris.jpg?v16",
+          "title": "Parisian French (Voice Design, 48 kHz)",
+          "short": "French (Paris)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:08",
+          "hook": "Text-prompted native Parisian French voice (no reference clip) synthesized offline in OmniVoice + AP-BWE 48 kHz.",
+          "quote": "\"Bonjour à tous. Cette voix tourne cent pour cent hors ligne en français parisien, directement sur votre ordinateur.\"",
+          "url": "demo/demo_accent_fr_parisian_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_lang_fr_quebec.jpg?v16",
+          "title": "Quebecois French (Voice Design, 48 kHz)",
+          "short": "French (Quebec)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:07",
+          "hook": "Text-prompted Quebecois Canadian French voice (no reference clip) from the same 414 MiB offline model.",
+          "quote": "\"Salut la gang ! Ici ça roule cent pour cent hors ligne en français québécois, direct sur votre ordi.\"",
+          "url": "demo/demo_accent_fr_quebec_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_lang_es_mexico.jpg?v16",
+          "title": "Mexican Spanish (Voice Design, 48 kHz)",
+          "short": "Spanish (Mexico)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:07",
+          "hook": "Text-prompted Mexican Spanish broadcast voice (no reference clip), upscaled deterministically to 48 kHz.",
+          "quote": "\"Hola a todos. Esta voz funciona completamente sin conexión en español mexicano, rápido y local.\"",
+          "url": "demo/demo_accent_es_mexico_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_lang_es_spain.jpg?v16",
+          "title": "Castilian Spanish (Voice Design, 48 kHz)",
+          "short": "Spanish (Spain)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:07",
+          "hook": "Text-prompted Castilian European Spanish voice (no reference clip) from Madrid.",
+          "quote": "\"Hola a todos. Esta voz funciona completamente sin conexión en español de España, directamente en tu ordenador.\"",
+          "url": "demo/demo_accent_es_spain_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_lang_bs_bosnia.jpg?v16",
+          "title": "Bosnian Offline (Voice Design, 48 kHz)",
+          "short": "Bosnian (Mostar)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:07",
+          "hook": "Text-prompted native Bosnian speech with clean rolled-R articulation from one 414 MiB offline model + AP-BWE 48 kHz.",
+          "quote": "\"Dobar dan svima. Ovaj glas radi potpuno lokalno na vašem računaru, bez interneta i bez oblaka, na čistom bosanskom jeziku.\"",
+          "url": "demo/demo_accent_bs_bosnia_48k.wav?v16"
+        },
+        {
+          "art": "assets/locked/scene_lang_ja_tokyo.jpg?v16",
+          "title": "Tokyo Japanese (Voice Design, 48 kHz)",
+          "short": "Japanese (Tokyo)",
+          "sub": "Text-prompted Voice Design · 48k",
+          "dur": "0:08",
+          "hook": "Text-prompted Tokyo Japanese broadcast voice (no reference clip) synthesized offline in OmniVoice + AP-BWE 48 kHz.",
+          "quote": "\"みなさん、こんにちは。この音声はインターネットを使わず、あなたのパソコンの中で完全にオフラインで動いています。\"",
+          "url": "demo/demo_accent_ja_tokyo_48k.wav?v16"
+        }
+      ]
+    },
+    {
+      "id": "voice-direction-acting",
+      "name": "Character Acting & Direction",
+      "sync_ab": false,
+      "clips": [
+        {
+          "art": "assets/locked/real_ui_tts.png?v15",
+          "title": "Same Voice Directed: Calm Documentary (0.88 match)",
+          "short": "Directed: Calm Doc",
+          "sub": "Breeze-TTS-2 --instruct · 48k",
+          "dur": "0:10",
+          "hook": "Same cloned reference voice directed with --instruct into a slow, calm late-night documentary narrator (WeSpeaker 0.88).",
+          "quote": "\"In a quiet room, your voice stays on your own machine. No distant server, no hidden logs.\"",
+          "url": "demo/demo_dir_calm_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_whisper_male.jpg",
+          "title": "Text-Described Close-Mic Whisper (0 Ref Clip)",
+          "short": "Text-Prompt Whisper",
+          "sub": "OmniVoice Voice Design",
+          "dur": "0:06",
+          "hook": "Prompted solely from text: 'male, low pitch, British accent, whisper' with zero reference clip.",
+          "quote": "\"Close-mic breathy whisper generated purely from text.\"",
+          "url": "ab/audio/04a_omni_vd_whisper.wav"
+        },
+        {
+          "art": "assets/locked/scene_elderly.jpg",
+          "title": "Text-Described Elderly + [sigh]",
+          "short": "Elderly + [sigh]",
+          "sub": "OmniVoice Expressive",
+          "dur": "0:07",
+          "hook": "Expressive storyteller voice cast from text with natural inline sigh cues.",
+          "quote": "\"Aged storyteller voice with inline [sigh] delivery.\"",
+          "url": "demo/demo_elderly_sigh_leveled.wav?v13"
+        }
+      ]
+    },
+    {
+      "id": "podcast-code-franglish",
+      "name": "Studio Podcast & Spoken Code",
+      "sync_ab": false,
+      "clips": [
+        {
+          "art": "assets/locked/scene_warm_female.jpg",
+          "title": "2-Person Studio Podcast Banter (48 kHz)",
+          "short": "2-Person Podcast (24s)",
+          "sub": "OmniVoice + AP-BWE · 48 kHz",
+          "dur": "0:24",
+          "hook": "Natural 4-turn studio conversation between two offline AI hosts rendered locally in one C++20 binary.",
+          "quote": "\"Wait, so you replaced Whisper, Piper, openWakeWord, and a denoiser with just one executable?\" \"On a mini PC, right beside your monitor.\"",
+          "url": "demo/demo_podcast_duo_48k.wav?v13"
+        },
+        {
+          "art": "assets/locked/scene_dimitri_fr.jpg",
+          "title": "Dimitri: Franglish Datacenter",
+          "short": "Dimitri: Franglish",
+          "sub": "OmniVoice · Code-Switch",
+          "dur": "0:12",
+          "hook": "Intentional French-English code-switching in one cloned offline voice.",
+          "quote": "\"C'est un datacenter dans un petit mini-PC.\"",
+          "url": "ab/audio/03_dimitri_franglish_datacenter_48k.wav"
+        },
+        {
+          "art": "assets/locked/scene_code.jpg",
+          "title": "Spoken Math, Code & Units (Kokoro)",
+          "short": "Spoken Math & Code",
+          "sub": "Kokoro-82M · 22.8x RT",
+          "dur": "0:12",
+          "hook": "Reads C++20, GGUF, equations, and nutrition units (241.3g, 500ml) natively.",
+          "quote": "\"No spelling out C-plus-plus or choking on 500ml.\"",
+          "url": "ab/audio/06_kokoro_spoken_math_code.wav"
+        }
+      ]
+    },
+    {
       "id": "before-after-noise",
       "name": "Fan Noise Cleanup (Live A/B)",
       "sync_ab": true,
@@ -1660,137 +1801,6 @@
           "hook": "Restores 4 to 24 kHz bandwidth deterministically on CPU in 1.07 s.",
           "quote": "\"Full 4 to 24 kHz highs restored on CPU.\"",
           "url": "ab/audio/05c_apbwe_after_restored_48k.wav"
-        }
-      ]
-    },
-    {
-      "id": "regional-accents",
-      "name": "Regional Accents (Voice Design)",
-      "sync_ab": false,
-      "clips": [
-        {
-          "art": "assets/locked/scene_world.jpg",
-          "title": "Parisian French (Voice Design, 48 kHz)",
-          "short": "French (Paris)",
-          "sub": "Text-prompted Voice Design · 48k",
-          "dur": "0:08",
-          "hook": "Text-prompted native Parisian French voice (no reference clip) synthesized offline in OmniVoice + AP-BWE 48 kHz.",
-          "quote": "\"Bonjour à tous. Cette voix tourne cent pour cent hors ligne en français parisien, directement sur votre ordinateur.\"",
-          "url": "demo/demo_accent_fr_parisian_48k.wav?v13"
-        },
-        {
-          "art": "assets/locked/scene_world.jpg",
-          "title": "Quebecois French (Voice Design, 48 kHz)",
-          "short": "French (Quebec)",
-          "sub": "Text-prompted Voice Design · 48k",
-          "dur": "0:07",
-          "hook": "Text-prompted Quebecois Canadian French voice (no reference clip) from the same 414 MiB offline model.",
-          "quote": "\"Salut la gang ! Ici ça roule cent pour cent hors ligne en français québécois, direct sur votre ordi.\"",
-          "url": "demo/demo_accent_fr_quebec_48k.wav?v13"
-        },
-        {
-          "art": "assets/locked/scene_world.jpg",
-          "title": "Mexican Spanish (Voice Design, 48 kHz)",
-          "short": "Spanish (Mexico)",
-          "sub": "Text-prompted Voice Design · 48k",
-          "dur": "0:07",
-          "hook": "Text-prompted Mexican Spanish broadcast voice (no reference clip), upscaled deterministically to 48 kHz.",
-          "quote": "\"Hola a todos. Esta voz funciona completamente sin conexión en español mexicano, rápido y local.\"",
-          "url": "demo/demo_accent_es_mexico_48k.wav?v13"
-        },
-        {
-          "art": "assets/locked/scene_world.jpg",
-          "title": "Castilian Spanish (Voice Design, 48 kHz)",
-          "short": "Spanish (Spain)",
-          "sub": "Text-prompted Voice Design · 48k",
-          "dur": "0:07",
-          "hook": "Text-prompted Castilian European Spanish voice (no reference clip) from Madrid.",
-          "quote": "\"Hola a todos. Esta voz funciona completamente sin conexión en español de España, directamente en tu ordenador.\"",
-          "url": "demo/demo_accent_es_spain_48k.wav?v13"
-        },
-        {
-          "art": "assets/locked/scene_world.jpg",
-          "title": "Bosnian Offline (Voice Design, 600+ Langs)",
-          "short": "Bosnian (600+ Langs)",
-          "sub": "OmniVoice Q5_0 · 414 MiB",
-          "dur": "0:06",
-          "hook": "Rolled-R Bosnian speech synthesized offline from one 414 MiB GGUF (DNSMOS 3.40).",
-          "quote": "\"Clean multilingual articulation across 600+ languages without internet.\"",
-          "url": "ab/audio/05b_omni_bs.wav"
-        }
-      ]
-    },
-    {
-      "id": "voice-direction-acting",
-      "name": "Character Acting & Direction",
-      "sync_ab": false,
-      "clips": [
-        {
-          "art": "assets/locked/real_ui_tts.png?v15",
-          "title": "Same Voice Directed: Calm Documentary (0.88 match)",
-          "short": "Directed: Calm Doc",
-          "sub": "Breeze-TTS-2 --instruct · 48k",
-          "dur": "0:10",
-          "hook": "Same cloned reference voice directed with --instruct into a slow, calm late-night documentary narrator (WeSpeaker 0.88).",
-          "quote": "\"In a quiet room, your voice stays on your own machine. No distant server, no hidden logs.\"",
-          "url": "demo/demo_dir_calm_48k.wav?v13"
-        },
-        {
-          "art": "assets/locked/scene_whisper_male.jpg",
-          "title": "Text-Described Close-Mic Whisper (0 Ref Clip)",
-          "short": "Text-Prompt Whisper",
-          "sub": "OmniVoice Voice Design",
-          "dur": "0:06",
-          "hook": "Prompted solely from text: 'male, low pitch, British accent, whisper' with zero reference clip.",
-          "quote": "\"Close-mic breathy whisper generated purely from text.\"",
-          "url": "ab/audio/04a_omni_vd_whisper.wav"
-        },
-        {
-          "art": "assets/locked/scene_elderly.jpg",
-          "title": "Text-Described Elderly + [sigh]",
-          "short": "Elderly + [sigh]",
-          "sub": "OmniVoice Expressive",
-          "dur": "0:07",
-          "hook": "Expressive storyteller voice cast from text with natural inline sigh cues.",
-          "quote": "\"Aged storyteller voice with inline [sigh] delivery.\"",
-          "url": "demo/demo_elderly_sigh_leveled.wav?v13"
-        }
-      ]
-    },
-    {
-      "id": "podcast-code-franglish",
-      "name": "Studio Podcast & Spoken Code",
-      "sync_ab": false,
-      "clips": [
-        {
-          "art": "assets/locked/scene_warm_female.jpg",
-          "title": "2-Person Studio Podcast Banter (48 kHz)",
-          "short": "2-Person Podcast (24s)",
-          "sub": "OmniVoice + AP-BWE · 48 kHz",
-          "dur": "0:24",
-          "hook": "Natural 4-turn studio conversation between two offline AI hosts rendered locally in one C++20 binary.",
-          "quote": "\"Wait, so you replaced Whisper, Piper, openWakeWord, and a denoiser with just one executable?\" \"On a mini PC, right beside your monitor.\"",
-          "url": "demo/demo_podcast_duo_48k.wav?v13"
-        },
-        {
-          "art": "assets/locked/scene_dimitri_fr.jpg",
-          "title": "Dimitri: Franglish Datacenter",
-          "short": "Dimitri: Franglish",
-          "sub": "OmniVoice · Code-Switch",
-          "dur": "0:12",
-          "hook": "Intentional French-English code-switching in one cloned offline voice.",
-          "quote": "\"C'est un datacenter dans un petit mini-PC.\"",
-          "url": "ab/audio/03_dimitri_franglish_datacenter_48k.wav"
-        },
-        {
-          "art": "assets/locked/scene_code.jpg",
-          "title": "Spoken Math, Code & Units (Kokoro)",
-          "short": "Spoken Math & Code",
-          "sub": "Kokoro-82M · 22.8x RT",
-          "dur": "0:12",
-          "hook": "Reads C++20, GGUF, equations, and nutrition units (241.3g, 500ml) natively.",
-          "quote": "\"No spelling out C-plus-plus or choking on 500ml.\"",
-          "url": "ab/audio/06_kokoro_spoken_math_code.wav"
         }
       ]
     }

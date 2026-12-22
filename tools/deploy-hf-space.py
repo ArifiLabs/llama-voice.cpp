@@ -96,7 +96,42 @@ def find_default_shared_assets() -> Path | None:
     return sibling if sibling.is_dir() else None
 
 
-def stage_space(stage_dir: Path, shared_assets_dir: Path | None, copy_locked_assets: bool) -> list[Path]:
+def find_default_site_dir() -> Path | None:
+    env_dir = os.environ.get("ARIFI_SITE_LLAMA_VOICE_DIR")
+    if env_dir:
+        p = Path(env_dir)
+        if p.is_dir():
+            return p
+    sibling = REPO_ROOT.parent.parent / "company" / "04-website" / "landing" / "llama-voice-cpp"
+    return sibling if sibling.is_dir() else None
+
+
+def collect_referenced_audio(catalog: dict) -> list[str]:
+    urls: set[str] = set()
+
+    def walk(obj):
+        if isinstance(obj, dict):
+            for v in obj.values():
+                walk(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                walk(v)
+        elif isinstance(obj, str):
+            clean = obj.split("?", 1)[0]
+            if clean.endswith(".wav") and (clean.startswith("demo/") or clean.startswith("ab/")):
+                urls.add(clean)
+
+    walk(catalog)
+    return sorted(urls)
+
+
+def stage_space(
+    stage_dir: Path,
+    shared_assets_dir: Path | None,
+    copy_locked_assets: bool,
+    audio_source_dir: Path | None = None,
+    audio_relpaths: list[str] | None = None,
+) -> list[Path]:
     catalog = json.loads((DATA_DIR / "catalog.json").read_text(encoding="utf-8"))
     ver = catalog["current_release"]
     scorecard = json.loads((DATA_DIR / "scorecards" / f"{ver}.json").read_text(encoding="utf-8"))
@@ -126,6 +161,14 @@ def stage_space(stage_dir: Path, shared_assets_dir: Path | None, copy_locked_ass
             if src.is_file():
                 shutil.copy2(src, assets_out / fname)
 
+    if audio_source_dir and audio_relpaths:
+        for rel in audio_relpaths:
+            src = audio_source_dir / rel
+            if src.is_file():
+                dst = stage_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
     return sorted(p for p in stage_dir.rglob("*") if p.is_file())
 
 
@@ -135,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--publish", action="store_true", help="Upload staged files to ArifiLabs/llama-voice-showcase")
     ap.add_argument("--html-only", action="store_true", help="Upload only HTML/JSON/TXT/README (skip assets/locked/*)")
     ap.add_argument("--shared-assets-dir", type=Path, default=None, help="Directory containing ArifiSans.woff2, GeistMono.woff2, and mascot-sister-llama.webp")
+    ap.add_argument("--site-dir", type=Path, default=None, help="Optional local llama-voice-cpp site dir containing demo/*.wav and ab/audio/*.wav")
     ap.add_argument("--space-id", default=SPACE_ID, help=f"Target HF Space repo ID (default: {SPACE_ID})")
     args = ap.parse_args(argv)
 
@@ -142,12 +186,35 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("Pass either --dry-run (validate locally) or --publish (upload to Hugging Face).")
 
     shared_dir = args.shared_assets_dir or find_default_shared_assets()
+    site_dir = args.site_dir or find_default_site_dir()
     catalog = json.loads((DATA_DIR / "catalog.json").read_text(encoding="utf-8"))
     ver = catalog["current_release"]
+    referenced_audio = collect_referenced_audio(catalog)
+
+    audio_to_stage: list[str] = []
+    if not args.html_only and site_dir:
+        if args.publish:
+            try:
+                from huggingface_hub import HfApi
+            except ImportError as exc:
+                raise SystemExit(
+                    "huggingface_hub is required for --publish. Run via:\n"
+                    "  uv run --with huggingface_hub python3 tools/deploy-hf-space.py --publish"
+                ) from exc
+            existing = set(HfApi().list_repo_files(repo_id=args.space_id, repo_type="space"))
+            audio_to_stage = [r for r in referenced_audio if r not in existing and (site_dir / r).is_file()]
+        else:
+            audio_to_stage = [r for r in referenced_audio if (site_dir / r).is_file()]
 
     with tempfile.TemporaryDirectory(prefix="lv-hf-space-") as td:
         stage_dir = Path(td)
-        files = stage_space(stage_dir, None if args.html_only else shared_dir, copy_locked_assets=not args.html_only)
+        files = stage_space(
+            stage_dir,
+            None if args.html_only else shared_dir,
+            copy_locked_assets=not args.html_only,
+            audio_source_dir=site_dir,
+            audio_relpaths=audio_to_stage,
+        )
         total_bytes = sum(p.stat().st_size for p in files)
         print(f"Staged {len(files)} files ({total_bytes / 1024:.1f} KiB) for {args.space_id} ({ver})")
         for p in files[:15]:

@@ -1028,10 +1028,22 @@ h2 {{
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 12px;
   margin-bottom: 8px;
   font-size: 12.5px;
   color: var(--text);
+}}
+.deck-top strong {{
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}}
+.deck-top .mono {{
+  white-space: nowrap;
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 12px;
 }}
 .deck-quote {{
   margin-top: 7px;
@@ -1047,6 +1059,10 @@ h2 {{
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
   gap: 10px;
+}}
+.clip-grid.visual-grid {{
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
 }}
 .clip-card {{
   text-align: left;
@@ -1375,7 +1391,7 @@ h2 {{
   .wf-tabs {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }}
   .wf-tab {{ padding: 9px 8px; font-size: 12.5px; }}
   .aud-body {{ padding: 16px; }}
-  .clip-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+  .clip-grid, .clip-grid.visual-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
   .dl-grid {{ grid-template-columns: 1fr; }}
 }}
 
@@ -1581,7 +1597,7 @@ h2 {{
   <section class="band" id="listen">
     <div class="wrap">
       <h2>Hear what it actually sounds like.</h2>
-      <p class="sec-sub">Noisy fan cleanup, muffled intercom rescue, regional accents, voice direction, and studio banter. On Live A/B tracks, click mid-playback to switch at the exact same second.</p>
+      <p class="sec-sub">Languages and regional accents, character acting, studio banter, noisy fan cleanup, and muffled intercom rescue. On Live A/B tracks, click mid-playback to switch at the exact same second.</p>
 
       <div class="audio-shell">
         <div class="cat-rail" id="aud-cats" role="tablist"></div>
@@ -2189,6 +2205,7 @@ window.__LV_DATA__ = {payload_json};
     }}
 
     const sameArt = new Set(cat.clips.map(c => c.art)).size <= 1;
+    audClipsEl.classList.toggle("visual-grid", !sameArt);
     audClipsEl.innerHTML = cat.clips.map((c, i) =>
       sameArt
         ? ('<button type="button" class="clip-card compact' + (i === audClipIdx ? ' active' : '') + '" data-ki="' + i + '">' +
