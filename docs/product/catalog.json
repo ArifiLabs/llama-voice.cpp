@@ -1094,35 +1094,35 @@
       "id": "enroll",
       "name": "Voice ID Training",
       "url": "?tab=enroll",
-      "img": "assets/locked/real_ui_enroll.png?v14",
+      "img": "assets/locked/real_ui_enroll.png?v15",
       "desc": "Enroll family or team members in 5 guided prompts (~20 s). Stores only a ~5 KB mathematical embedding, zero raw audio kept on disk."
     },
     {
       "id": "tts",
       "name": "TTS Studio",
       "url": "?tab=tts",
-      "img": "assets/locked/real_ui_tts.png?v14",
+      "img": "assets/locked/real_ui_tts.png?v15",
       "desc": "Audition all 6 speech engines side by side, upload a 5 to 10s voice clip to clone, or describe a new voice in plain English."
     },
     {
       "id": "diar",
       "name": "Live Diarize",
       "url": "?tab=diar",
-      "img": "assets/locked/real_ui_diar.png?v14",
+      "img": "assets/locked/real_ui_diar.png?v15",
       "desc": "Stream a live mic or WAV file to separate up to 8 overlapping speakers in real time, tag enrolled voices automatically, and export SRT/VTT."
     },
     {
       "id": "duplex",
       "name": "Duplex Talk",
       "url": "?tab=duplex",
-      "img": "assets/locked/real_ui_duplex.png?v14",
+      "img": "assets/locked/real_ui_duplex.png?v15",
       "desc": "Hold an interruptible two-way voice conversation over open speakers with EdgeIn-Omni-2B (59 to 71 ms start) plus Room Speaker Echo Guard."
     },
     {
       "id": "lab",
       "name": "Denoise & Echo Lab",
       "url": "?tab=lab",
-      "img": "assets/locked/real_ui_lab.png?v14",
+      "img": "assets/locked/real_ui_lab.png?v15",
       "desc": "Upload noisy recordings to test DPDFNet-8, Loopback AEC, VoxLock target isolation, and 48 kHz bandwidth restoration side by side."
     }
   ],
@@ -1319,7 +1319,7 @@
       "name": "Smart Home",
       "short": "Hands-free over loud speakers",
       "summary": "Talk to Home Assistant from across the room even while music or TV is playing, with custom wake words, echo cancellation, and voice ID that keep your GPU free for your local AI.",
-      "visual": "assets/locked/real_ui_enroll.png?v14",
+      "visual": "assets/locked/real_ui_enroll.png?v15",
       "visual_kind": "ui",
       "flow": [
         "Room Mic",
@@ -1363,7 +1363,7 @@
       "name": "Voice Cloning",
       "short": "Clone from 5s or describe in text",
       "summary": "Record 5 seconds of any voice and have it read new lines naturally in over 600 languages, act with emotion, or narrate full audiobooks.",
-      "visual": "assets/locked/real_ui_tts.png?v14",
+      "visual": "assets/locked/real_ui_tts.png?v15",
       "visual_kind": "ui",
       "flow": [
         "7s Source WAV",
@@ -1427,7 +1427,7 @@
       "name": "Meeting Notes",
       "short": "Real 8-speaker transcripts",
       "summary": "Drop in a recording or turn on a room mic to see who said what across up to 8 people, even when they talk over each other, then export subtitles or notes.",
-      "visual": "assets/locked/real_ui_diar.png?v14",
+      "visual": "assets/locked/real_ui_diar.png?v15",
       "visual_kind": "ui",
       "flow": [
         "Meeting Audio",
@@ -1486,7 +1486,7 @@
       "name": "Interruptible Chat",
       "short": "Talk & interrupt mid-sentence",
       "summary": "Have a natural back-and-forth voice call right in your browser where you can jump in and interrupt mid-sentence (under 75 ms response), with optional handoff to your local LLM.",
-      "visual": "assets/locked/real_ui_duplex.png?v14",
+      "visual": "assets/locked/real_ui_duplex.png?v15",
       "visual_kind": "ui",
       "flow": [
         "Browser Mic",
@@ -1531,7 +1531,7 @@
       "name": "Local API & Lab",
       "short": "OpenAI drop-in, MCP & voice isolation",
       "summary": "Plug local speech, transcription, and noise cleanup straight into Open-WebUI, your own apps, or coding agents using standard OpenAI and MCP endpoints on localhost:8080.",
-      "visual": "assets/locked/real_ui_lab.png?v14",
+      "visual": "assets/locked/real_ui_lab.png?v15",
       "visual_kind": "ui",
       "flow": [
         "Your App / Agent",
@@ -1726,7 +1726,7 @@
       "sync_ab": false,
       "clips": [
         {
-          "art": "assets/locked/real_ui_tts.png?v14",
+          "art": "assets/locked/real_ui_tts.png?v15",
           "title": "Same Voice Directed: Calm Documentary (0.88 match)",
           "short": "Directed: Calm Doc",
           "sub": "Breeze-TTS-2 --instruct · 48k",

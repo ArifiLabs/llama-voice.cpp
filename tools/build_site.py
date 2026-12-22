@@ -39,6 +39,10 @@ MAIL_LINK = extract_between(TPL_TEXT, '<a href="mailto:angelo.arifi@arifilabs.co
 def build_overview_html(catalog: dict, scorecard: dict, releases: dict) -> str:
     ver = catalog["current_release"]
     s = catalog["summary"]
+    wf0_img = catalog["workflows"][0]["visual"]
+    wf0_alt = catalog["workflows"][0]["name"]
+    aud0_img = catalog["audio_categories"][0]["clips"][0]["art"]
+    aud0_alt = catalog["audio_categories"][0]["clips"][0]["title"]
     overview_cat = {
         "current_release": catalog["current_release"],
         "links": catalog["links"],
@@ -123,9 +127,9 @@ def build_overview_html(catalog: dict, scorecard: dict, releases: dict) -> str:
   --line: #202534;
   --line-strong: #2e354a;
   --ink: #f4f6fa;
-  --text: #c7cfde;
-  --muted: #8b94a8;
-  --dim: #667085;
+  --text: #ced6e4;
+  --muted: #a1abc0;
+  --dim: #909cb4;
   --accent: #f07d22;
   --accent-hi: #ff9442;
   --accent-soft: rgba(240, 125, 34, 0.13);
@@ -208,12 +212,13 @@ img {{ max-width: 100%; display: block; }}
   background: rgba(13, 15, 21, 0.92);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line);
+  padding: 6px 0;
 }}
 .subnav-in {{
   max-width: 1140px;
   margin: 0 auto;
   padding: 0 24px;
-  height: 48px;
+  min-height: 40px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -230,13 +235,14 @@ img {{ max-width: 100%; display: block; }}
 }}
 .room-links::-webkit-scrollbar {{ display: none; }}
 .room-link {{
-  padding: 6px 12px;
+  padding: 7px 14px;
   border-radius: 8px;
+  border: 1px solid transparent;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--muted);
   white-space: nowrap;
-  transition: color 160ms ease, background-color 160ms ease;
+  transition: color 160ms ease, background-color 160ms ease, border-color 160ms ease;
 }}
 .room-link:hover {{ color: var(--ink); background: rgba(255, 255, 255, 0.04); }}
 .room-link.active {{
@@ -439,18 +445,24 @@ h2 {{
 }}
 .wf-b.lit {{ background: var(--accent); }}
 .hp-switch {{
-  padding: 7px 11px;
-  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 9px;
   background: var(--surface-2);
   border: 1px solid var(--line-strong);
   font-size: 12px;
   font-weight: 700;
-  color: var(--text);
+  color: var(--ink);
   white-space: nowrap;
   flex-shrink: 0;
-  transition: border-color 150ms ease, color 150ms ease;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease, transform 150ms var(--ease-out);
 }}
-.hp-switch:hover, .hp-switch.on {{ border-color: var(--accent); color: var(--ink); }}
+.hp-switch svg {{ width: 13px; height: 13px; color: var(--accent); flex-shrink: 0; }}
+.hp-switch:hover {{ border-color: var(--accent); background: var(--accent-soft); transform: translateY(-1px); }}
+.hp-switch.on {{ border-color: var(--accent-border); background: var(--accent-soft); color: var(--ink); }}
 
 .hero-visual {{
   display: flex;
@@ -492,33 +504,48 @@ h2 {{
   color: var(--muted);
 }}
 
-/* === 2. SIX EVERYDAY WORKFLOWS (OPEN EDITORIAL, ZERO NESTED BOX SOUP) === */
+/* === 2. SIX EVERYDAY WORKFLOWS (FRAMED SEGMENTED ICON TOOLBAR) === */
 .wf-tabs {{
   display: flex;
-  align-items: center;
-  gap: 24px;
-  border-bottom: 1px solid var(--line);
-  margin-bottom: 32px;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 14px;
+  background: var(--surface-3);
+  border: 1px solid var(--line-strong);
+  margin-bottom: 30px;
 }}
-.wf-tabs::-webkit-scrollbar {{ display: none; }}
 .wf-tab {{
-  padding: 0 0 13px;
-  font-size: 14.5px;
-  font-weight: 600;
-  color: var(--muted);
-  white-space: nowrap;
-  border-bottom: 2px solid transparent;
-  margin-bottom: -1px;
-  transition: color 150ms ease, border-color 150ms ease;
-}}
-.wf-tab:hover {{ color: var(--ink); }}
-.wf-tab.active {{
-  color: var(--ink);
+  flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: 9px;
+  font-size: 13.5px;
   font-weight: 700;
-  border-bottom-color: var(--accent);
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  white-space: nowrap;
+  transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease, transform 150ms var(--ease-out);
 }}
+.wf-tab svg {{ width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }}
+.wf-tab:hover {{
+  color: var(--ink);
+  background: var(--surface-2);
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+}}
+.wf-tab.active {{
+  color: #0a0b0f;
+  background: var(--accent);
+  border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}}
+.wf-tab.active svg {{ opacity: 1; }}
 
 .wf-stage {{
   display: grid;
@@ -575,15 +602,21 @@ h2 {{
   color: var(--muted);
 }}
 .copy-btn {{
-  padding: 4px 9px;
-  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 7px;
   font-size: 12px;
   font-weight: 700;
-  color: var(--muted);
-  background: transparent;
-  transition: color 140ms ease, background-color 140ms ease;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease;
 }}
-.copy-btn:hover {{ color: var(--ink); background: rgba(255, 255, 255, 0.06); }}
+.copy-btn svg {{ width: 13px; height: 13px; flex-shrink: 0; }}
+.copy-btn:hover {{ color: var(--ink); border-color: var(--accent); background: var(--accent-soft); }}
+.copy-btn.copied {{ color: #7ce8ad; border-color: rgba(60, 198, 122, 0.48); background: var(--ok-soft); }}
 .cmd-lines {{
   margin: 0;
   font: 500 12.5px/1.7 var(--mono);
@@ -867,15 +900,16 @@ h2 {{
   gap: 8px;
   font-size: 13.5px;
   font-weight: 600;
-  color: var(--muted);
-  border: 1px solid transparent;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--line);
   transition: all 150ms ease;
 }}
-.cat-btn:hover {{ color: var(--ink); background: rgba(255, 255, 255, 0.03); }}
+.cat-btn:hover {{ color: var(--ink); background: var(--surface-2); border-color: var(--line-strong); }}
 .cat-btn.active {{
   color: var(--ink);
   background: var(--accent-soft);
-  border-color: var(--accent-border);
+  border-color: var(--accent);
 }}
 .cat-btn small {{
   font: 600 11.5px/1 var(--mono);
@@ -930,18 +964,36 @@ h2 {{
 }}
 .sync-bar {{
   display: flex;
+  flex-direction: column;
+  gap: 7px;
+}}
+.sync-head {{
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}}
+.sync-lbl {{
+  font: 700 11px/1 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+}}
+.sync-pills {{
+  display: flex;
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
 }}
 .sync-pill {{
-  padding: 6px 11px;
+  padding: 6px 12px;
   border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid var(--line-strong);
   font-size: 12.5px;
   font-weight: 700;
-  color: var(--muted);
+  color: var(--text);
   transition: all 140ms ease;
 }}
 .sync-pill:hover {{ color: var(--ink); border-color: var(--accent); }}
@@ -951,9 +1003,11 @@ h2 {{
   color: #0a0b0f;
 }}
 .sync-hint {{
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font: 600 11.5px/1 var(--mono);
-  color: var(--ok);
-  margin-left: 4px;
+  color: #7ce8ad;
 }}
 
 .deck {{
@@ -1057,11 +1111,17 @@ h2 {{
   flex-direction: column;
   gap: 10px;
 }}
-.eng-k {{
-  font: 700 11.5px/1 var(--mono);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+.eng-head {{
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}}
+.eng-head svg {{
+  width: 19px;
+  height: 19px;
   color: var(--accent);
+  flex-shrink: 0;
+  margin-top: 2px;
 }}
 .eng-card h3 {{
   margin: 0;
@@ -1198,14 +1258,13 @@ h2 {{
 }}
 
 .honest-note {{
-  background: var(--surface-3);
-  border: 1px solid var(--line-strong);
-  border-left: 3px solid var(--accent);
+  background: rgba(240, 125, 34, 0.06);
+  border: 1px solid rgba(240, 125, 34, 0.34);
   border-radius: 12px;
   padding: 15px 18px;
   font-size: 13.5px;
   line-height: 1.55;
-  color: var(--muted);
+  color: var(--text);
 }}
 .honest-note strong {{ color: var(--ink); }}
 .dl-foot {{
@@ -1297,8 +1356,8 @@ h2 {{
   .rm-short {{ display: inline; }}
   .wrap, .topnav-in, .subnav-in {{ padding: 0 14px; }}
   .topnav-in {{ gap: 8px; height: 52px; }}
-  .subnav {{ top: 52px; }}
-  .subnav-in {{ height: 44px; }}
+  .subnav {{ top: 52px; padding: 5px 0; }}
+  .subnav-in {{ min-height: 36px; }}
   .lockup {{ height: 16px; flex-shrink: 0; }}
   section.band {{ padding: 44px 0; scroll-margin-top: 102px; }}
   section.band.hero-band {{ padding: 22px 0 36px; }}
@@ -1310,7 +1369,8 @@ h2 {{
   .hero-player {{ flex-wrap: wrap; }}
   .hp-title {{ white-space: normal; line-height: 1.25; }}
   .hp-switch {{ width: 100%; text-align: center; }}
-  .wf-tabs {{ gap: 16px; }}
+  .wf-tabs {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }}
+  .wf-tab {{ padding: 9px 8px; font-size: 12.5px; }}
   .aud-body {{ padding: 16px; }}
   .clip-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
   .dl-grid {{ grid-template-columns: 1fr; }}
@@ -1319,15 +1379,36 @@ h2 {{
 .clip-card.compact {{
   padding: 11px 13px;
   display: flex;
+  flex-direction: row;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
+  border-color: var(--line-strong);
 }}
-.clip-card.compact .cc-txt {{ padding: 0; }}
+.clip-card.compact .cc-play {{
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--surface-2);
+  border: 1px solid var(--line-strong);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}}
+.clip-card.compact .cc-play svg {{ width: 11px; height: 11px; fill: currentColor; }}
+.clip-card.compact.active .cc-play {{
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #0a0b0f;
+}}
+.clip-card.compact .cc-txt {{ padding: 0; flex: 1; min-width: 0; }}
 .clip-card.compact .cc-dur-inline {{
   font: 600 11.5px/1 var(--mono);
   color: var(--muted);
   flex-shrink: 0;
+  margin-left: auto;
 }}
 .btt-btn {{
   position: fixed;
@@ -1459,7 +1540,7 @@ h2 {{
           <div class="cmd-card">
             <div class="cmd-top">
               <span>2-command launch</span>
-              <button type="button" class="copy-btn" id="wf-copy">Copy</button>
+              <button type="button" class="copy-btn" id="wf-copy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>Copy</span></button>
             </div>
             <pre class="cmd-lines" id="wf-cmds"></pre>
           </div>
@@ -1473,7 +1554,7 @@ h2 {{
         </div>
         <div class="wf-media">
           <div class="wf-frame" id="wf-frame">
-            <img id="wf-img" src="" alt="">
+            <img id="wf-img" src="{wf0_img}" alt="{wf0_alt}">
           </div>
           <div class="wf-deck" id="wf-deck">
             <button type="button" class="wf-play-dot" id="wf-sample" aria-label="Play workflow sample"></button>
@@ -1503,7 +1584,7 @@ h2 {{
         <div class="cat-rail" id="aud-cats" role="tablist"></div>
         <div class="aud-main">
           <div class="aud-stage">
-            <div class="aud-art"><img id="aud-img" src="" alt=""></div>
+            <div class="aud-art"><img id="aud-img" src="{aud0_img}" alt="{aud0_alt}"></div>
             <div class="aud-body">
               <h3 id="aud-title"></h3>
               <p class="aud-hook" id="aud-hook"></p>
@@ -1535,24 +1616,30 @@ h2 {{
 
       <div class="eng-grid">
         <div class="eng-card">
-          <span class="eng-k">Shared Engine</span>
-          <h3>Every llama.cpp speedup boosts voice too</h3>
+          <div class="eng-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+            <h3>Every llama.cpp speedup boosts voice too</h3>
+          </div>
           <p>Both projects share our tuned Vulkan GPU and CPU backends (plus Apple Metal on macOS). When we speed up text models on AMD, NVIDIA, or Intel, speech models get faster automatically.</p>
           <div class="eng-links">
             <a class="text-link" href="../llama-cpp/">See ArifiLabs/llama.cpp &rarr;</a>
           </div>
         </div>
         <div class="eng-card">
-          <span class="eng-k">Smart Hardware Sharing</span>
-          <h3>Keeps your GPU free for your local LLM</h3>
+          <div class="eng-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+            <h3>Keeps your GPU free for your local LLM</h3>
+          </div>
           <p>Always-on mic cleanup, echo cancellation, and wake words stay on CPU. Heavy speech synthesis shifts to CPU automatically whenever your GPU is busy generating LLM tokens.</p>
           <div class="eng-links">
             <a class="text-link" href="get-started.html#hardware">Hardware &amp; Mic Guide &rarr;</a>
           </div>
         </div>
         <div class="eng-card">
-          <span class="eng-k">Measured, Not Hyped</span>
-          <h3>Real audio and real numbers</h3>
+          <div class="eng-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
+            <h3>Real audio and real numbers</h3>
+          </div>
           <p>All 25 models and 5 audio filters are tested on {ver} with automated audio quality checks, zero busy-GPU streaming stalls, and side-by-side comparisons.</p>
           <div class="eng-links">
             <a class="text-link" href="benchmarks.html">Models &amp; Benchmarks &rarr;</a>
@@ -1620,14 +1707,27 @@ window.__LV_DATA__ = {payload_json};
   const esc = (s) => String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
+  const SVG_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const SVG_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+  const SVG_SWAP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>';
+  const WF_ICONS = {{
+    "dictation": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+    "smart-home": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 10 9-7 9 7v11a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>',
+    "voice-cloning": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h2"/><path d="M6 8v8"/><path d="M10 4v16"/><path d="M14 7v10"/><path d="M18 9v6"/><path d="M22 12h-2"/></svg>',
+    "meeting-notes": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    "voice-chat": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    "api-mcp": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+  }};
+
   function copyText(txt, btn) {{
     const flash = () => {{
       if (!btn) return;
-      const prev = btn.dataset.orig || btn.textContent;
-      btn.dataset.orig = prev;
-      btn.textContent = "Copied";
+      const prev = btn.dataset.origHtml || btn.innerHTML;
+      btn.dataset.origHtml = prev;
+      btn.innerHTML = SVG_CHECK + '<span>Copied</span>';
+      btn.classList.add("copied");
       clearTimeout(btn._t);
-      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1800);
+      btn._t = setTimeout(() => {{ btn.innerHTML = prev; btn.classList.remove("copied"); }}, 1800);
     }};
     const fallback = () => {{
       try {{
@@ -1841,7 +1941,7 @@ window.__LV_DATA__ = {payload_json};
     hpTitle.textContent = heroAltOn ? (heroDemo.alt_title || "Atlas: Cloud API Roast (48 kHz)") : heroDemo.title;
     hpTime.textContent = heroAltOn ? (heroDemo.alt_dur || "0:14") : heroDemo.dur;
     hpAlt.classList.toggle("on", heroAltOn);
-    hpAlt.textContent = heroAltOn ? "Joker Roast" : heroDemo.alt_label;
+    hpAlt.innerHTML = SVG_SWAP + '<span>Try: ' + esc(heroAltOn ? "Joker Roast" : heroDemo.alt_label) + '</span>';
   }}
   renderHeroPlayer();
   hpPlay.addEventListener("click", () => playTrack(currentHeroUrl(), "hero", false));
@@ -1874,7 +1974,7 @@ window.__LV_DATA__ = {payload_json};
   const wfProofEl = document.getElementById("wf-proof");
 
   wfTabs.innerHTML = CAT.workflows.map((w, i) =>
-    '<button type="button" class="wf-tab' + (i === 0 ? ' active' : '') + '" data-i="' + i + '" role="tab">' + esc(w.name) + '</button>'
+    '<button type="button" class="wf-tab' + (i === 0 ? ' active' : '') + '" data-i="' + i + '" role="tab" aria-selected="' + (i === 0 ? 'true' : 'false') + '">' + (WF_ICONS[w.id] || '') + '<span>' + esc(w.name) + '</span></button>'
   ).join("");
   wfTabs.querySelectorAll(".wf-tab").forEach(btn => {{
     btn.addEventListener("click", () => {{
@@ -1977,7 +2077,10 @@ window.__LV_DATA__ = {payload_json};
     const arr = w.samples || [];
     if (wfSampleIdx >= arr.length) wfSampleIdx = 0;
     const sp = currentWfSample();
-    wfTabs.querySelectorAll(".wf-tab").forEach((b, i) => b.classList.toggle("active", i === wfIdx));
+    wfTabs.querySelectorAll(".wf-tab").forEach((b, i) => {{
+      b.classList.toggle("active", i === wfIdx);
+      b.setAttribute("aria-selected", i === wfIdx ? "true" : "false");
+    }});
     wfImg.src = w.visual;
     wfImg.alt = w.name;
     wfFlow.innerHTML = w.flow.map((step, i) =>
@@ -2061,11 +2164,13 @@ window.__LV_DATA__ = {payload_json};
 
     if (cat.sync_ab) {{
       audSyncEl.style.display = "flex";
-      audSyncEl.innerHTML = cat.clips.map((c, i) =>
-        '<button type="button" class="sync-pill' + (i === audClipIdx ? ' active' : '') + '" data-si="' + i + '">' +
-          esc(c.ab_tag || c.short) +
-        '</button>'
-      ).join("") + '<span class="sync-hint">Live sync switch</span>';
+      audSyncEl.innerHTML =
+        '<div class="sync-head"><span class="sync-lbl">Compare stages</span><span class="sync-hint"><span class="rel-dot"></span>Live sync (keeps timestamp)</span></div>' +
+        '<div class="sync-pills">' + cat.clips.map((c, i) =>
+          '<button type="button" class="sync-pill' + (i === audClipIdx ? ' active' : '') + '" data-si="' + i + '">' +
+            esc(c.ab_tag || c.short) +
+          '</button>'
+        ).join("") + '</div>';
       audSyncEl.querySelectorAll(".sync-pill").forEach(btn => {{
         btn.addEventListener("click", () => {{
           audClipIdx = parseInt(btn.getAttribute("data-si"), 10) || 0;
@@ -2084,6 +2189,7 @@ window.__LV_DATA__ = {payload_json};
     audClipsEl.innerHTML = cat.clips.map((c, i) =>
       sameArt
         ? ('<button type="button" class="clip-card compact' + (i === audClipIdx ? ' active' : '') + '" data-ki="' + i + '">' +
+            '<span class="cc-play">' + SVG_PLAY + '</span>' +
             '<div class="cc-txt"><strong>' + esc(c.short) + '</strong><span>' + esc(c.sub) + '</span></div>' +
             '<span class="cc-dur-inline">' + esc(c.dur) + '</span>' +
           '</button>')
@@ -2181,7 +2287,7 @@ window.__LV_DATA__ = {payload_json};
           '<div class="p-spec-row"><span>Machine RAM</span><b>' + esc(p.system_rec) + '</b></div>' +
         '</div>' +
         '<div class="p-cmd">' +
-          '<div class="p-cmd-top"><span>2-command launch</span><button type="button" class="copy-btn p-copy" data-raw="' + esc(raw) + '">Copy</button></div>' +
+          '<div class="p-cmd-top"><span>2-command launch</span><button type="button" class="copy-btn p-copy" data-raw="' + esc(raw) + '">' + SVG_COPY + '<span>Copy</span></button></div>' +
           '<pre><span class="prmt">$ </span>' + esc(cmd1) + '\\n<span class="prmt">$ </span>' + esc(cmd2) + '</pre>' +
         '</div>' +
       '</div>'
@@ -2222,9 +2328,9 @@ SHARED_CSS = """
   --line: #202534;
   --line-strong: #2e354a;
   --ink: #f4f6fa;
-  --text: #c7cfde;
-  --muted: #8b94a8;
-  --dim: #667085;
+  --text: #ced6e4;
+  --muted: #a1abc0;
+  --dim: #909cb4;
   --accent: #f07d22;
   --accent-hi: #ff9442;
   --accent-soft: rgba(240, 125, 34, 0.13);
@@ -2277,9 +2383,10 @@ img { max-width: 100%; display: block; }
   background: rgba(13, 15, 21, 0.92);
   backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line);
+  padding: 6px 0;
 }
 .subnav-in {
-  max-width: 1140px; margin: 0 auto; padding: 0 24px; height: 48px;
+  max-width: 1140px; margin: 0 auto; padding: 0 24px; min-height: 40px;
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
 }
 .room-links {
@@ -2288,8 +2395,8 @@ img { max-width: 100%; display: block; }
 }
 .room-links::-webkit-scrollbar { display: none; }
 .room-link {
-  padding: 6px 12px; border-radius: 8px; font-size: 13.5px; font-weight: 600;
-  color: var(--muted); white-space: nowrap; transition: color 160ms ease, background-color 160ms ease;
+  padding: 7px 14px; border-radius: 8px; border: 1px solid transparent; font-size: 13.5px; font-weight: 600;
+  color: var(--muted); white-space: nowrap; transition: color 160ms ease, background-color 160ms ease, border-color 160ms ease;
 }
 .room-link:hover { color: var(--ink); background: rgba(255, 255, 255, 0.04); }
 .room-link.active { color: var(--ink); background: var(--accent-soft); border: 1px solid var(--accent-border); }
@@ -2327,31 +2434,45 @@ h3 { margin: 0 0 8px; font-size: 19px; font-weight: 800; color: var(--ink); lett
 .lead { margin: 0; font-size: 15px; line-height: 1.5; color: var(--muted); max-width: 66ch; }
 .sec-sub { margin: 0 0 22px; font-size: 14.5px; color: var(--muted); max-width: 68ch; }
 
-/* UNDERLINE TABS & PILLS */
+/* SEGMENTED TOOLBAR TABS & PILLS */
 .u-tabs {
-  display: flex; align-items: center; gap: 22px;
-  border-bottom: 1px solid var(--line); margin-bottom: 28px;
-  overflow-x: auto; scrollbar-width: none;
+  display: flex; flex-wrap: wrap; align-items: stretch; gap: 6px;
+  padding: 6px; border-radius: 14px; background: var(--surface-3);
+  border: 1px solid var(--line-strong); margin-bottom: 28px;
 }
-.u-tabs::-webkit-scrollbar { display: none; }
 .u-tab {
-  padding: 0 0 12px; font-size: 14px; font-weight: 600; color: var(--muted);
-  white-space: nowrap; border-bottom: 2px solid transparent; margin-bottom: -1px;
-  transition: color 150ms ease, border-color 150ms ease;
+  flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 10px 13px; border-radius: 9px; font-size: 13.5px; font-weight: 700;
+  color: var(--text); background: var(--surface); border: 1px solid var(--line);
+  white-space: nowrap; transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease, transform 150ms var(--ease-out);
 }
-.u-tab:hover { color: var(--ink); }
-.u-tab.active { color: var(--ink); font-weight: 700; border-bottom-color: var(--accent); }
+.u-tab svg { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }
+.u-tab:hover { color: var(--ink); background: var(--surface-2); border-color: var(--line-strong); transform: translateY(-1px); }
+.u-tab.active {
+  color: #0a0b0f; background: var(--accent); border-color: var(--accent);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+.u-tab.active svg { opacity: 1; }
 
 .pill-bar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .pill {
   display: inline-flex; align-items: center; gap: 7px;
-  padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 700;
-  color: var(--muted); background: var(--surface); border: 1px solid var(--line);
+  padding: 7px 13px; border-radius: 9px; font-size: 13px; font-weight: 700;
+  color: var(--text); background: var(--surface-2); border: 1px solid var(--line-strong);
   transition: all 140ms ease; white-space: nowrap;
 }
 .pill svg { display: block; width: 16px; height: 16px; flex-shrink: 0; }
-.pill:hover { color: var(--ink); border-color: var(--line-strong); }
+.pill:hover { color: var(--ink); border-color: var(--accent-border); background: rgba(240, 125, 34, 0.08); }
 .pill.active { background: var(--accent); border-color: var(--accent); color: #0a0b0f; }
+
+.sub-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+  color: var(--text); background: var(--surface); border: 1px solid var(--line);
+  transition: all 140ms ease; white-space: nowrap;
+}
+.sub-pill:hover { color: var(--ink); border-color: var(--line-strong); background: var(--surface-2); }
+.sub-pill.active { color: #ffb270; background: var(--accent-soft); border-color: var(--accent-border); font-weight: 700; }
 
 /* CODE BLOCKS */
 .code-box {
@@ -2362,13 +2483,16 @@ h3 { margin: 0 0 8px; font-size: 19px; font-weight: 800; color: var(--ink); lett
   margin-bottom: 10px; font-size: 12px; font-weight: 600; color: var(--muted);
 }
 .copy-btn {
-  padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; color: var(--muted);
-  background: rgba(255, 255, 255, 0.04); border: 1px solid var(--line);
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 5px 10px; border-radius: 7px; font-size: 12px; font-weight: 700; color: var(--text);
+  background: var(--surface-2); border: 1px solid var(--line-strong); transition: all 140ms ease;
 }
-.copy-btn:hover { color: var(--ink); border-color: var(--accent); }
+.copy-btn svg { width: 13px; height: 13px; flex-shrink: 0; }
+.copy-btn:hover { color: var(--ink); border-color: var(--accent); background: var(--accent-soft); }
+.copy-btn.copied { color: #7ce8ad; border-color: rgba(60, 198, 122, 0.48); background: var(--ok-soft); }
 .code-pre {
   margin: 0; font: 500 12.5px/1.7 var(--mono); color: #e4eaf5;
-  white-space: pre; overflow-x: auto; scrollbar-width: thin;
+  white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; overflow-x: auto; scrollbar-width: thin;
 }
 .code-pre .prmt { color: var(--accent); user-select: none; }
 .code-pre .com { color: var(--dim); }
@@ -2421,8 +2545,10 @@ h3 { margin: 0 0 8px; font-size: 19px; font-weight: 800; color: var(--ink); lett
   .rm-short { display: inline; }
   .wrap, .topnav-in, .subnav-in { padding: 0 14px; }
   .topnav-in { gap: 8px; height: 52px; }
-  .subnav { top: 52px; }
-  .subnav-in { height: 44px; }
+  .subnav { top: 52px; padding: 5px 0; }
+  .subnav-in { min-height: 36px; }
+  .u-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+  .u-tab { padding: 9px 8px; font-size: 12.5px; }
   .lockup { height: 16px; flex-shrink: 0; }
   section.band { padding: 38px 0; scroll-margin-top: 102px; }
   section.band.page-head { padding: 24px 0 26px; }
@@ -2581,6 +2707,8 @@ def render_shell(
 def build_get_started(catalog: dict, scorecard: dict) -> str:
     ver = catalog["current_release"]
     gh = catalog["links"]["github"]
+    ui0_img = catalog["web_console_tabs"][0]["img"]
+    ui0_alt = catalog["web_console_tabs"][0]["name"] + " Web Console tab"
     payload = {
         "ver": ver,
         "gh": gh,
@@ -2594,17 +2722,24 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 .qs-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); gap: 36px; align-items: start; }
 .qs-controls { display: flex; flex-direction: column; gap: 18px; }
 .ctrl-lbl { font: 700 11px/1 var(--mono); color: var(--dim); text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px; display: block; }
-.preset-list { display: flex; flex-direction: column; gap: 6px; }
+.preset-list { display: flex; flex-direction: column; gap: 7px; }
 .pr-btn {
-  width: 100%; text-align: left; display: grid; grid-template-columns: minmax(0, 1fr) auto;
-  gap: 10px; align-items: center; padding: 11px 13px; border-radius: 10px;
-  border: 1px solid var(--line); background: var(--surface); transition: all 140ms ease;
+  width: 100%; text-align: left; display: grid; grid-template-columns: 18px minmax(0, 1fr) auto;
+  gap: 12px; align-items: center; padding: 12px 14px; border-radius: 11px;
+  border: 1px solid var(--line-strong); background: var(--surface); transition: all 140ms ease;
 }
-.pr-btn:hover { border-color: var(--line-strong); }
-.pr-btn.active { background: var(--accent-soft); border-color: var(--accent-border); }
+.pr-btn:hover { border-color: var(--accent-border); background: var(--surface-2); }
+.pr-btn.active { background: var(--accent-soft); border-color: var(--accent); }
+.pr-radio {
+  width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line-strong);
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+}
+.pr-btn.active .pr-radio { border-color: var(--accent); }
+.pr-btn.active .pr-radio::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
 .pr-btn strong { display: block; font-size: 14px; color: var(--ink); }
 .pr-btn span { display: block; font-size: 12.5px; color: var(--muted); }
-.pr-mem { font: 700 12.5px/1.3 var(--mono); color: var(--ink); text-align: right; white-space: nowrap; }
+.pr-mem { font: 600 11.5px/1.45 var(--mono); color: var(--ink); text-align: right; white-space: nowrap; }
+.pr-mem .pr-k { display: inline; font-size: 10.5px; color: var(--dim); font-weight: 600; margin-right: 4px; text-transform: uppercase; }
 
 .play-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 36px; align-items: start; }
 .step-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 14px; }
@@ -2621,16 +2756,23 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 }
 .kv-strip b { color: var(--ink); }
 
-.ui-tour { display: grid; grid-template-columns: 240px minmax(0, 1fr); gap: 28px; align-items: start; }
-.ui-nav { display: flex; flex-direction: column; gap: 5px; }
+.ui-tour { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 24px; align-items: start; }
+.ui-nav {
+  display: flex; flex-direction: column; gap: 7px;
+  padding: 8px; border-radius: 14px; background: var(--surface-3); border: 1px solid var(--line-strong);
+}
 .ui-btn {
   width: 100%; text-align: left; padding: 11px 13px; border-radius: 10px;
-  border: 1px solid transparent; transition: all 140ms ease;
+  background: var(--surface); border: 1px solid var(--line-strong); color: var(--text);
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  transition: all 140ms ease;
 }
-.ui-btn:hover { background: rgba(255, 255, 255, 0.03); }
-.ui-btn.active { background: var(--accent-soft); border-color: var(--accent-border); }
+.ui-btn:hover { background: var(--surface-2); border-color: var(--accent-border); color: var(--ink); }
+.ui-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--ink); }
 .ui-btn strong { display: block; font-size: 14px; color: var(--ink); }
 .ui-btn code { display: block; font: 500 11.5px/1.3 var(--mono); color: var(--muted); margin-top: 2px; }
+.ui-btn .ui-arr { font: 700 13px/1 var(--mono); color: var(--dim); flex-shrink: 0; }
+.ui-btn.active .ui-arr { color: var(--accent); }
 .ui-stage { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .ui-frame { border-radius: 14px; overflow: hidden; border: 1px solid var(--line-strong); background: #090b10; aspect-ratio: 16 / 9; }
 .ui-frame img { width: 100%; height: 100%; object-fit: cover; object-position: left top; }
@@ -2656,9 +2798,10 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 .hw-tip { font-size: 12.5px; color: var(--dim); margin-top: 5px; }
 .hw-cmd {
   font: 500 12px/1.55 var(--mono); color: #e4eaf5; background: var(--surface);
-  border: 1px solid var(--line-strong); border-radius: 9px; padding: 9px 11px;
-  white-space: pre-wrap; overflow-wrap: normal; overflow-x: auto;
+  border: 1px solid var(--line-strong); border-radius: 9px; padding: 10px 12px;
+  display: flex; flex-wrap: wrap; gap: 4px 7px; align-content: flex-start;
 }
+.hw-cmd .cmd-tok { white-space: nowrap; }
 
 .pro-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px 28px; }
 .pro-item { padding-top: 14px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 7px; min-width: 0; }
@@ -2721,7 +2864,7 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
           <div class="code-box">
             <div class="code-top">
               <span id="gs-cmd-title">Linux Vulkan + Balanced</span>
-              <button type="button" class="copy-btn" id="gs-copy">Copy commands</button>
+              <button type="button" class="copy-btn" id="gs-copy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>Copy commands</span></button>
             </div>
             <pre class="code-pre" id="gs-cmds"></pre>
           </div>
@@ -2755,7 +2898,7 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
         <div class="code-box">
           <div class="code-top">
             <span id="pb-code-hdr">Exact command / config</span>
-            <button type="button" class="copy-btn" id="pb-copy">Copy</button>
+            <button type="button" class="copy-btn" id="pb-copy"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg><span>Copy</span></button>
           </div>
           <pre class="code-pre" id="pb-code"></pre>
         </div>
@@ -2770,7 +2913,7 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
       <div class="ui-tour">
         <div class="ui-nav" id="ui-nav" role="tablist"></div>
         <div class="ui-stage">
-          <div class="ui-frame"><img id="ui-img" src="" alt=""></div>
+          <div class="ui-frame"><img id="ui-img" src="{ui0_img}" alt="{ui0_alt}"></div>
           <p class="ui-desc" id="ui-desc"></p>
         </div>
       </div>
@@ -2817,14 +2960,24 @@ window.__GS_DATA__ = {pjson};
 (function() {{
   const D = window.__GS_DATA__;
   const esc = (s) => String(s == null ? "" : s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+  const SVG_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+  const PB_ICONS = {{
+    "dictation": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+    "home-assistant": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 10 9-7 9 7v11a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>',
+    "cloning": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h2"/><path d="M6 8v8"/><path d="M10 4v16"/><path d="M14 7v10"/><path d="M18 9v6"/><path d="M22 12h-2"/></svg>',
+    "meetings": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    "duplex": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    "api-mcp": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+  }};
   function copyText(txt, btn) {{
     const flash = () => {{
       if (!btn) return;
-      const p = btn.dataset.orig || btn.textContent;
-      btn.dataset.orig = p;
-      btn.textContent = "Copied";
+      const p = btn.dataset.origHtml || btn.innerHTML;
+      btn.dataset.origHtml = p;
+      btn.innerHTML = SVG_CHECK + '<span>Copied</span>';
+      btn.classList.add("copied");
       clearTimeout(btn._t);
-      btn._t = setTimeout(() => {{ btn.textContent = p; }}, 1800);
+      btn._t = setTimeout(() => {{ btn.innerHTML = p; btn.classList.remove("copied"); }}, 1800);
     }};
     const fallback = () => {{
       try {{
@@ -2848,9 +3001,10 @@ window.__GS_DATA__ = {pjson};
     document.querySelectorAll("#gs-os .pill").forEach(b => b.classList.toggle("active", b.dataset.os === curOs));
     const list = document.getElementById("gs-presets");
     list.innerHTML = D.presets.map((p, i) =>
-      '<button type="button" class="pr-btn' + (i === curPreset ? ' active' : '') + '" data-i="' + i + '">' +
+      '<button type="button" class="pr-btn' + (i === curPreset ? ' active' : '') + '" data-i="' + i + '" aria-pressed="' + (i === curPreset ? 'true' : 'false') + '">' +
+        '<span class="pr-radio" aria-hidden="true"></span>' +
         '<div><strong>' + esc(p.name) + '</strong><span>' + esc(p.sub) + '</span></div>' +
-        '<div class="pr-mem">' + esc(p.disk) + '<br><span style="color:var(--muted);font-weight:500">' + esc(p.mem_range || (p.mem_gb.toFixed(2) + ' GiB')) + '</span></div>' +
+        '<div class="pr-mem"><div><span class="pr-k">Disk</span>' + esc(p.disk) + '</div><div><span class="pr-k">RAM</span><span style="color:var(--text);font-weight:500">' + esc(p.mem_range || (p.mem_gb.toFixed(2) + ' GiB')) + '</span></div></div>' +
       '</button>'
     ).join("");
     list.querySelectorAll(".pr-btn").forEach(b => b.addEventListener("click", () => {{ curPreset = +b.dataset.i; renderQs(); }}));
@@ -2858,25 +3012,25 @@ window.__GS_DATA__ = {pjson};
     let lines = [];
     if (curOs === "windows") {{
       lines = [
-        ["# 1. Unzip Windows x64 Vulkan release archive", "Expand-Archive llama-voice-" + D.ver + "-windows-x64-vulkan.zip -DestinationPath .\\\\llama-voice"],
+        ["# 1. Unzip Windows x64 Vulkan release archive", "Expand-Archive llama-voice-" + D.ver + "-windows-x64-vulkan.zip `\\n  -DestinationPath .\\\\llama-voice"],
         ["# 2. Download verified " + pr.name + " pack (" + pr.disk + ")", ".\\\\llama-voice\\\\llama-voice-cli.exe --download " + pr.dl],
-        ["# 3. Launch server (unloads GPU weights after 5 min idle)", ".\\\\llama-voice\\\\llama-voice-server.exe --profile " + pr.profile + " --idle-sleep-s 300"]
+        ["# 3. Launch server (unloads GPU weights after 5 min idle)", ".\\\\llama-voice\\\\llama-voice-server.exe \\\\\\n  --profile " + pr.profile + " --idle-sleep-s 300"]
       ];
     }} else if (curOs === "macos") {{
       lines = [
-        ["# 1. Extract Apple Silicon Metal archive", "tar -xzf llama-voice-" + D.ver + "-macos-arm64-metal.tar.gz && cd llama-voice"],
+        ["# 1. Extract Apple Silicon Metal archive", "tar -xzf llama-voice-" + D.ver + "-macos-arm64-metal.tar.gz\\ncd llama-voice"],
         ["# 2. Download verified " + pr.name + " pack (" + pr.disk + ")", "./llama-voice-cli --download " + pr.dl],
         ["# 3. Launch unified voice server (Metal)", "./llama-voice-server --profile " + pr.profile + " --idle-sleep-s 300"]
       ];
     }} else if (curOs === "docker") {{
       lines = [
         ["# 1. Pull official GHCR container image", "docker pull ghcr.io/arifilabs/llama-voice.cpp:" + D.ver],
-        ["# 2. Download verified " + pr.name + " pack (" + pr.disk + ")", "docker run --rm -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:" + D.ver + " llama-voice-cli --download " + pr.dl],
-        ["# 3. Start OpenAI + Wyoming + Web Console", "docker run -p 8080:8080 -p 10207:10207 -p 10301:10301 -p 10400:10400 -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:" + D.ver + " --profile " + pr.profile]
+        ["# 2. Download verified " + pr.name + " pack (" + pr.disk + ")", "docker run --rm -v ./models:/models \\\\\\n  ghcr.io/arifilabs/llama-voice.cpp:" + D.ver + " \\\\\\n  llama-voice-cli --download " + pr.dl],
+        ["# 3. Start OpenAI + Wyoming + Web Console", "docker run -p 8080:8080 -p 10207:10207 -p 10301:10301 -p 10400:10400 \\\\\\n  -v ./models:/models ghcr.io/arifilabs/llama-voice.cpp:" + D.ver + " \\\\\\n  --profile " + pr.profile]
       ];
     }} else {{
       lines = [
-        ["# 1. Extract Linux x64 Vulkan archive (or build with cmake -B build -G Ninja)", "tar -xzf llama-voice-" + D.ver + "-linux-x64-vulkan.tar.gz && cd llama-voice"],
+        ["# 1. Extract Linux x64 Vulkan release archive", "tar -xzf llama-voice-" + D.ver + "-linux-x64-vulkan.tar.gz\\ncd llama-voice"],
         ["# 2. Download verified " + pr.name + " pack (" + pr.disk + ")", "./llama-voice-cli --download " + pr.dl],
         ["# 3. Launch server (unloads GPU weights after 5 min idle)", "./llama-voice-server --profile " + pr.profile + " --idle-sleep-s 300"]
       ];
@@ -2978,7 +3132,7 @@ window.__GS_DATA__ = {pjson};
 
   let pbIdx = 0;
   const pbTabs = document.getElementById("pb-tabs");
-  pbTabs.innerHTML = PLAYBOOKS.map((p, i) => '<button type="button" class="u-tab' + (i===0?' active':'') + '" data-i="' + i + '" role="tab">' + esc(p.name) + '</button>').join("");
+  pbTabs.innerHTML = PLAYBOOKS.map((p, i) => '<button type="button" class="u-tab' + (i===0?' active':'') + '" data-i="' + i + '" role="tab" aria-selected="' + (i===0?'true':'false') + '">' + (PB_ICONS[p.id] || '') + '<span>' + esc(p.name) + '</span></button>').join("");
   pbTabs.querySelectorAll(".u-tab").forEach(b => b.addEventListener("click", () => {{ pbIdx = +b.dataset.i; renderPb(); }}));
   function renderPb() {{
     const p = PLAYBOOKS[pbIdx];
@@ -3005,7 +3159,7 @@ window.__GS_DATA__ = {pjson};
   const uiNav = document.getElementById("ui-nav");
   function renderUi() {{
     uiNav.innerHTML = D.tabs.map((t, i) =>
-      '<button type="button" class="ui-btn' + (i===uiIdx?' active':'') + '" data-i="' + i + '" role="tab" aria-selected="' + (i===uiIdx?'true':'false') + '"><strong>' + esc(t.name) + '</strong><code>localhost:8080/' + esc(t.url) + '</code></button>'
+      '<button type="button" class="ui-btn' + (i===uiIdx?' active':'') + '" data-i="' + i + '" role="tab" aria-selected="' + (i===uiIdx?'true':'false') + '"><div><strong>' + esc(t.name) + '</strong><code>localhost:8080/' + esc(t.url) + '</code></div><span class="ui-arr" aria-hidden="true">' + (i===uiIdx ? '&rsaquo;' : '&rsaquo;') + '</span></button>'
     ).join("");
     uiNav.querySelectorAll(".ui-btn").forEach(b => b.addEventListener("click", () => {{ uiIdx = +b.dataset.i; renderUi(); }}));
     const t = D.tabs[uiIdx];
@@ -3020,7 +3174,7 @@ window.__GS_DATA__ = {pjson};
     '<div class="hw-row">' +
       '<div><div class="hw-dev">' + esc(h.device) + '</div><div class="hw-for">Best for: ' + esc(h.works_for) + '</div></div>' +
       '<div><div class="hw-get">' + esc(h.what_you_get) + '</div><div class="hw-tip">Tip: ' + esc(h.tip) + '</div></div>' +
-      '<div class="hw-cmd">' + esc(h.flag) + '</div>' +
+      '<div class="hw-cmd">' + String(h.flag || "").trim().split(/\\s+/).map(tok => '<span class="cmd-tok">' + esc(tok) + '</span>').join("") + '</div>' +
     '</div>'
   ).join("");
 }})();
@@ -3107,14 +3261,15 @@ def build_benchmarks(catalog: dict, scorecard: dict) -> str:
 .cmp-pick-lbl { font: 600 12px/1.2 var(--mono); color: var(--muted); margin-right: 4px; }
 .cmp-chip {
   display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 10px;
-  background: var(--surface-3); border: 1px solid var(--line); color: var(--muted);
+  background: var(--surface-2); border: 1px solid var(--line-strong); color: var(--text);
   font: 600 13px/1.2 var(--sans); transition: all 140ms ease;
 }
-.cmp-chip:hover { border-color: var(--line-strong); color: var(--ink); }
-.cmp-chip.on { color: var(--ink); background: rgba(255, 255, 255, 0.045); }
-.cmp-chip-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--dim); flex-shrink: 0; }
-.cmp-chip-meta { font: 500 11px/1 var(--mono); color: var(--dim); }
-.cmp-chip.on .cmp-chip-meta { color: var(--muted); }
+.cmp-chip:hover { border-color: var(--accent-border); color: var(--ink); background: rgba(255, 255, 255, 0.06); }
+.cmp-chip.on { color: var(--ink); background: rgba(255, 255, 255, 0.07); }
+.cmp-chip-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; box-sizing: border-box; }
+.cmp-chip-meta { font: 500 11.5px/1 var(--mono); color: var(--muted); }
+.cmp-chip-state { font: 700 11.5px/1 var(--mono); color: var(--dim); margin-left: 2px; }
+.cmp-chip.on .cmp-chip-state { color: var(--ink); }
 
 .cmp-top {
   display: grid; grid-template-columns: minmax(310px, 410px) minmax(0, 1fr);
@@ -3247,11 +3402,11 @@ table.cmp-tbl td.gap-col { font: 600 12px/1.35 var(--mono); color: var(--muted);
 .cmp-explainer strong { color: var(--ink); }
 
 .stt-card {
-  background: var(--surface-3); border: 1px solid var(--line); border-left-width: 3px;
-  border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 5px;
+  background: var(--surface-3); border: 1px solid var(--line-strong);
+  border-radius: 10px; padding: 11px 13px; display: flex; flex-direction: column; gap: 6px;
 }
 .stt-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.stt-name { font-size: 13px; font-weight: 700; color: var(--ink); }
+.stt-name { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; color: var(--ink); }
 .stt-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .stt-ms { font: 700 11px/1.2 var(--mono); color: var(--ink); background: rgba(255,255,255,0.07); padding: 2px 7px; border-radius: 5px; }
 .stt-ok { font: 700 11px/1.2 var(--mono); color: #7ce8ad; background: rgba(60,198,122,0.14); padding: 2px 7px; border-radius: 5px; }
@@ -3260,10 +3415,10 @@ table.cmp-tbl td.gap-col { font: 600 12px/1.35 var(--mono); color: var(--muted);
 .stt-err { background: rgba(255,110,90,0.22); color: #ffd2ca; padding: 0 4px; border-radius: 4px; border-bottom: 1px dashed #ff8c7a; }
 
 .ab-card {
-  background: var(--surface-3); border: 1px solid var(--line); border-left-width: 3px;
-  border-radius: 11px; padding: 11px 13px; display: flex; flex-direction: column; gap: 8px;
+  background: var(--surface-3); border: 1px solid var(--line-strong);
+  border-radius: 11px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
 }
-.ab-prob { font-size: 13px; font-weight: 700; color: var(--ink); }
+.ab-prob { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; color: var(--ink); }
 .ab-res { font-size: 12.3px; color: var(--muted); margin: 0; line-height: 1.45; }
 .ab-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ab-btn {
@@ -3276,10 +3431,10 @@ table.cmp-tbl td.gap-col { font: 600 12px/1.35 var(--mono); color: var(--muted);
 .ab-btn.on-before { background: rgba(255,110,90,0.2); border-color: rgba(255,110,90,0.55); color: #ffd4cc; font-weight: 700; }
 
 .sc-card {
-  background: var(--surface-3); border: 1px solid var(--line); border-left-width: 3px;
-  border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  background: var(--surface-3); border: 1px solid var(--line-strong);
+  border-radius: 10px; padding: 11px 13px; display: flex; flex-direction: column; gap: 6px;
 }
-.sc-job { font-size: 13px; font-weight: 700; color: var(--ink); }
+.sc-job { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 700; color: var(--ink); }
 .sc-why { font-size: 12.3px; color: var(--muted); margin: 0; line-height: 1.4; }
 .sc-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .sc-chip {
@@ -3368,7 +3523,28 @@ table.cmp-tbl td.gap-col { font: 600 12px/1.35 var(--mono); color: var(--muted);
 .m-size { font: 500 12.5px/1.4 var(--mono); color: var(--text); }
 .m-speed { font: 700 13px/1.4 var(--mono); color: var(--ink); }
 .m-speed .m-delta { display: block; font-size: 11.5px; color: var(--accent); margin-top: 2px; }
-.m-chev { font: 700 12px/1 var(--mono); color: var(--muted); padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); }
+.m-chev {
+  display: inline-flex; align-items: center; gap: 5px;
+  font: 700 12px/1 var(--mono); color: var(--text); background: var(--surface-2);
+  padding: 6px 11px; border-radius: 8px; border: 1px solid var(--line-strong);
+  white-space: nowrap; transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+.m-head:hover .m-chev { border-color: var(--accent-border); color: var(--ink); background: var(--accent-soft); }
+.ref-seg-tabs {
+  display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px; border-radius: 13px; background: var(--surface-3); border: 1px solid var(--line-strong);
+  margin-bottom: 18px;
+}
+.ref-tab {
+  padding: 9px 15px; border-radius: 9px; font-size: 13.5px; font-weight: 700;
+  color: var(--text); background: var(--surface); border: 1px solid var(--line);
+  transition: all 140ms ease; white-space: nowrap;
+}
+.ref-tab:hover { color: var(--ink); background: var(--surface-2); border-color: var(--line-strong); }
+.ref-tab.active {
+  background: var(--accent); border-color: var(--accent); color: #0a0b0f;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
 .m-body {
   display: none; padding: 0 12px 18px; background: var(--surface-3);
   border-top: 1px solid #181c28;
@@ -3386,7 +3562,7 @@ table.cmp-tbl td.gap-col { font: 600 12px/1.35 var(--mono); color: var(--muted);
 }
 .m-foot code { color: #e4eaf5; background: var(--surface); padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); }
 
-.tbl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.tbl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); padding: 6px; }
 table.data-tbl { width: 100%; border-collapse: collapse; min-width: 680px; }
 table.data-tbl th {
   text-align: left; padding: 12px 14px; font: 700 11px/1.2 var(--mono); color: var(--dim);
@@ -3519,10 +3695,10 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
       <span id="capabilities"></span><span id="parity-gates"></span><span id="ruled-out"></span>
       <h2>Engineering Reference</h2>
       <p class="sec-sub">Switch tabs below to inspect all {total_routes} server routes and 20 CLI modes, quantization parity locks, and architectures we benchmarked and rejected (AI guides: <a class="text-link" href="llms.txt">llms.txt</a>, <a class="text-link" href="capabilities.json">capabilities.json</a>).</p>
-      <div class="pill-bar" id="ref-tabs" role="tablist" style="margin-bottom:18px">
-        <button type="button" class="pill active" data-tab="capabilities">Capabilities &amp; {total_routes} Routes</button>
-        <button type="button" class="pill" data-tab="parity-gates">Quantization Parity Gates ({len(catalog['quantization_gates'])})</button>
-        <button type="button" class="pill" data-tab="ruled-out">Tested &amp; Ruled Out ({len(catalog['ruled_out'])})</button>
+      <div class="ref-seg-tabs" id="ref-tabs" role="tablist">
+        <button type="button" class="ref-tab active" data-tab="capabilities" role="tab" aria-selected="true">Capabilities &amp; {total_routes} Routes</button>
+        <button type="button" class="ref-tab" data-tab="parity-gates" role="tab" aria-selected="false">Quantization Parity Gates ({len(catalog['quantization_gates'])})</button>
+        <button type="button" class="ref-tab" data-tab="ruled-out" role="tab" aria-selected="false">Tested &amp; Ruled Out ({len(catalog['ruled_out'])})</button>
       </div>
 
       <div class="ref-pane" id="pane-capabilities">
@@ -3558,14 +3734,27 @@ window.__BM_DATA__ = {pjson};
   const PLAY_SVG = '<svg viewBox="0 0 16 16"><path d="M4 2.8v10.4L13 8 4 2.8z"/></svg>';
   const PAUSE_SVG = '<svg viewBox="0 0 16 16"><path d="M3.5 2.8h3v10.4h-3zM9.5 2.8h3v10.4h-3z"/></svg>';
 
+  const SVG_COPY = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const SVG_CHECK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+  const SVG_SWAP = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m16 3 4 4-4 4"/><path d="M20 7H4"/><path d="m8 21-4-4 4-4"/><path d="M4 17h16"/></svg>';
+  const WF_ICONS = {{
+    "dictation": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg>',
+    "smart-home": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3 10 9-7 9 7v11a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></svg>',
+    "voice-cloning": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12h2"/><path d="M6 8v8"/><path d="M10 4v16"/><path d="M14 7v10"/><path d="M18 9v6"/><path d="M22 12h-2"/></svg>',
+    "meeting-notes": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>',
+    "voice-chat": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+    "api-mcp": '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>'
+  }};
+
   function copyText(txt, btn) {{
     const flash = () => {{
       if (!btn) return;
-      const prev = btn.dataset.orig || btn.textContent;
-      btn.dataset.orig = prev;
-      btn.textContent = "Copied";
+      const prev = btn.dataset.origHtml || btn.innerHTML;
+      btn.dataset.origHtml = prev;
+      btn.innerHTML = SVG_CHECK + '<span>Copied</span>';
+      btn.classList.add("copied");
       clearTimeout(btn._t);
-      btn._t = setTimeout(() => {{ btn.textContent = prev; }}, 1800);
+      btn._t = setTimeout(() => {{ btn.innerHTML = prev; btn.classList.remove("copied"); }}, 1800);
     }};
     const fallback = () => {{
       try {{
@@ -3688,15 +3877,16 @@ window.__BM_DATA__ = {pjson};
 
     // Model toggle chips (fixed permanent color per model; select any 1..all)
     const chipsEl = document.getElementById("cmp-chips");
-    chipsEl.innerHTML = '<span class="cmp-pick-lbl">Toggle models (' + orderedSelected.length + '/' + allNames.length + '):</span>' + allNames.map(name => {{
+    chipsEl.innerHTML = '<span class="cmp-pick-lbl">Click to toggle (' + orderedSelected.length + '/' + allNames.length + '):</span>' + allNames.map(name => {{
       const on = orderedSelected.includes(name);
       const col = colorOf(name);
       const m = stage.models[name];
-      return '<button type="button" class="cmp-chip' + (on ? ' on' : '') + '" data-m="' + esc(name) + '"' +
-        (on ? ' style="border-color:' + col + '99"' : '') + '>' +
-        '<span class="cmp-chip-dot" style="background:' + col + ';opacity:' + (on ? '1' : '0.35') + '"></span>' +
+      return '<button type="button" class="cmp-chip' + (on ? ' on' : '') + '" data-m="' + esc(name) + '" aria-pressed="' + (on ? 'true' : 'false') + '"' +
+        (on ? ' style="border-color:' + col + 'aa;background:' + col + '18"' : '') + '>' +
+        '<span class="cmp-chip-dot" style="' + (on ? ('background:' + col) : ('border:2px solid ' + col + ';background:transparent')) + '"></span>' +
         '<span>' + esc(m.short || name) + '</span>' +
         '<span class="cmp-chip-meta">' + esc(m.disk_display) + '</span>' +
+        '<span class="cmp-chip-state" aria-hidden="true">' + (on ? '&#10003;' : '+') + '</span>' +
       '</button>';
     }}).join("");
     chipsEl.querySelectorAll(".cmp-chip").forEach(b => b.addEventListener("click", () => {{
@@ -3886,9 +4076,9 @@ window.__BM_DATA__ = {pjson};
         const out = sb.outputs[m.name];
         if (!out) return "";
         const txtHtml = esc(out.text).replace(/\\[([^\\]]+)\\]/g, '<span class="stt-err">$1</span>');
-        return '<div class="stt-card" style="border-left-color:' + m.color + '">' +
+        return '<div class="stt-card">' +
           '<div class="stt-top">' +
-            '<span class="stt-name">' + esc(m.short || m.name) + '</span>' +
+            '<span class="stt-name"><span class="rl-dot" style="background:' + m.color + '"></span>' + esc(m.short || m.name) + '</span>' +
             '<div class="stt-pills">' +
               '<span class="stt-ms">' + esc(out.ms) + ' · ' + esc(out.xrt) + '</span>' +
               '<span class="' + (out.ok ? 'stt-ok' : 'stt-warn') + '">' + esc(out.verdict) + '</span>' +
@@ -3908,8 +4098,8 @@ window.__BM_DATA__ = {pjson};
       if (selEnhancers.length) {{
         const firstEng = selEnhancers[0];
         const firstMeta = sab.engines[firstEng.name];
-        ah += '<div class="ab-card" id="cmp-48k-ab" style="border-left-color:' + firstEng.color + '">' +
-          '<div class="cmp-panel-hdr"><h3>' + esc(sab.title) + '</h3><span class="cmp-kicker">Live A/B sync</span></div>' +
+        ah += '<div class="ab-card" id="cmp-48k-ab">' +
+          '<div class="cmp-panel-hdr"><h3 style="display:inline-flex;align-items:center;gap:7px"><span class="rl-dot" style="background:' + firstEng.color + '"></span>' + esc(sab.title) + '</h3><span class="cmp-kicker">Live A/B sync</span></div>' +
           '<p class="ab-res">' + esc(sab.hint) + '</p>' +
           '<div class="ab-pills">' +
             '<button type="button" class="ab-btn" data-before="1" data-url="' + esc(sab.before.url) + '" data-label="' + esc(sab.before.label) + '">' + esc(sab.before.label) + '</button>' +
@@ -3932,8 +4122,8 @@ window.__BM_DATA__ = {pjson};
       if (hasDuplex) {{
         const dc = stage.duplex_card;
         const dm = items.find(m => m.name === dc.model);
-        ah += '<div class="ab-card" style="border-left-color:' + dm.color + '">' +
-          '<div class="cmp-panel-hdr"><h3>' + esc(dc.title) + '</h3><span class="cmp-kicker">59 ms full-duplex</span></div>' +
+        ah += '<div class="ab-card">' +
+          '<div class="cmp-panel-hdr"><h3 style="display:inline-flex;align-items:center;gap:7px"><span class="rl-dot" style="background:' + dm.color + '"></span>' + esc(dc.title) + '</h3><span class="cmp-kicker">59 ms full-duplex</span></div>' +
           '<p class="ab-res">' + esc(dc.hint) + '</p>' +
           '<div class="cmp-aud-row" id="cmp-duplex-row" data-dur="' + esc(dc.dur) + '">' +
             '<audio preload="metadata" src="' + esc(dc.url) + '"></audio>' +
@@ -3968,8 +4158,8 @@ window.__BM_DATA__ = {pjson};
       ah += items.map(m => {{
         const p = stage.paired_ab[m.name];
         if (!p) return "";
-        return '<div class="ab-card cmp-clean-card" style="border-left-color:' + m.color + '">' +
-          '<div class="ab-prob">' + esc(m.short || m.name) + ' solves: ' + esc(p.problem) + '</div>' +
+        return '<div class="ab-card cmp-clean-card">' +
+          '<div class="ab-prob"><span class="rl-dot" style="background:' + m.color + '"></span>' + esc(m.short || m.name) + ' solves: ' + esc(p.problem) + '</div>' +
           '<p class="ab-res">' + esc(p.result) + '</p>' +
           '<div class="ab-pills">' +
             '<button type="button" class="ab-btn" data-before="1" data-url="' + esc(p.before_url) + '" data-label="' + esc(p.before_label) + '">' + esc(p.before_label) + '</button>' +
@@ -3994,8 +4184,8 @@ window.__BM_DATA__ = {pjson};
       ah += items.map(m => {{
         const sc = stage.scenarios[m.name];
         if (!sc) return "";
-        return '<div class="sc-card" style="border-left-color:' + m.color + '">' +
-          '<div class="sc-job">' + esc(m.short || m.name) + ': ' + esc(sc.job) + '</div>' +
+        return '<div class="sc-card">' +
+          '<div class="sc-job"><span class="rl-dot" style="background:' + m.color + '"></span>' + esc(m.short || m.name) + ': ' + esc(sc.job) + '</div>' +
           '<p class="sc-why">' + esc(sc.what_breaks) + '</p>' +
           '<div class="sc-chips">' + sc.metrics.map(mt =>
             '<span class="sc-chip ' + (mt.good ? 'good' : 'bad') + '">' + esc(mt.k) + ': ' + esc(mt.v) + '</span>'
@@ -4010,8 +4200,8 @@ window.__BM_DATA__ = {pjson};
       const did = stage.diarize_demo;
       if (idd && items.some(m => m.name === idd.model)) {{
         const im = items.find(m => m.name === idd.model);
-        ah += '<div class="sc-card" style="border-left-color:' + im.color + '">' +
-          '<div class="sc-job">' + esc(im.short || im.name) + ': ' + esc(idd.job) + '</div>' +
+        ah += '<div class="sc-card">' +
+          '<div class="sc-job"><span class="rl-dot" style="background:' + im.color + '"></span>' + esc(im.short || im.name) + ': ' + esc(idd.job) + '</div>' +
           '<p class="sc-why">' + esc(idd.note) + '</p>' +
           '<div style="display:flex;flex-direction:column;gap:7px;margin-top:4px">' + idd.bars.map(b =>
             '<div class="id-meter-row">' +
@@ -4024,8 +4214,8 @@ window.__BM_DATA__ = {pjson};
       }}
       if (did && items.some(m => m.name === did.model)) {{
         const dm = items.find(m => m.name === did.model);
-        ah += '<div class="ab-card" style="border-left-color:' + dm.color + '">' +
-          '<div class="ab-prob">' + esc(dm.short || dm.name) + ': ' + esc(did.job) + '</div>' +
+        ah += '<div class="ab-card">' +
+          '<div class="ab-prob"><span class="rl-dot" style="background:' + dm.color + '"></span>' + esc(dm.short || dm.name) + ': ' + esc(did.job) + '</div>' +
           '<p class="ab-res">' + esc(did.note) + '</p>' +
           '<div class="cmp-aud-row" id="cmp-diar-row" data-dur="' + esc(did.dur) + '">' +
             '<audio preload="metadata" src="' + esc(did.url) + '"></audio>' +
@@ -4186,7 +4376,7 @@ window.__BM_DATA__ = {pjson};
           '</div>' +
           '<div class="m-size">' + esc(it.size) + '<div style="color:var(--dim);font-size:11.5px;margin-top:2px">' + esc(it.languages) + '</div></div>' +
           '<div class="m-speed">' + esc(it.speed_v073) + (it.delta_v073 ? '<span class="m-delta">' + esc(it.delta_v073) + '</span>' : '') + '</div>' +
-          '<span class="m-chev">Details</span>' +
+          '<span class="m-chev">Details &#9662;</span>' +
         '</button>' +
         '<div class="m-body">' +
           '<div class="m-grid">' +
@@ -4209,7 +4399,7 @@ window.__BM_DATA__ = {pjson};
         const row = btn.closest(".m-row");
         const open = row.classList.toggle("open");
         btn.setAttribute("aria-expanded", open ? "true" : "false");
-        btn.querySelector(".m-chev").textContent = open ? "Hide" : "Details";
+        btn.querySelector(".m-chev").innerHTML = open ? "Hide &#9652;" : "Details &#9662;";
       }});
     }});
     list.querySelectorAll(".m-jump-cmp").forEach(btn => {{
@@ -4281,9 +4471,9 @@ window.__BM_DATA__ = {pjson};
   function renderCaps() {{
     document.getElementById("cap-pills").innerHTML = groups.map(g => {{
       const cnt = g === "All" ? D.capabilities.length : D.capabilities.filter(c => c.group === g).length;
-      return '<button type="button" class="pill' + (capGrp === g ? ' active' : '') + '" data-g="' + esc(g) + '">' + esc(g) + ' (' + cnt + ')</button>';
+      return '<button type="button" class="sub-pill' + (capGrp === g ? ' active' : '') + '" data-g="' + esc(g) + '">' + esc(g) + ' (' + cnt + ')</button>';
     }}).join("");
-    document.querySelectorAll("#cap-pills .pill").forEach(b => b.addEventListener("click", () => {{ capGrp = b.dataset.g; renderCaps(); }}));
+    document.querySelectorAll("#cap-pills .sub-pill").forEach(b => b.addEventListener("click", () => {{ capGrp = b.dataset.g; renderCaps(); }}));
     const items = capGrp === "All" ? D.capabilities : D.capabilities.filter(c => c.group === capGrp);
     const list = document.getElementById("cap-list");
     list.innerHTML = items.map(c =>
@@ -4295,7 +4485,7 @@ window.__BM_DATA__ = {pjson};
           '</div>' +
           '<div class="m-size">' + esc(c.group) + '</div>' +
           '<div class="m-speed" style="font-weight:500;color:var(--text)">' + esc(c.hardware) + '</div>' +
-          '<span class="m-chev">Config</span>' +
+          '<span class="m-chev">Config &#9662;</span>' +
         '</button>' +
         '<div class="m-body">' +
           '<div class="m-foot" style="border-top:0;margin-top:8px;padding-top:4px">' +
@@ -4310,7 +4500,7 @@ window.__BM_DATA__ = {pjson};
         const row = btn.closest(".m-row");
         const open = row.classList.toggle("open");
         btn.setAttribute("aria-expanded", open ? "true" : "false");
-        btn.querySelector(".m-chev").textContent = open ? "Hide" : "Config";
+        btn.querySelector(".m-chev").innerHTML = open ? "Hide &#9652;" : "Config &#9662;";
       }});
     }});
   }}
@@ -4318,13 +4508,17 @@ window.__BM_DATA__ = {pjson};
 
   // Tabbed Engineering Reference panel (supports direct #capabilities / #parity-gates / #ruled-out links)
   function setRefTab(tab) {{
-    document.querySelectorAll("#ref-tabs .pill").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+    document.querySelectorAll("#ref-tabs .ref-tab").forEach(b => {{
+      const on = b.dataset.tab === tab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    }});
     ["capabilities", "parity-gates", "ruled-out"].forEach(k => {{
       const el = document.getElementById("pane-" + k);
       if (el) el.style.display = (k === tab) ? "block" : "none";
     }});
   }}
-  document.querySelectorAll("#ref-tabs .pill").forEach(b => b.addEventListener("click", () => setRefTab(b.dataset.tab)));
+  document.querySelectorAll("#ref-tabs .ref-tab").forEach(b => b.addEventListener("click", () => setRefTab(b.dataset.tab)));
   const initHash = (location.hash || "").replace(/^#/, "");
   if (["capabilities", "parity-gates", "ruled-out"].includes(initHash)) setRefTab(initHash);
 }})();
@@ -4413,10 +4607,15 @@ def build_releases(catalog: dict, releases: dict) -> str:
 .ch-bg { flex: 1; height: 14px; border-radius: 999px; background: #0d111a; border: 1px solid #2b354b; overflow: hidden; }
 .ch-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #6e86aa, #8ea8ce); width: 0%; transition: width 700ms var(--ease-out); }
 .ch-fill.latest { background: linear-gradient(90deg, #f26c0c, #ff923c); }
-.tl-cnt { font: 700 12px/1 var(--mono); color: #cfdcf0; white-space: nowrap; min-width: 58px; text-align: right; }
+.tl-cnt { font: 700 12px/1 var(--mono); color: #cfdcf0; white-space: nowrap; min-width: 118px; text-align: right; }
 .tl-row.latest .tl-cnt { color: var(--accent); }
-.tl-hl { font-size: 12.8px; line-height: 1.4; color: var(--text); }
-.tl-jump { font: 600 11px/1 var(--mono); color: var(--muted); white-space: nowrap; }
+.tl-hl { font-size: 12.8px; line-height: 1.45; color: var(--text); }
+.tl-jump {
+  font: 700 11.5px/1 var(--mono); color: var(--text); background: var(--surface-2);
+  border: 1px solid var(--line-strong); padding: 6px 10px; border-radius: 8px; white-space: nowrap;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+.tl-row:hover .tl-jump { border-color: var(--accent-border); color: var(--ink); background: var(--accent-soft); }
 
 .ms-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .ms-card {
@@ -4443,7 +4642,8 @@ def build_releases(catalog: dict, releases: dict) -> str:
   background: var(--surface-3); color: var(--ink); border: 1px solid var(--line-strong);
   border-radius: 8px; padding: 7px 10px; font: 700 13px/1.2 var(--mono);
 }
-.cmp-summary { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cmp-summary { margin-left: auto; font: 600 12.5px/1.3 var(--mono); color: var(--muted); white-space: nowrap; }
+.cmp-summary b { color: var(--ink); }
 
 .rel-section { margin-bottom: 34px; scroll-margin-top: 120px; }
 .rel-head {
@@ -4464,7 +4664,13 @@ def build_releases(catalog: dict, releases: dict) -> str:
 .hl-title { font-size: 15px; font-weight: 700; color: var(--ink); }
 .hl-sub { font-size: 13px; color: var(--muted); margin-top: 2px; }
 .hl-gain { font: 700 13px/1.2 var(--mono); color: var(--accent); text-align: right; white-space: nowrap; }
-.hl-tog { font: 600 11.5px/1 var(--mono); color: var(--muted); padding: 4px 8px; border-radius: 6px; border: 1px solid var(--line); }
+.hl-tog {
+  display: inline-flex; align-items: center; gap: 5px;
+  font: 700 12px/1 var(--mono); color: var(--text); background: var(--surface-2);
+  padding: 6px 11px; border-radius: 8px; border: 1px solid var(--line-strong); white-space: nowrap;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+.hl-btn:hover .hl-tog { border-color: var(--accent-border); color: var(--ink); background: var(--accent-soft); }
 .hl-detail {
   display: none; padding: 12px 14px 16px; background: var(--surface-3); border-top: 1px solid #181c28;
 }
@@ -4539,7 +4745,7 @@ def build_releases(catalog: dict, releases: dict) -> str:
         <div class="chart-top">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
             <strong style="font-size:14px;color:var(--ink)">All {len(releases['releases'])} Releases (v0.1.0 -&gt; {ver})</strong>
-            <span style="font-size:12.5px;color:var(--muted)">Click any release row to jump to its details below.</span>
+            <span style="font-size:12.5px;color:var(--muted)">Cumulative tracked changes per release. Click any row to jump below.</span>
           </div>
           <a class="text-link" href="benchmarks.html#measured" style="font-size:13px">Per-model Before vs. Now bars &rarr;</a>
         </div>
@@ -4589,10 +4795,10 @@ window.__REL_DATA__ = {pjson};
     wrap.innerHTML = rows.map((x, i) => {{
       const isLast = i === rows.length - 1;
       const pct = Math.max(8, Math.round((x.cum / maxCum) * 100));
-      const hl = (x.rel.note || "").split(".")[0];
+      const hl = (x.rel.note || "").replace(/\\.$/, "");
       return '<button type="button" class="tl-row' + (isLast ? ' latest' : '') + '" data-ver="' + esc(x.rel.version) + '">' +
         '<div class="tl-ver">' + esc(x.rel.version) + '<small>' + esc(x.rel.date) + '</small></div>' +
-        '<div class="tl-bar-wrap"><div class="ch-bg"><div class="ch-fill' + (isLast ? ' latest' : '') + '" data-w="' + pct + '"></div></div><span class="tl-cnt">' + x.cum + ' (+' + x.added + ')</span></div>' +
+        '<div class="tl-bar-wrap"><div class="ch-bg"><div class="ch-fill' + (isLast ? ' latest' : '') + '" data-w="' + pct + '"></div></div><span class="tl-cnt">' + x.cum + ' changes (+' + x.added + ')</span></div>' +
         '<div class="tl-hl">' + esc(hl) + '</div>' +
         '<span class="tl-jump">Details &darr;</span>' +
       '</button>';
@@ -4659,7 +4865,7 @@ window.__REL_DATA__ = {pjson};
               '<span class="tag ' + (kindTag[it.kind] || 'tag-dim') + '">' + esc(it.kind) + '</span>' +
               '<div><div class="hl-title">' + esc(it.title) + '</div><div class="hl-sub">' + esc(it.summary) + '</div></div>' +
               '<span class="hl-gain">' + esc(it.gain) + '</span>' +
-              '<span class="hl-tog">Details</span>' +
+              '<span class="hl-tog">Details &#9662;</span>' +
             '</button>' +
             '<div class="hl-detail">' +
               ((it.before || it.after) ?
@@ -4678,11 +4884,13 @@ window.__REL_DATA__ = {pjson};
         }}).join("") + '</div></div>';
     }});
 
+    const totalShown = counts.speed + counts.footprint + counts.reliability + counts.capability;
+    const pilLabels = {{ all: "All (" + totalShown + ")", speed: "Faster (" + counts.speed + ")", footprint: "Smaller (" + counts.footprint + ")", reliability: "Fixed (" + counts.reliability + ")", capability: "New (" + counts.capability + ")" }};
+    document.querySelectorAll("#pil-filter .pill").forEach(b => {{
+      if (pilLabels[b.dataset.p]) b.textContent = pilLabels[b.dataset.p];
+    }});
     document.getElementById("cmp-summary").innerHTML =
-      '<span class="tag tag-acc">' + counts.speed + ' Faster</span>' +
-      '<span class="tag tag-blue">' + counts.footprint + ' Smaller</span>' +
-      '<span class="tag tag-ok">' + counts.reliability + ' Fixed</span>' +
-      '<span class="tag tag-dim">' + counts.capability + ' New</span>';
+      'Showing <b>' + totalShown + '</b> changes across <b>' + slice.length + '</b> ' + (slice.length === 1 ? 'release' : 'releases');
 
     const listEl = document.getElementById("rel-list");
     listEl.innerHTML = html || '<p style="color:var(--muted)">No items match this pillar filter in the selected version range.</p>';
@@ -4691,7 +4899,7 @@ window.__REL_DATA__ = {pjson};
         const row = btn.closest(".hl-row");
         const open = row.classList.toggle("open");
         btn.setAttribute("aria-expanded", open ? "true" : "false");
-        btn.querySelector(".hl-tog").textContent = open ? "Hide" : "Details";
+        btn.querySelector(".hl-tog").innerHTML = open ? "Hide &#9652;" : "Details &#9662;";
       }});
     }});
   }}
