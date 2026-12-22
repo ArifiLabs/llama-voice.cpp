@@ -952,7 +952,7 @@ std::string expand_token_en(const std::string & raw, YearMode year_mode, bool is
             {"iGPU", "I G P U"}, {"iGPUs", "I G P U's"},
             {"NPU", "N P U"}, {"NPUs", "N P U's"},
             {"TPU", "T P U"}, {"TPUs", "T P U's"},
-            {"VRAM", "V ram"},
+            {"VRAM", "vee-ram"},
             {"API", "A P I"}, {"APIs", "A P I's"},
             {"HTTP", "H T T P"}, {"HTTPS", "H T T P S"},
             {"TCP", "T C P"}, {"UDP", "U D P"}, {"SSH", "S S H"}, {"SSL", "S S L"}, {"TLS", "T L S"},

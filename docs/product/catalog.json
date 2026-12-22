@@ -126,10 +126,10 @@
     {
       "id": "pronunciation-lexicon",
       "group": "Speaking & Voices",
-      "name": "Live Custom Pronunciation Dictionary",
-      "human": "Fix how TTS pronounces brand names, names, or acronyms (e.g., Arifi = Ah-ree-fee, GGUF, Vulkan, VRAM) via file or HTTP API with live reload and zero server restart.",
+      "name": "Spoken-Prose Text Normalizer & Live Pronunciation Dictionary",
+      "human": "Built-in C++20 text normalizer automatically turns raw numbers, currency, dates, units (241.3g, 500ml), math equations, code (C++20, AVX-512), homographs, and acronyms into natural spoken prose, paired with a live-reloading custom dictionary for brand names and overrides (e.g., Arifi, GGUF, Vulkan, VRAM) with zero server restart.",
       "how": "llama-voice-server --pronunciations-file pronunciations.json  # or POST /v1/pronunciations",
-      "hardware": "0 MiB GPU (CPU lexicon)",
+      "hardware": "0 MiB GPU (pure C++20 CPU normalizer + lexicon)",
       "since": "v0.6.0",
       "verified": "v0.7.3",
       "routes": [
@@ -1139,9 +1139,9 @@
   "hero_demo": {
     "label": "Hear 12s C++20 voice output",
     "title": "Joker: Python Venv Roast (48 kHz)",
-    "meta": "Breeze-TTS-2 + 48 kHz master · 0 Python",
+    "meta": "Breeze-TTS-2 + Overtone 48 kHz · 0 Python",
     "dur": "0:12",
-    "url": "ab/audio/02_joker_venv_roast_48k.wav",
+    "url": "demo/demo_hero_joker_overtone_48k.wav?v18",
     "alt_label": "Atlas Roast",
     "alt_title": "Atlas: Cloud API Roast (48 kHz)",
     "alt_dur": "0:14",
@@ -1417,7 +1417,7 @@
           "hint": "Exact same cloned voice (WeSpeaker 0.8754), coached by plain-English --instruct into an excited keynote host via Breeze-TTS-2.",
           "transcript_label": "Directed energetic delivery:",
           "transcript": "Hold everything! Twenty-five local audio models in one tiny C++20 binary, running right on your desk with zero cloud fees!",
-          "url": "demo/demo_dir_hype_48k.wav?v13",
+          "url": "demo/demo_dir_hype_overtone_48k.wav?v18",
           "dur": "0:09"
         }
       ]
@@ -1475,9 +1475,9 @@
       ],
       "samples": [
         {
-          "label": "Play 3-Speaker Meeting (20s)",
+          "label": "Play 3-Speaker Meeting (21s)",
           "url": "demo/demo_meeting_ami_19s.wav?v13",
-          "dur": "0:20"
+          "dur": "0:21"
         }
       ]
     },
@@ -1682,14 +1682,14 @@
       "sync_ab": false,
       "clips": [
         {
-          "art": "assets/locked/scene_warm_female.jpg",
+          "art": "assets/locked/scene_podcast_duo.jpg?v18",
           "title": "2-Person Studio Podcast Banter (48 kHz)",
           "short": "2-Person Podcast (24s)",
-          "sub": "OmniVoice + AP-BWE · 48 kHz",
+          "sub": "OmniVoice + Overtone 48k",
           "dur": "0:24",
-          "hook": "Natural 4-turn studio conversation between two offline AI hosts rendered locally in one C++20 binary.",
+          "hook": "Natural 4-turn studio conversation between two offline AI hosts rendered locally in one C++20 binary, mastered to 48 kHz with Overtone Base.",
           "quote": "\"Wait, so you replaced Whisper, Piper, openWakeWord, and a denoiser with just one executable?\" \"On a mini PC, right beside your monitor.\"",
-          "url": "demo/demo_podcast_duo_48k.wav?v13"
+          "url": "demo/demo_podcast_duo_overtone_48k.wav?v18"
         },
         {
           "art": "assets/locked/scene_dimitri_fr.jpg",
@@ -1702,7 +1702,7 @@
           "url": "ab/audio/03_dimitri_franglish_datacenter_48k.wav"
         },
         {
-          "art": "assets/locked/scene_code.jpg",
+          "art": "assets/locked/scene_code.jpg?v18",
           "title": "Spoken Math, Code & Units (Kokoro 48 kHz)",
           "short": "Spoken Math & Code",
           "sub": "Kokoro-82M + Overtone 48k",
@@ -2791,7 +2791,7 @@
             ],
             "sample": {
               "url": "ab/audio/05c_apbwe_after_restored_48k.wav",
-              "dur": "0:06",
+              "dur": "0:11",
               "label": "AP-BWE: 8 kHz Intercom -> 48 kHz",
               "same_prompt": false
             }
@@ -2857,7 +2857,7 @@
             ],
             "sample": {
               "url": "ab/audio/05b_overtone_after_restored_48k.wav",
-              "dur": "0:06",
+              "dur": "0:11",
               "label": "Overtone: 8 kHz Intercom -> 48 kHz",
               "same_prompt": false
             }
@@ -2890,7 +2890,7 @@
             ],
             "sample": {
               "url": "demo/demo_edgein_duplex.wav",
-              "dur": "0:12",
+              "dur": "0:17",
               "label": "EdgeIn-Omni-2B: 59.2 ms Live Call",
               "same_prompt": false
             }
@@ -3014,7 +3014,7 @@
             ],
             "sample": {
               "url": "demo/demo_fan_02_dpdfnet8_48k.wav",
-              "dur": "0:09",
+              "dur": "0:11",
               "label": "DPDFNet-8 48 kHz: Fan Removed",
               "same_prompt": false
             }
@@ -3047,7 +3047,7 @@
             ],
             "sample": {
               "url": "demo/demo_voxlock_02_after_voxlock.wav",
-              "dur": "0:08",
+              "dur": "0:05",
               "label": "VoxLock: Isolated Target Voice",
               "same_prompt": false
             }
@@ -3080,7 +3080,7 @@
             ],
             "sample": {
               "url": "demo/demo_aec_02_after_aec.wav",
-              "dur": "0:09",
+              "dur": "0:07",
               "label": "Loopback AEC: 26.26 dB Echo Cancelled",
               "same_prompt": false
             }
@@ -3092,7 +3092,7 @@
           "Ceva-IP DPDFNet (5 models)": {
             "problem": "Roaring kitchen fan / HVAC noise next to your mic",
             "result": "Strips broadband fan noise cleanly on CPU (0 MiB GPU) while keeping soft consonants intact.",
-            "dur": "0:09",
+            "dur": "0:11",
             "before_label": "Before: Raw Mic + Roaring Fan",
             "before_url": "demo/demo_fan_01_before_5db.wav?v13",
             "after_label": "After: DPDFNet-8 48 kHz Clean",
@@ -3101,7 +3101,7 @@
           "VoxLock TSE": {
             "problem": "A second person or TV talking directly over you",
             "result": "Locks onto your enrolled voiceprint in 24 ms on CPU and mutes the competing speaker.",
-            "dur": "0:08",
+            "dur": "0:05",
             "before_label": "Before: 2 People Talking At Once",
             "before_url": "demo/demo_voxlock_01_before_mix.wav?v13",
             "after_label": "After: VoxLock Target Voice Only",
@@ -3110,7 +3110,7 @@
           "5 Built-In Acoustic DSPs": {
             "problem": "Loud music or assistant speech blasting from your speakers",
             "result": "Cancels 26.26 dB of desktop/Bluetooth loudspeaker echo with 0 bytes of external model weights.",
-            "dur": "0:09",
+            "dur": "0:07",
             "before_label": "Before: Loud Speaker Echo",
             "before_url": "demo/demo_aec_01_before_echo.wav?v13",
             "after_label": "After: Loopback AEC (26.3 dB)",
