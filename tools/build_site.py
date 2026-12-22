@@ -2737,9 +2737,10 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
 .pr-btn.active .pr-radio { border-color: var(--accent); }
 .pr-btn.active .pr-radio::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
 .pr-btn strong { display: block; font-size: 14px; color: var(--ink); }
-.pr-btn span { display: block; font-size: 12.5px; color: var(--muted); }
-.pr-mem { font: 600 11.5px/1.45 var(--mono); color: var(--ink); text-align: right; white-space: nowrap; }
-.pr-mem .pr-k { display: inline; font-size: 10.5px; color: var(--dim); font-weight: 600; margin-right: 4px; text-transform: uppercase; }
+.pr-btn > div:not(.pr-mem) > span { display: block; font-size: 12.5px; color: var(--muted); }
+.pr-mem { font: 600 11.5px/1.5 var(--mono); color: var(--ink); text-align: right; white-space: nowrap; }
+.pr-mem .pr-k { display: inline; font-size: 10.5px; color: var(--dim); font-weight: 600; margin-right: 5px; text-transform: uppercase; }
+.pr-mem span { display: inline; }
 
 .play-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 36px; align-items: start; }
 .step-list { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 14px; }
