@@ -2684,7 +2684,7 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
       <div class="ph-row">
         <div class="ph-main">
           <h1>Up and running in minutes.</h1>
-          <p class="lead">Download one archive for Linux, Windows, macOS, or Docker, pull a starter pack, and start talking locally.</p>
+          <p class="lead">One archive for Linux, Windows, macOS, or Docker. Plug into Home Assistant (Wyoming), voice typing, voice cloning, or OpenAI &amp; MCP locally.</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
           <a class="jump-chip" href="#quick-install">Install</a>

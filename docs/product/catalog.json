@@ -1134,7 +1134,7 @@
     "hf_gguf_files_total": 70,
     "ctest_suites_total": 48,
     "hero_headline": "Local voice AI, in one binary.",
-    "hero_sub": "Transcribe speech, clone voices, clean noisy mics, and hold live two-way voice calls right on your own machine. No cloud fees, no Python setup."
+    "hero_sub": "Power Home Assistant voice, offline dictation, voice cloning, noisy-mic cleanup, and live two-way voice calls right on your own machine. No cloud fees, no Python setup."
   },
   "hero_demo": {
     "label": "Hear 12s C++20 voice output",
@@ -1316,7 +1316,7 @@
     },
     {
       "id": "smart-home",
-      "name": "Smart Home",
+      "name": "Home Assistant",
       "short": "Hands-free over loud speakers",
       "summary": "Always-on custom wake words, speaker echo cancellation, and owner voice verification for Home Assistant without starving your local LLM.",
       "visual": "assets/locked/real_ui_enroll.png?v14",
