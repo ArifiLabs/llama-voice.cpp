@@ -934,6 +934,7 @@ h2 {{
   overflow: hidden;
   display: grid;
   grid-template-columns: minmax(0, 300px) minmax(0, 1fr);
+  min-height: 318px;
 }}
 .aud-art {{
   position: relative;
@@ -1375,7 +1376,7 @@ h2 {{
   }}
   .cat-rail::-webkit-scrollbar {{ display: none; }}
   .cat-btn {{ width: auto; white-space: nowrap; flex-shrink: 0; }}
-  .aud-stage {{ grid-template-columns: 1fr; }}
+  .aud-stage {{ grid-template-columns: 1fr; min-height: 0; }}
   .aud-art {{ min-height: 0; aspect-ratio: 16 / 9; }}
 }}
 

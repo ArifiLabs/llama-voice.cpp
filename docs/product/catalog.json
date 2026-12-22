@@ -1179,7 +1179,7 @@
       "name": "Voice Typing",
       "short": "Dictate into any app",
       "summary": "Press one key, talk normally, and watch clean text appear in whatever app you are typing in, with no internet delay.",
-      "visual": "assets/locked/scene_code.jpg",
+      "visual": "assets/locked/scene_code.jpg?v18",
       "visual_kind": "scene",
       "flow": [
         "Microphone",
@@ -1194,149 +1194,41 @@
       "then": "Hold your push-to-talk hotkey in any editor, browser, or chat window on Linux, Windows, or macOS.",
       "sync_ab": false,
       "proof_mode": "words",
-      "proof_header": "Live Cohere Nano output (124 ms total, 85x RT, word-aligned)",
+      "proof_header": "Live Cohere Nano output (176 ms total, 65.5x RT, word-aligned)",
       "proof_words": [
-        {
-          "word": "Hey",
-          "start": 0.05,
-          "end": 0.21
-        },
-        {
-          "word": "team,",
-          "start": 0.21,
-          "end": 0.63
-        },
-        {
-          "word": "please",
-          "start": 0.8,
-          "end": 1.16
-        },
-        {
-          "word": "merge",
-          "start": 1.16,
-          "end": 1.49
-        },
-        {
-          "word": "the",
-          "start": 1.49,
-          "end": 1.57
-        },
-        {
-          "word": "pull",
-          "start": 1.57,
-          "end": 1.81
-        },
-        {
-          "word": "request",
-          "start": 1.82,
-          "end": 2.33
-        },
-        {
-          "word": "before",
-          "start": 2.33,
-          "end": 2.61
-        },
-        {
-          "word": "3",
-          "start": 2.61,
-          "end": 2.95
-        },
-        {
-          "word": "30",
-          "start": 2.95,
-          "end": 3.24
-        },
-        {
-          "word": "p.m.,",
-          "start": 3.24,
-          "end": 3.76
-        },
-        {
-          "word": "ship",
-          "start": 4.09,
-          "end": 4.43
-        },
-        {
-          "word": "the",
-          "start": 4.43,
-          "end": 4.52
-        },
-        {
-          "word": "release",
-          "start": 4.52,
-          "end": 4.93
-        },
-        {
-          "word": "notes",
-          "start": 4.93,
-          "end": 5.23
-        },
-        {
-          "word": "tonight,",
-          "start": 5.23,
-          "end": 5.59
-        },
-        {
-          "word": "and",
-          "start": 5.68,
-          "end": 5.8
-        },
-        {
-          "word": "confirm",
-          "start": 5.8,
-          "end": 6.29
-        },
-        {
-          "word": "memory",
-          "start": 6.29,
-          "end": 6.66
-        },
-        {
-          "word": "stays",
-          "start": 6.66,
-          "end": 7.07
-        },
-        {
-          "word": "under",
-          "start": 7.07,
-          "end": 7.24
-        },
-        {
-          "word": "490",
-          "start": 7.24,
-          "end": 8.22
-        },
-        {
-          "word": "megabytes",
-          "start": 8.22,
-          "end": 8.84
-        },
-        {
-          "word": "with",
-          "start": 9.11,
-          "end": 9.26
-        },
-        {
-          "word": "zero",
-          "start": 9.26,
-          "end": 9.67
-        },
-        {
-          "word": "cloud",
-          "start": 9.67,
-          "end": 10.1
-        },
-        {
-          "word": "lag.",
-          "start": 10.1,
-          "end": 10.47
-        }
+        {"word": "Hey", "start": 0.04, "end": 0.18},
+        {"word": "team,", "start": 0.18, "end": 0.63},
+        {"word": "please", "start": 1.13, "end": 1.41},
+        {"word": "merge", "start": 1.41, "end": 1.74},
+        {"word": "the", "start": 1.74, "end": 1.83},
+        {"word": "pull", "start": 1.83, "end": 2.05},
+        {"word": "request", "start": 2.05, "end": 2.59},
+        {"word": "before", "start": 2.6, "end": 2.94},
+        {"word": "3", "start": 2.94, "end": 3.18},
+        {"word": "30", "start": 3.18, "end": 3.49},
+        {"word": "p.m.,", "start": 3.49, "end": 3.97},
+        {"word": "ship", "start": 4.52, "end": 4.76},
+        {"word": "the", "start": 4.76, "end": 4.86},
+        {"word": "release", "start": 4.86, "end": 5.26},
+        {"word": "notes", "start": 5.27, "end": 5.59},
+        {"word": "tonight,", "start": 5.59, "end": 6.05},
+        {"word": "and", "start": 6.52, "end": 6.69},
+        {"word": "confirm", "start": 6.69, "end": 7.17},
+        {"word": "memory", "start": 7.17, "end": 7.59},
+        {"word": "stays", "start": 7.59, "end": 8.04},
+        {"word": "under", "start": 8.04, "end": 8.29},
+        {"word": "490", "start": 8.29, "end": 9.17},
+        {"word": "megabytes", "start": 9.17, "end": 9.89},
+        {"word": "with", "start": 9.9, "end": 10.05},
+        {"word": "zero", "start": 10.05, "end": 10.47},
+        {"word": "cloud", "start": 10.47, "end": 10.85},
+        {"word": "lag.", "start": 10.85, "end": 11.23}
       ],
       "samples": [
         {
-          "label": "Play Spoken Dictation (10s)",
-          "url": "demo/demo_dictation_tech.wav?v13",
-          "dur": "0:10"
+          "label": "Play Spoken Dictation (12s)",
+          "url": "demo/demo_dictation_tech_48k.wav?v20",
+          "dur": "0:12"
         }
       ]
     },
@@ -1758,7 +1650,7 @@
         {
           "art": "assets/locked/scene_fan.jpg?v19",
           "ab_tag": "DPDFNet 48k",
-          "title": "DPDFNet-8 48 kHz HR Cleanup (18x RT CPU, 0 VRAM)",
+          "title": "DPDFNet-8 48 kHz Cleanup (18x CPU, 0 VRAM)",
           "short": "DPDFNet-8 48k CPU",
           "sub": "Native 48 kHz · 617 ms · 0 MiB GPU",
           "dur": "0:11",
