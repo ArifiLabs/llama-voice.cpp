@@ -1316,7 +1316,7 @@
     },
     {
       "id": "smart-home",
-      "name": "Home Assistant",
+      "name": "Smart Home",
       "short": "Hands-free over loud speakers",
       "summary": "Always-on custom wake words, speaker echo cancellation, and owner voice verification for Home Assistant without starving your local LLM.",
       "visual": "assets/locked/real_ui_enroll.png?v14",
