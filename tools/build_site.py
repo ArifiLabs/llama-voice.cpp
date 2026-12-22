@@ -38,6 +38,9 @@ MAIL_LINK = extract_between(TPL_TEXT, '<a href="mailto:angelo.arifi@arifilabs.co
 
 def build_overview_html(catalog: dict, scorecard: dict, releases: dict) -> str:
     ver = catalog["current_release"]
+    ver_slug = ver.lstrip("v").replace(".", "")
+    eng_total = scorecard["engines_total"]
+    dsp_total = scorecard["dsp_stages_total"]
     s = catalog["summary"]
     wf0_img = catalog["workflows"][0]["visual"]
     wf0_alt = catalog["workflows"][0]["name"]
@@ -98,7 +101,7 @@ def build_overview_html(catalog: dict, scorecard: dict, releases: dict) -> str:
 <meta property="og:title" content="llama-voice.cpp {ver} | Local C++20 Voice AI Engine">
 <meta property="og:description" content="{s['hero_sub']}">
 <meta property="og:url" content="{catalog['links']['website']}">
-<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v=073">
+<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v={ver_slug}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@ArifiLabs">
 <script type="application/ld+json">{ld_json}</script>
@@ -1640,7 +1643,7 @@ h2 {{
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
             <h3>Real audio and real numbers</h3>
           </div>
-          <p>All 25 models and 5 audio filters are tested on {ver} with automated audio quality checks, zero busy-GPU streaming stalls, and side-by-side comparisons.</p>
+          <p>All {eng_total} models and {dsp_total} audio filters are tested on {ver} with automated audio quality checks, zero busy-GPU streaming stalls, and side-by-side comparisons.</p>
           <div class="eng-links">
             <a class="text-link" href="benchmarks.html">Models &amp; Benchmarks &rarr;</a>
             <a class="text-link" href="releases.html">Release History &rarr;</a>
@@ -2591,6 +2594,7 @@ def render_shell(
     script_js: str,
 ) -> str:
     ver = catalog["current_release"]
+    ver_slug = ver.lstrip("v").replace(".", "")
     gh = catalog["links"]["github"]
     hf = catalog["links"]["hf_collection"]
     canon_url = f"https://arifilabs.com/llama-voice-cpp/{canonical_path}"
@@ -2627,7 +2631,7 @@ def render_shell(
 <meta property="og:title" content="{title}">
 <meta property="og:description" content="{description}">
 <meta property="og:url" content="{canon_url}">
-<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v=073">
+<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v={ver_slug}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@ArifiLabs">
 <script type="application/ld+json">{ld_json}</script>
@@ -2707,12 +2711,15 @@ def render_shell(
 def build_get_started(catalog: dict, scorecard: dict) -> str:
     ver = catalog["current_release"]
     gh = catalog["links"]["github"]
+    total_caps = len(catalog["capabilities"])
+    total_routes = len({r for c in catalog["capabilities"] for r in c.get("routes", [])})
     ui0_img = catalog["web_console_tabs"][0]["img"]
     ui0_alt = catalog["web_console_tabs"][0]["name"] + " Web Console tab"
     payload = {
         "ver": ver,
         "gh": gh,
         "presets": catalog["presets"],
+        "playbooks": catalog["playbooks"],
         "tabs": catalog["web_console_tabs"],
         "hardware": catalog["hardware_matrix"],
     }
@@ -2924,7 +2931,7 @@ def build_get_started(catalog: dict, scorecard: dict) -> str:
   <section class="band" id="pro-features">
     <div class="wrap">
       <h2>Built-in tools &amp; agent docs</h2>
-      <p class="sec-sub">Three extra utilities included in the box. Need all 18 capabilities, 42 routes, and exact flags? Browse the <a class="text-link" href="benchmarks.html#capabilities">full capability reference &rarr;</a> (or point AI agents to <a class="text-link" href="llms.txt">llms.txt</a> and <a class="text-link" href="capabilities.json">capabilities.json</a>).</p>
+      <p class="sec-sub">Three extra utilities included in the box. Need all {total_caps} capabilities, {total_routes} routes, and exact flags? Browse the <a class="text-link" href="benchmarks.html#capabilities">full capability reference &rarr;</a> (or point AI agents to <a class="text-link" href="llms.txt">llms.txt</a> and <a class="text-link" href="capabilities.json">capabilities.json</a>).</p>
       <div class="tools-grid" id="power-tools">
         <div class="tool-col">
           <span class="tag tag-acc" style="align-self:flex-start">616 KiB custom head</span>
@@ -3049,87 +3056,8 @@ window.__GS_DATA__ = {pjson};
   document.getElementById("gs-copy").addEventListener("click", e => copyText(document.getElementById("gs-cmds").dataset.raw || "", e.currentTarget));
   renderQs();
 
-  // Playbooks
-  const PLAYBOOKS = [
-    {{
-      id: "dictation", name: "Voice Typing",
-      title: "Push-to-talk dictation into any desktop app",
-      summary: "Run completely on CPU (0 MiB GPU) or Vulkan. Press a hotkey, speak naturally, and release to paste clean punctuated text straight into your cursor.",
-      steps: [
-        ["Download the Lite pack (485 MiB)", "Pulls Cohere 2.0 Nano STT + DPDFNet-8 denoiser + SAVA VAD."],
-        ["Launch llama-voice-dictate", "Runs quietly in the background and binds your push-to-talk hotkey."],
-        ["Speak into any editor, browser, or terminal", "Types locally with zero cloud latency and 0.0% clean WER."]
-      ],
-      kv: [["Models", "Cohere Nano + DPDFNet-8"], ["VRAM", "0 MiB (CPU mode)"], ["Speed", "64.5x RT GPU / 10x CPU"]],
-      codeHdr: "Desktop dictation launch",
-      code: "$ llama-voice-cli --download lite\\n$ llama-voice-dictate --models-dir models --cpu\\n\\n# Optional: use Vulkan GPU for 49 ms transcription\\n$ llama-voice-dictate --models-dir models"
-    }},
-    {{
-      id: "home-assistant", name: "Home Assistant",
-      title: "Always-on smart home over loud speakers",
-      summary: "Drop-in Wyoming protocol replacement for openWakeWord, Whisper, and Piper in one process, with Bluetooth loopback AEC and owner Voice ID.",
-      steps: [
-        ["Start the Balanced profile with loopback AEC", "Monitors your host speaker output automatically (PipeWire/Pulse) with up to 400 ms Bluetooth delay lock."],
-        ["Enroll your Voice ID at http://localhost:8080/?tab=enroll", "Optional: prevents TV dialogue or guests from hijacking smart-home commands."],
-        ["Add 3 Wyoming integrations in Home Assistant", "Point Wake Word to :10400, Speech-to-Text to :10301, and Text-to-Speech to :10207."]
-      ],
-      kv: [["Wake Port", "10400"], ["STT Port", "10301"], ["TTS Port", "10207"], ["Busy GPU", "0.0 ms stall (auto CPU vocoder)"]],
-      codeHdr: "Smart home server (Wyoming + Loopback AEC)",
-      code: "$ llama-voice-cli --download balanced\\n$ llama-voice-server --profile balanced \\\\\\n    --aec-loopback auto --aec-res \\\\\\n    --vocoder-backend auto --idle-sleep-s 300\\n\\n# Home Assistant -> Settings -> Integrations -> Wyoming:\\n#   Wake: 127.0.0.1:10400 | STT: 127.0.0.1:10301 | TTS: 127.0.0.1:10207"
-    }},
-    {{
-      id: "cloning", name: "Voice Cloning",
-      title: "Clone from 5 to 10s audio or describe a new voice",
-      summary: "Render zero-shot voice clones across 600+ languages in OmniVoice, act with inline cues in Breeze-TTS-2, or batch-render full audiobooks.",
-      steps: [
-        ["Grab a clean 5 to 10 second clip", "Or skip audio completely and describe the voice with --instruct."],
-        ["Clone from CLI or Web Console (?tab=tts)", "Optionally add --ap-bwe for deterministic 48 kHz studio bandwidth."],
-        ["Save a reusable .voice file", "Use --save-voice my_speaker.voice so future lines skip re-encoding."]
-      ],
-      kv: [["Engines", "OmniVoice (600+ langs), Breeze-TTS-2, Qwen3-TTS"], ["48 kHz Finish", "AP-BWE / LavaSR v2"]],
-      codeHdr: "Zero-shot voice cloning + 48 kHz studio master",
-      code: "$ llama-voice-cli --omnivoice models/omnivoice-q5_0.gguf \\\\\\n    --dac models/higgs-dac-decoder-f16.gguf \\\\\\n    --clone-encoder models/higgs-codec-encoder-f16.gguf \\\\\\n    --clone-wav ref.wav --clone-text \\"Exact reference words.\\" \\\\\\n    --save-voice speaker.voice \\\\\\n    --ap-bwe models/ap-bwe-24k-48k-q8_0.gguf \\\\\\n    --text \\"Brand-new narration rendered completely offline.\\" \\\\\\n    --out output_48k.wav"
-    }},
-    {{
-      id: "meetings", name: "Meeting Notes",
-      title: "8-speaker meeting diarization & transcript export",
-      summary: "Separate overlapping speakers at 361x real-time with Nemotron-3-Diarization, match enrolled voices, and export clean SRT, VTT, or JSON.",
-      steps: [
-        ["Start Studio profile (or use CLI directly)", "Loads Nemotron 8-speaker diarization + WeSpeaker + Cohere Nano."],
-        ["Open http://localhost:8080/?tab=diar", "Stream a live room mic or drop any meeting WAV/MP3/FLAC file."],
-        ["Export speaker-labeled notes", "Download timestamped SRT, VTT, or JSON with zero cloud uploads."]
-      ],
-      kv: [["Capacity", "Up to 8 overlapping speakers"], ["Diar Speed", "361x RT GPU / 110x CPU"], ["Exports", "SRT, VTT, JSON"]],
-      codeHdr: "CLI offline meeting diarization + transcription",
-      code: "$ llama-voice-cli --diarizer models/Nemotron-3-Diarization.q8_0.gguf \\\\\\n    --in meeting.wav --out speakers.json\\n$ llama-voice-cli --stt models/cohere-transcribe-2.0-nano-q5_0.gguf \\\\\\n    --in meeting.wav --timestamps --json-stats"
-    }},
-    {{
-      id: "duplex", name: "Interruptible Chat",
-      title: "Live full-duplex speech-to-speech voice calls",
-      summary: "Talk naturally and interrupt mid-sentence with EdgeIn-Omni-2B (59 to 71 ms start) in one 1.63 GiB 4-file GGUF pack, plus optional handoff to your larger LLM.",
-      steps: [
-        ["Pull the 4-file EdgeIn-Omni-2B GGUF pack (1.63 GiB)", "Shrunk 3.9x from 6.4 GiB PyTorch while locking 12 Hz codec layers in F16/Q8_0."],
-        ["Launch the duplex profile", "Optionally add --agent-sock to route web search or smart-home tool calls to your local LLM."],
-        ["Open http://localhost:8080/?tab=duplex and click Start Call", "Enable Room Speaker Echo Guard if using open desk speakers without headphones."]
-      ],
-      kv: [["First Audio", "59 to 71 ms"], ["Model Pack", "1.63 GiB (4 GGUFs)"], ["Barge-In", "Mid-word yield (0.97+)"]],
-      codeHdr: "Full-duplex live call server",
-      code: "$ llama-voice-cli --download duplex-edgein\\n$ llama-voice-server --profile duplex --port 8080\\n\\n# Open in browser: http://localhost:8080/?tab=duplex"
-    }},
-    {{
-      id: "api-mcp", name: "OpenAI API & MCP",
-      title: "Drop-in OpenAI audio endpoints and native MCP tools",
-      summary: "Works immediately with Open-WebUI, Python/Node OpenAI SDKs, and MCP-compatible coding agents (Antigravity, Cursor) on localhost:8080.",
-      steps: [
-        ["Point any OpenAI client to http://127.0.0.1:8080/v1", "Supports /v1/audio/speech, /v1/audio/transcriptions, /v1/audio/denoise, /v1/audio/aec, and /v1/realtime WS."],
-        ["Connect coding agents via POST /mcp", "Exposes transcribe, speak, clone, denoise, and diarize directly over MCP."],
-        ["Test visually in Denoise & Echo Lab (?tab=lab)", "Compare raw vs cleaned audio and inspect live /v1/aec/status telemetry."]
-      ],
-      kv: [["HTTP Base", "http://127.0.0.1:8080/v1"], ["Realtime WS", "ws://127.0.0.1:8080/v1/realtime"], ["MCP", "POST /mcp"]],
-      codeHdr: "OpenAI-compatible curl + MCP registration",
-      code: "# Text-to-Speech (OpenAI drop-in)\\n$ curl http://127.0.0.1:8080/v1/audio/speech \\\\\\n    -H \\"Content-Type: application/json\\" \\\\\\n    -d '{{\\"model\\":\\"omnivoice\\",\\"voice\\":\\"af_heart\\",\\"input\\":\\"Hello locally!\\"}}' -o out.wav\\n\\n# Speech-to-Text (OpenAI drop-in)\\n$ curl http://127.0.0.1:8080/v1/audio/transcriptions -F file=@clip.wav\\n\\n# MCP Endpoint for Antigravity / Cursor / Open-WebUI:\\n#   http://127.0.0.1:8080/mcp"
-    }}
-  ];
+  // Playbooks (loaded dynamically from docs/product/catalog.json)
+  const PLAYBOOKS = D.playbooks || [];
 
   let pbIdx = 0;
   const pbTabs = document.getElementById("pb-tabs");
@@ -3224,7 +3152,10 @@ def _enrich_compare_scores(compare: dict) -> dict:
 
 def build_benchmarks(catalog: dict, scorecard: dict) -> str:
     ver = catalog["current_release"]
+    eng_total = scorecard["engines_total"]
+    dsp_total = scorecard["dsp_stages_total"]
     total_routes = len({r for c in catalog["capabilities"] for r in c.get("routes", [])})
+    total_cli_modes = len({m for c in catalog["capabilities"] for m in c.get("cli_modes", []) if m and m[0].isupper()})
     payload = {
         "ver": ver,
         "rig": catalog["reference_rig"]["label"],
@@ -3601,12 +3532,12 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
       <div class="ph-row">
         <div class="ph-main">
           <h1>Hear and compare every voice model.</h1>
-          <p class="lead">Pick a job below to hear real audio samples, compare speed vs. file size side by side, and inspect full {ver} benchmarks (25 models + 5 filters, {scorecard['agnosticism_and_tests']['ctest_total']}/{scorecard['agnosticism_and_tests']['ctest_total']} tests).</p>
+          <p class="lead">Pick a job below to hear real audio samples, compare speed vs. file size side by side, and inspect full {ver} benchmarks ({eng_total} models + {dsp_total} filters, {scorecard['agnosticism_and_tests']['ctest_total']}/{scorecard['agnosticism_and_tests']['ctest_total']} tests).</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
           <a class="jump-chip" href="#compare">Compare Engines</a>
           <a class="jump-chip" href="#measured">Before vs. Now</a>
-          <a class="jump-chip" href="#explorer">All 25 Models</a>
+          <a class="jump-chip" href="#explorer">All {eng_total} Models</a>
           <a class="jump-chip" href="#reference">Engineering Reference</a>
         </nav>
       </div>
@@ -3681,7 +3612,7 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
 
   <section class="band" id="explorer">
     <div class="wrap">
-      <h2>Browse all 25 models &amp; downloads</h2>
+      <h2>Browse all {eng_total} models &amp; downloads</h2>
       <p class="sec-sub">Filter by job or search any model to open engineering notes, exact commands, and HuggingFace links (measured on {catalog['reference_rig']['label']}).</p>
       <div class="filter-row">
         <div class="pill-bar" id="stage-pills"></div>
@@ -3695,7 +3626,7 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
     <div class="wrap">
       <span id="capabilities"></span><span id="parity-gates"></span><span id="ruled-out"></span>
       <h2>Engineering Reference</h2>
-      <p class="sec-sub">Switch tabs below to inspect all {total_routes} server routes and 20 CLI modes, quantization parity locks, and architectures we benchmarked and rejected (AI guides: <a class="text-link" href="llms.txt">llms.txt</a>, <a class="text-link" href="capabilities.json">capabilities.json</a>).</p>
+      <p class="sec-sub">Switch tabs below to inspect all {total_routes} server routes and {total_cli_modes} CLI modes, quantization parity locks, and architectures we benchmarked and rejected (AI guides: <a class="text-link" href="llms.txt">llms.txt</a>, <a class="text-link" href="capabilities.json">capabilities.json</a>).</p>
       <div class="ref-seg-tabs" id="ref-tabs" role="tablist">
         <button type="button" class="ref-tab active" data-tab="capabilities" role="tab" aria-selected="true">Capabilities &amp; {total_routes} Routes</button>
         <button type="button" class="ref-tab" data-tab="parity-gates" role="tab" aria-selected="false">Quantization Parity Gates ({len(catalog['quantization_gates'])})</button>
@@ -4528,7 +4459,7 @@ window.__BM_DATA__ = {pjson};
     return render_shell(
         active_room="benchmarks",
         title=f"Models & Benchmarks | llama-voice.cpp {ver} by Arifi Labs",
-        description=f"All 25 neural audio models and 5 zero-VRAM CPU DSPs verified on {ver}, with interactive side-by-side comparison, quantization parity gates, and ruled-out engineering benchmarks.",
+        description=f"All {eng_total} neural audio models and {dsp_total} zero-VRAM CPU DSPs verified on {ver}, with interactive side-by-side comparison, quantization parity gates, and ruled-out engineering benchmarks.",
         canonical_path="benchmarks.html",
         catalog=catalog,
         extra_css=extra_css,
@@ -4556,8 +4487,11 @@ def _count_catalog_audio_clips(catalog: dict) -> int:
     return len(seen)
 
 
-def build_releases(catalog: dict, releases: dict) -> str:
+def build_releases(catalog: dict, scorecard: dict, releases: dict) -> str:
     ver = catalog["current_release"]
+    eng_total = scorecard["engines_total"]
+    dsp_total = scorecard["dsp_stages_total"]
+    ctest_total = scorecard["agnosticism_and_tests"]["ctest_total"]
     total_clips = _count_catalog_audio_clips(catalog)
     total_wins = sum(len(r["items"]) for r in releases["releases"])
     p_cnt = {"speed": 0, "footprint": 0, "reliability": 0, "capability": 0}
@@ -4707,7 +4641,7 @@ def build_releases(catalog: dict, releases: dict) -> str:
           <p class="lead">See how voice speed, noisy-room reliability, and language support improved across {len(releases['releases'])} releases, or click any update for full engineering details and commits.</p>
         </div>
         <nav class="jump-row" aria-label="Jump to section">
-          <a class="jump-chip" href="#trends">10-Release Growth</a>
+          <a class="jump-chip" href="#trends">{len(releases['releases'])}-Release Growth</a>
           <a class="jump-chip" href="#changelog">Version Comparator</a>
         </nav>
       </div>
@@ -4722,8 +4656,8 @@ def build_releases(catalog: dict, releases: dict) -> str:
       <div class="tr-kpis">
         <div class="tr-kpi">
           <small>Shipped Models</small>
-          <strong>5 -&gt; <span>25 + 5 DSP</span></strong>
-          <p>Grew from 5 initial engines in v0.1.0 to 25 neural models + 5 zero-VRAM CPU filters.</p>
+          <strong>5 -&gt; <span>{eng_total} + {dsp_total} DSP</span></strong>
+          <p>Grew from 5 initial engines in v0.1.0 to {eng_total} neural models + {dsp_total} zero-VRAM CPU filters.</p>
         </div>
         <div class="tr-kpi">
           <small>Languages Reached</small>
@@ -4732,7 +4666,7 @@ def build_releases(catalog: dict, releases: dict) -> str:
         </div>
         <div class="tr-kpi">
           <small>Automated Tests</small>
-          <strong>0 -&gt; <span>48 / 48</span></strong>
+          <strong>0 -&gt; <span>{ctest_total} / {ctest_total}</span></strong>
           <p>Native + portable x86-64-v3 ctests, 7-gate scorecard, and {total_clips}-clip audio QA.</p>
         </div>
         <div class="tr-kpi">
@@ -4928,9 +4862,12 @@ window.__REL_DATA__ = {pjson};
     )
 
 
-def build_capabilities_redirect(catalog: dict) -> str:
+def build_capabilities_redirect(catalog: dict, scorecard: dict) -> str:
     ver = catalog["current_release"]
-    desc = f"Full 25-model + 5-DSP capability matrix and benchmarks for llama-voice.cpp {ver} (moved to Models & Benchmarks)."
+    ver_slug = ver.lstrip("v").replace(".", "")
+    eng_total = scorecard["engines_total"]
+    dsp_total = scorecard["dsp_stages_total"]
+    desc = f"Full {eng_total}-model + {dsp_total}-DSP capability matrix and benchmarks for llama-voice.cpp {ver} (moved to Models & Benchmarks)."
     ld_json = json.dumps(
         {
             "@context": "https://schema.org",
@@ -4955,7 +4892,7 @@ def build_capabilities_redirect(catalog: dict) -> str:
 <meta property="og:title" content="llama-voice.cpp {ver} Models &amp; Benchmarks">
 <meta property="og:description" content="{desc}">
 <meta property="og:url" content="https://arifilabs.com/llama-voice-cpp/benchmarks.html">
-<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v=073">
+<meta property="og:image" content="https://arifilabs.com/assets/og-llamavoice.jpg?v={ver_slug}">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:site" content="@ArifiLabs">
 <meta http-equiv="refresh" content="0;url=benchmarks.html">
@@ -4998,7 +4935,7 @@ def build_llms_txt(catalog: dict, scorecard: dict) -> str:
         lines.append(f"  - Benefit: {c['human']}")
         lines.append(f"  - Example: `{c['how']}`")
         lines.append(f"  - Hardware: {c['hardware']} | Routes: {routes}")
-    lines += ["", f"## All 25 Verified Neural Models + 5 CPU DSPs ({ver})"]
+    lines += ["", f"## All {scorecard['engines_total']} Verified Neural Models + {scorecard['dsp_stages_total']} CPU DSPs ({ver})"]
     for st in catalog["stages"]:
         lines.append(f"### {st['title']}")
         for it in st["items"]:
@@ -5040,8 +4977,8 @@ def main() -> int:
         ("index.html", build_overview_html(catalog, scorecard, releases)),
         ("get-started.html", build_get_started(catalog, scorecard)),
         ("benchmarks.html", build_benchmarks(catalog, scorecard)),
-        ("releases.html", build_releases(catalog, releases)),
-        ("capabilities.html", build_capabilities_redirect(catalog)),
+        ("releases.html", build_releases(catalog, scorecard, releases)),
+        ("capabilities.html", build_capabilities_redirect(catalog, scorecard)),
         ("llms.txt", build_llms_txt(catalog, scorecard)),
         ("capabilities.json", json.dumps(catalog, indent=2, ensure_ascii=False) + "\n"),
     ]

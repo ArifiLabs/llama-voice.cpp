@@ -249,8 +249,46 @@ def check_product_catalog(facts: dict, errors: list[str], warnings: list[str], s
         errors.append(f"Missing docs/product/scorecards/{ver}.json")
     else:
         sc = json.loads(sc_path.read_text(encoding="utf-8"))
-        if sc.get("engines_verified_count") != 25 or sc.get("engines_total") != 25:
-            errors.append(f"docs/product/scorecards/{ver}.json engines verified != 25/25")
+        if sc.get("engines_verified_count") != sc.get("engines_total") or not sc.get("engines_total"):
+            errors.append(f"docs/product/scorecards/{ver}.json engines verified mismatch: {sc.get('engines_verified_count')}/{sc.get('engines_total')}")
+
+    if not catalog.get("playbooks"):
+        errors.append("docs/product/catalog.json missing playbooks[]")
+
+    # Packaging manifests sync (version + LicenseRef-MITNC-1.0)
+    ver_num = ver.lstrip("v")
+    scoop_p = ROOT / "packaging" / "scoop" / "llama-voice.json"
+    if scoop_p.exists():
+        sp = json.loads(scoop_p.read_text(encoding="utf-8"))
+        if sp.get("version") != ver_num:
+            errors.append(f"packaging/scoop/llama-voice.json version '{sp.get('version')}' != '{ver_num}'")
+        lic = sp.get("license")
+        lic_id = lic.get("identifier", "") if isinstance(lic, dict) else str(lic or "")
+        if lic_id != "LicenseRef-MITNC-1.0":
+            errors.append(f"packaging/scoop/llama-voice.json license '{lic_id}' != 'LicenseRef-MITNC-1.0'")
+    brew_p = ROOT / "packaging" / "homebrew" / "llama-voice.rb"
+    if brew_p.exists():
+        bt = brew_p.read_text(encoding="utf-8")
+        if f'version "{ver_num}"' not in bt:
+            errors.append(f"packaging/homebrew/llama-voice.rb missing version \"{ver_num}\"")
+        if "LicenseRef-MITNC-1.0" not in bt:
+            errors.append("packaging/homebrew/llama-voice.rb missing LicenseRef-MITNC-1.0 declaration")
+    aur_p = ROOT / "packaging" / "aur" / "PKGBUILD"
+    if aur_p.exists():
+        at = aur_p.read_text(encoding="utf-8")
+        if f"pkgver={ver_num}" not in at:
+            errors.append(f"packaging/aur/PKGBUILD missing pkgver={ver_num}")
+        if "LicenseRef-MITNC-1.0" not in at:
+            errors.append("packaging/aur/PKGBUILD missing LicenseRef-MITNC-1.0 declaration")
+
+    # HF Space deploy script must stay single-source-of-truth & MITNC-1.0
+    hf_script = ROOT / "tools" / "deploy-hf-space.py"
+    if hf_script.exists():
+        ht = hf_script.read_text(encoding="utf-8")
+        if "license: mit" in ht.lower():
+            errors.append("tools/deploy-hf-space.py still uses 'license: mit' instead of MITNC-1.0 ('license: other')")
+        if "mitnc-1.0" not in ht.lower():
+            errors.append("tools/deploy-hf-space.py missing MITNC-1.0 license metadata")
 
     # Hygiene on product JSON files (0 em/en dashes, 0 /home/ paths, 0 Claude refs)
     for jp in [cat_path, rel_path, sc_path]:
@@ -304,6 +342,13 @@ def check_product_catalog(facts: dict, errors: list[str], warnings: list[str], s
                 errors.append(f"{pg}: missing MITNC-1.0 license notice")
             if ver and ver not in txt:
                 errors.append(f"{pg}: missing current release {ver}")
+            if pg == "get-started.html":
+                reg_routes_cnt = len({r for c in catalog.get("capabilities", []) for r in c.get("routes", [])})
+                reg_caps_cnt = len(catalog.get("capabilities", []))
+                if f"{reg_routes_cnt} routes" not in txt:
+                    errors.append(f"get-started.html: route count out of sync (expected '{reg_routes_cnt} routes')")
+                if f"{reg_caps_cnt} capabilities" not in txt:
+                    errors.append(f"get-started.html: capability count out of sync (expected '{reg_caps_cnt} capabilities')")
         for ai_file in ["llms.txt", "capabilities.json"]:
             p = site_dir / ai_file
             if not p.exists():
@@ -322,6 +367,7 @@ def main() -> int:
     ap.add_argument("--site-dir", type=Path, default=None, help="Optional path to rendered 4-room llama-voice-cpp/ directory")
     ap.add_argument("--cli", type=Path, default=None, help="Optional path to llama-voice-cli binary for CLI mode coverage check")
     ap.add_argument("--homepage", type=Path, default=None, help="Optional path to company front page (arifilabs.com/index.html) to verify product version pill sync")
+    ap.add_argument("--company-dir", type=Path, default=None, help="Optional path to company repo to check arifilabs-copy.json and landing homepage version sync")
     ap.add_argument("--capabilities", type=Path, default=None, help="Optional path to staged capabilities.html")
     ap.add_argument("--readme", type=Path, default=None, help="Optional path to staged README.md (default: repo README.md)")
     ap.add_argument("--hf-space", type=Path, default=None, help="Optional path to staged HF Space index.html")
@@ -338,6 +384,14 @@ def main() -> int:
     if facts:
         check_code_sync(facts, errors, warnings)
         check_product_catalog(facts, errors, warnings, site_dir=args.site_dir, cli_path=args.cli)
+        if args.company_dir and args.company_dir.is_dir():
+            tv = facts.get("target_release", "")
+            copy_p = args.company_dir / "01-strategy" / "copy" / "arifilabs-copy.json"
+            if copy_p.exists() and tv and tv not in copy_p.read_text(encoding="utf-8", errors="replace"):
+                errors.append(f"{copy_p}: missing current release '{tv}' for llama-voice.cpp")
+            home_p = args.company_dir / "04-website" / "landing" / "index.html"
+            if home_p.exists() and tv and tv not in home_p.read_text(encoding="utf-8", errors="replace"):
+                errors.append(f"{home_p}: company front page missing current release '{tv}' for llama-voice.cpp")
     if args.deploy_dir:
         check_deploy_dir(args.deploy_dir, errors)
     if facts and not args.facts_only and not args.code_sync:

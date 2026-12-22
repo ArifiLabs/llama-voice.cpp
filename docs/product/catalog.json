@@ -3559,5 +3559,223 @@
         }
       }
     ]
-  }
+  },
+  "playbooks": [
+    {
+      "id": "dictation",
+      "name": "Voice Typing",
+      "title": "Push-to-talk dictation into any desktop app",
+      "summary": "Run completely on CPU (0 MiB GPU) or Vulkan. Press a hotkey, speak naturally, and release to paste clean punctuated text straight into your cursor.",
+      "steps": [
+        [
+          "Download the Lite pack (485 MiB)",
+          "Pulls Cohere 2.0 Nano STT + DPDFNet-8 denoiser + SAVA VAD."
+        ],
+        [
+          "Launch llama-voice-dictate",
+          "Runs quietly in the background and binds your push-to-talk hotkey."
+        ],
+        [
+          "Speak into any editor, browser, or terminal",
+          "Types locally with zero cloud latency and 0.0% clean WER."
+        ]
+      ],
+      "kv": [
+        [
+          "Models",
+          "Cohere Nano + DPDFNet-8"
+        ],
+        [
+          "VRAM",
+          "0 MiB (CPU mode)"
+        ],
+        [
+          "Speed",
+          "64.5x RT GPU / 10x CPU"
+        ]
+      ],
+      "codeHdr": "Desktop dictation launch",
+      "code": "$ llama-voice-cli --download lite\n$ llama-voice-dictate --models-dir models --cpu\n\n# Optional: use Vulkan GPU for 49 ms transcription\n$ llama-voice-dictate --models-dir models"
+    },
+    {
+      "id": "home-assistant",
+      "name": "Home Assistant",
+      "title": "Always-on smart home over loud speakers",
+      "summary": "Drop-in Wyoming protocol replacement for openWakeWord, Whisper, and Piper in one process, with Bluetooth loopback AEC and owner Voice ID.",
+      "steps": [
+        [
+          "Start the Balanced profile with loopback AEC",
+          "Monitors your host speaker output automatically (PipeWire/Pulse) with up to 400 ms Bluetooth delay lock."
+        ],
+        [
+          "Enroll your Voice ID at http://localhost:8080/?tab=enroll",
+          "Optional: prevents TV dialogue or guests from hijacking smart-home commands."
+        ],
+        [
+          "Add 3 Wyoming integrations in Home Assistant",
+          "Point Wake Word to :10400, Speech-to-Text to :10301, and Text-to-Speech to :10207."
+        ]
+      ],
+      "kv": [
+        [
+          "Wake Port",
+          "10400"
+        ],
+        [
+          "STT Port",
+          "10301"
+        ],
+        [
+          "TTS Port",
+          "10207"
+        ],
+        [
+          "Busy GPU",
+          "0.0 ms stall (auto CPU vocoder)"
+        ]
+      ],
+      "codeHdr": "Smart home server (Wyoming + Loopback AEC)",
+      "code": "$ llama-voice-cli --download balanced\n$ llama-voice-server --profile balanced \\\n    --aec-loopback auto --aec-res \\\n    --vocoder-backend auto --idle-sleep-s 300\n\n# Home Assistant -> Settings -> Integrations -> Wyoming:\n#   Wake: 127.0.0.1:10400 | STT: 127.0.0.1:10301 | TTS: 127.0.0.1:10207"
+    },
+    {
+      "id": "cloning",
+      "name": "Voice Cloning",
+      "title": "Clone from 5 to 10s audio or describe a new voice",
+      "summary": "Render zero-shot voice clones across 600+ languages in OmniVoice, act with inline cues in Breeze-TTS-2, or batch-render full audiobooks.",
+      "steps": [
+        [
+          "Grab a clean 5 to 10 second clip",
+          "Or skip audio completely and describe the voice with --instruct."
+        ],
+        [
+          "Clone from CLI or Web Console (?tab=tts)",
+          "Optionally add --ap-bwe for deterministic 48 kHz studio bandwidth."
+        ],
+        [
+          "Save a reusable .voice file",
+          "Use --save-voice my_speaker.voice so future lines skip re-encoding."
+        ]
+      ],
+      "kv": [
+        [
+          "Engines",
+          "OmniVoice (600+ langs), Breeze-TTS-2, Qwen3-TTS"
+        ],
+        [
+          "48 kHz Finish",
+          "AP-BWE / LavaSR v2"
+        ]
+      ],
+      "codeHdr": "Zero-shot voice cloning + 48 kHz studio master",
+      "code": "$ llama-voice-cli --omnivoice models/omnivoice-q5_0.gguf \\\n    --dac models/higgs-dac-decoder-f16.gguf \\\n    --clone-encoder models/higgs-codec-encoder-f16.gguf \\\n    --clone-wav ref.wav --clone-text \"Exact reference words.\" \\\n    --save-voice speaker.voice \\\n    --ap-bwe models/ap-bwe-24k-48k-q8_0.gguf \\\n    --text \"Brand-new narration rendered completely offline.\" \\\n    --out output_48k.wav"
+    },
+    {
+      "id": "meetings",
+      "name": "Meeting Notes",
+      "title": "8-speaker meeting diarization & transcript export",
+      "summary": "Separate overlapping speakers at 361x real-time with Nemotron-3-Diarization, match enrolled voices, and export clean SRT, VTT, or JSON.",
+      "steps": [
+        [
+          "Start Studio profile (or use CLI directly)",
+          "Loads Nemotron 8-speaker diarization + WeSpeaker + Cohere Nano."
+        ],
+        [
+          "Open http://localhost:8080/?tab=diar",
+          "Stream a live room mic or drop any meeting WAV/MP3/FLAC file."
+        ],
+        [
+          "Export speaker-labeled notes",
+          "Download timestamped SRT, VTT, or JSON with zero cloud uploads."
+        ]
+      ],
+      "kv": [
+        [
+          "Capacity",
+          "Up to 8 overlapping speakers"
+        ],
+        [
+          "Diar Speed",
+          "361x RT GPU / 110x CPU"
+        ],
+        [
+          "Exports",
+          "SRT, VTT, JSON"
+        ]
+      ],
+      "codeHdr": "CLI offline meeting diarization + transcription",
+      "code": "$ llama-voice-cli --diarizer models/Nemotron-3-Diarization.q8_0.gguf \\\n    --in meeting.wav --out speakers.json\n$ llama-voice-cli --stt models/cohere-transcribe-2.0-nano-q5_0.gguf \\\n    --in meeting.wav --timestamps --json-stats"
+    },
+    {
+      "id": "duplex",
+      "name": "Interruptible Chat",
+      "title": "Live full-duplex speech-to-speech voice calls",
+      "summary": "Talk naturally and interrupt mid-sentence with EdgeIn-Omni-2B (59 to 71 ms start) in one 1.63 GiB 4-file GGUF pack, plus optional handoff to your larger LLM.",
+      "steps": [
+        [
+          "Pull the 4-file EdgeIn-Omni-2B GGUF pack (1.63 GiB)",
+          "Shrunk 3.9x from 6.4 GiB PyTorch while locking 12 Hz codec layers in F16/Q8_0."
+        ],
+        [
+          "Launch the duplex profile",
+          "Optionally add --agent-sock to route web search or smart-home tool calls to your local LLM."
+        ],
+        [
+          "Open http://localhost:8080/?tab=duplex and click Start Call",
+          "Enable Room Speaker Echo Guard if using open desk speakers without headphones."
+        ]
+      ],
+      "kv": [
+        [
+          "First Audio",
+          "59 to 71 ms"
+        ],
+        [
+          "Model Pack",
+          "1.63 GiB (4 GGUFs)"
+        ],
+        [
+          "Barge-In",
+          "Mid-word yield (0.97+)"
+        ]
+      ],
+      "codeHdr": "Full-duplex live call server",
+      "code": "$ llama-voice-cli --download duplex-edgein\n$ llama-voice-server --profile duplex --port 8080\n\n# Open in browser: http://localhost:8080/?tab=duplex"
+    },
+    {
+      "id": "api-mcp",
+      "name": "OpenAI API & MCP",
+      "title": "Drop-in OpenAI audio endpoints and native MCP tools",
+      "summary": "Works immediately with Open-WebUI, Python/Node OpenAI SDKs, and MCP-compatible coding agents (Antigravity, Cursor) on localhost:8080.",
+      "steps": [
+        [
+          "Point any OpenAI client to http://127.0.0.1:8080/v1",
+          "Supports /v1/audio/speech, /v1/audio/transcriptions, /v1/audio/denoise, /v1/audio/aec, and /v1/realtime WS."
+        ],
+        [
+          "Connect coding agents via POST /mcp",
+          "Exposes transcribe, speak, clone, denoise, and diarize directly over MCP."
+        ],
+        [
+          "Test visually in Denoise & Echo Lab (?tab=lab)",
+          "Compare raw vs cleaned audio and inspect live /v1/aec/status telemetry."
+        ]
+      ],
+      "kv": [
+        [
+          "HTTP Base",
+          "http://127.0.0.1:8080/v1"
+        ],
+        [
+          "Realtime WS",
+          "ws://127.0.0.1:8080/v1/realtime"
+        ],
+        [
+          "MCP",
+          "POST /mcp"
+        ]
+      ],
+      "codeHdr": "OpenAI-compatible curl + MCP registration",
+      "code": "# Text-to-Speech (OpenAI drop-in)\n$ curl http://127.0.0.1:8080/v1/audio/speech \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\"model\":\"omnivoice\",\"voice\":\"af_heart\",\"input\":\"Hello locally!\"}' -o out.wav\n\n# Speech-to-Text (OpenAI drop-in)\n$ curl http://127.0.0.1:8080/v1/audio/transcriptions -F file=@clip.wav\n\n# MCP Endpoint for Antigravity / Cursor / Open-WebUI:\n#   http://127.0.0.1:8080/mcp"
+    }
+  ]
 }
