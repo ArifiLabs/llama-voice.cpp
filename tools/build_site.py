@@ -990,12 +990,13 @@ h2 {{
   flex-wrap: wrap;
 }}
 .sync-pill {{
-  padding: 6px 12px;
+  padding: 5px 10px;
   border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid var(--line-strong);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
+  white-space: nowrap;
   color: var(--text);
   transition: all 140ms ease;
 }}
@@ -1063,6 +1064,14 @@ h2 {{
 .clip-grid.visual-grid {{
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+}}
+.clip-grid.compact-2 {{
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}}
+.clip-grid.compact-3 {{
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
 }}
 .clip-card {{
   text-align: left;
@@ -1392,6 +1401,7 @@ h2 {{
   .wf-tab {{ padding: 9px 8px; font-size: 12.5px; }}
   .aud-body {{ padding: 16px; }}
   .clip-grid, .clip-grid.visual-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+  .clip-grid.compact-2, .clip-grid.compact-3 {{ grid-template-columns: 1fr; }}
   .dl-grid {{ grid-template-columns: 1fr; }}
 }}
 
@@ -1423,6 +1433,13 @@ h2 {{
   color: #0a0b0f;
 }}
 .clip-card.compact .cc-txt {{ padding: 0; flex: 1; min-width: 0; }}
+.clip-card.compact .cc-txt strong,
+.clip-card.compact .cc-txt span {{
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.3;
+}}
 .clip-card.compact .cc-dur-inline {{
   font: 600 11.5px/1 var(--mono);
   color: var(--muted);
@@ -2206,6 +2223,8 @@ window.__LV_DATA__ = {payload_json};
 
     const sameArt = new Set(cat.clips.map(c => c.art)).size <= 1;
     audClipsEl.classList.toggle("visual-grid", !sameArt);
+    audClipsEl.classList.toggle("compact-2", sameArt && cat.clips.length === 4);
+    audClipsEl.classList.toggle("compact-3", sameArt && cat.clips.length === 3);
     audClipsEl.innerHTML = cat.clips.map((c, i) =>
       sameArt
         ? ('<button type="button" class="clip-card compact' + (i === audClipIdx ? ' active' : '') + '" data-ki="' + i + '">' +

@@ -1719,47 +1719,47 @@
       "sync_ab": true,
       "clips": [
         {
-          "art": "assets/locked/scene_fan.jpg",
+          "art": "assets/locked/scene_fan.jpg?v19",
           "ab_tag": "Before (Fan)",
-          "title": "Raw Mic Next to Roaring Kitchen Fan (v0.7.3)",
+          "title": "Raw Mic Next to Roaring Kitchen Fan",
           "short": "Before (+4.5 dB Fan)",
           "sub": "Unprocessed 48 kHz mic input",
           "dur": "0:11",
           "hook": "Press play, then click DPDFNet 48k mid-sentence to hear the roaring exhaust fan vanish at the exact same second.",
-          "quote": "\"Raw microphone input beside a loud kitchen exhaust fan.\"",
+          "quote": "\"Good afternoon. Every local voice model runs completely offline on one integrated GPU, with zero cloud lag and zero Python.\"",
           "url": "demo/demo_fan_01_before_5db.wav?v13"
         },
         {
-          "art": "assets/locked/scene_fan.jpg",
+          "art": "assets/locked/scene_fan.jpg?v19",
           "ab_tag": "DPDFNet 48k CPU",
           "title": "DPDFNet-8 48 kHz HR Cleanup (18x RT CPU, 0 VRAM)",
           "short": "DPDFNet-8 48k CPU",
           "sub": "Native 48 kHz · 617 ms · 0 MiB GPU",
           "dur": "0:11",
           "hook": "Native 48 kHz 8-block DPDFNet strips the roaring fan on CPU in 617 ms while preserving full 48 kHz speech clarity.",
-          "quote": "\"Exhaust fan erased on CPU at native 48 kHz with zero GPU memory.\"",
+          "quote": "\"Good afternoon. Every local voice model runs completely offline on one integrated GPU, with zero cloud lag and zero Python.\"",
           "url": "demo/demo_fan_02_dpdfnet8_48k.wav?v13"
         },
         {
-          "art": "assets/locked/scene_fan.jpg",
+          "art": "assets/locked/scene_fan.jpg?v19",
           "ab_tag": "16k + LavaSR 48k",
           "title": "DPDFNet-8 16k + LavaSR v2 48 kHz",
-          "short": "+ LavaSR v2 48 kHz",
+          "short": "16k + LavaSR v2 48 kHz",
           "sub": "15 MiB · 311x RT GPU",
           "dur": "0:11",
           "hook": "Fast 16 kHz denoise plus generative 48 kHz upper-band recovery at 311x real-time.",
-          "quote": "\"Fast 16k cleanup upscaled to crisp 48 kHz studio clarity.\"",
+          "quote": "\"Good afternoon. Every local voice model runs completely offline on one integrated GPU, with zero cloud lag and zero Python.\"",
           "url": "demo/demo_fan_03_dpdfnet_lavasr_48k.wav?v13"
         },
         {
-          "art": "assets/locked/scene_fan.jpg",
+          "art": "assets/locked/scene_fan.jpg?v19",
           "ab_tag": "16k + AP-BWE 48k",
           "title": "DPDFNet-8 16k + AP-BWE 48 kHz (Zero-Hiss)",
-          "short": "+ AP-BWE 48 kHz",
+          "short": "16k + AP-BWE 48 kHz",
           "sub": "Deterministic 48 kHz · 0 hiss",
           "dur": "0:11",
           "hook": "Extends 16 kHz denoised speech deterministically to 48 kHz with zero generative hiss.",
-          "quote": "\"Deterministic 48 kHz upper band with zero artificial hiss.\"",
+          "quote": "\"Good afternoon. Every local voice model runs completely offline on one integrated GPU, with zero cloud lag and zero Python.\"",
           "url": "demo/demo_fan_04_dpdfnet_apbwe_48k.wav?v13"
         }
       ]
@@ -1770,37 +1770,37 @@
       "sync_ab": true,
       "clips": [
         {
-          "art": "assets/locked/scene_intercom.jpg",
+          "art": "assets/locked/scene_intercom.jpg?v19",
           "ab_tag": "Before (8 kHz)",
           "title": "Muffled 8 kHz Intercom Source",
           "short": "Before (Muffled 8 kHz)",
-          "sub": "Dead above 4 kHz",
-          "dur": "0:11",
-          "hook": "Toggle live between the muffled 8 kHz intercom source and the 48 kHz restored versions mid-playback.",
-          "quote": "\"99.9% of energy trapped below 4 kHz.\"",
-          "url": "ab/audio/05a_overtone_before_muffled_48k.wav"
+          "sub": "Dead above 4 kHz (-94.7 dB air)",
+          "dur": "0:12",
+          "hook": "Toggle live between the muffled 8 kHz intercom source and the 48 kHz restored versions mid-sentence.",
+          "quote": "\"Testing one, two, three. This recording was crushed down to a muffled eight kilohertz intercom, and then rebuilt to crisp forty-eight kilohertz studio clarity, completely offline in pure C++20.\"",
+          "url": "demo/demo_intercom_01_before_8k.wav?v19"
         },
         {
-          "art": "assets/locked/scene_intercom.jpg",
+          "art": "assets/locked/scene_intercom.jpg?v19",
           "ab_tag": "After: Overtone",
           "title": "Restored with Overtone Base 48 kHz",
-          "short": "After Overtone 48 kHz",
-          "sub": "35 MiB Q8_0 · +42.9 dB highs",
-          "dur": "0:11",
-          "hook": "Rebuilds missing studio air offline in pure C++20 with exact PyTorch parity.",
-          "quote": "\"Rebuilt studio presence offline (corr=1.000000).\"",
-          "url": "ab/audio/05b_overtone_after_restored_48k.wav"
+          "short": "After: Overtone 48 kHz",
+          "sub": "35 MiB Q8_0 · +48.1 dB highs",
+          "dur": "0:12",
+          "hook": "Generative flow restoration rebuilds missing 12 to 24 kHz studio air offline in pure C++20.",
+          "quote": "\"Testing one, two, three. This recording was crushed down to a muffled eight kilohertz intercom, and then rebuilt to crisp forty-eight kilohertz studio clarity, completely offline in pure C++20.\"",
+          "url": "demo/demo_intercom_02_overtone_48k.wav?v19"
         },
         {
-          "art": "assets/locked/scene_intercom.jpg",
+          "art": "assets/locked/scene_intercom.jpg?v19",
           "ab_tag": "After: AP-BWE",
           "title": "Restored with MIT AP-BWE 48 kHz",
-          "short": "After AP-BWE 48 kHz",
-          "sub": "10.5x RT CPU · 0 MiB GPU",
-          "dur": "0:11",
-          "hook": "Restores 4 to 24 kHz bandwidth deterministically on CPU in 1.07 s.",
-          "quote": "\"Full 4 to 24 kHz highs restored on CPU.\"",
-          "url": "ab/audio/05c_apbwe_after_restored_48k.wav"
+          "short": "After: AP-BWE 48 kHz",
+          "sub": "26.6x GPU / 10.5x CPU · Zero-hiss",
+          "dur": "0:12",
+          "hook": "Restores 4 to 24 kHz bandwidth deterministically on GPU or plain CPU with zero generative hiss.",
+          "quote": "\"Testing one, two, three. This recording was crushed down to a muffled eight kilohertz intercom, and then rebuilt to crisp forty-eight kilohertz studio clarity, completely offline in pure C++20.\"",
+          "url": "demo/demo_intercom_03_apbwe_48k.wav?v19"
         }
       ]
     }
@@ -2790,8 +2790,8 @@
               "Does not invent missing syllables on severely corrupted phone lines"
             ],
             "sample": {
-              "url": "ab/audio/05c_apbwe_after_restored_48k.wav",
-              "dur": "0:11",
+              "url": "demo/demo_intercom_03_apbwe_48k.wav?v19",
+              "dur": "0:12",
               "label": "AP-BWE: 8 kHz Intercom -> 48 kHz",
               "same_prompt": false
             }
@@ -2823,9 +2823,9 @@
               "Not intended for heavily muffled 8 kHz rescue"
             ],
             "sample": {
-              "url": "demo/cmp_48k_lavasr_intercom.wav",
-              "dur": "0:11",
-              "label": "LavaSR v2: 8 kHz Intercom -> 48 kHz (50 ms)",
+              "url": "demo/demo_intercom_04_lavasr_48k.wav?v19",
+              "dur": "0:12",
+              "label": "LavaSR v2: 8 kHz Intercom -> 48 kHz (96 ms)",
               "same_prompt": false
             }
           },
@@ -2856,8 +2856,8 @@
               "Use AP-BWE or LavaSR for live real-time streaming"
             ],
             "sample": {
-              "url": "ab/audio/05b_overtone_after_restored_48k.wav",
-              "dur": "0:11",
+              "url": "demo/demo_intercom_02_overtone_48k.wav?v19",
+              "dur": "0:12",
               "label": "Overtone: 8 kHz Intercom -> 48 kHz",
               "same_prompt": false
             }
@@ -2899,25 +2899,25 @@
         "explainer": "Brings muffled phone calls and low-fi speech up to crisp studio clarity (48 kHz), or runs a live back-and-forth call you can interrupt mid-sentence.",
         "proof_type": "synced_48k_plus_duplex",
         "synced_ab": {
-          "title": "Live Before -> After 48 kHz Restoration (Exact Same 11.2 s Muffled Intercom)",
+          "title": "Live Before -> After 48 kHz Restoration (Exact Same 12.5 s Muffled Intercom)",
           "hint": "Press Play, then click between Before and any selected 48 kHz engine mid-sentence to hear the exact restoration at the same second.",
-          "dur": "0:11",
+          "dur": "0:12",
           "before": {
             "label": "Before: Muffled 8 kHz Source",
-            "url": "ab/audio/05a_overtone_before_muffled_48k.wav"
+            "url": "demo/demo_intercom_01_before_8k.wav?v19"
           },
           "engines": {
             "AP-BWE (8k/16k/24k -> 48 kHz)": {
               "label": "After: AP-BWE 48 kHz (Zero-Hiss)",
-              "url": "ab/audio/05c_apbwe_after_restored_48k.wav"
+              "url": "demo/demo_intercom_03_apbwe_48k.wav?v19"
             },
             "LavaSR v2 48 kHz": {
-              "label": "After: LavaSR v2 48 kHz (50 ms / 224x RT)",
-              "url": "demo/cmp_48k_lavasr_intercom.wav"
+              "label": "After: LavaSR v2 48 kHz (96 ms / 129x RT)",
+              "url": "demo/demo_intercom_04_lavasr_48k.wav?v19"
             },
             "Overtone Base 48 kHz": {
               "label": "After: Overtone Base 48 kHz (Generative)",
-              "url": "ab/audio/05b_overtone_after_restored_48k.wav"
+              "url": "demo/demo_intercom_02_overtone_48k.wav?v19"
             }
           }
         },
