@@ -1,0 +1,19 @@
+version = 1
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Arifi Labs"
+SPDX-License-Identifier = "LicenseRef-MITNC-1.0"
+
+[[annotations]]
+path = "third_party/dr_flac.h"
+precedence = "override"
+SPDX-FileCopyrightText = "David Reid"
+SPDX-License-Identifier = "MIT-0 OR Unlicense"
+
+[[annotations]]
+path = "third_party/minimp3.h"
+precedence = "override"
+SPDX-FileCopyrightText = "lieff"
+SPDX-License-Identifier = "CC0-1.0"

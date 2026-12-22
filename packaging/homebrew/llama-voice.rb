@@ -2,7 +2,7 @@ class LlamaVoice < Formula
   desc "Local-first pure C++20 + ggml unified voice AI engine (22 neural engines + 5 DSP stages)"
   homepage "https://arifilabs.com/llama-voice-cpp/"
   version "0.7.0"
-  license "MIT"
+  license :cannot_represent # LicenseRef-MITNC-1.0 (MIT + No Claude, see LICENSE)
 
   on_macos do
     on_arm do

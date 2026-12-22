@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Arifi Labs
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
 cmake_minimum_required(VERSION 3.22)
 project(llama-voice LANGUAGES C CXX)
 

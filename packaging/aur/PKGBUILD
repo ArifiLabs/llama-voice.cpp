@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Local-first pure C++20 + ggml-vulkan unified voice AI engine (22 neural engines + 5 DSP stages)"
 arch=('x86_64')
 url="https://arifilabs.com/llama-voice-cpp/"
-license=('MIT')
+license=('LicenseRef-MITNC-1.0')
 depends=('gcc-libs' 'glibc' 'vulkan-icd-loader')
 optdepends=(
   'pipewire: live microphone capture for llama-voice-dictate (pw-record)'
