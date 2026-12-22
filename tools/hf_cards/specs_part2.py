@@ -880,11 +880,11 @@ llama-voice-server --edgein-dir models/EdgeIn-Omni-2B --http-port 10208""",
         "title": "llama-voice.cpp GGUF Hub",
         "subtitle": "1-command SHA-256-verified turnkey voice packs + complete 25-repo catalog",
         "pills": ["25 Voice Engines", "Zero Python", "3 Hardware Tiers", "MIT / Apache-2.0"],
-        "dl_cmd": "llama-voice-cli --download tier2-allrounder",
+        "dl_cmd": "llama-voice-cli --download balanced",
         "tags": ["gguf", "voice-ai", "tts", "stt", "vad", "diarization", "wyoming", "llama-voice.cpp"],
         "intro_md": (
-            "**What this repo is:** The official 1-command turnkey download bundle backing `llama-voice-cli --download tier1-cpu` / `smart-home-pack` / `starter-pack` for **[ArifiLabs/llama-voice.cpp](https://github.com/ArifiLabs/llama-voice.cpp)**, plus the master index to all **25 standalone GGUF voice repos** organized by pipeline stage.\n\n"
-            "**Don't download all 25 models!** Pick one hardware tier below (`~0.40 GiB` CPU-only up to studio mastering), and let `llama-voice-cli --download <pack>` pull only the exact SHA-256-verified GGUFs you need with **zero Python**."
+            "**What this repo is:** The official 1-command turnkey download bundle backing `llama-voice-cli --download lite` / `balanced` / `studio` for **[ArifiLabs/llama-voice.cpp](https://github.com/ArifiLabs/llama-voice.cpp)**, plus the master index to all **25 standalone GGUF voice repos** organized by pipeline stage.\n\n"
+            "**Don't download all 25 models!** Pick one starter pack below (`lite` 485 MiB CPU-only, `balanced` 834 MiB smart home & cloning, or `studio` 986 MiB 8-speaker meetings & 48 kHz), and let `llama-voice-cli --download <pack>` pull only the exact SHA-256-verified GGUFs you need with **zero Python**."
         ),
         "story": {
             "headline": "Replacing 4 to 6 Python Voice Daemons With One 3.5 MB C++20 Binary",
@@ -951,7 +951,7 @@ Browse the full **[ArifiLabs Local Voice AI (GGUF) Collection](https://huggingfa
 | **5. TTS** | [ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF) | 600+ langs, zero-shot cloning & Voice Design (`4.52x RT`) | Apache-2.0 |
 | **5. TTS** | [ArifiLabs/Qwen3-TTS-12Hz-GGUF](https://huggingface.co/ArifiLabs/Qwen3-TTS-12Hz-GGUF) | Commercial streaming TTS with `--instruct` (`512 ms` TTFA) | Apache-2.0 |
 | **5. TTS** | [ArifiLabs/Breeze-TTS-2-GGUF](https://huggingface.co/ArifiLabs/Breeze-TTS-2-GGUF) | Theatrical Dual-CFG actor TTS + `(laugh)`/`(sigh)` | Breeze-NC* |
-| **5. TTS** | [ArifiLabs/Kokoro-82M-GGUF](https://huggingface.co/ArifiLabs/Kokoro-82M-GGUF) | `162 MiB` 54-voice 9-lang all-in-one TTS (`13.5x RT`) | Apache-2.0 |
+| **5. TTS** | [ArifiLabs/Kokoro-82M-GGUF](https://huggingface.co/ArifiLabs/Kokoro-82M-GGUF) | `162 MiB` 54-voice 9-lang all-in-one TTS (`22.8x RT`) | Apache-2.0 |
 | **5. TTS** | [ArifiLabs/Kale-TTS-1-Nano-GGUF](https://huggingface.co/ArifiLabs/Kale-TTS-1-Nano-GGUF) | `22.6 MiB` pure-CPU edge English TTS (`118.5x RT`, `0` VRAM) | Apache-2.0 |
 | **5. TTS** | [ArifiLabs/Reverb-TTS-GGUF](https://huggingface.co/ArifiLabs/Reverb-TTS-GGUF) | Fast `12x RT` masked-diffusion multilingual voice cloning | CC-BY-NC-4.0 |
 | **5. Codec** | [ArifiLabs/Higgs-Audio-V2-Codec-GGUF](https://huggingface.co/ArifiLabs/Higgs-Audio-V2-Codec-GGUF) | Required `42.7 MiB` 24 kHz DAC vocoder + HuBERT cloner | Boson-Comm |
@@ -959,7 +959,7 @@ Browse the full **[ArifiLabs Local Voice AI (GGUF) Collection](https://huggingfa
 | **6. 48k** | [ArifiLabs/Overtone-GGUF](https://huggingface.co/ArifiLabs/Overtone-GGUF) | Generative `0-24 kHz` studio mastering (`2.73x RT` Vulkan) | Apache-2.0 |
 | **6. 48k** | [ArifiLabs/LavaSR-v2-GGUF](https://huggingface.co/ArifiLabs/LavaSR-v2-GGUF) | `14.95 MiB` real-time 48 kHz live polish (`311x RT` Vulkan) | Apache-2.0 |
 | **Omni** | [ArifiLabs/EdgeIn-Omni-2B-GGUF](https://huggingface.co/ArifiLabs/EdgeIn-Omni-2B-GGUF) | All-in-one 2B full-duplex voice model (`70.9 ms` TTFA) | CC-BY-NC-SA |
-| **Space** | [ArifiLabs/llama-voice-showcase](https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase) | Interactive Audio Studio & Hardware Footprint Calculator | Apache-2.0 |""",
+| **Space** | [ArifiLabs/llama-voice-showcase](https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase) | Interactive 4-Room Showcase & Live Audio Comparator | MITNC-1.0 |""",
         "file_notes": {
             "cohere-transcribe-2.0-nano-q4_k.gguf": "Tier 1 CPU default STT (`273 MiB`, `78.7x RT` batch CPU)",
             "cohere-transcribe-2.0-nano-q5_0.gguf": "Tier 2 iGPU default STT (`315 MiB`, `177.4x RT` batch Vulkan)",
@@ -977,15 +977,15 @@ Browse the full **[ArifiLabs Local Voice AI (GGUF) Collection](https://huggingfa
             "whisper-tiny-q8_0.gguf": "Whisper Tiny `Q8_0` (`42.8 MiB`)",
             "whisper-tiny-f16.gguf": "Whisper Tiny `F16` reference (`75.4 MiB`)",
         },
-        "quickstart_bash": """# 1. Pull your hardware tier directly from Hugging Face (SHA-256 verified, zero Python)
-llama-voice-cli --download tier2-allrounder --models-dir models
-#    (8 GB CPU-only laptop? --download tier1-cpu | Studio? --download tier3-studio)
+        "quickstart_bash": """# 1. Pull your starter pack directly from Hugging Face (SHA-256 verified, zero Python)
+llama-voice-cli --download balanced --models-dir models
+#    (CPU-only laptop? --download lite | 8-speaker studio? --download studio | Full-duplex? --download duplex-edgein)
 
-# 2. Launch the unified OpenAI + Wyoming + Web UI voice server
-llama-voice-server --profile smart-home --models-dir models""",
+# 2. Launch the unified OpenAI + Wyoming + Web Console server (unloads GPU weights when idle)
+llama-voice-server --profile balanced --models-dir models --idle-sleep-s 300""",
         "boundaries_md": (
-            "- **Want one turnkey command?** Use `--download tier1-cpu` (8 GB CPU), `--download tier2-allrounder` (16 GB iGPU), or `--download tier3-studio` (32 GB cinema mastering).\n"
-            "- **Want deep benchmarks, before/after audio clips, and model cards?** Open any standalone repo from the 25-model stage table above."
+            "- **Want one turnkey command?** Use `--download lite` (485 MiB, CPU-only), `--download balanced` (834 MiB, smart home & cloning), `--download studio` (986 MiB, 8-speaker meetings & 48 kHz), or `--download duplex-edgein` (1.65 GiB live interruptible calls).\n"
+            "- **Want deep benchmarks, before/after audio clips, and model cards?** Open any standalone repo from the 25-model stage table above or compare all engines live at [arifilabs.com/llama-voice-cpp/benchmarks.html](https://arifilabs.com/llama-voice-cpp/benchmarks.html)."
         ),
         "upstream_md": "[ArifiLabs/llama-voice.cpp](https://github.com/ArifiLabs/llama-voice.cpp) (all original model creators credited in each standalone repo)",
         "license_md": "MIT / Apache-2.0 (bundle files; non-commercial standalone repos are clearly tagged separately)",

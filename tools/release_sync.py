@@ -164,12 +164,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", action="store_true", help="Audit all surfaces for version/count/license drift (read-only)")
     ap.add_argument("--sync-local", action="store_true", help="Regenerate README, 4-room site, and packaging manifests")
     ap.add_argument("--sync-hf-space", action="store_true", help="Publish updated 4-room site to ArifiLabs/llama-voice-showcase")
+    ap.add_argument("--sync-hf-cards", action="store_true", help="Sync and publish all 26 HF GGUF model card READMEs from catalog.json")
     ap.add_argument("--site-dir", type=Path, default=None, help="Path to rendered llama-voice-cpp/ website directory")
     ap.add_argument("--company-dir", type=Path, default=None, help="Optional path to company repo for cross-repo drift checks")
     ap.add_argument("--sha256sums", type=Path, default=None, help="Optional SHA256SUMS.txt to propagate archive hashes into packaging/*")
     args = ap.parse_args(argv)
 
-    if not any((args.check, args.sync_local, args.sync_hf_space)):
+    if not any((args.check, args.sync_local, args.sync_hf_space, args.sync_hf_cards)):
         args.check = True
 
     catalog, scorecard, _ = load_truth()
@@ -191,6 +192,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.sync_hf_space:
         subprocess.run([sys.executable, str(ROOT / "tools" / "deploy-hf-space.py"), "--publish"], check=True)
+
+    if args.sync_hf_cards:
+        subprocess.run(
+            ["uv", "run", "--with", "huggingface_hub", sys.executable, str(ROOT / "tools" / "hf_cards" / "build_all_26.py"), "--mode", "readme-only", "--fetch-live", "--publish"],
+            check=True,
+        )
 
     return run_lint(site_dir, company_dir)
 

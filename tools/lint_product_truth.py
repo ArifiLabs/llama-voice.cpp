@@ -290,6 +290,17 @@ def check_product_catalog(facts: dict, errors: list[str], warnings: list[str], s
         if "mitnc-1.0" not in ht.lower():
             errors.append("tools/deploy-hf-space.py missing MITNC-1.0 license metadata")
 
+    # HF GGUF card renderer must pull catalog truth and never leak literal $ARIFI_ROOT or SER7 in SVG
+    hf_re = ROOT / "tools" / "hf_cards" / "render_engine.py"
+    if hf_re.exists():
+        rt = hf_re.read_text(encoding="utf-8")
+        if 'Path("$ARIFI_ROOT")' in rt:
+            errors.append('tools/hf_cards/render_engine.py still has broken literal Path("$ARIFI_ROOT")')
+        if "overlay_catalog_truth" not in rt:
+            errors.append("tools/hf_cards/render_engine.py missing overlay_catalog_truth() single-source-of-truth hook")
+        if "MITNC-1.0" not in rt:
+            errors.append("tools/hf_cards/render_engine.py missing MITNC-1.0 runtime license note")
+
     # Hygiene on product JSON files (0 em/en dashes, 0 /home/ paths, 0 Claude refs)
     for jp in [cat_path, rel_path, sc_path]:
         if not jp.exists():

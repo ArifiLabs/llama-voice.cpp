@@ -20,9 +20,9 @@ Every public version, model count, route count, test count, preset, playbook, an
 | **GitHub `README.md`** | Hand-curated human opener + verified numbers (never auto-overwritten) | `docs/product/*` + `docs/facts/latest.json` | `lint_product_truth.py` (checks version, engine count, zero em/en dashes, MITNC-1.0) |
 | **Package Managers** (`packaging/scoop/llama-voice.json`, `packaging/homebrew/llama-voice.rb`, `packaging/aur/PKGBUILD`) | `tools/release_sync.py --sync-local --sha256sums ...` | `catalog.json` + `scorecards/vX.Y.Z.json` + `SHA256SUMS.txt` | `lint_product_truth.py --code-sync` (checks version + `LicenseRef-MITNC-1.0`) |
 | **HuggingFace Showcase Space** (`ArifiLabs/llama-voice-showcase`) | `tools/deploy-hf-space.py --publish` | `tools/build_site.py` (`docs/product/*`) | `deploy-hf-space.py --dry-run` + `lint_product_truth.py` |
-| **26 HF GGUF Model Cards** (`tools/hf_cards/`) | `tools/hf_cards/build_all_26.py` *(Phase 2: wire directly to `catalog.json`)* | `specs_part1.py` / `specs_part2.py` | Manual audit today; Phase 2 automated check |
-| **`arifilabs.com` Home, News & OG Card** (`company/04-website/`) | `company/04-website/landing/build_{landing,news}.py` + `deploy_arifilabs.py` | `company/01-strategy/copy/arifilabs-copy.json` | `lint_product_truth.py --company-dir` |
-| **GitHub Org Profile & `llama.cpp` Cross-Links** | `ArifiLabs/ArifiLabs` & `ArifiLabs/llama.cpp` | Release version & news slug *(Phase 2: sync from manifest)* | Checked during release closeout |
+| **26 HF GGUF Model Cards** (`tools/hf_cards/`) | `tools/hf_cards/build_all_26.py --mode readme-only --fetch-live --publish` (or `release_sync.py --sync-hf-cards`) | `docs/product/catalog.json` + live HF SHA-256s & `<audio>` demos | `build_all_26.py --offline-dry-run` + `lint_product_truth.py` |
+| **`arifilabs.com` Home, News & OG Card** (`company/04-website/`) | `company/01-strategy/sync_product_truth.py --write-manifest --sync-copy --rebuild-landing` + `deploy_arifilabs.py` | `company/01-strategy/product-releases.json` (pulled from `docs/product/*`) | `lint_product_truth.py --company-dir` + `sync_product_truth.py --check` |
+| **GitHub Org Profile & `llama.cpp` Cross-Links** | `company/01-strategy/sync_product_truth.py --sync-github-profile` | `company/01-strategy/product-releases.json` | `sync_product_truth.py --check-github` |
 
 ## 3. Two Rules That Prevent Data Garbage & Site Regressions
 
@@ -38,7 +38,11 @@ python3 tools/release_sync.py --check
 # 2. Regenerate README, 4-room site, and packaging manifests (optionally with SHA256SUMS.txt)
 python3 tools/release_sync.py --sync-local --sha256sums SHA256SUMS.txt
 
-# 3. Validate and publish HuggingFace Showcase Space
+# 3. Validate and publish HuggingFace Showcase Space + all 26 HF GGUF model cards
 uv run --with huggingface_hub python3 tools/deploy-hf-space.py --dry-run
 uv run --with huggingface_hub python3 tools/deploy-hf-space.py --publish
+uv run --with huggingface_hub python3 tools/hf_cards/build_all_26.py --mode readme-only --fetch-live --publish
+
+# 4. Sync company cross-repo manifest, Home copy, OG card, and GitHub profile checks
+python3 ../../company/01-strategy/sync_product_truth.py --write-manifest --sync-copy --rebuild-landing --check-github
 ```

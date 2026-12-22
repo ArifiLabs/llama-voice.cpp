@@ -10,12 +10,18 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from html import escape
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFont
 
-ARIFI_ROOT = Path("$ARIFI_ROOT")
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:  # readme-only mode does not require Pillow
+    Image = ImageDraw = ImageFont = None  # type: ignore[assignment]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+ARIFI_ROOT = Path(os.environ.get("ARIFI_ROOT") or Path(__file__).resolve().parents[4])
 WORDMARK_DARK = ARIFI_ROOT / "company" / "02-brand" / "logo" / "wordmark" / "png" / "arifilabs-wordmark-dark-1200.png"
 SISTER_LLAMA = ARIFI_ROOT / "cache" / "covers-work" / "sister-llama-master-x4.png"
 ARIFI_ICON = ARIFI_ROOT / "company" / "02-brand" / "logo" / "mark" / "png" / "favicon-512.png"
@@ -539,7 +545,7 @@ def build_story_v22(spec: dict, out_png: Path) -> None:
   <text x="1120" y="408" font-family="{FONT}" font-size="{a_fp_fs}" font-weight="700" fill="#f8fafc">{escape(s["after_footprint"])}</text>
   <text x="1120" y="432" font-family="{MONO}" font-size="{a_par_fs}" fill="#cbd5e1">{escape(s["after_parity"])}</text>
 
-  <text x="1120" y="468" font-family="{MONO}" font-size="12" font-weight="700" fill="#86efac">REAL-WORLD WIN (SER7)</text>
+  <text x="1120" y="468" font-family="{MONO}" font-size="12" font-weight="700" fill="#86efac">REAL-WORLD WIN (RADEON 780M)</text>
 {chr(10).join(after_bullets)}
 
   <!-- BOTTOM HONEST ENGINEERING STRIP -->
@@ -566,8 +572,39 @@ def human_size(nbytes: int) -> str:
     return f"{nbytes / (1024**2):.1f} MiB"
 
 
+def overlay_catalog_truth(spec: dict, catalog: dict, scorecard: dict, hf_repos_total: int = 26) -> dict:
+    """Overlay live measured release version, speed, and links from docs/product/ without wiping curated prose."""
+    out = dict(spec)
+    ver = catalog["current_release"]
+    ctest_total = scorecard["agnosticism_and_tests"]["ctest_total"]
+    eng_total = scorecard["engines_total"]
+    dsp_total = scorecard["dsp_stages_total"]
+
+    cat_by_repo = {
+        it["hf_repo"]: it
+        for st in catalog.get("stages", [])
+        for it in st.get("items", [])
+        if it.get("hf_repo")
+    }
+    matched = cat_by_repo.get(spec["repo_id"])
+    out["current_release"] = ver
+    out["engines_total"] = eng_total
+    out["dsp_total"] = dsp_total
+    out["ctest_total"] = ctest_total
+    out["hf_repos_total"] = hf_repos_total
+    out["runtime_ref"] = f"{ver} ({ctest_total}/{ctest_total} tests, MITNC-1.0 runtime)"
+    if matched:
+        out["live_verified"] = matched.get("verified_release") or ver
+        out["live_speed"] = matched.get("speed_v073") or matched.get("speed", "")
+        out["live_delta"] = matched.get("delta_v073", "")
+        out["live_size"] = matched.get("size", "")
+        out["live_best_for"] = matched.get("best_for", "")
+        out["live_cmd"] = matched.get("cmd", "")
+    return out
+
+
 def build_readme_v22(spec: dict, inv_item: dict, preserved_audio_block: str = "") -> str:
-    # Build YAML frontmatter preserving exact license + base_model + pipeline_tag
+    # Build YAML frontmatter preserving exact upstream weight license + base_model + pipeline_tag
     yl = ["---"]
     lic = inv_item.get("license") or spec.get("license_yaml", "apache-2.0")
     yl.append(f"license: {lic}")
@@ -600,7 +637,7 @@ def build_readme_v22(spec: dict, inv_item: dict, preserved_audio_block: str = ""
         "| :--- | :---: | :--- |",
     ]
     sums_lines = []
-    for g in sorted(inv_item["ggufs"], key=lambda x: x["filename"]):
+    for g in sorted(inv_item.get("ggufs", []), key=lambda x: x["filename"]):
         fn = g["filename"]
         sz = human_size(int(g["size_bytes"]))
         note = role_map.get(fn, "Verified GGUF weights for `llama-voice.cpp`")
@@ -623,6 +660,18 @@ def build_readme_v22(spec: dict, inv_item: dict, preserved_audio_block: str = ""
     if spec.get("license_note"):
         license_notice = f"\n> **License note:** {spec['license_note']}\n"
 
+    ver = spec.get("current_release", "v0.7.3")
+    hf_repos_total = spec.get("hf_repos_total", 26)
+    verified_strip = ""
+    if spec.get("live_speed"):
+        delta_txt = f" ({spec['live_delta']})" if spec.get("live_delta") else ""
+        verified_strip = (
+            f"\n> **Verified on `llama-voice.cpp {spec.get('live_verified', ver)}`:** "
+            f"`{spec['live_speed']}`{delta_txt} · `{spec.get('live_size', '')}` · "
+            f"[Hear & compare live against all {spec.get('engines_total', 25)} models]"
+            f"(https://arifilabs.com/llama-voice-cpp/benchmarks.html)\n"
+        )
+
     h1_title = spec["title"] if "llama-voice.cpp" in spec["title"] else f"{spec['title']} for `llama-voice.cpp`"
 
     md = f"""{yaml_hdr}![{spec['title']} Hero Banner](assets/hero-banner.png)
@@ -630,7 +679,7 @@ def build_readme_v22(spec: dict, inv_item: dict, preserved_audio_block: str = ""
 # {h1_title}
 
 {spec['intro_md']}
-{license_notice}
+{verified_strip}{license_notice}
 ![Before vs After Engineering Story](assets/before-after-story.png)
 {audio_sec}{extra_sec}
 ## Files in This Repository
@@ -659,10 +708,13 @@ def build_readme_v22(spec: dict, inv_item: dict, preserved_audio_block: str = ""
 ## Attribution & Links
 
 - **Original Upstream:** {spec['upstream_md']}
-- **License:** {spec['license_md']}
-- **Native C++20 Runtime:** [ArifiLabs/llama-voice.cpp](https://github.com/ArifiLabs/llama-voice.cpp) (`{spec['runtime_ref']}`)
-- **All 26 Voice GGUFs:** [ArifiLabs Local Voice AI (GGUF) Collection](https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723)
+- **Model Weights License:** {spec['license_md']} *(Arifi Labs runtime & conversion scripts: `MITNC-1.0`)*
+- **Native C++20 Runtime:** [ArifiLabs/llama-voice.cpp](https://github.com/ArifiLabs/llama-voice.cpp/releases/tag/{ver}) (`{spec['runtime_ref']}`)
+- **Side-by-Side Live Audio Comparator:** [arifilabs.com/llama-voice-cpp/benchmarks.html](https://arifilabs.com/llama-voice-cpp/benchmarks.html)
+- **Interactive HF Showcase Space:** [ArifiLabs/llama-voice-showcase](https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase)
+- **All {hf_repos_total} Voice GGUFs:** [ArifiLabs Local Voice AI (GGUF) Collection](https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723)
 - **Product Hub:** [arifilabs.com/llama-voice-cpp](https://arifilabs.com/llama-voice-cpp/)
 """
     assert "\u2014" not in md and "\u2013" not in md, f"Em/en dash detected in README for {spec['repo_id']}"
+    assert "claude" not in md.lower(), f"Disallowed 'Claude' reference detected in README for {spec['repo_id']}"
     return md
