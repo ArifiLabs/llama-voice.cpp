@@ -46,7 +46,7 @@ SPECS_PART2 = [
             "after_parity": "WeSpeaker likeness cos = 0.827 | 600+ langs",
             "after_wins": [
                 "Zero-ref Voice Design + native FR/AR/BS/SR/RO",
-                "Commercial-safe Apache-2.0 weights",
+                "4.52x RT Vulkan with 414 MiB compact Q5_0 weights",
             ],
             "ruled_out": [
                 ("Tested steps < 12, cfg_stride >= 2, prefix_freeze < 3, and Q4_K / Q4_0:",
@@ -56,9 +56,9 @@ SPECS_PART2 = [
             ],
             "receipt_ref": "Receipts: docs/ENGINEERING-LEDGER.md  ·  docs/VOICE-PRODUCTION-PLAYBOOK.md",
             "picker": [
-                ("Pick OmniVoice:", "600+ languages, zero-shot cloning, Voice Design (Apache-2.0)."),
-                ("Pick Breeze-TTS-2:", "Theatrical English acting with (laugh)/(sigh) (non-commercial)."),
-                ("Pick Qwen3-TTS-12Hz:", "Commercial streaming TTS with --instruct emotion control."),
+                ("Pick OmniVoice:", "600+ languages, zero-shot cloning, Voice Design (414 MiB)."),
+                ("Pick Breeze-TTS-2:", "Theatrical English acting with inline (laugh)/(sigh) cues."),
+                ("Pick Qwen3-TTS-12Hz:", "Streaming TTS with --instruct emotion across 10 languages."),
             ],
         },
         "file_notes": {
@@ -73,8 +73,8 @@ llama-voice-cli --omnivoice models/omnivoice-q5_0.gguf --dac models/higgs-dac-de
   --voice auto --text "Bonjour tout le monde, zero Python local synthesis." --out out.wav""",
         "boundaries_md": (
             "- **Required companion vocoder:** needs `higgs-dac-decoder-f16.gguf` (`42.7 MiB`) from [ArifiLabs/Higgs-Audio-V2-Codec-GGUF](https://huggingface.co/ArifiLabs/Higgs-Audio-V2-Codec-GGUF) (bundled automatically by `--download omnivoice-pack`).\n"
-            "- **Pick `OmniVoice-GGUF`** for multilingual cloning (600+ languages), commercial Apache-2.0 licensing, and fast 4.52x RT generation.\n"
-            "- **Pick `Breeze-TTS-2-GGUF`** for theatrical English voice acting with inline `(laugh)` / `(sigh)` cues (personal/research)."
+            "- **Pick `OmniVoice-GGUF`** for multilingual cloning (600+ languages), regional Voice Design, and fast `4.52x RT` generation.\n"
+            "- **Pick `Breeze-TTS-2-GGUF`** for the richest theatrical English acting with inline `(laugh)` / `(sigh)` cues."
         ),
         "upstream_md": "[k2-fsa/OmniVoice](https://huggingface.co/k2-fsa/OmniVoice) (k2-fsa / Next-Gen Kaldi)",
         "license_md": "Apache-2.0 (paired HiggsDAC vocoder uses Boson Higgs Audio 2 Community License)",
@@ -93,7 +93,7 @@ llama-voice-cli --omnivoice models/omnivoice-q5_0.gguf --dac models/higgs-dac-de
         "pills": ["1.14x RT Vulkan", "1.70 GiB arifi-q4hq", "-763 MiB VRAM", "Breeze-NC*"],
         "dl_cmd": "llama-voice-cli --download actor-tts-pack",
         "tags": ["gguf", "tts", "text-to-speech", "voice-cloning", "expressive-tts", "breeze-tts-2", "llama-voice.cpp"],
-        "license_note": "Inference code in `llama-voice.cpp` and the 12 Hz encoder/decoder are Apache-2.0; upstream `BreezeBlue/Breeze-TTS-2` model weights are licensed `Breeze-NC` (research and non-commercial use). For commercial expressive TTS, use [ArifiLabs/Qwen3-TTS-12Hz-GGUF](https://huggingface.co/ArifiLabs/Qwen3-TTS-12Hz-GGUF) or [ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF).",
+        "license_note": "Inference runtime in `llama-voice.cpp` is licensed `MITNC-1.0`; upstream `BreezeBlue/Breeze-TTS-2` model weights are licensed `Breeze-NC` and the 12 Hz encoder/decoder are `Apache-2.0`.",
         "intro_md": (
             "**Original model:** [BreezeBlue/Breeze-TTS-2](https://huggingface.co/BreezeBlue/Breeze-TTS-2) (`Breeze-NC`), a 3B expressive actor TTS supporting Dual-CFG (`--guidance-ref` + `--guidance-ins`), inline `(laugh)` / `(sigh)` cues, Voice Design, and zero-shot voice cloning.\n\n"
             "**What we built:** Our tuned **`arifi-q4hq`** mixed-quant recipe (`1.70 GiB`, `q4_k` backbone + `q8_0` acoustic head) with zero-copy `mmap` text-embedding offload (`-763 MiB` GPU VRAM), `.breeze.codes` `0 ms` ref caching, and shared `Q8_0` 12 Hz BigVGAN (`1.04x to 1.19x RT` on Radeon 780M)."
@@ -135,9 +135,9 @@ llama-voice-cli --omnivoice models/omnivoice-q5_0.gguf --dac models/higgs-dac-de
             ],
             "receipt_ref": "Receipts: docs/ENGINEERING-LEDGER.md  ·  tests/test_breeze_tts.cpp",
             "picker": [
-                ("Pick Breeze-TTS-2:", "Theatrical acting, audiobooks, (laugh)/(sigh) (research/NC)."),
-                ("Pick Qwen3-TTS-12Hz:", "Commercial Apache-2.0 streaming TTS + --instruct control."),
-                ("Pick OmniVoice:", "600+ languages & fast 4.52x RT cloning (Apache-2.0)."),
+                ("Pick Breeze-TTS-2:", "Theatrical acting, videos, audiobooks, inline (laugh)/(sigh)."),
+                ("Pick Qwen3-TTS-12Hz:", "Sub-second 512 ms streaming TTS + --instruct across 10 langs."),
+                ("Pick OmniVoice:", "600+ languages, regional accents & fast 4.52x RT cloning."),
             ],
         },
         "file_notes": {
@@ -153,12 +153,12 @@ llama-voice-cli --breeze-tts models/breeze-tts-2-arifi-q4hq.gguf \\
   --instruct "Warm late-night cinema narrator, wry humor" \\
   --text "(sigh) Everything runs locally now. Zero cloud APIs." --out out.wav""",
         "boundaries_md": (
-            "- **Pick `Breeze-TTS-2-GGUF`** for the richest theatrical English acting, inline `(laugh)`/`(sigh)`, and audiobook narration (non-commercial `Breeze-NC` weights).\n"
-            "- **Pick `Qwen3-TTS-12Hz-GGUF`** (`Apache-2.0`) when you need commercial licensing or sub-second streaming (`512 ms` TTFA).\n"
-            "- **Pick `OmniVoice-GGUF`** (`Apache-2.0`) for French, Arabic, Slavic, and 600+ languages."
+            "- **Pick `Breeze-TTS-2-GGUF`** for the richest theatrical English acting, videos, inline `(laugh)`/`(sigh)`, and audiobook narration (finish with `Overtone Base 48 kHz`).\n"
+            "- **Pick `Qwen3-TTS-12Hz-GGUF`** when you need sub-second streaming (`512 ms` TTFA) across 10 languages.\n"
+            "- **Pick `OmniVoice-GGUF`** for French, Spanish, Bosnian, Arabic, and 600+ languages."
         ),
         "upstream_md": "[BreezeBlue/Breeze-TTS-2](https://huggingface.co/BreezeBlue/Breeze-TTS-2) (BreezeBlue)",
-        "license_md": "Breeze-NC (weights non-commercial/research; 12 Hz encoder & `llama-voice.cpp` code Apache-2.0)",
+        "license_md": "Breeze-NC (upstream weights); 12 Hz encoder/decoder Apache-2.0; `llama-voice.cpp` runtime MITNC-1.0",
         "runtime_ref": "tools/convert_breeze_tts_to_gguf.py, src/models/breeze_tts.cpp",
     },
     {
@@ -168,9 +168,9 @@ llama-voice-cli --breeze-tts models/breeze-tts-2-arifi-q4hq.gguf \\
         "lic_badge": "Apache-2.0",
         "lic_kind": "open",
         "stages": [5],
-        "role_eyebrow": "PIPELINE ROLE: STAGE 5 OF 6 (COMMERCIAL STREAMING EXPRESSIVE TTS)",
+        "role_eyebrow": "PIPELINE ROLE: STAGE 5 OF 6 (STREAMING EXPRESSIVE TTS)",
         "title": "Qwen3-TTS-12Hz 1.7B (GGUF)",
-        "subtitle": "Commercial Apache-2.0 streaming TTS (9 voices, 10 langs, --instruct, 512 ms TTFA)",
+        "subtitle": "Streaming 12 Hz expressive TTS (9 voices, 10 langs, --instruct, 512 ms TTFA)",
         "pills": ["2.18x RT Vulkan", "1.42 GiB Q5+CP4K", "512 ms TTFA", "Apache-2.0"],
         "dl_cmd": "llama-voice-cli --download qwen3-tts-pack",
         "tags": ["gguf", "tts", "text-to-speech", "qwen3-tts", "streaming-tts", "llama-voice.cpp"],
@@ -204,8 +204,8 @@ llama-voice-cli --breeze-tts models/breeze-tts-2-arifi-q4hq.gguf \\
             "after_footprint": "1.42 GiB Talker + 165 MiB Q8_0 BigVGAN",
             "after_parity": "9 CustomVoice speakers · 10 langs · Apache-2.0",
             "after_wins": [
-                "Commercial-safe Tier 3 studio flagship TTS",
-                "Natural --instruct emotion & style prompts",
+                "Sub-second 512 ms streaming TTFA with stateful CodecStream",
+                "Natural --instruct emotion & style prompts across 10 langs",
             ],
             "ruled_out": [
                 ("Stateless sliding-window BigVGAN decoding for live streaming:",
@@ -215,9 +215,9 @@ llama-voice-cli --breeze-tts models/breeze-tts-2-arifi-q4hq.gguf \\
             ],
             "receipt_ref": "Receipts: docs/ENGINEERING-LEDGER.md  ·  tests/test_qwen3_tts.cpp",
             "picker": [
-                ("Pick Qwen3-TTS-12Hz:", "Commercial Apache-2.0 streaming TTS + --instruct emotion."),
-                ("Pick Breeze-TTS-2:", "Theatrical voice cloning + (laugh)/(sigh) (non-commercial)."),
-                ("Pick Kokoro-82M:", "Ultra-light 162 MiB CPU/iGPU TTS (13.5x RT, 54 voices)."),
+                ("Pick Qwen3-TTS-12Hz:", "512 ms streaming TTS + --instruct across 10 languages."),
+                ("Pick Breeze-TTS-2:", "Theatrical voice cloning + inline (laugh)/(sigh) acting."),
+                ("Pick Kokoro-82M:", "Ultra-light 162 MiB CPU/iGPU TTS (22.8x RT, 54 voices)."),
             ],
         },
         "file_notes": {
@@ -234,8 +234,8 @@ llama-voice-cli --qwen3-tts models/qwen3-tts-1b7-customvoice-q5_0-cp4k.gguf \\
   --voice ryan --instruct "Warm, confident tech presenter" \\
   --text "Local streaming voice AI with zero Python dependencies." --out out.wav""",
         "boundaries_md": (
-            "- **Pick `Qwen3-TTS-12Hz-GGUF`** for commercial-safe (`Apache-2.0`) expressive streaming synthesis with `--instruct` control and `512 ms` TTFA.\n"
-            "- **Pick `OmniVoice-GGUF`** (`Apache-2.0`) if you need zero-shot cloning across 600+ languages in a 3.4x smaller file."
+            "- **Pick `Qwen3-TTS-12Hz-GGUF`** for expressive streaming synthesis with `--instruct` control and `512 ms` TTFA across 10 languages.\n"
+            "- **Pick `OmniVoice-GGUF`** if you need zero-shot cloning across 600+ languages in a 3.4x smaller file."
         ),
         "upstream_md": "[Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) (Alibaba Qwen)",
         "license_md": "Apache-2.0",
@@ -311,7 +311,7 @@ llama-voice-cli --download kokoro-82m --models-dir models
 llama-voice-cli --kokoro models/kokoro-82m-f16.gguf --voice af_heart \\
   --text "Fifty four built-in voices in one self-contained GGUF." --out out.wav""",
         "boundaries_md": (
-            "- **Pick `Kokoro-82M-GGUF`** for fast, reliable, commercial-safe (`Apache-2.0`) TTS on any laptop or smart-home hub (`54` preset voices, `9` languages).\n"
+            "- **Pick `Kokoro-82M-GGUF`** for fast (`22.8x RT`), compact (`162 MiB`) multi-voice TTS on any laptop or smart-home hub (`54` preset voices, `9` languages, spoken code/math).\n"
             "- **Pick `OmniVoice-GGUF` or `Breeze-TTS-2-GGUF`** when you need custom zero-shot voice cloning."
         ),
         "upstream_md": "[hexgrad/Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (hexgrad)",
@@ -407,7 +407,7 @@ llama-voice-cli --kale models/kale-nano.gguf --voice kenzie \\
         "pills": ["12.0x RT Vulkan", "311 MiB Q8_0", "Zero-Shot Clone", "CC-BY-NC-4.0"],
         "dl_cmd": "llama-voice-cli --download reverb-pack",
         "tags": ["gguf", "tts", "text-to-speech", "voice-cloning", "masked-diffusion", "reverb-tts", "llama-voice.cpp"],
-        "license_note": "Inference code in `llama-voice.cpp` is Apache-2.0; upstream `software-mansion/Reverb-TTS` weights are **CC-BY-NC-4.0** (non-commercial use with attribution). For commercial Apache-2.0 voice cloning, use [ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF).",
+        "license_note": "Inference runtime in `llama-voice.cpp` is licensed `MITNC-1.0`; upstream `software-mansion/Reverb-TTS` weights are licensed **CC-BY-NC-4.0**.",
         "intro_md": (
             "**Original model:** [software-mansion/Reverb-TTS](https://huggingface.co/software-mansion/Reverb-TTS) (`CC-BY-NC-4.0`), a 24-layer Qwen3 masked-diffusion voice-cloning TTS generating 8 Higgs Audio V2 codebooks across EN/FR/DE/ES/IT/PL/PT.\n\n"
             "**What we built:** `Q8_0` (`311.2 MiB`), `Q5_0` (`227.9 MiB`), and `F16` (`569.1 MiB`) native C++20 / `ggml-vulkan` GGUFs with in-place KV cache + fused `ROPE+SET_ROWS` hitting **`12.0x` real-time on Vulkan**, `--lazy-reverb` `0 MiB` idle VRAM, and exact `0.00%` WER vs Python."
@@ -443,14 +443,14 @@ llama-voice-cli --kale models/kale-nano.gguf --voice kenzie \\
             ],
             "ruled_out": [
                 ("Using Reverb-TTS fast preset for cinema narration or social video reels:",
-                 "Sounds flatter than OmniVoice/Breeze; keep Reverb for fast smart-home replies."),
-                ("Using Reverb-TTS in commercial products:",
-                 "Weights are CC-BY-NC-4.0; pick Apache-2.0 OmniVoice or Qwen3-TTS for commercial."),
+                 "Sounds flatter than OmniVoice/Breeze; keep Reverb as a 12x RT fast fallback."),
+                ("Choosing Reverb-TTS over OmniVoice for multilingual cloning:",
+                 "OmniVoice supports 600+ languages vs 7 and delivers richer timbre on the same HiggsDAC vocoder."),
             ],
             "receipt_ref": "Receipts: docs/receipts/2026-12-05-ab-benchmark-report.md  ·  tests/test_reverb_tts.cpp",
             "picker": [
-                ("Pick Reverb-TTS:", "Fastest 12x RT zero-shot cloned smart-home TTS (personal)."),
-                ("Pick OmniVoice:", "600+ langs, richer timbre & commercial Apache-2.0 (4.5x RT)."),
+                ("Pick Reverb-TTS:", "Fast 12x RT legacy fallback for existing .voice profiles."),
+                ("Pick OmniVoice:", "600+ langs & noticeably richer vocal timbre (4.5x RT)."),
                 ("Pick Breeze-TTS-2:", "Theatrical cinema narration & (laugh)/(sigh) acting."),
             ],
         },
@@ -467,11 +467,11 @@ llama-voice-cli --reverb models/reverb-tts-q8_0.gguf --dac models/higgs-dac-deco
   --voice speaker.voice --text "Fast local masked-diffusion speech." --out out.wav""",
         "boundaries_md": (
             "- **Required companion vocoder:** needs `higgs-dac-decoder-f16.gguf` from [ArifiLabs/Higgs-Audio-V2-Codec-GGUF](https://huggingface.co/ArifiLabs/Higgs-Audio-V2-Codec-GGUF) (included in `--download reverb-pack`).\n"
-            "- **Pick `Reverb-TTS-GGUF`** for fast (`12x RT`) personal/non-commercial smart-home voice cloning.\n"
-            "- **Pick `OmniVoice-GGUF` (`Apache-2.0`)** for richer audio, 600+ languages, or commercial use."
+            "- **Pick `Reverb-TTS-GGUF`** only when you specifically need a fast `12x RT` legacy fallback for existing `.voice` profiles.\n"
+            "- **Pick `OmniVoice-GGUF`** for noticeably richer vocal timbre and 600+ languages on the same shared HiggsDAC vocoder."
         ),
         "upstream_md": "[software-mansion/Reverb-TTS](https://huggingface.co/software-mansion/Reverb-TTS) (Software Mansion)",
-        "license_md": "CC-BY-NC-4.0 (weights non-commercial; code Apache-2.0)",
+        "license_md": "CC-BY-NC-4.0 (upstream weights); `llama-voice.cpp` runtime MITNC-1.0",
         "runtime_ref": "tools/convert_reverb_gguf.py, src/models/reverb_tts.cpp",
     },
     {
@@ -801,7 +801,7 @@ llama-voice-cli --restore models/lavasr-v2-q8_0.gguf --tts-restore-cutoff-hz 850
         "pills": ["70.9 ms TTFA", "3.95x RT Vulkan", "1.63 GiB 4-Pack", "CC-BY-NC-SA"],
         "dl_cmd": "llama-voice-cli --download edgein-pack",
         "tags": ["gguf", "full-duplex", "speech-to-speech", "omni", "edgein-omni", "llama-voice.cpp"],
-        "license_note": "Inference code in `llama-voice.cpp` is Apache-2.0; upstream `EdgeInstant/EdgeIn-Omni-2B` weights are licensed **CC-BY-NC-SA-4.0** (non-commercial, share-alike).",
+        "license_note": "Inference runtime in `llama-voice.cpp` is licensed `MITNC-1.0`; upstream `EdgeInstant/EdgeIn-Omni-2B` weights are licensed **CC-BY-NC-SA-4.0**.",
         "intro_md": (
             "**Original model:** [EdgeInstant/EdgeIn-Omni-2B](https://huggingface.co/EdgeInstant/EdgeIn-Omni-2B) (`CC-BY-NC-SA-4.0`), a 2B full-duplex speech-to-speech model combining an Audio Encoder, Qwen-based Thinker, 160 ms neural `StateHead`/`DecisionHead` duplex controller, Talker, and 12.5 Hz codec decoder.\n\n"
             "**What we built:** A complete 4-GGUF pure C++20 / `ggml-vulkan` bundle (`1.63 GiB` total) hitting **`70.9 ms` TTFA** and **`3.95x` real-time**, wired into `/v1/realtime/edgein` Duplex Talk with open-air echo guard, hybrid cloned-voice proxy, and local agent tool routing."
@@ -843,9 +843,9 @@ llama-voice-cli --restore models/lavasr-v2-q8_0.gguf --tts-restore-cutoff-hz 850
             ],
             "receipt_ref": "Receipts: docs/ENGINEERING-LEDGER.md  ·  tests/test_edgein_omni.cpp",
             "picker": [
-                ("Pick EdgeIn-Omni-2B:", "Live interruptible full-duplex voice calls (non-commercial)."),
-                ("Pick SAVA + Cohere + TTS:", "Modular Apache-2.0 stack with custom LLM & smart home."),
-                ("Pick Srota-Turn:", "Stereo full-duplex turn-taking on top of any external LLM."),
+                ("Pick EdgeIn-Omni-2B:", "Live interruptible full-duplex voice calls (70.9 ms TTFA)."),
+                ("Pick SAVA + Cohere + TTS:", "Modular pipeline with any custom LLM, cloning & smart home."),
+                ("Pick Srota-Turn:", "Legacy stereo turn-taking on top of any external LLM."),
             ],
         },
         "file_notes": {
@@ -860,11 +860,11 @@ llama-voice-cli --download edgein-pack --models-dir models/EdgeIn-Omni-2B
 # 2. Launch the interactive Duplex Talk Web UI (open http://127.0.0.1:10208/?tab=duplex)
 llama-voice-server --edgein-dir models/EdgeIn-Omni-2B --http-port 10208""",
         "boundaries_md": (
-            "- **Pick `EdgeIn-Omni-2B-GGUF`** for ultra-snappy (`70.9 ms` TTFA) natural full-duplex calls with mid-sentence barge-in and backchannel awareness (non-commercial `CC-BY-NC-SA-4.0`).\n"
-            "- **For complex reasoning or commercial use:** wire `--agent-sock` / `--llm-url` in hybrid `Auto` mode, or use our 100% Apache-2.0 modular pipeline (`SAVA` + `Cohere Nano` + `OmniVoice` / `Qwen3-TTS`)."
+            "- **Pick `EdgeIn-Omni-2B-GGUF`** for ultra-snappy (`70.9 ms` TTFA) natural full-duplex calls with mid-sentence barge-in and backchannel awareness.\n"
+            "- **For complex reasoning or tool calls:** wire `--agent-sock` / `--llm-url` in hybrid `Auto` mode, or use our modular pipeline (`SAVA` + `Cohere Nano` + `OmniVoice` / `Breeze-TTS-2`)."
         ),
         "upstream_md": "[EdgeInstant/EdgeIn-Omni-2B](https://huggingface.co/EdgeInstant/EdgeIn-Omni-2B) (EdgeInstant)",
-        "license_md": "CC-BY-NC-SA-4.0 (weights non-commercial share-alike; `llama-voice.cpp` code Apache-2.0)",
+        "license_md": "CC-BY-NC-SA-4.0 (upstream weights); `llama-voice.cpp` runtime MITNC-1.0",
         "runtime_ref": "tools/convert_edgein_omni_to_gguf.py, src/models/edgein_omni.cpp",
     },
     # ==================== ALL 6 STAGES: OFFICIAL TURNKEY BUNDLE HUB ====================
@@ -888,7 +888,7 @@ llama-voice-server --edgein-dir models/EdgeIn-Omni-2B --http-port 10208""",
         ),
         "story": {
             "headline": "Replacing 4 to 6 Python Voice Daemons With One 3.5 MB C++20 Binary",
-            "hw_tag": "Verified on Beelink SER7 (Ryzen 7 7840HS + Radeon 780M)",
+            "hw_tag": "Verified on Ryzen 7 7840HS + Radeon 780M Vulkan",
             "before_title": "Legacy Multi-Daemon Voice Stack",
             "before_sub": "Separate STT + TTS + Wake + VAD + Denoise",
             "before_runtime": "Python + PyTorch + ONNX + Node.js + ffmpeg",
@@ -902,17 +902,17 @@ llama-voice-server --edgein-dir models/EdgeIn-Omni-2B --http-port 10208""",
             "built_title": "Unified Native C++20 / ggml Engine",
             "steps": [
                 ("1. 25 Neural Engines + 5 Zero-VRAM DSPs", "Full 6-stage pipeline inside one 3.5 MB binary"),
-                ("2. 3 Honest Hardware Tiers (8 / 16 / 32 GB)", "Tier 1 ~0.40 GiB CPU | Tier 2 ~0.93 GiB iGPU"),
+                ("2. 4 Turnkey Presets (lite / balanced / studio / duplex)", "Starts at ~0.5 GiB CPU RAM, scales cleanly to GPU"),
                 ("3. Pure C++20 SHA-256 HF Auto-Downloader", "Zero Python, verified checksums, lazy 0 idle VRAM"),
-                ("4. OpenAI + Wyoming + WebRTC + MCP APIs", "Drop-in for Home Assistant, Open-WebUI & agents"),
+                ("4. OpenAI + Wyoming + WebRTC + MCP APIs", "Drop-in for smart home, Open-WebUI & agents"),
             ],
-            "after_metric_lbl": "HONEST SINGLE-BINARY FOOTPRINT",
-            "after_metric_val": "0.40 GiB (Tier 1)  ·  0.93 GiB (Tier 2)",
-            "after_metric_sub": "7.0x smaller active RAM · 0 MiB VRAM asleep",
+            "after_metric_lbl": "MEASURED VOICE-LAYER FOOTPRINT",
+            "after_metric_val": "~0.5 GiB (lite)  ·  0.6 to 1.5 GiB (balanced)",
+            "after_metric_sub": "Idle sleep releases GPU weights (0 MiB GPU idle)",
             "after_footprint": "1 Binary (~3.5 MB) · 26 Verified HF Repos",
             "after_parity": "Vulkan + CUDA + Metal + AVX-512 / AVX2 / NEON",
             "after_wins": [
-                "One command downloads & verifies your whole tier",
+                "One command downloads & verifies your whole preset",
                 "Every standalone repo links upstream Model Tree",
             ],
             "ruled_out": [
@@ -923,12 +923,21 @@ llama-voice-server --edgein-dir models/EdgeIn-Omni-2B --http-port 10208""",
             ],
             "receipt_ref": "Full benchmarks & receipts: github.com/ArifiLabs/llama-voice.cpp",
             "picker": [
-                ("Pick tier1-cpu (~510M):", "Any 8 GB CPU-only laptop or mini-PC (0 MiB GPU)."),
-                ("Pick tier2-allrounder:", "16 GB iGPU smart home + full-duplex + VoxLock."),
-                ("Pick tier3-studio:", "Cinema 48 kHz mastering, Qwen3-TTS & 8-spk diarize."),
+                ("Pick lite (485 MiB):", "CPU-only laptops, voice typing & 0 MiB GPU."),
+                ("Pick balanced (834 MiB):", "Smart home, 600+ lang cloning & Bluetooth AEC."),
+                ("Pick studio (986 MiB):", "8-speaker meetings, VoxLock & 48 kHz restore."),
             ],
         },
-        "extra_md": """## Complete 25-Model Catalog by Pipeline Stage
+        "extra_md": """## Which Model Should I Pick?
+
+| Job | Recommended Stack | Why |
+| :--- | :--- | :--- |
+| **Videos, podcasts & English acting** | **`Breeze-TTS-2`** + **`Overtone Base 48 kHz`** | Most natural human phrasing, inline `(laugh)`/`(sigh)`, and `12 to 24 kHz` studio air |
+| **Voice cloning, French, Bosnian & 600+ languages** | **`OmniVoice Q5_0`** + **`Overtone Base 48 kHz`** | Compact `414 MiB` (`~4x RT`), clones any speaker from 5 s or generates regional accents |
+| **Live smart home & daily voice typing** | **`DPDFNet-8`** (`0 GPU`) + **`Cohere 2.0 Nano`** + **`LavaSR v2` / `AP-BWE`** | Sub-200 ms live replies without fighting a local text LLM (`Whisper Turbo` for 99-lang fallback) |
+| **CPU-only laptops & instant alerts** | **`Kokoro-82M`** (`22.8x RT`) or **`Kale Nano`** (`22.6 MiB`, `91x CPU`) | Zero GPU required, instant turnaround for spoken math/code and 8 GB machines |
+
+## Complete 25-Model Catalog by Pipeline Stage
 
 Browse the full **[ArifiLabs Local Voice AI (GGUF) Collection](https://huggingface.co/collections/ArifiLabs/local-voice-ai-gguf-6b1a2267c1ca6f3c94fb4723)** or jump straight to the stage you need:
 
@@ -949,14 +958,14 @@ Browse the full **[ArifiLabs Local Voice AI (GGUF) Collection](https://huggingfa
 | **4. ID** | [ArifiLabs/WeSpeaker-ResNet34-LM-GGUF](https://huggingface.co/ArifiLabs/WeSpeaker-ResNet34-LM-GGUF) | `#1` speaker VoicePrint (`0.00%` EER, `12.7 MiB`, `0` VRAM) | Apache-2.0 |
 | **4. ID** | [ArifiLabs/Nemotron-3-Diarization-GGUF](https://huggingface.co/ArifiLabs/Nemotron-3-Diarization-GGUF) | 8-speaker overlap diarizer (`360.7x RT` Vulkan / `140x` CPU) | OpenMDW-1.1 |
 | **5. TTS** | [ArifiLabs/OmniVoice-GGUF](https://huggingface.co/ArifiLabs/OmniVoice-GGUF) | 600+ langs, zero-shot cloning & Voice Design (`4.52x RT`) | Apache-2.0 |
-| **5. TTS** | [ArifiLabs/Qwen3-TTS-12Hz-GGUF](https://huggingface.co/ArifiLabs/Qwen3-TTS-12Hz-GGUF) | Commercial streaming TTS with `--instruct` (`512 ms` TTFA) | Apache-2.0 |
+| **5. TTS** | [ArifiLabs/Qwen3-TTS-12Hz-GGUF](https://huggingface.co/ArifiLabs/Qwen3-TTS-12Hz-GGUF) | Streaming 12 Hz TTS with `--instruct` (`512 ms` TTFA) | Apache-2.0 |
 | **5. TTS** | [ArifiLabs/Breeze-TTS-2-GGUF](https://huggingface.co/ArifiLabs/Breeze-TTS-2-GGUF) | Theatrical Dual-CFG actor TTS + `(laugh)`/`(sigh)` | Breeze-NC* |
 | **5. TTS** | [ArifiLabs/Kokoro-82M-GGUF](https://huggingface.co/ArifiLabs/Kokoro-82M-GGUF) | `162 MiB` 54-voice 9-lang all-in-one TTS (`22.8x RT`) | Apache-2.0 |
 | **5. TTS** | [ArifiLabs/Kale-TTS-1-Nano-GGUF](https://huggingface.co/ArifiLabs/Kale-TTS-1-Nano-GGUF) | `22.6 MiB` pure-CPU edge English TTS (`118.5x RT`, `0` VRAM) | Apache-2.0 |
 | **5. TTS** | [ArifiLabs/Reverb-TTS-GGUF](https://huggingface.co/ArifiLabs/Reverb-TTS-GGUF) | Fast `12x RT` masked-diffusion multilingual voice cloning | CC-BY-NC-4.0 |
 | **5. Codec** | [ArifiLabs/Higgs-Audio-V2-Codec-GGUF](https://huggingface.co/ArifiLabs/Higgs-Audio-V2-Codec-GGUF) | Required `42.7 MiB` 24 kHz DAC vocoder + HuBERT cloner | Boson-Comm |
 | **6. 48k** | [ArifiLabs/AP-BWE-GGUF](https://huggingface.co/ArifiLabs/AP-BWE-GGUF) | Zero-hiss deterministic 8k/16k/24k -> 48 kHz BWE (`30x RT`) | MIT |
-| **6. 48k** | [ArifiLabs/Overtone-GGUF](https://huggingface.co/ArifiLabs/Overtone-GGUF) | Generative `0-24 kHz` studio mastering (`2.73x RT` Vulkan) | Apache-2.0 |
+| **6. 48k** | [ArifiLabs/Overtone-GGUF](https://huggingface.co/ArifiLabs/Overtone-GGUF) | Studio `0-24 kHz` mastering for TTS, videos & muffled clips (`2.73x RT`) | Apache-2.0 |
 | **6. 48k** | [ArifiLabs/LavaSR-v2-GGUF](https://huggingface.co/ArifiLabs/LavaSR-v2-GGUF) | `14.95 MiB` real-time 48 kHz live polish (`311x RT` Vulkan) | Apache-2.0 |
 | **Omni** | [ArifiLabs/EdgeIn-Omni-2B-GGUF](https://huggingface.co/ArifiLabs/EdgeIn-Omni-2B-GGUF) | All-in-one 2B full-duplex voice model (`70.9 ms` TTFA) | CC-BY-NC-SA |
 | **Space** | [ArifiLabs/llama-voice-showcase](https://huggingface.co/spaces/ArifiLabs/llama-voice-showcase) | Interactive 4-Room Showcase & Live Audio Comparator | MITNC-1.0 |""",
@@ -988,7 +997,7 @@ llama-voice-server --profile balanced --models-dir models --idle-sleep-s 300""",
             "- **Want deep benchmarks, before/after audio clips, and model cards?** Open any standalone repo from the 25-model stage table above or compare all engines live at [arifilabs.com/llama-voice-cpp/benchmarks.html](https://arifilabs.com/llama-voice-cpp/benchmarks.html)."
         ),
         "upstream_md": "[ArifiLabs/llama-voice.cpp](https://github.com/ArifiLabs/llama-voice.cpp) (all original model creators credited in each standalone repo)",
-        "license_md": "MIT / Apache-2.0 (bundle files; non-commercial standalone repos are clearly tagged separately)",
+        "license_md": "MIT / Apache-2.0 (bundle files; standalone model repos carry their upstream license; `llama-voice.cpp` runtime MITNC-1.0)",
         "runtime_ref": "include/llama_voice/model_hub.hpp, src/cli/main.cpp",
     },
 ]

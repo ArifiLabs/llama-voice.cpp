@@ -190,6 +190,16 @@ def main(argv: list[str] | None = None) -> int:
                 check=True,
             )
 
+        if company_dir:
+            sync_script = company_dir / "01-strategy" / "sync_product_truth.py"
+            if sync_script.is_file():
+                subprocess.run([sys.executable, str(sync_script), "--write-manifest"], check=True)
+
+        subprocess.run(
+            [sys.executable, str(ROOT / "tools" / "hf_cards" / "build_all_26.py"), "--offline-dry-run"],
+            check=True,
+        )
+
     if args.sync_hf_space:
         subprocess.run([sys.executable, str(ROOT / "tools" / "deploy-hf-space.py"), "--publish"], check=True)
 

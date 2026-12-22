@@ -58,6 +58,17 @@ The voice memory figures below are **only `llama-voice.cpp`** and vary with whic
 | **2-to-8 Mic USB Arrays** | `--beamform --beamform-auto-steer --beamform-null-angle 90` | 360-deg broadband SRP-PHAT tracking + 18.9 dB fixed TV/fan LCMV quiet zone |
 | **ESPHome / ReSpeaker Satellites** | `--profile balanced --aec-loopback auto --vocoder-backend auto` | Drop-in Wyoming Wake/STT/TTS + `/v1/audio/doa` TV ignore-cone bridge |
 
+## Which Model Should I Pick?
+
+On a desktop or mini-PC with an integrated or discrete GPU, jump straight to our top quality engines below. The smaller models (`Kokoro-82M`, `Kale-TTS-1-Nano`, `Whisper Tiny`, `Silero VAD`) exist for CPU-only laptops, tight RAM, or leaving maximum GPU headroom for a large text LLM.
+
+| Job | Recommended Stack | Why |
+| :--- | :--- | :--- |
+| **Videos, podcasts & English acting** | **`Breeze-TTS-2`** + **`Overtone Base 48 kHz`** | Most natural human phrasing, inline `(laugh)`/`(sigh)` cues, and genuine `12 to 24 kHz` studio air |
+| **Voice cloning, French, Bosnian & 600+ languages** | **`OmniVoice Q5_0`** + **`Overtone Base 48 kHz`** | Compact `414 MiB` (`~4x RT`), clones any speaker from 5 seconds or generates native regional accents offline |
+| **Live smart home & daily voice typing** | **`DPDFNet-8`** (`0 GPU`) + **`Cohere 2.0 Nano`** + **`LavaSR v2` / `AP-BWE`** | Sub-200 ms live response without fighting your local text LLM for GPU memory (`Whisper Turbo` handles 99-language fallback) |
+| **CPU-only laptops & instant alerts** | **`Kokoro-82M`** (`22.8x RT`) or **`Kale Nano`** (`22.6 MiB`, `91x CPU`) | Zero GPU required, instant turnaround for notifications, spoken math/code, and 8 GB machines |
+
 ## 6 Swappable Pipeline Stages (25/25 Verified on v0.7.3)
 
 | Stage | Role | Included Engines |
@@ -66,8 +77,14 @@ The voice memory figures below are **only `llama-voice.cpp`** and vary with whic
 | **Stage 2: Wake & Turn** | VAD + EOT + Wake + Gate | Inworld SAVA, openWakeWord + 10s Custom KWS (`train_wakeword.py`), Silero VAD v5, Sidechat, Srota-Turn |
 | **Stage 3: Speech to Text** | Swappable STT (99 langs) | Cohere Transcribe 2.0 Nano (`64.5x` single / `177.4x` batch), Cohere Full (2B), Whisper Large-v3-Turbo, Whisper Tiny, Moonshine |
 | **Stage 4: Who Spoke** | Voice ID + 8-Spk Diarize | WeSpeaker ResNet34-LM (`0.00%` EER + guest auto-clustering), NVIDIA Nemotron-3-Diarization (`361x` RT GPU) |
-| **Stage 5: Speak & Clone** | Swappable TTS (600+ langs) | OmniVoice (`414 MiB` Q5_0), Kokoro-82M (`22.8x` RT), Breeze-TTS-2 (`--instruct` direction), Qwen3-TTS-12Hz, Kale-Nano (`91x` CPU), Reverb-TTS + HiggsDAC |
-| **Stage 6: 48 kHz & Duplex** | Restore + Live Two-Way | AP-BWE (`16k/24k -> 48k`, zero hiss), LavaSR v2 (`311x` RT), Overtone Base, EdgeIn-Omni-2B (`59 to 71 ms` full-duplex) |
+| **Stage 5: Speak & Clone** | Swappable TTS (600+ langs) | OmniVoice (`414 MiB` Q5_0), Breeze-TTS-2 (`--instruct` acting), Qwen3-TTS-12Hz, Kokoro-82M (`22.8x` RT), Kale-Nano (`91x` CPU), Reverb-TTS (fast legacy fallback) + HiggsDAC |
+| **Stage 6: 48 kHz & Duplex** | Studio 48 kHz + Live Two-Way | Overtone Base (studio 48 kHz mastering & muffled clip rescue), AP-BWE (zero-hiss GPU/CPU), LavaSR v2 (`311x` RT live smart-home polish), EdgeIn-Omni-2B (`59 to 71 ms` full-duplex) |
+
+## Built-In C++20 Extras (Zero External Dependencies)
+
+- **Spoken-Prose Text Normalizer & Live Pronunciation Dictionary:** Built-in 1,978-line C++20 normalizer turns numbers, currencies, dates, units (`241.3g`, `500ml`), math equations, code (`C++20`, `AVX-512`), 13 homograph rules, and technical acronyms into natural spoken prose, layered with hot-reloading custom overrides (`--pronunciations-file` / `/v1/pronunciations`).
+- **Zero-FFmpeg Multi-Format Audio Codecs:** Reads and writes WAV (`pcm16`, `pcm24`, `f32`), pure C++20 RFC 9639 lossless FLAC, MP3, Ogg-Opus, and raw PCM natively without installing `ffmpeg`.
+- **Built-In Studio Mastering FX & Speech-Gated AGC:** Pure C++20 float32 broadcast chain (75 Hz high-pass, warmth, de-mud, presence EQ, 2:1 dynamics compressor, soft-knee peak limiter, smooth utterance tail fades, and speech-gated AGC) running at `0 MiB` GPU.
 
 ## Built-In Web Voice Console
 

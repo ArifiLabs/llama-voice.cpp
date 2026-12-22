@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import struct
 import subprocess
 import sys
+import wave
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,6 +29,11 @@ BANNED_PHRASES = [
     (re.compile(r"\bhonest\s+memory\b", re.I), "AI-slop phrase 'honest memory' (just state the numbers plainly)"),
     (re.compile(r"/home/[a-z0-9._-]+", re.I), "Private local home path leaked into public file"),
 ]
+
+NC_HEDGE_RE = re.compile(
+    r"\b(?:commercial-safe|for commercial|non-commercial|breeze-nc|cc-by-nc(?:-sa)?)\b",
+    re.I,
+)
 
 # Vocoder/codec/acoustic-head roles that must never drop below Q8_0
 STRICT_Q8_ROLES = {"vocoder_codec", "bwe_vocoder", "denoiser", "target_speaker_extraction", "speaker_id", "vad_eot"}
@@ -147,6 +155,25 @@ def check_code_sync(facts: dict, errors: list[str], warnings: list[str]) -> None
                     f"Code-vs-facts drift: removed src/models/ file(s) still listed in docs/facts/latest.json: {removed}"
                 )
 
+    # 2b. src/dsp/*.cpp == facts.codebase_ground_truth.dsp_sources (catches any newly added DSP module!)
+    dsp_dir = ROOT / "src" / "dsp"
+    tracked_dsp = set(gt.get("dsp_sources", []))
+    if dsp_dir.exists():
+        actual_dsp = {p.name for p in dsp_dir.glob("*.cpp")}
+        if not tracked_dsp:
+            errors.append("docs/facts/latest.json missing codebase_ground_truth.dsp_sources[]")
+        else:
+            added_dsp = sorted(actual_dsp - tracked_dsp)
+            removed_dsp = sorted(tracked_dsp - actual_dsp)
+            if added_dsp:
+                errors.append(
+                    f"Code-vs-facts drift: new DSP source file(s) in src/dsp/ not registered in docs/facts/latest.json: {added_dsp}"
+                )
+            if removed_dsp:
+                errors.append(
+                    f"Code-vs-facts drift: removed src/dsp/ file(s) still listed in docs/facts/latest.json: {removed_dsp}"
+                )
+
     # 3. CHANGELOG.md top release heading == facts.target_release
     cl_path = ROOT / "CHANGELOG.md"
     if cl_path.exists():
@@ -254,6 +281,57 @@ def check_product_catalog(facts: dict, errors: list[str], warnings: list[str], s
 
     if not catalog.get("playbooks"):
         errors.append("docs/product/catalog.json missing playbooks[]")
+
+    # Human-first "Which model should I pick?" guide required
+    quick_picks = catalog.get("model_compare", {}).get("quick_picks", [])
+    if len(quick_picks) < 3:
+        errors.append("docs/product/catalog.json model_compare.quick_picks[] must provide at least 3 plain-English job picks")
+
+    # Naming & copy consistency: top-level workflow/playbook titles use "Smart Home", no stray (v0.x.y) in audio clip titles
+    for wf in catalog.get("workflows", []):
+        if wf.get("name", "").strip().lower() == "home assistant":
+            errors.append(f"workflows[{wf.get('id')}].name should be 'Smart Home', not 'Home Assistant'")
+    for pb in catalog.get("playbooks", []):
+        if pb.get("name", "").strip().lower() == "home assistant":
+            errors.append(f"playbooks[{pb.get('id')}].name should be 'Smart Home', not 'Home Assistant'")
+    for cat_blk in catalog.get("audio_categories", []):
+        for cl in cat_blk.get("clips", []):
+            if re.search(r"\(v\d+\.\d+\.\d+\)", cl.get("title", "")):
+                errors.append(f"audio_categories[{cat_blk.get('id')}]: remove stale version tag from clip title '{cl.get('title')}'")
+
+    # Zero NC license hedging inside user-facing copy/trade-offs (licenses belong strictly in 'license' metadata fields)
+    def check_no_nc_hedge(val, loc: str) -> None:
+        if isinstance(val, str):
+            m = NC_HEDGE_RE.search(val)
+            if m:
+                errors.append(f"docs/product/catalog.json {loc}: NC license hedging '{m.group(0)}' in user-facing copy (keep license in 'license' field only)")
+        elif isinstance(val, list):
+            for idx, item in enumerate(val):
+                check_no_nc_hedge(item, f"{loc}[{idx}]")
+
+    for st in catalog.get("model_stages", []):
+        for it in st.get("items", []):
+            for fld in ("best_for", "ruled_out", "what_we_did", "before_after"):
+                check_no_nc_hedge(it.get(fld, ""), f"model_stages.{it.get('id')}.{fld}")
+    for st in catalog.get("model_compare", {}).get("stages", []):
+        for mname, md in (st.get("models") or {}).items():
+            for fld in ("key_skill", "strengths", "tradeoffs"):
+                check_no_nc_hedge(md.get(fld, ""), f"model_compare.{st.get('id')}.{mname}.{fld}")
+    for cap in catalog.get("capabilities", []):
+        check_no_nc_hedge(cap.get("human", ""), f"capabilities.{cap.get('id')}.human")
+
+    # HF card spec hygiene: no stale "llama-voice.cpp is Apache-2.0" or NC hedging in picker/boundaries
+    for spec_name in ("specs_part1.py", "specs_part2.py"):
+        sp_path = ROOT / "tools" / "hf_cards" / spec_name
+        if sp_path.exists():
+            stxt = sp_path.read_text(encoding="utf-8")
+            if re.search(r"llama-voice\.cpp[^.\n]{0,60}Apache-2\.0", stxt):
+                errors.append(f"tools/hf_cards/{spec_name}: stale 'llama-voice.cpp ... Apache-2.0' (runtime is MITNC-1.0)")
+            for m in re.finditer(r'("picker"|"boundaries_md"|"after_wins")\s*:\s*(?:\[(.*?)\]|\((.*?)\))', stxt, re.S):
+                blk = m.group(2) or m.group(3) or ""
+                hm = NC_HEDGE_RE.search(blk)
+                if hm:
+                    errors.append(f"tools/hf_cards/{spec_name}: NC license hedging '{hm.group(0)}' inside {m.group(1)}")
 
     # Packaging manifests sync (version + LicenseRef-MITNC-1.0)
     ver_num = ver.lstrip("v")
@@ -370,6 +448,96 @@ def check_product_catalog(facts: dict, errors: list[str], warnings: list[str], s
                     errors.append(f"{ai_file}: contains em/en dash")
                 if "claude" in t.lower():
                     errors.append(f"{ai_file}: contains disallowed 'Claude' reference")
+
+        # Media Truth & Audio Physics Gate (existence, cache-bust consistency, exact dur, zero clipping, real 48 kHz air)
+        check_site_media(catalog, site_dir, errors)
+
+
+def _parse_dur_s(dur: str) -> float | None:
+    m = re.fullmatch(r"(\d+):(\d{2})", dur.strip())
+    return (int(m.group(1)) * 60 + int(m.group(2))) if m else None
+
+
+def check_site_media(catalog: dict, site_dir: Path, errors: list[str]) -> None:
+    """Verify every referenced image & WAV in catalog.json exists, matches duration, does not clip, and has consistent cache tags."""
+    tpl_assets = ROOT / "tools" / "site_templates" / "assets"
+    img_versions: dict[str, set[str]] = {}
+    wav_checked: set[str] = set()
+
+    def inspect_wav(rel_url: str, ui_dur: str | None, ctx_text: str, loc: str) -> None:
+        rel = rel_url.split("?", 1)[0]
+        p = site_dir / rel
+        if not p.exists():
+            errors.append(f"Missing audio file referenced by catalog.json {loc}: {rel}")
+            return
+        try:
+            with wave.open(str(p), "rb") as w:
+                ch, sw, sr, nf = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+                raw = w.readframes(nf)
+        except Exception as exc:
+            errors.append(f"Unreadable WAV {rel} ({loc}): {exc}")
+            return
+        dur_s = nf / float(sr or 1)
+        if ui_dur:
+            exp_s = _parse_dur_s(ui_dur)
+            if exp_s is not None and abs(dur_s - exp_s) > 0.65:
+                errors.append(f"Duration badge drift at {loc}: UI says '{ui_dur}', actual {rel} is {dur_s:.2f}s (expected 0:{int(round(dur_s)):02d})")
+        if rel in wav_checked or sw != 2 or nf == 0:
+            return
+        wav_checked.add(rel)
+        # Check peak headroom (block clipping > -0.4 dBFS)
+        step = max(1, ch)
+        samples = struct.unpack(f"<{nf * ch}h", raw)
+        max_abs = max(abs(x) for x in samples[::step]) / 32768.0
+        pk_db = 20.0 * math.log10(max(max_abs, 1e-12))
+        if pk_db > -0.4:
+            errors.append(f"Audio peak too hot (clipping risk) in {rel} ({loc}): peak={pk_db:.2f} dBFS (must be <= -0.4 dBFS)")
+        # If marketed as Overtone 48 kHz mastered, verify sample rate == 48000 and real >12 kHz air
+        low_ctx = ctx_text.lower()
+        if "overtone" in low_ctx and "before" not in rel.lower() and "muffled" not in low_ctx:
+            if sr != 48000:
+                errors.append(f"Overtone 48 kHz clip {rel} ({loc}) has sample_rate={sr} Hz (expected 48000 Hz)")
+            else:
+                try:
+                    import numpy as np
+                    arr = np.frombuffer(raw, dtype=np.int16).astype(np.float64) / 32768.0
+                    if ch > 1:
+                        arr = arr.reshape(-1, ch).mean(axis=1)
+                    spec = np.abs(np.fft.rfft(arr * np.hanning(len(arr)))) ** 2
+                    freqs = np.fft.rfftfreq(len(arr), 1.0 / sr)
+                    low_e = 10.0 * math.log10(float(np.mean(spec[(freqs >= 80) & (freqs < 1000)])) + 1e-30)
+                    air_e = 10.0 * math.log10(float(np.mean(spec[(freqs >= 12000) & (freqs < 20000)])) + 1e-30) - low_e
+                    if air_e < -65.0:
+                        errors.append(f"Fake 48 kHz audio in {rel} ({loc}): 12 to 20 kHz air is {air_e:.1f} dB (expected > -65 dB)")
+                except ImportError:
+                    pass
+
+    def walk(obj, loc: str = "") -> None:
+        if isinstance(obj, dict):
+            ctx = " ".join(str(obj.get(k, "")) for k in ("title", "short", "sub", "meta", "label", "url", "before_url", "after_url", "audio_url"))
+            for uk, dk in (("url", "dur"), ("alt_url", "alt_dur"), ("audio_url", "dur"), ("before_url", "dur"), ("after_url", "dur")):
+                u = obj.get(uk)
+                if isinstance(u, str) and ".wav" in u:
+                    inspect_wav(u, obj.get(dk) if isinstance(obj.get(dk), str) else None, ctx, f"{loc}.{uk}")
+            for ik in ("art", "visual", "img"):
+                v = obj.get(ik)
+                if isinstance(v, str) and (".jpg" in v or ".png" in v or ".webp" in v):
+                    base_path = v.split("?", 1)[0]
+                    img_versions.setdefault(base_path, set()).add(v)
+                    if not (site_dir / base_path).exists():
+                        errors.append(f"Missing deployed image at {loc}.{ik}: {base_path}")
+                    if base_path.startswith("assets/locked/") and not (tpl_assets / Path(base_path).name).exists():
+                        errors.append(f"Missing template source image in tools/site_templates/assets/ for {loc}.{ik}: {base_path}")
+            for k, val in obj.items():
+                walk(val, f"{loc}.{k}" if loc else k)
+        elif isinstance(obj, list):
+            for i, val in enumerate(obj):
+                walk(val, f"{loc}[{i}]")
+
+    walk(catalog)
+    for base_path, variants in sorted(img_versions.items()):
+        if len(variants) > 1:
+            errors.append(f"Inconsistent image cache-bust tags for {base_path} across catalog.json: {sorted(variants)}")
 
 
 def main() -> int:

@@ -22,6 +22,7 @@ import argparse
 import json
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -109,6 +110,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.publish and not args.fetch_live:
         ap.error("--publish requires --fetch-live so live SHA-256s, upstream licenses, and <audio> blocks are preserved.")
+
+    if args.publish:
+        lint_res = subprocess.run([sys.executable, str(REPO_ROOT / "tools" / "lint_product_truth.py"), "--code-sync"])
+        if lint_res.returncode != 0:
+            raise SystemExit("Blocked HF card publish: tools/lint_product_truth.py failed. Fix reported issues first.")
 
     catalog, scorecard = load_truth()
     ver = catalog["current_release"]

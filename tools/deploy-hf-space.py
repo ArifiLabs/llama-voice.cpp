@@ -187,6 +187,13 @@ def main(argv: list[str] | None = None) -> int:
 
     shared_dir = args.shared_assets_dir or find_default_shared_assets()
     site_dir = args.site_dir or find_default_site_dir()
+    if args.publish:
+        lint_cmd = [sys.executable, str(REPO_ROOT / "tools" / "lint_product_truth.py"), "--code-sync"]
+        if site_dir and site_dir.is_dir():
+            lint_cmd += ["--site-dir", str(site_dir)]
+        lint_res = subprocess.run(lint_cmd)
+        if lint_res.returncode != 0:
+            raise SystemExit("Blocked HF Space publish: tools/lint_product_truth.py failed. Fix reported issues first.")
     catalog = json.loads((DATA_DIR / "catalog.json").read_text(encoding="utf-8"))
     ver = catalog["current_release"]
     referenced_audio = collect_referenced_audio(catalog)

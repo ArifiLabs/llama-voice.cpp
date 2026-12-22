@@ -2066,6 +2066,18 @@
       "voxlock.cpp",
       "wakeword.cpp",
       "whisper_stt.cpp"
+    ],
+    "dsp_sources": [
+      "aec.cpp",
+      "agc.cpp",
+      "audio_codecs.cpp",
+      "beamformer.cpp",
+      "dereverb.cpp",
+      "host_loopback.cpp",
+      "mmse_lsa.cpp",
+      "stft_blend.cpp",
+      "studio_fx.cpp",
+      "vad.cpp"
     ]
   }
 }

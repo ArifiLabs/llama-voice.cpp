@@ -769,7 +769,7 @@
           "id": "qwen3-tts",
           "name": "Qwen3-TTS-12Hz 1.7B",
           "license": "Apache-2.0",
-          "best_for": "Commercial-safe streaming emotion control (--instruct) with stateful CodecStream",
+          "best_for": "Streaming emotion control (--instruct) with stateful 12 Hz CodecStream across 10 languages",
           "size": "1.42 GiB Q5_0+CP:Q4_K + 165 MiB Q8_0 12 Hz decoder (F16 KV)",
           "speed": "2.2x RT GPU (512 ms streaming start)",
           "languages": "10 languages",
@@ -785,11 +785,11 @@
         {
           "id": "breeze-tts",
           "name": "Breeze-TTS-2",
-          "license": "Breeze-NC (Non-Commercial)",
-          "best_for": "Theatrical English character acting with inline (laugh)/(sigh) cues",
+          "license": "Breeze-NC",
+          "best_for": "Top theatrical English acting, videos & podcasts with inline (laugh)/(sigh) cues and Dual-CFG",
           "size": "1.70 GiB arifi-q4hq (Q4_K backbone + Q8_0 heads + F16 KV)",
           "speed": "1.14x RT GPU",
-          "languages": "English",
+          "languages": "English + Chinese",
           "hf_repo": "ArifiLabs/Breeze-TTS-2-GGUF",
           "cmd": "llama-voice-cli --download actor-tts-pack --models-dir models",
           "what_we_did": "Mixed-precision arifi-q4hq cut 763 MiB with zero ear-test loss and kept raw BigVGAN output clean by default.",
@@ -820,7 +820,7 @@
           "id": "reverb-tts",
           "name": "Reverb-TTS + Higgs Audio V2 Codec",
           "license": "CC-BY-NC / Boson-Comm",
-          "best_for": "Fast 12x RT masked-diffusion cloning + shared 282x RT 24 kHz DAC vocoder",
+          "best_for": "Fast 12x RT legacy fallback for voice cloning + shared 282x RT 24 kHz DAC vocoder (superseded by OmniVoice for quality)",
           "size": "311 MiB Q8_0 + 42.7 MiB F16 HiggsDAC",
           "speed": "12x RT TTS / 282x RT DAC vocoder",
           "languages": "7 languages",
@@ -828,7 +828,7 @@
           "cmd": "llama-voice-cli --download reverb-pack --models-dir models",
           "what_we_did": "Kept shared HiggsDAC vocoder in lossless F16 (shared with OmniVoice to save VRAM).",
           "before_after": "10 s decoded in 35 ms; 0 MiB idle GPU with --lazy-reverb.",
-          "ruled_out": "Prefer Apache-2.0 OmniVoice for commercial or 600+-language deployments.",
+          "ruled_out": "Superseded by OmniVoice for vocal richness and 600+ language coverage; kept for 12x RT fast fallback and legacy .voice profiles.",
           "speed_v073": "6.3x RT cold CLI (12x RT warm)",
           "delta_v073": "",
           "verified_release": "v0.7.3"
@@ -861,7 +861,7 @@
           "id": "lavasr",
           "name": "LavaSR v2 48 kHz",
           "license": "Apache-2.0",
-          "best_for": "Ultra-fast real-time 48 kHz upscaling paired with DPDFNet or TTS",
+          "best_for": "Instant (~50 ms) real-time 48 kHz polish for live smart-home replies and DPDFNet mic streams",
           "size": "14.9 MiB Q8_0",
           "speed": "310.9x RT GPU / 153.6x RT CPU",
           "languages": "Language-agnostic audio",
@@ -878,7 +878,7 @@
           "id": "overtone",
           "name": "Overtone Base 48 kHz",
           "license": "Apache-2.0",
-          "best_for": "Heavy offline generative restoration of severely muffled intercom/phone clips",
+          "best_for": "Studio 48 kHz mastering for 24 kHz TTS (videos, podcasts, voice clones) and rescuing muffled 8 kHz clips",
           "size": "35.2 MiB Q8_0",
           "speed": "1.9 to 2.7x RT GPU",
           "languages": "Language-agnostic audio",
@@ -894,7 +894,7 @@
         {
           "id": "edgein-omni",
           "name": "EdgeIn-Omni-2B",
-          "license": "CC-BY-NC-SA (Non-Commercial)",
+          "license": "CC-BY-NC-SA-4.0",
           "best_for": "Live interruptible voice calls with optional hybrid handoff to your larger local LLM + tools",
           "size": "1.63 GiB 4-file pack (Q4_K thinker + Q5_0 audio/duplex + Q8_0/F16 12 Hz decoder, F16 KV)",
           "speed": "3.95x RT GPU (70.9 ms first audio)",
@@ -2080,6 +2080,28 @@
     }
   ],
   "model_compare": {
+    "quick_picks": [
+      {
+        "job": "Videos, podcasts & English acting",
+        "pick": "Breeze-TTS-2 + Overtone Base 48 kHz",
+        "why": "Most natural human phrasing, inline (laugh)/(sigh) cues, and genuine 12 to 24 kHz studio air."
+      },
+      {
+        "job": "Voice cloning, French, Bosnian & 600+ languages",
+        "pick": "OmniVoice Q5_0 + Overtone Base 48 kHz",
+        "why": "Only 414 MiB (~4x RT); clones any speaker from 5 seconds or generates native regional accents offline."
+      },
+      {
+        "job": "Live smart home & daily voice typing",
+        "pick": "DPDFNet-8 (0 GPU) + Cohere 2.0 Nano + LavaSR v2 / AP-BWE",
+        "why": "Instant sub-200 ms replies without fighting a local LLM for GPU memory (Whisper Turbo handles 99-language fallback)."
+      },
+      {
+        "job": "CPU-only laptops, small RAM & instant alerts",
+        "pick": "Kokoro-82M (22.8x RT) or Kale Nano (22.6 MiB, 91x CPU)",
+        "why": "Runs fast with zero GPU required, great for spoken code/math, notifications, and 8 GB machines."
+      }
+    ],
     "method_note": "Radar scores normalize measured v0.7.3 speed, disk size, language count, hardware independence, and verified capabilities so trade-offs are easy to spot. Exact measured values appear in the table below.",
     "stages": [
       {
@@ -2215,7 +2237,7 @@
             "strengths": [
               "22.8x RT GPU (+69% in v0.7.3) with 54 clean built-in voices",
               "Direct IPA phoneme input and clean spoken math, code, and units",
-              "Compact 162 MiB Q8_0 footprint, Apache-2.0 commercial-safe"
+              "Compact 162 MiB Q8_0 footprint that runs fast on CPU or GPU"
             ],
             "tradeoffs": [
               "No zero-shot voice cloning from custom audio clips",
@@ -2237,7 +2259,7 @@
             "langs_num": 10,
             "langs_display": "10 languages",
             "gpu_display": "GPU recommended",
-            "key_skill": "Commercial-safe --instruct emotion + 12 Hz stream",
+            "key_skill": "Streaming --instruct emotion + stateful 12 Hz codec",
             "scores": {
               "speed": 36,
               "footprint": 28,
@@ -2247,7 +2269,7 @@
               "cpu_ease": 42
             },
             "strengths": [
-              "Apache-2.0 commercial-safe --instruct emotion and prosody control",
+              "Natural --instruct emotion and prosody control across 10 languages",
               "Zero-recompute stateful 12 Hz CodecStream + 17.3x RT BigVGAN",
               "Strong long-form voice stability across 10 major languages"
             ],
@@ -2268,14 +2290,14 @@
             "disk_display": "1.70 GiB",
             "speed_xrt": 1.3,
             "speed_display": "1.30x RT GPU",
-            "langs_num": 1,
-            "langs_display": "English",
+            "langs_num": 2,
+            "langs_display": "English + Chinese",
             "gpu_display": "GPU required",
-            "key_skill": "Theatrical acting + inline (laugh)/(sigh) + Dual-CFG",
+            "key_skill": "Top theatrical acting + inline (laugh)/(sigh) + Dual-CFG",
             "scores": {
               "speed": 26,
               "footprint": 22,
-              "languages": 20,
+              "languages": 25,
               "cloning": 90,
               "acting": 100,
               "cpu_ease": 32
@@ -2286,8 +2308,8 @@
               "Zero-Python voice cloning + acting in one 1.70 GiB arifi-q4hq pack"
             ],
             "tradeoffs": [
-              "English-only and Breeze-NC (Non-Commercial) license",
-              "Slowest TTS engine (1.03x to 1.30x RT) and largest footprint"
+              "English and Chinese only (use OmniVoice for French, Spanish, Bosnian, and 600+ languages)",
+              "Slowest TTS engine (1.03x to 1.30x RT) and largest footprint (1.70 GiB GPU)"
             ],
             "sample": {
               "url": "demo/cmp_tts_breeze.wav?v14",
@@ -2339,7 +2361,7 @@
             "langs_num": 7,
             "langs_display": "7 languages",
             "gpu_display": "GPU + shared 282x DAC",
-            "key_skill": "Fast 12x RT masked-diffusion voice cloning",
+            "key_skill": "Fast 12x RT legacy fallback for voice cloning",
             "scores": {
               "speed": 72,
               "footprint": 64,
@@ -2351,10 +2373,10 @@
             "strengths": [
               "Fast 12x RT warm masked-diffusion voice cloning",
               "Shares the 42.7 MiB 282x RT HiggsDAC vocoder with OmniVoice",
-              "Clean 354 MiB total pack for fast cloned English/European speech"
+              "Clean 354 MiB total pack for fast legacy .voice profiles"
             ],
             "tradeoffs": [
-              "Non-commercial CC-BY-NC weights (prefer Apache-2.0 OmniVoice for commercial)",
+              "Superseded by OmniVoice for vocal richness and natural phrasing (flatter tone)",
               "7 languages vs OmniVoice 600+"
             ],
             "sample": {
@@ -2732,12 +2754,12 @@
               "depth": 72
             },
             "strengths": [
-              "Blistering 310.9x warm GPU and 91.8x cold CPU throughput",
-              "Smallest 48 kHz model (14.9 MiB Q8_0, Apache-2.0)",
-              "Ideal live finisher right after DPDFNet-8 or 24 kHz TTS"
+              "Blistering 310.9x warm GPU and 91.8x cold CPU throughput (~50 ms latency)",
+              "Smallest 48 kHz model (14.9 MiB Q8_0)",
+              "Top pick for live smart-home replies right after DPDFNet-8 or 24 kHz TTS"
             ],
             "tradeoffs": [
-              "Lighter high-frequency naturalness than AP-BWE on broadcast voices",
+              "Lighter 12 to 24 kHz air than Overtone Base on finished videos and podcasts",
               "Not intended for heavily muffled 8 kHz rescue"
             ],
             "sample": {
@@ -2756,7 +2778,7 @@
             "langs_num": 999,
             "langs_display": "Any language",
             "gpu_display": "GPU recommended",
-            "key_skill": "Heavy offline generative rescue of muffled clips",
+            "key_skill": "Studio 48 kHz mastering for TTS, videos & muffled clips",
             "scores": {
               "speed": 34,
               "footprint": 82,
@@ -2765,13 +2787,13 @@
               "depth": 96
             },
             "strengths": [
-              "Generative 48 kHz flow restoration rescues severely muffled intercoms",
-              "Tiny 35.2 MiB Q8_0 model (Apache-2.0)",
-              "Cleanest choice for offline mastering of damaged archival recordings"
+              "Top 48 kHz studio finisher for 24 kHz TTS (Breeze, OmniVoice, Kokoro), videos, and podcasts",
+              "Rebuilds genuine 12 to 24 kHz studio air on both TTS and muffled 8 kHz intercoms (+48 dB highs)",
+              "Compact 35.2 MiB Q8_0 model matching PyTorch to corr=1.000000"
             ],
             "tradeoffs": [
-              "Diffusion overhead makes it slower (1.9 to 2.7x RT)",
-              "Use AP-BWE or LavaSR for live real-time streaming"
+              "Diffusion overhead makes it slower (1.9 to 2.7x RT on GPU)",
+              "Use LavaSR v2 (~50 ms) or AP-BWE (CPU) when live latency matters most"
             ],
             "sample": {
               "url": "demo/demo_intercom_02_overtone_48k.wav?v19",
@@ -2803,7 +2825,7 @@
               "Runs full duplex in 1.63 GiB on Vulkan (3.2x leaner than Python stacks)"
             ],
             "tradeoffs": [
-              "CC-BY-NC-SA (Non-Commercial) weights and 1.63 GiB 4-file pack",
+              "Requires GPU with 1.63 GiB 4-file model pack",
               "Native speech weights cover English + Mandarin"
             ],
             "sample": {
@@ -3527,7 +3549,7 @@
     },
     {
       "id": "home-assistant",
-      "name": "Home Assistant",
+      "name": "Smart Home",
       "title": "Always-on smart home over loud speakers",
       "summary": "Drop-in Wyoming protocol replacement for openWakeWord, Whisper, and Piper in one process, with Bluetooth loopback AEC and owner Voice ID.",
       "steps": [

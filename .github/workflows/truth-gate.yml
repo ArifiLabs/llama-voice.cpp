@@ -1,0 +1,30 @@
+name: Product Truth & Taste Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  truth-gate:
+    name: Product Truth, DSP Sync & HF Cards Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout llama-voice.cpp
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run hardened product truth, code-vs-facts, NC-hedge, and license linter
+        run: python3 tools/lint_product_truth.py --code-sync
+
+      - name: Verify all 26 Hugging Face GGUF model cards build cleanly offline
+        run: python3 tools/hf_cards/build_all_26.py --offline-dry-run

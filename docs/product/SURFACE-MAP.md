@@ -9,7 +9,7 @@ Every public version, model count, route count, test count, preset, playbook, an
 - `docs/product/catalog.json`: Models (human `best_for` / `strengths` / `tradeoffs` + engineering `what_we_did` / `cmd` / `hf_repo`), capabilities (`human` + `how` + `routes` + `cli_modes`), workflows, playbooks, presets, hardware matrix, audio demos, and side-by-side comparator specs.
 - `docs/product/releases.json`: Version-by-version changelog (`title` / `summary` / `gain` + `before` / `after` + `engineering` receipts).
 - `docs/product/scorecards/vX.Y.Z.json`: Measured release scorecard (`engines_total`, `dsp_stages_total`, `ctest_total`, 7 regression gates).
-- `docs/facts/vX.Y.Z.json` & `docs/facts/latest.json`: Code-sync ground truth (CMake test count, `src/models/*.cpp` manifest, quantization parity locks).
+- `docs/facts/vX.Y.Z.json` & `docs/facts/latest.json`: Code-sync ground truth (CMake test count, `src/models/*.cpp` + `src/dsp/*.cpp` manifests, quantization parity locks).
 
 ## 2. How Every Surface Connects
 

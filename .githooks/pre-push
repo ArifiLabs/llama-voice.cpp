@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 REPO_ROOT="$(git rev-parse --show-toplevel)"
-echo "[pre-push] Checking code-vs-facts sync, TEMPLATE.lock, and quantization gates..."
-python3 "$REPO_ROOT/tools/lint_product_truth.py" --code-sync
+echo "[pre-push] Checking code-vs-facts sync, DSP coverage, media/audio parity, HF cards, and taste gates..."
+ARGS=(--code-sync)
+SITE_DIR="$REPO_ROOT/../../company/04-website/landing/llama-voice-cpp"
+COMPANY_DIR="$REPO_ROOT/../../company"
+if [[ -d "$SITE_DIR" ]]; then
+  ARGS+=(--site-dir "$SITE_DIR")
+fi
+if [[ -d "$COMPANY_DIR" ]]; then
+  ARGS+=(--company-dir "$COMPANY_DIR")
+fi
+python3 "$REPO_ROOT/tools/lint_product_truth.py" "${ARGS[@]}"
+python3 "$REPO_ROOT/tools/hf_cards/build_all_26.py" --offline-dry-run >/dev/null
+echo "[pre-push] PASS: product truth, audio/visual parity, and 26 HF cards verified."

@@ -14,6 +14,7 @@ docs/product/{catalog.json, releases.json, scorecards/vX.Y.Z.json}:
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import os
@@ -533,7 +534,7 @@ h2 {{
   background: var(--surface);
   border: 1px solid var(--line);
   white-space: nowrap;
-  transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease, transform 150ms var(--ease-out);
+  transition: background-color 120ms ease, border-color 120ms ease, transform 120ms var(--ease-out);
 }}
 .wf-tab svg {{ width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }}
 .wf-tab:hover {{
@@ -2484,7 +2485,7 @@ h3 { margin: 0 0 8px; font-size: 19px; font-weight: 800; color: var(--ink); lett
   flex: 1 1 auto; display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   padding: 10px 13px; border-radius: 9px; font-size: 13.5px; font-weight: 700;
   color: var(--text); background: var(--surface); border: 1px solid var(--line);
-  white-space: nowrap; transition: color 150ms ease, background-color 150ms ease, border-color 150ms ease, transform 150ms var(--ease-out);
+  white-space: nowrap; transition: background-color 120ms ease, border-color 120ms ease, transform 120ms var(--ease-out);
 }
 .u-tab svg { width: 15px; height: 15px; flex-shrink: 0; opacity: 0.85; }
 .u-tab:hover { color: var(--ink); background: var(--surface-2); border-color: var(--line-strong); transform: translateY(-1px); }
@@ -2499,7 +2500,7 @@ h3 { margin: 0 0 8px; font-size: 19px; font-weight: 800; color: var(--ink); lett
   display: inline-flex; align-items: center; gap: 7px;
   padding: 7px 13px; border-radius: 9px; font-size: 13px; font-weight: 700;
   color: var(--text); background: var(--surface-2); border: 1px solid var(--line-strong);
-  transition: all 140ms ease; white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease; white-space: nowrap;
 }
 .pill svg { display: block; width: 16px; height: 16px; flex-shrink: 0; }
 .pill:hover { color: var(--ink); border-color: var(--accent-border); background: rgba(240, 125, 34, 0.08); }
@@ -2509,7 +2510,7 @@ h3 { margin: 0 0 8px; font-size: 19px; font-weight: 800; color: var(--ink); lett
   display: inline-flex; align-items: center; gap: 6px;
   padding: 5px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
   color: var(--text); background: var(--surface); border: 1px solid var(--line);
-  transition: all 140ms ease; white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease; white-space: nowrap;
 }
 .sub-pill:hover { color: var(--ink); border-color: var(--line-strong); background: var(--surface-2); }
 .sub-pill.active { color: #ffb270; background: var(--accent-soft); border-color: var(--accent-border); font-weight: 700; }
@@ -3370,6 +3371,25 @@ table.cmp-tbl td.gap-col { font: 600 12px/1.35 var(--mono); color: var(--muted);
 }
 .cmp-explainer strong { color: var(--ink); }
 
+.pick-box {
+  margin-bottom: 22px; background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: 15px; padding: 16px 18px;
+}
+.pick-hdr {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  flex-wrap: wrap; margin-bottom: 12px;
+}
+.pick-hdr h3 { margin: 0; font-size: 15px; font-weight: 800; color: var(--ink); }
+.pick-hdr span { font-size: 12.5px; color: var(--muted); }
+.pick-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.pick-card {
+  background: var(--surface-3); border: 1px solid var(--line); border-radius: 11px;
+  padding: 12px 14px; display: flex; flex-direction: column; gap: 4px;
+}
+.pick-job { font: 700 11.5px/1.2 var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.pick-stack { font-size: 14px; font-weight: 800; color: var(--accent); line-height: 1.3; }
+.pick-why { margin: 2px 0 0; font-size: 12.8px; color: var(--text); line-height: 1.45; }
+
 .stt-card {
   background: var(--surface-3); border: 1px solid var(--line-strong);
   border-radius: 10px; padding: 11px 13px; display: flex; flex-direction: column; gap: 6px;
@@ -3507,7 +3527,7 @@ table.cmp-tbl td.gap-col { font: 600 12px/1.35 var(--mono); color: var(--muted);
 .ref-tab {
   padding: 9px 15px; border-radius: 9px; font-size: 13.5px; font-weight: 700;
   color: var(--text); background: var(--surface); border: 1px solid var(--line);
-  transition: all 140ms ease; white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease; white-space: nowrap;
 }
 .ref-tab:hover { color: var(--ink); background: var(--surface-2); border-color: var(--line-strong); }
 .ref-tab.active {
@@ -3552,7 +3572,8 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
 .ro-rep { font-size: 13.5px; color: #8ce5b4; }
 .ro-lbl { display: block; font: 700 10.5px/1 var(--mono); color: var(--dim); text-transform: uppercase; margin-bottom: 4px; }
 
-@media (max-width: 900px) {
+  @media (max-width: 900px) {
+  .pick-grid { grid-template-columns: 1fr; }
   .cmp-top { grid-template-columns: 1fr; }
   .pipe-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .m-head { grid-template-columns: 1fr; gap: 8px; }
@@ -3562,6 +3583,15 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
   .br-delta { text-align: left; }
 }
 """
+
+    quick_picks_html = "\n".join(
+        f'          <div class="pick-card">'
+        f'<span class="pick-job">{html.escape(qp["job"])}</span>'
+        f'<strong class="pick-stack">{html.escape(qp["pick"])}</strong>'
+        f'<p class="pick-why">{html.escape(qp["why"])}</p>'
+        f'</div>'
+        for qp in catalog.get("model_compare", {}).get("quick_picks", [])
+    )
 
     body_html = f"""
   <section class="band page-head">
@@ -3584,7 +3614,17 @@ table.data-tbl td:first-child { font-weight: 700; color: var(--ink); }
   <section class="band" id="compare">
     <div class="wrap">
       <h2>Compare engines side by side</h2>
-      <p class="sec-sub">Toggle any combination (up to all engines in the stage) to compare real {ver} speed, disk size, strengths, trade-offs, and live audio or transcripts side by side.</p>
+      <p class="sec-sub">Start with the quick job guide below, or toggle any engines in a stage to compare real {ver} speed, disk size, strengths, trade-offs, and live audio side by side.</p>
+
+      <div class="pick-box" id="quick-picks">
+        <div class="pick-hdr">
+          <h3>Which model should I pick?</h3>
+          <span>Fastest path by real job (lighter models only needed when GPU/RAM is tight)</span>
+        </div>
+        <div class="pick-grid" id="quick-picks-grid">
+{quick_picks_html}
+        </div>
+      </div>
 
       <div class="cmp-shell">
         <div class="cmp-bar-top">
@@ -4654,7 +4694,8 @@ def build_releases(catalog: dict, scorecard: dict, releases: dict) -> str:
 .hl-eng { font: 500 12px/1.6 var(--mono); color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 18px; }
 .hl-eng b { color: var(--ink); }
 
-@media (max-width: 900px) {
+  @media (max-width: 900px) {
+  .pick-grid { grid-template-columns: 1fr; }
   .tr-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ms-grid { grid-template-columns: 1fr; }
   .tl-row { grid-template-columns: 72px minmax(0, 1fr); gap: 8px; }
