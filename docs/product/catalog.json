@@ -1720,7 +1720,7 @@
       "clips": [
         {
           "art": "assets/locked/scene_fan.jpg?v19",
-          "ab_tag": "Before (Fan)",
+          "ab_tag": "Before",
           "title": "Raw Mic Next to Roaring Kitchen Fan",
           "short": "Before (+4.5 dB Fan)",
           "sub": "Unprocessed 48 kHz mic input",
@@ -1731,7 +1731,7 @@
         },
         {
           "art": "assets/locked/scene_fan.jpg?v19",
-          "ab_tag": "DPDFNet 48k CPU",
+          "ab_tag": "DPDFNet 48k",
           "title": "DPDFNet-8 48 kHz HR Cleanup (18x RT CPU, 0 VRAM)",
           "short": "DPDFNet-8 48k CPU",
           "sub": "Native 48 kHz · 617 ms · 0 MiB GPU",
@@ -1742,7 +1742,7 @@
         },
         {
           "art": "assets/locked/scene_fan.jpg?v19",
-          "ab_tag": "16k + LavaSR 48k",
+          "ab_tag": "+ LavaSR 48k",
           "title": "DPDFNet-8 16k + LavaSR v2 48 kHz",
           "short": "16k + LavaSR v2 48 kHz",
           "sub": "15 MiB · 311x RT GPU",
@@ -1753,7 +1753,7 @@
         },
         {
           "art": "assets/locked/scene_fan.jpg?v19",
-          "ab_tag": "16k + AP-BWE 48k",
+          "ab_tag": "+ AP-BWE 48k",
           "title": "DPDFNet-8 16k + AP-BWE 48 kHz (Zero-Hiss)",
           "short": "16k + AP-BWE 48 kHz",
           "sub": "Deterministic 48 kHz · 0 hiss",
